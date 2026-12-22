@@ -3,19 +3,19 @@
 
 |||
 |:---|:---|
-| Generated on: | 12/22/2026 - 11:44:21 |
-| Coverage date: | 12/22/2026 - 11:23:49 - 12/22/2026 - 11:39:27 |
+| Generated on: | 12/22/2026 - 12:38:20 |
+| Coverage date: | 12/22/2026 - 12:20:15 - 12/22/2026 - 12:35:47 |
 | Parser: | MultiReport (16x Cobertura) |
 | Assemblies: | 27 |
 | Classes: | 540 |
 | Files: | 263 |
-| **Line coverage:** | 98.5% (39739 of 40323) |
-| Covered lines: | 39739 |
-| Uncovered lines: | 584 |
+| **Line coverage:** | 98.5% (39738 of 40323) |
+| Covered lines: | 39738 |
+| Uncovered lines: | 585 |
 | Coverable lines: | 40323 |
 | Total lines: | 84111 |
-| **Branch coverage:** | 93.7% (15568 of 16599) |
-| Covered branches: | 15568 |
+| **Branch coverage:** | 93.8% (15578 of 16599) |
+| Covered branches: | 15578 |
 | Total branches: | 16599 |
 | **Method coverage:** | [Feature is only available for sponsors](https://reportgenerator.io/pro) |
 
@@ -114,12 +114,12 @@
 |Microsoft.Extensions.DependencyInjection.NatsAsyncResponseChannelServiceCol<br/>lectionExtensions|100%|75%|
 
 </details>
-<details><summary>AsyncResponse.Channels.PostgreSQL - 98.2%</summary>
+<details><summary>AsyncResponse.Channels.PostgreSQL - 98.1%</summary>
 
 |**Name**|**Line**|**Branch**|
 |:---|---:|---:|
-|**AsyncResponse.Channels.PostgreSQL**|**98.2%**|**90.7%**|
-|AsyncResponse.Channels.DbAsyncResponseChannelBase|96.8%|88.7%|
+|**AsyncResponse.Channels.PostgreSQL**|**98.1%**|**90.6%**|
+|AsyncResponse.Channels.DbAsyncResponseChannelBase|96.7%|88.5%|
 |AsyncResponse.Channels.DbRecoveryStateStoreBase|98.9%|90%|
 |AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannel|100%|90%|
 |AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannelOptions|100%|100%|
@@ -157,8 +157,8 @@
 
 |**Name**|**Line**|**Branch**|
 |:---|---:|---:|
-|**AsyncResponse.Channels.SqlServer**|**98.6%**|**91.5%**|
-|AsyncResponse.Channels.DbAsyncResponseChannelBase|97.5%|88.7%|
+|**AsyncResponse.Channels.SqlServer**|**98.6%**|**91.6%**|
+|AsyncResponse.Channels.DbAsyncResponseChannelBase|97.6%|88.8%|
 |AsyncResponse.Channels.DbRecoveryStateStoreBase|98.9%|90%|
 |AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannel|100%|100%|
 |AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannelOptions|100%|100%|
@@ -208,7 +208,7 @@
 |AsyncResponse.AsyncResponseWatchdogOptions|100%|100%|
 |AsyncResponse.AsyncResponseWatchdogReport|100%|100%|
 |AsyncResponse.AsyncResponseWatchdogSnapshot|100%||
-|AsyncResponse.AsyncResponseWatchdogState|100%|66.6%|
+|AsyncResponse.AsyncResponseWatchdogState|100%|83.3%|
 |AsyncResponse.CallbackExpressionConverter|100%|90%|
 |AsyncResponse.CallbackTargetUnresolvableException|100%||
 |AsyncResponse.ChannelOutage|55.5%||
@@ -238,9 +238,9 @@
 |AsyncResponse.InMemoryAsyncResponseOptions|100%|100%|
 |AsyncResponse.InMemoryAsyncResponseWaiter`1|100%||
 |AsyncResponse.InMemoryFlowStateStore|99.2%|91.3%|
-|AsyncResponse.InMemoryRecoveryStateStore|97.8%|92.5%|
+|AsyncResponse.InMemoryRecoveryStateStore|97.8%|93.2%|
 |AsyncResponse.InMemoryWorkerHost|100%|93.1%|
-|AsyncResponse.InMemoryWorkerTransport|100%|96.4%|
+|AsyncResponse.InMemoryWorkerTransport|100%|94.6%|
 |AsyncResponse.InMemoryWorkerTransportOptions|100%|100%|
 |AsyncResponse.JsonSafety|100%|85%|
 |AsyncResponse.LeaseTermStart|100%|100%|
@@ -398,15 +398,15 @@
 
 |**Name**|**Line**|**Branch**|
 |:---|---:|---:|
-|**AsyncResponse.Testing**|**98.8%**|**93.3%**|
-|AsyncResponse.Testing.AsyncResponseTestHarness|99.4%|93.8%|
+|**AsyncResponse.Testing**|**98.8%**|**93.1%**|
+|AsyncResponse.Testing.AsyncResponseTestHarness|99.1%|92.7%|
 |AsyncResponse.Testing.AsyncResponseTestHarnessOptions|100%||
 |AsyncResponse.Testing.FlowProbe|98.6%|92.2%|
 |AsyncResponse.Testing.FlowProbeEvent|100%||
 |AsyncResponse.Testing.FlowRunHandle|100%|91.6%|
 |AsyncResponse.Testing.FlowTestHarness|94.2%|87.5%|
 |AsyncResponse.Testing.SimulatedCrashException|100%|100%|
-|AsyncResponse.Testing.VirtualTimeProvider|98.4%|95.8%|
+|AsyncResponse.Testing.VirtualTimeProvider|99.2%|97.9%|
 
 </details>
 <details><summary>AsyncResponse.Transports.AzureServiceBus - 99.3%</summary>
@@ -585,7 +585,7 @@
 
 |**Name**|**Line**|**Branch**|
 |:---|---:|---:|
-|**AsyncResponse.Transports.PostgreSQL**|**98.6%**|**96.2%**|
+|**AsyncResponse.Transports.PostgreSQL**|**98.6%**|**96%**|
 |AsyncResponse.Internal.OpportunisticPrune|100%|85%|
 |AsyncResponse.Internal.PostgreSqlDdlGuard|99.1%|97.6%|
 |AsyncResponse.Internal.PostgreSqlListenConnection|94.8%|96.1%|
@@ -607,7 +607,7 @@
 |AsyncResponse.Transports.PostgreSQL.PostgreSqlReplyTargetProvider|100%|100%|
 |AsyncResponse.Transports.PostgreSQL.PostgreSqlResponseIngressSubscriber|100%|50%|
 |AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions|100%|100%|
-|AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService|98.1%|97%|
+|AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService|97.2%|94.1%|
 |AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportDelivery|100%||
 |AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportOptionsValidator|100%|96.1%|
 |AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportRetry|100%||
@@ -623,7 +623,7 @@
 
 |**Name**|**Line**|**Branch**|
 |:---|---:|---:|
-|**AsyncResponse.Transports.RabbitMQ**|**98.3%**|**92.8%**|
+|**AsyncResponse.Transports.RabbitMQ**|**98.3%**|**93.6%**|
 |AsyncResponse.Transports.CorrelationIdJsonPaths|99.1%|93.5%|
 |AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher|100%|88.8%|
 |AsyncResponse.Transports.RabbitMQ.QueuedRabbitMqMessageDispatcher|96.9%|97.5%|
@@ -646,7 +646,7 @@
 |AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberService|97.3%|95%|
 |AsyncResponse.Transports.RabbitMQ.RabbitMqTopology|100%|100%|
 |AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerSubscriber|100%|75%|
-|AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerTransport|98.5%|91%|
+|AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerTransport|98.5%|100%|
 |AsyncResponse.Transports.SubscriberSupervisor|100%|87.5%|
 |AsyncResponse.Transports.WorkerIntakeGate|100%|100%|
 |Microsoft.Extensions.DependencyInjection.RabbitMqAsyncResponseServiceCollec<br/>tionExtensions|100%||
@@ -722,7 +722,7 @@
 
 |**Name**|**Line**|**Branch**|
 |:---|---:|---:|
-|**AsyncResponse.Transports.SQS**|**99.4%**|**90.9%**|
+|**AsyncResponse.Transports.SQS**|**99.4%**|**92%**|
 |AsyncResponse.Transports.CorrelationIdJsonPaths|99.1%|93.5%|
 |AsyncResponse.Transports.SQS.AwaitingSqsMessageDispatcher|100%|100%|
 |AsyncResponse.Transports.SQS.QueuedSqsMessageDispatcher|100%|100%|
@@ -732,7 +732,7 @@
 |AsyncResponse.Transports.SQS.SqsClientFactory|100%|70%|
 |AsyncResponse.Transports.SQS.SqsClientResolver|100%|100%|
 |AsyncResponse.Transports.SQS.SqsCorrelationIdExtractor|100%|100%|
-|AsyncResponse.Transports.SQS.SqsMessageDispatcher|100%|76.3%|
+|AsyncResponse.Transports.SQS.SqsMessageDispatcher|100%|94.7%|
 |AsyncResponse.Transports.SQS.SqsOptionsValidator|100%|95.4%|
 |AsyncResponse.Transports.SQS.SqsOutboundMessage|100%||
 |AsyncResponse.Transports.SQS.SqsQueueAddress|100%|87.5%|
