@@ -1,23 +1,23 @@
 Summary - AsyncResponse (Release / net8.0+net10.0 / unit+integration)
-  Generated on: 10/07/2026 - 23:38:21
-  Coverage date: 10/07/2026 - 23:20:19 - 10/07/2026 - 23:36:01
+  Generated on: 12/22/2026 - 08:46:45
+  Coverage date: 12/22/2026 - 08:23:53 - 12/22/2026 - 08:44:33
   Parser: MultiReport (16x Cobertura)
   Assemblies: 27
-  Classes: 520
-  Files: 255
-  Line coverage: 98.7%
-  Covered lines: 38377
-  Uncovered lines: 478
-  Coverable lines: 38855
-  Total lines: 79200
-  Branch coverage: 93.9% (15044 of 16005)
-  Covered branches: 15044
-  Total branches: 16005
-  Method coverage: 99.7% (5126 of 5139)
-  Full method coverage: 96.4% (4958 of 5139)
-  Covered methods: 5126
-  Fully covered methods: 4958
-  Total methods: 5139
+  Classes: 540
+  Files: 263
+  Line coverage: 98.5%
+  Covered lines: 39738
+  Uncovered lines: 585
+  Coverable lines: 40323
+  Total lines: 84111
+  Branch coverage: 93.7% (15562 of 16599)
+  Covered branches: 15562
+  Total branches: 16599
+  Method coverage: 99.6% (5413 of 5434)
+  Full method coverage: 95.5% (5192 of 5434)
+  Covered methods: 5413
+  Fully covered methods: 5192
+  Total methods: 5434
 
 AsyncResponse.Abstractions                                                                                100%
   AsyncResponse.AsyncResponseContext                                                                      100%
@@ -57,9 +57,9 @@ AsyncResponse.Abstractions                                                      
   AsyncResponse.WorkerJobEnvelopeSchema                                                                   100%
   AsyncResponse.WorkerJobTooLargeException                                                                100%
 
-AsyncResponse.Channels.MongoDB                                                                           99.2%
-  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      98.7%
-  AsyncResponse.Channels.DbRecoveryStateStoreBase                                                         100%
+AsyncResponse.Channels.MongoDB                                                                           98.8%
+  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      98.1%
+  AsyncResponse.Channels.DbRecoveryStateStoreBase                                                        98.9%
   AsyncResponse.Channels.MongoDB.MongoChannelMessageDocument                                              100%
   AsyncResponse.Channels.MongoDB.MongoChannelSubscriberDocument                                           100%
   AsyncResponse.Channels.MongoDB.MongoDbAsyncResponseChannel                                              100%
@@ -74,29 +74,31 @@ AsyncResponse.Channels.MongoDB                                                  
   AsyncResponse.Internal.MongoOwnershipLedger                                                            97.6%
   AsyncResponse.Internal.MongoTransientFaults                                                             100%
   AsyncResponse.Internal.MongoWriteConcerns                                                               100%
+  AsyncResponse.Internal.NullableStandardBsonGuidSerializer                                              66.6%
   AsyncResponse.Internal.NullableUtcBsonDateSerializer                                                    100%
+  AsyncResponse.Internal.StandardBsonGuidSerializer                                                       100%
   AsyncResponse.Internal.UtcBsonDateSerializer                                                            100%
   Microsoft.Extensions.DependencyInjection.MongoDbAsyncResponseChannelServiceCollectionExtensions         100%
 
-AsyncResponse.Channels.NATS                                                                              98.3%
+AsyncResponse.Channels.NATS                                                                              98.5%
   AsyncResponse.Channels.NATS.INatsRawRequester                                                             0%
   AsyncResponse.Channels.NATS.INatsResponseChannelClient                                                  100%
-  AsyncResponse.Channels.NATS.NatsAsyncResponseChannel                                                   98.5%
+  AsyncResponse.Channels.NATS.NatsAsyncResponseChannel                                                   97.9%
   AsyncResponse.Channels.NATS.NatsAsyncResponseChannelOptions                                             100%
   AsyncResponse.Channels.NATS.NatsAsyncResponseWaiter<T>                                                  100%
   AsyncResponse.Channels.NATS.NatsConsumeLoopException                                                    100%
   AsyncResponse.Channels.NATS.NatsInboundResponse                                                         100%
   AsyncResponse.Channels.NATS.NatsKvEntry                                                                 100%
   AsyncResponse.Channels.NATS.NatsKvStoreAdapter                                                          100%
-  AsyncResponse.Channels.NATS.NatsRawRequester                                                             82%
-  AsyncResponse.Channels.NATS.NatsRecoveryStateStore                                                     99.3%
-  AsyncResponse.Channels.NATS.NatsResponseChannelClient                                                   100%
+  AsyncResponse.Channels.NATS.NatsRawRequester                                                           97.5%
+  AsyncResponse.Channels.NATS.NatsRecoveryStateStore                                                     99.6%
+  AsyncResponse.Channels.NATS.NatsResponseChannelClient                                                  98.3%
   AsyncResponse.Channels.NATS.NatsSubjectSchema                                                           100%
   Microsoft.Extensions.DependencyInjection.NatsAsyncResponseChannelServiceCollectionExtensions            100%
 
-AsyncResponse.Channels.PostgreSQL                                                                        98.9%
-  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      98.2%
-  AsyncResponse.Channels.DbRecoveryStateStoreBase                                                         100%
+AsyncResponse.Channels.PostgreSQL                                                                        98.1%
+  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      96.7%
+  AsyncResponse.Channels.DbRecoveryStateStoreBase                                                        98.9%
   AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannel                                        100%
   AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannelOptions                                 100%
   AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseWaiter<T>                                      100%
@@ -111,20 +113,21 @@ AsyncResponse.Channels.PostgreSQL                                               
   AsyncResponse.Internal.RelationalNamePlan                                                               100%
   Microsoft.Extensions.DependencyInjection.PostgreSqlAsyncResponseChannelServiceCollectionExtensions      100%
 
-AsyncResponse.Channels.Redis                                                                             99.5%
+AsyncResponse.Channels.Redis                                                                             99.4%
   AsyncResponse.Channels.Redis.IRedisChannelSubscriber                                                    100%
-  AsyncResponse.Channels.Redis.RedisAsyncResponseChannel                                                 99.2%
+  AsyncResponse.Channels.Redis.RedisAsyncResponseChannel                                                 99.1%
   AsyncResponse.Channels.Redis.RedisAsyncResponseOptions                                                  100%
   AsyncResponse.Channels.Redis.RedisAsyncResponseWaiter<T>                                                100%
   AsyncResponse.Channels.Redis.RedisChannelMessageQueueSubscriber                                         100%
   AsyncResponse.Channels.Redis.RedisClusterNodeTable                                                      100%
+  AsyncResponse.Channels.Redis.RedisEndPointOutages                                                       100%
   AsyncResponse.Channels.Redis.RedisKeySchema                                                             100%
-  AsyncResponse.Channels.Redis.RedisRecoveryStateStore                                                    100%
+  AsyncResponse.Channels.Redis.RedisRecoveryStateStore                                                   99.6%
   Microsoft.Extensions.DependencyInjection.RedisAsyncResponseServiceCollectionExtensions                  100%
 
-AsyncResponse.Channels.SqlServer                                                                         99.2%
-  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      98.6%
-  AsyncResponse.Channels.DbRecoveryStateStoreBase                                                         100%
+AsyncResponse.Channels.SqlServer                                                                         98.6%
+  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      97.5%
+  AsyncResponse.Channels.DbRecoveryStateStoreBase                                                        98.9%
   AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannel                                          100%
   AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannelOptions                                   100%
   AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseWaiter<T>                                        100%
@@ -133,11 +136,11 @@ AsyncResponse.Channels.SqlServer                                                
   AsyncResponse.Channels.SqlServer.SqlServerRecoveryStateStore                                            100%
   AsyncResponse.Internal.OpportunisticPrune                                                               100%
   AsyncResponse.Internal.RelationalNamePlan                                                               100%
-  AsyncResponse.Internal.SqlServerRelationVerifier                                                       99.3%
+  AsyncResponse.Internal.SqlServerRelationVerifier                                                       99.4%
   AsyncResponse.Internal.SqlServerTransientFaults                                                         100%
   Microsoft.Extensions.DependencyInjection.SqlServerAsyncResponseChannelServiceCollectionExtensions       100%
 
-AsyncResponse.Core                                                                                       98.8%
+AsyncResponse.Core                                                                                       98.7%
   AsyncResponse.AsyncResponseBuilder                                                                      100%
   AsyncResponse.AsyncResponseBuilder<T>                                                                   100%
   AsyncResponse.AsyncResponseBuilderBase                                                                  100%
@@ -171,13 +174,14 @@ AsyncResponse.Core                                                              
   AsyncResponse.AsyncResponseWatchdogState                                                                100%
   AsyncResponse.CallbackExpressionConverter                                                               100%
   AsyncResponse.CallbackTargetUnresolvableException                                                       100%
+  AsyncResponse.ChannelOutage                                                                            55.5%
   AsyncResponse.ChannelSerialExecutor                                                                    98.6%
   AsyncResponse.CorrelationIdGuard                                                                        100%
   AsyncResponse.CronSchedule                                                                             98.7%
   AsyncResponse.CurrentReadFlowStateStore                                                                 100%
   AsyncResponse.DiagnosticText                                                                            100%
   AsyncResponse.DurableAsyncResponseChannelOptions                                                        100%
-  AsyncResponse.DurableFlowContext                                                                       98.6%
+  AsyncResponse.DurableFlowContext                                                                       98.8%
   AsyncResponse.DurableFlowExecutor                                                                      98.9%
   AsyncResponse.DurableFlowObserverLifetimeAudit                                                          100%
   AsyncResponse.DurableFlowOptions                                                                        100%
@@ -185,13 +189,15 @@ AsyncResponse.Core                                                              
   AsyncResponse.DurableFlowService                                                                       97.6%
   AsyncResponse.DurableFlowSuspendedException                                                             100%
   AsyncResponse.EngineGuardTimers                                                                         100%
-  AsyncResponse.FlowExecutionLease                                                                        100%
+  AsyncResponse.FlowExecutionLease                                                                       98.6%
   AsyncResponse.FlowLeaseContention                                                                       100%
+  AsyncResponse.FlowLedgerText                                                                            100%
   AsyncResponse.FlowStateConcurrency                                                                      100%
   AsyncResponse.FlowStateJson                                                                             100%
   AsyncResponse.FlowStateRetention                                                                        100%
   AsyncResponse.FlowStateSize                                                                             100%
-  AsyncResponse.InMemoryAsyncResponseChannel                                                             94.9%
+  AsyncResponse.IInProcessTimerParkObserver                                                                 0%
+  AsyncResponse.InMemoryAsyncResponseChannel                                                               95%
   AsyncResponse.InMemoryAsyncResponseOptions                                                              100%
   AsyncResponse.InMemoryAsyncResponseWaiter<T>                                                            100%
   AsyncResponse.InMemoryFlowStateStore                                                                   99.2%
@@ -200,9 +206,11 @@ AsyncResponse.Core                                                              
   AsyncResponse.InMemoryWorkerTransport                                                                   100%
   AsyncResponse.InMemoryWorkerTransportOptions                                                            100%
   AsyncResponse.JsonSafety                                                                                100%
-  AsyncResponse.LostSubscriberCallbackDispatcher                                                         95.2%
+  AsyncResponse.LeaseTermStart                                                                            100%
+  AsyncResponse.LostSubscriberCallbackDispatcher                                                         95.3%
   AsyncResponse.LostSubscriberDispatchResult                                                              100%
-  AsyncResponse.PayloadRecoveryClassifier                                                                96.8%
+  AsyncResponse.PayloadRecoveryClassifier                                                                96.9%
+  AsyncResponse.PayloadWireType                                                                            88%
   AsyncResponse.PortableText                                                                              100%
   AsyncResponse.RawJsonResponse                                                                           100%
   AsyncResponse.RecoverableAsyncResponseBuilder                                                           100%
@@ -212,6 +220,7 @@ AsyncResponse.Core                                                              
   AsyncResponse.RecoveryRegistrationLimit                                                                 100%
   AsyncResponse.RecoveryStateContention                                                                   100%
   AsyncResponse.RecoveryStateObservation                                                                  100%
+  AsyncResponse.ReferencedAssemblies                                                                     90.9%
   AsyncResponse.ReflectionCallDtoGuard                                                                    100%
   AsyncResponse.ReflectionExtensions                                                                      100%
   AsyncResponse.RemoteStackTrace                                                                          100%
@@ -221,6 +230,7 @@ AsyncResponse.Core                                                              
   AsyncResponse.ScheduledFlowService                                                                      100%
   AsyncResponse.SerialExecutorRegistry                                                                   99.3%
   AsyncResponse.ShutdownBudgetValidator                                                                   100%
+  AsyncResponse.StopTimeReports                                                                          92.3%
   AsyncResponse.TypeNameIdentity                                                                          100%
   AsyncResponse.UnresolvableTypeNames                                                                      95%
   AsyncResponse.WorkerJobExecutor                                                                         100%
@@ -268,10 +278,10 @@ AsyncResponse.DurableFlows.MongoDB                                              
   AsyncResponse.Internal.UtcBsonDateSerializer                                                            100%
   Microsoft.Extensions.DependencyInjection.MongoDurableFlowServiceCollectionExtensions                    100%
 
-AsyncResponse.DurableFlows.MySql                                                                         97.8%
+AsyncResponse.DurableFlows.MySql                                                                         98.5%
   AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared                                              100%
   AsyncResponse.DurableFlows.MySql.MySqlDurableFlowOptions                                                100%
-  AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore                                                   96.8%
+  AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore                                                   97.9%
   Microsoft.Extensions.DependencyInjection.MySqlDurableFlowServiceCollectionExtensions                    100%
 
 AsyncResponse.DurableFlows.Oracle                                                                        96.2%
@@ -294,24 +304,24 @@ AsyncResponse.DurableFlows.Sqlite                                               
   AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore                                                 99.6%
   Microsoft.Extensions.DependencyInjection.SqliteDurableFlowServiceCollectionExtensions                   100%
 
-AsyncResponse.DurableFlows.SqlServer                                                                     88.2%
+AsyncResponse.DurableFlows.SqlServer                                                                     88.3%
   AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared                                              100%
   AsyncResponse.DurableFlows.SqlServer.SqlServerDurableFlowOptions                                        100%
   AsyncResponse.DurableFlows.SqlServer.SqlServerFlowStateStore                                           88.7%
-  AsyncResponse.Internal.SqlServerRelationVerifier                                                       82.2%
+  AsyncResponse.Internal.SqlServerRelationVerifier                                                       82.5%
   Microsoft.Extensions.DependencyInjection.SqlServerDurableFlowServiceCollectionExtensions                100%
 
-AsyncResponse.Testing                                                                                    99.6%
-  AsyncResponse.Testing.AsyncResponseTestHarness                                                         99.4%
+AsyncResponse.Testing                                                                                    98.7%
+  AsyncResponse.Testing.AsyncResponseTestHarness                                                         99.1%
   AsyncResponse.Testing.AsyncResponseTestHarnessOptions                                                   100%
-  AsyncResponse.Testing.FlowProbe                                                                         100%
+  AsyncResponse.Testing.FlowProbe                                                                        98.6%
   AsyncResponse.Testing.FlowProbeEvent                                                                    100%
   AsyncResponse.Testing.FlowRunHandle                                                                     100%
-  AsyncResponse.Testing.FlowTestHarness                                                                   100%
+  AsyncResponse.Testing.FlowTestHarness                                                                  94.2%
   AsyncResponse.Testing.SimulatedCrashException                                                           100%
-  AsyncResponse.Testing.VirtualTimeProvider                                                              99.2%
+  AsyncResponse.Testing.VirtualTimeProvider                                                              98.4%
 
-AsyncResponse.Transports.AzureServiceBus                                                                 99.6%
+AsyncResponse.Transports.AzureServiceBus                                                                 99.3%
   AsyncResponse.Transports.AzureServiceBus.AwaitingAzureServiceBusMessageDispatcher                       100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusAsyncResponseOptions                            100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext                        100%
@@ -321,7 +331,7 @@ AsyncResponse.Transports.AzureServiceBus                                        
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusMessageDispatcher                               100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusOptionsValidator                                100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusOutboundMessage                                 100%
-  AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReceiverAdapter                                 100%
+  AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReceiverAdapter                                93.6%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReplyTargetOptions                              100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReplyTargetProvider                             100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusResponseIngressSubscriber                       100%
@@ -337,13 +347,13 @@ AsyncResponse.Transports.AzureServiceBus                                        
   AsyncResponse.Transports.WorkerIntakeGate                                                               100%
   Microsoft.Extensions.DependencyInjection.AzureServiceBusAsyncResponseServiceCollectionExtensions        100%
 
-AsyncResponse.Transports.GooglePubSub                                                                    98.9%
+AsyncResponse.Transports.GooglePubSub                                                                    99.7%
   AsyncResponse.Transports.CorrelationIdJsonPaths                                                        99.1%
   AsyncResponse.Transports.GooglePubSub.AwaitingGooglePubSubMessageDispatcher                             100%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubAsyncResponseOptions                                  100%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubBackgroundFailureContext                              100%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubCorrelationIdExtractor                                100%
-  AsyncResponse.Transports.GooglePubSub.GooglePubSubMessageDispatcher                                    99.2%
+  AsyncResponse.Transports.GooglePubSub.GooglePubSubMessageDispatcher                                     100%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubOptionsValidator                                      100%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubPublisherClientAdapter                                100%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubReplyTargetOptions                                    100%
@@ -351,7 +361,7 @@ AsyncResponse.Transports.GooglePubSub                                           
   AsyncResponse.Transports.GooglePubSub.GooglePubSubResponseIngressSubscriber                             100%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberClientAdapter                               100%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions                                     100%
-  AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberService                                    95.4%
+  AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberService                                      99%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubWorkerSubscriber                                      100%
   AsyncResponse.Transports.GooglePubSub.GooglePubSubWorkerTransport                                       100%
   AsyncResponse.Transports.GooglePubSub.QueuedGooglePubSubMessageDispatcher                               100%
@@ -359,9 +369,10 @@ AsyncResponse.Transports.GooglePubSub                                           
   AsyncResponse.Transports.WorkerIntakeGate                                                               100%
   Microsoft.Extensions.DependencyInjection.GooglePubSubAsyncResponseServiceCollectionExtensions           100%
 
-AsyncResponse.Transports.Kafka                                                                           99.3%
+AsyncResponse.Transports.Kafka                                                                           98.3%
   AsyncResponse.Transports.CorrelationIdJsonPaths                                                        99.1%
-  AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher                                           100%
+  AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher                                          96.8%
+  AsyncResponse.Transports.Kafka.IKafkaConsumerClient                                                       0%
   AsyncResponse.Transports.Kafka.KafkaAssignmentGenerations                                               100%
   AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions                                       100%
   AsyncResponse.Transports.Kafka.KafkaBackgroundFailureContext                                            100%
@@ -373,9 +384,9 @@ AsyncResponse.Transports.Kafka                                                  
   AsyncResponse.Transports.Kafka.KafkaDeadLetterUnconfirmedException                                      100%
   AsyncResponse.Transports.Kafka.KafkaDelivery                                                            100%
   AsyncResponse.Transports.Kafka.KafkaIncomingMessage                                                     100%
-  AsyncResponse.Transports.Kafka.KafkaMessageDispatcher                                                  98.1%
+  AsyncResponse.Transports.Kafka.KafkaMessageDispatcher                                                    98%
   AsyncResponse.Transports.Kafka.KafkaPartitionNotAssignedException                                       100%
-  AsyncResponse.Transports.Kafka.KafkaProducerClientAdapter                                               100%
+  AsyncResponse.Transports.Kafka.KafkaProducerClientAdapter                                              94.4%
   AsyncResponse.Transports.Kafka.KafkaPublishResult                                                       100%
   AsyncResponse.Transports.Kafka.KafkaRecordTooLargeException                                             100%
   AsyncResponse.Transports.Kafka.KafkaReplyTargetOptions                                                  100%
@@ -390,24 +401,28 @@ AsyncResponse.Transports.Kafka                                                  
   AsyncResponse.Transports.Kafka.KafkaTransportTopicSchema                                                100%
   AsyncResponse.Transports.Kafka.KafkaWorkerSubscriber                                                    100%
   AsyncResponse.Transports.Kafka.KafkaWorkerTransport                                                     100%
-  AsyncResponse.Transports.Kafka.QueuedKafkaMessageDispatcher                                            98.4%
+  AsyncResponse.Transports.Kafka.QueuedKafkaMessageDispatcher                                            98.5%
   AsyncResponse.Transports.SubscriberSupervisor                                                           100%
   AsyncResponse.Transports.WorkerIntakeGate                                                               100%
   Microsoft.Extensions.DependencyInjection.KafkaAsyncResponseTransportServiceCollectionExtensions         100%
 
-AsyncResponse.Transports.MongoDB                                                                         99.7%
+AsyncResponse.Transports.MongoDB                                                                         99.2%
   AsyncResponse.Internal.MongoIndexes                                                                     100%
   AsyncResponse.Internal.MongoNamespaceRegistry                                                           100%
   AsyncResponse.Internal.MongoOwnershipLedger                                                            97.6%
   AsyncResponse.Internal.MongoTransientFaults                                                             100%
   AsyncResponse.Internal.MongoWriteConcerns                                                               100%
+  AsyncResponse.Internal.NullableStandardBsonGuidSerializer                                               100%
   AsyncResponse.Internal.NullableUtcBsonDateSerializer                                                    100%
   AsyncResponse.Internal.OpportunisticPrune                                                               100%
+  AsyncResponse.Internal.StandardBsonGuidSerializer                                                       100%
   AsyncResponse.Internal.UtcBsonDateSerializer                                                            100%
   AsyncResponse.Transports.CorrelationIdJsonPaths                                                        99.1%
+  AsyncResponse.Transports.DbAmbientTransaction                                                          65.3%
   AsyncResponse.Transports.DbCorrelationIdExtractor                                                       100%
   AsyncResponse.Transports.DbDeadLetterPrune                                                              100%
-  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.6%
+  AsyncResponse.Transports.DbDeadLetterReason                                                             100%
+  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.5%
   AsyncResponse.Transports.DbTransportHeaders                                                             100%
   AsyncResponse.Transports.MongoDB.LenientTransportHeaderSerializer                                       100%
   AsyncResponse.Transports.MongoDB.MongoDbAsyncResponseTransportOptions                                   100%
@@ -453,7 +468,7 @@ AsyncResponse.Transports.NATS                                                   
   AsyncResponse.Transports.WorkerIntakeGate                                                               100%
   Microsoft.Extensions.DependencyInjection.NatsAsyncResponseTransportServiceCollectionExtensions          100%
 
-AsyncResponse.Transports.PostgreSQL                                                                      98.7%
+AsyncResponse.Transports.PostgreSQL                                                                      98.6%
   AsyncResponse.Internal.OpportunisticPrune                                                               100%
   AsyncResponse.Internal.PostgreSqlDdlGuard                                                              99.1%
   AsyncResponse.Internal.PostgreSqlListenConnection                                                      94.8%
@@ -461,9 +476,11 @@ AsyncResponse.Transports.PostgreSQL                                             
   AsyncResponse.Internal.PostgreSqlTransientFaults                                                        100%
   AsyncResponse.Internal.RelationalNamePlan                                                               100%
   AsyncResponse.Transports.CorrelationIdJsonPaths                                                        99.1%
+  AsyncResponse.Transports.DbAmbientTransaction                                                          92.3%
   AsyncResponse.Transports.DbCorrelationIdExtractor                                                       100%
   AsyncResponse.Transports.DbDeadLetterPrune                                                              100%
-  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.6%
+  AsyncResponse.Transports.DbDeadLetterReason                                                             100%
+  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.5%
   AsyncResponse.Transports.DbTransportHeaders                                                             100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions                             100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext                                  100%
@@ -473,40 +490,41 @@ AsyncResponse.Transports.PostgreSQL                                             
   AsyncResponse.Transports.PostgreSQL.PostgreSqlReplyTargetProvider                                       100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlResponseIngressSubscriber                                 100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions                                         100%
-  AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService                                        95.8%
+  AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService                                          99%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportDelivery                                         100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportOptionsValidator                                 100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportRetry                                            100%
-  AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore                                           96.5%
+  AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore                                           96.6%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerSubscriber                                          100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerTransport                                           100%
   AsyncResponse.Transports.SubscriberSupervisor                                                           100%
   AsyncResponse.Transports.WorkerIntakeGate                                                               100%
   Microsoft.Extensions.DependencyInjection.PostgreSqlAsyncResponseTransportServiceCollectionExtensions    100%
 
-AsyncResponse.Transports.RabbitMQ                                                                        98.8%
+AsyncResponse.Transports.RabbitMQ                                                                        98.3%
   AsyncResponse.Transports.CorrelationIdJsonPaths                                                        99.1%
   AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher                                     100%
-  AsyncResponse.Transports.RabbitMQ.QueuedRabbitMqMessageDispatcher                                      96.8%
+  AsyncResponse.Transports.RabbitMQ.QueuedRabbitMqMessageDispatcher                                      96.9%
   AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions                                          100%
   AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext                                      100%
-  AsyncResponse.Transports.RabbitMQ.RabbitMqBoundedClose                                                 77.2%
-  AsyncResponse.Transports.RabbitMQ.RabbitMqChannelAdapter                                                100%
-  AsyncResponse.Transports.RabbitMQ.RabbitMqConnectionAdapter                                            90.9%
+  AsyncResponse.Transports.RabbitMQ.RabbitMqBoundedClose                                                 87.8%
+  AsyncResponse.Transports.RabbitMQ.RabbitMqChannelAdapter                                               96.6%
+  AsyncResponse.Transports.RabbitMQ.RabbitMqConnectionAdapter                                            94.1%
   AsyncResponse.Transports.RabbitMQ.RabbitMqConnectionFactoryAdapter                                      100%
   AsyncResponse.Transports.RabbitMQ.RabbitMqConsumer                                                      100%
   AsyncResponse.Transports.RabbitMQ.RabbitMqCorrelationIdExtractor                                        100%
   AsyncResponse.Transports.RabbitMQ.RabbitMqDelivery                                                      100%
+  AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryPump                                                 96.9%
   AsyncResponse.Transports.RabbitMQ.RabbitMqMessageDispatcher                                            99.6%
   AsyncResponse.Transports.RabbitMQ.RabbitMqOptionsValidator                                              100%
   AsyncResponse.Transports.RabbitMQ.RabbitMqReplyTargetOptions                                            100%
   AsyncResponse.Transports.RabbitMQ.RabbitMqReplyTargetProvider                                           100%
   AsyncResponse.Transports.RabbitMQ.RabbitMqResponseIngressSubscriber                                     100%
   AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions                                             100%
-  AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberService                                             100%
+  AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberService                                            97.3%
   AsyncResponse.Transports.RabbitMQ.RabbitMqTopology                                                      100%
   AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerSubscriber                                              100%
-  AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerTransport                                               100%
+  AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerTransport                                              98.5%
   AsyncResponse.Transports.SubscriberSupervisor                                                           100%
   AsyncResponse.Transports.WorkerIntakeGate                                                               100%
   Microsoft.Extensions.DependencyInjection.RabbitMqAsyncResponseServiceCollectionExtensions               100%
@@ -515,7 +533,7 @@ AsyncResponse.Transports.Redis                                                  
   AsyncResponse.Transports.CorrelationIdJsonPaths                                                        99.1%
   AsyncResponse.Transports.Redis.AwaitingRedisMessageDispatcher                                           100%
   AsyncResponse.Transports.Redis.IRedisStreamDatabase                                                     100%
-  AsyncResponse.Transports.Redis.QueuedRedisMessageDispatcher                                            94.3%
+  AsyncResponse.Transports.Redis.QueuedRedisMessageDispatcher                                            94.8%
   AsyncResponse.Transports.Redis.RedisAsyncResponseTransportOptions                                       100%
   AsyncResponse.Transports.Redis.RedisBackgroundFailureContext                                            100%
   AsyncResponse.Transports.Redis.RedisCorrelationIdExtractor                                              100%
@@ -536,15 +554,17 @@ AsyncResponse.Transports.Redis                                                  
   AsyncResponse.Transports.WorkerIntakeGate                                                               100%
   Microsoft.Extensions.DependencyInjection.RedisAsyncResponseTransportServiceCollectionExtensions         100%
 
-AsyncResponse.Transports.SqlServer                                                                         97%
+AsyncResponse.Transports.SqlServer                                                                       96.9%
   AsyncResponse.Internal.OpportunisticPrune                                                               100%
   AsyncResponse.Internal.RelationalNamePlan                                                               100%
-  AsyncResponse.Internal.SqlServerRelationVerifier                                                       91.5%
+  AsyncResponse.Internal.SqlServerRelationVerifier                                                       91.7%
   AsyncResponse.Internal.SqlServerTransientFaults                                                        98.1%
   AsyncResponse.Transports.CorrelationIdJsonPaths                                                        99.1%
+  AsyncResponse.Transports.DbAmbientTransaction                                                          92.3%
   AsyncResponse.Transports.DbCorrelationIdExtractor                                                       100%
   AsyncResponse.Transports.DbDeadLetterPrune                                                              100%
-  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.6%
+  AsyncResponse.Transports.DbDeadLetterReason                                                             100%
+  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.5%
   AsyncResponse.Transports.DbTransportHeaders                                                             100%
   AsyncResponse.Transports.SqlServer.SqlServerAsyncResponseTransportOptions                               100%
   AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext                                    100%
@@ -558,7 +578,7 @@ AsyncResponse.Transports.SqlServer                                              
   AsyncResponse.Transports.SqlServer.SqlServerTransportDelivery                                           100%
   AsyncResponse.Transports.SqlServer.SqlServerTransportOptionsValidator                                   100%
   AsyncResponse.Transports.SqlServer.SqlServerTransportRetry                                              100%
-  AsyncResponse.Transports.SqlServer.SqlServerTransportStore                                             94.2%
+  AsyncResponse.Transports.SqlServer.SqlServerTransportStore                                             94.7%
   AsyncResponse.Transports.SqlServer.SqlServerWorkerSubscriber                                            100%
   AsyncResponse.Transports.SqlServer.SqlServerWorkerTransport                                             100%
   AsyncResponse.Transports.SubscriberSupervisor                                                           100%
@@ -585,7 +605,7 @@ AsyncResponse.Transports.SQS                                                    
   AsyncResponse.Transports.SQS.SqsReplyTargetProvider                                                     100%
   AsyncResponse.Transports.SQS.SqsResponseIngressSubscriber                                               100%
   AsyncResponse.Transports.SQS.SqsSubscriberOptions                                                       100%
-  AsyncResponse.Transports.SQS.SqsSubscriberService                                                        98%
+  AsyncResponse.Transports.SQS.SqsSubscriberService                                                      97.9%
   AsyncResponse.Transports.SQS.SqsTransportDelivery                                                       100%
   AsyncResponse.Transports.SQS.SqsWorkerSubscriber                                                        100%
   AsyncResponse.Transports.SQS.SqsWorkerTransport                                                         100%
