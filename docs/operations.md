@@ -183,6 +183,13 @@ naming its evidence, so a green re-run is never indistinguishable from a clean p
 classifier's fixture logs run as a self-test in `build-and-test`
 (`scripts/tests/ci-retryable-failure.test.sh`).
 
+`auto-retry.yml` also restarts a job that never started because no hosted runner picked it up. GitHub
+lists such a job as cancelled, without steps and without a log, so its own note on the job decides
+instead ("The job was not acquired by Runner of type hosted"). The word "cancelled" alone does not: a
+job that ran into its time limit, for example on a hanging test, ends that way too. Every job that did
+not succeed needs one of the two explanations, or nothing is re-run. The decision is in
+`scripts/auto-retry-failed-jobs.sh`, with its own self-test next to the classifier's.
+
 ### The provider cross product
 
 Channels, transports, and durable-flow stores are chosen independently, so "it works" has to mean

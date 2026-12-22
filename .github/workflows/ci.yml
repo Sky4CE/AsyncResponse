@@ -49,6 +49,12 @@ jobs:
       - name: CI retry classifier self-test
         run: ./scripts/tests/ci-retryable-failure.test.sh
 
+      # auto-retry.yml re-runs a failed main run through scripts/auto-retry-failed-jobs.sh; its
+      # fixtures — a job no runner picked up, one that ran out of time, a real failure next to
+      # either — run here against a stub gh, so an edit cannot silently widen what gets a second try.
+      - name: Auto-retry gate self-test
+        run: ./scripts/tests/auto-retry-failed-jobs.test.sh
+
       # publish.yml's release gate (scripts/require-ci-success.sh) decides from this workflow's
       # own runs whether a commit may be published; its fixtures — a red run, a cancelled one, a
       # run of another commit or event, a run still in progress, an unreadable API answer — run

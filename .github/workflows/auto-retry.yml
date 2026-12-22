@@ -1,22 +1,25 @@
 name: Auto-retry failed jobs
 
 # Hosted runners are flaky and this repo runs 24 job legs per push to main. When a run on main
-# fails, re-run only its failed jobs (and their dependents) — the same button as "Re-run failed
-# jobs" in the UI, pressed automatically — but ONLY when every failed job is provably an
-# infrastructure flake. Two gates, applied from the FIRST re-run on (an unconditional first re-run
-# gave an intermittently failing product bug — a lease race, a timing defect, a watchdog — a free
-# second chance to land green on main, and publish.yml publishes a commit only once its CI run on
-# main concluded success, re-runs included — main itself takes direct pushes and gates nothing):
-#   1. every failed job's log must match a known infrastructure signature, and
-#   2. no failed job's log may contain an executed-test assertion failure or a build error — a
-#      fixture-boot flake alongside a genuine assertion failure in the same job is a real
-#      failure, whatever else the log says.
-# Both signature sets live in ONE place, scripts/ci-retryable-failure.sh, which ci.yml's in-job
-# integration retry consults too — the in-job retry used to carry a weaker copy (gate 1 only), so a
-# mixed log was retried into a green job this workflow never got to see. Any-job matching is not
-# enough either: rerun-failed-jobs re-runs ALL failed jobs, so one genuine fixture flake would
-# re-run a co-failing real bug alongside it. A log that cannot be fetched counts as unmatched.
-# Every automatic re-run leaves a ::warning:: annotation on the run naming the flake evidence, so
+# fails, re-run only the jobs that did not succeed (and their dependents) — the same button as
+# "Re-run failed jobs" in the UI, pressed automatically — but ONLY when every one of them is provably
+# an infrastructure failure, from the FIRST re-run on (an unconditional first re-run gave an
+# intermittently failing product bug — a lease race, a timing defect, a watchdog — a free second
+# chance to land green on main, and publish.yml publishes a commit only once its CI run on main
+# concluded success, re-runs included — main itself takes direct pushes and gates nothing):
+#   1. a job that failed needs a log that matches a known infrastructure signature and carries no
+#      executed-test assertion failure or build error — a fixture-boot flake alongside a genuine
+#      assertion failure in the same job is a real failure, whatever else the log says;
+#   2. a job that never started has no log. It qualifies when GitHub's own record says that no hosted
+#      runner picked it up; nothing else that ended "cancelled" does, because a job that ran into its
+#      timeout-minutes — a hanging test — ends that way too.
+# A single job that qualifies for neither blocks the re-run: it would ride along and get the second
+# chance. The decision and its fixtures are scripts/auto-retry-failed-jobs.sh and
+# scripts/tests/auto-retry-failed-jobs.test.sh. The log signatures live in ONE place,
+# scripts/ci-retryable-failure.sh, which ci.yml's in-job integration retry consults too — the in-job
+# retry used to carry a weaker copy, so a mixed log was retried into a green job this workflow never
+# got to see.
+# Every automatic re-run leaves a ::warning:: annotation on the run naming its evidence, so
 # a run that went green on a re-run is never indistinguishable from one that was green on its own.
 # The run_attempt guard is what stops this recursing: each re-run fires `workflow_run: completed`
 # again when it finishes.
@@ -27,6 +30,8 @@ on:
 
 permissions:
   actions: write
+  # GitHub's note that no hosted runner picked a job up is an annotation on the job's check run.
+  checks: read
   contents: read
 
 jobs:
@@ -39,8 +44,8 @@ jobs:
       github.event.workflow_run.run_attempt < 5
     runs-on: ubuntu-latest
     steps:
-      # The classifier is repo-tracked (scripts/ci-retryable-failure.sh); a workflow_run job
-      # checks out the default branch's copy, which is the one ci.yml on main runs with.
+      # The gate and its log classifier are repo-tracked scripts; a workflow_run job checks out the
+      # default branch's copy, which is the one ci.yml on main tests.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # This job's token carries actions: write, and nothing here uses git after the checkout
@@ -54,64 +59,4 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WORKFLOW: ${{ github.event.workflow_run.name }}
-        run: |
-          set -euo pipefail
-          failed_jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | select(.conclusion == "failure") | "\(.id) \(.name)"')
-          echo "Failed jobs of $WORKFLOW run $RUN_ID (attempt $ATTEMPT):"; echo "${failed_jobs:-<none listed>}"
-
-          # EVERY failed job's log must match a known flake signature and none may carry a real
-          # failure: the gate is per run but rerun-failed-jobs is per job, so one matching job must
-          # not carry an unmatched (real) failure along for another attempt. A log that cannot be
-          # fetched counts as unmatched — an unreadable failure cannot be proven a flake.
-          matched=""
-          unmatched=""
-          real=""
-          fetched=0
-          while read -r job_id job_name; do
-            [ -n "$job_id" ] || continue
-            # curl, not `gh api`: the test runner's log is full of ANSI colour codes, and the
-            # runner's gh refuses to output such a response ("pass --allow-escape-sequences") —
-            # a flag other gh versions do not even have. That refusal is also what emptied the
-            # earlier whole-run `gh run view --log-failed`. The endpoint answers with a redirect
-            # to a signed URL; curl follows it and drops the token on the cross-host hop.
-            if ! curl -fsSL \
-                 -H "Authorization: Bearer $GH_TOKEN" \
-                 -H "Accept: application/vnd.github+json" \
-                 -H "X-GitHub-Api-Version: 2022-11-28" \
-                 "https://api.github.com/repos/$GH_REPO/actions/jobs/$job_id/logs" > "job-$job_id.log" 2> "job-$job_id.err"; then
-              echo "::warning::Could not fetch the log of job $job_id ($job_name): $(tr '\n' ' ' < "job-$job_id.err")"
-              unmatched="${unmatched:+$unmatched, }$job_id ($job_name, log unavailable)"
-              continue
-            fi
-            fetched=$((fetched + 1))
-            # This log is not the console text ci.yml's in-job retry tees: it opens with a UTF-8
-            # BOM and every line carries a timestamp prefix. The classifier strips both before it
-            # splits the log per failed test, and answers "real" when the run summary reports
-            # failed tests it could not find — the per-test gate never silently degrades to a
-            # whole-log scan here (scripts/tests/ci-retryable-failure.test.sh holds both shapes).
-            # Exit 0 = flake (retryable), 1 = a real executed-test or build failure, 2 = unmatched,
-            # 3 = unreadable; the first line names the evidence.
-            verdict=0
-            evidence=$(./scripts/ci-retryable-failure.sh "job-$job_id.log") || verdict=$?
-            case "$verdict" in
-              0) matched="${matched:+$matched, }$job_id ($job_name: $evidence)" ;;
-              1) real="${real:+$real, }$job_id ($job_name: $evidence)" ;;
-              *) unmatched="${unmatched:+$unmatched, }$job_id ($job_name: $evidence)" ;;
-            esac
-          done <<< "$failed_jobs"
-
-          if [ "$fetched" -eq 0 ]; then
-            echo "::warning::Not re-running $WORKFLOW run $RUN_ID (attempt $ATTEMPT): could not read any failed job log, so the gate cannot tell a flake from a bug. Fix the log fetch above."
-            exit 0
-          fi
-          if [ -n "$real" ]; then
-            echo "::warning::Not re-running $WORKFLOW run $RUN_ID (attempt $ATTEMPT): failed job(s) $real contain an executed-test or build failure; a correctness failure is never retried into green (flake-matching jobs alongside: ${matched:-none})."
-            exit 0
-          fi
-          if [ -n "$unmatched" ]; then
-            echo "::warning::Not re-running $WORKFLOW run $RUN_ID (attempt $ATTEMPT): failed job(s) $unmatched match no known flake signature; an unexplained failure is treated as real (flake-matching jobs alongside: ${matched:-none})."
-            exit 0
-          fi
-          echo "::warning::Re-running failed jobs of $WORKFLOW run $RUN_ID (attempt $ATTEMPT of 5): every failed job matched a known infrastructure flake signature and none carried a test or build failure ($matched). A green re-run of this run is a flake, not a clean pass."
-          gh api --method POST "repos/$GH_REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
+        run: ./scripts/auto-retry-failed-jobs.sh
