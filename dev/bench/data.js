@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797942105207,
+  "lastUpdate": 1797943026118,
   "repoUrl": "https://github.com/Sky4CE/AsyncResponse",
   "entries": {
     "AsyncResponse Microbenchmarks": [
@@ -112118,6 +112118,630 @@ window.BENCHMARK_DATA = {
             "value": 1805.1637210845947,
             "unit": "ns",
             "range": "± 17.79248564192"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "tyunisov@gmail.com",
+            "name": "Sky4CE",
+            "username": "Sky4CE"
+          },
+          "committer": {
+            "email": "tyunisov@gmail.com",
+            "name": "Sky4CE",
+            "username": "Sky4CE"
+          },
+          "distinct": true,
+          "id": "be934ad9c5c064df6f096737d302c8214c37c5bc",
+          "message": "chore(deps): bump MessagePack to 3.1.13 — today's security release (malformed LZ4 blocks, string keys with trailing NUL bytes, unlimited type names); only the integration-test AppHost uses it, no published package does",
+          "timestamp": "2026-12-22T13:15:47+01:00",
+          "tree_id": "903a087ba930770f92669b7713c402df26428dae",
+          "url": "https://github.com/Sky4CE/AsyncResponse/commit/be934ad9c5c064df6f096737d302c8214c37c5bc"
+        },
+        "date": 1797943002952,
+        "tool": "benchmarkdotnet",
+        "benches": [
+          {
+            "name": "AsyncResponse.Benchmarks.SqsAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 855.174778620402,
+            "unit": "ns",
+            "range": "± 1.1004244291623695"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SqsAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 1386.5599104563396,
+            "unit": "ns",
+            "range": "± 2.115288053492445"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SqsAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 839.3261340459188,
+            "unit": "ns",
+            "range": "± 0.40112441951326416"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SqsAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 1848.8667697906494,
+            "unit": "ns",
+            "range": "± 25.716297198502485"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SerializationBenchmarks.Envelope_Serialize",
+            "value": 372.8805395762126,
+            "unit": "ns",
+            "range": "± 1.8533164321102853"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SerializationBenchmarks.Envelope_Deserialize",
+            "value": 603.4929437637329,
+            "unit": "ns",
+            "range": "± 1.7941152931201567"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SerializationBenchmarks.Classify_TypedPayload",
+            "value": 11.476741482814154,
+            "unit": "ns",
+            "range": "± 0.023980574180387192"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SerializationBenchmarks.Classify_RawJson",
+            "value": 326.1998984018962,
+            "unit": "ns",
+            "range": "± 0.7898178404373016"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.CallbackBenchmarks.ExpressionToReflectionCall",
+            "value": 115.0746347506841,
+            "unit": "ns",
+            "range": "± 0.6029463335380888"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.CallbackBenchmarks.ReflectionInvoke",
+            "value": 109.41119243701299,
+            "unit": "ns",
+            "range": "± 0.3391889359745542"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.DurableFlowStateStoreBenchmarks.LoadAsync",
+            "value": 15311.946207682291,
+            "unit": "ns",
+            "range": "± 123.17782814050881"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.DurableFlowStateStoreBenchmarks.SaveLoadDeleteAsync",
+            "value": 406789.111328125,
+            "unit": "ns",
+            "range": "± 1199.1069966056984"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.DurableFlowStateStoreBenchmarks.InMemoryLoadAsync",
+            "value": 1937.7673810323079,
+            "unit": "ns",
+            "range": "± 3.522570975187336"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.DurableFlowStateStoreBenchmarks.InMemoryCreateLoadDeleteAsync",
+            "value": 4831.628611246745,
+            "unit": "ns",
+            "range": "± 496.92216438977744"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.DurableFlowStateStoreBenchmarks.CreateAsync",
+            "value": 467311.1666666667,
+            "unit": "ns",
+            "range": "± 35352.71568540858"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.DurableFlowStateStoreBenchmarks.InMemoryCreateAsync",
+            "value": 35492.666666666664,
+            "unit": "ns",
+            "range": "± 1458.1290523589923"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.MongoDbAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 2165.0183474222817,
+            "unit": "ns",
+            "range": "± 4.481015698649261"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.MongoDbAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 1432.6466261545818,
+            "unit": "ns",
+            "range": "± 23.51347883281099"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.MongoDbAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 2150.798531850179,
+            "unit": "ns",
+            "range": "± 15.833351109533961"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.MongoDbAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 1914.593240102132,
+            "unit": "ns",
+            "range": "± 41.169616734533605"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RedisAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 67.19991640249889,
+            "unit": "ns",
+            "range": "± 0.3802038342932679"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RedisAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 237.10660727818808,
+            "unit": "ns",
+            "range": "± 2.9469747987088666"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RedisAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 67.92008606592815,
+            "unit": "ns",
+            "range": "± 0.10390105461227832"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RedisAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 503.61408456166583,
+            "unit": "ns",
+            "range": "± 16.1910106914898"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryRegistrationGrowthBenchmarks.Nats(Registrations: 16)",
+            "value": 686422.19140625,
+            "unit": "ns",
+            "range": "± 900.835040020686"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryRegistrationGrowthBenchmarks.Redis(Registrations: 16)",
+            "value": 729541.0611979166,
+            "unit": "ns",
+            "range": "± 1053.0865383047098"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryRegistrationGrowthBenchmarks.Nats(Registrations: 64)",
+            "value": 10857925.15625,
+            "unit": "ns",
+            "range": "± 35409.37084878779"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryRegistrationGrowthBenchmarks.Redis(Registrations: 64)",
+            "value": 11583644.786458334,
+            "unit": "ns",
+            "range": "± 59618.014314674954"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryRegistrationGrowthBenchmarks.Nats(Registrations: 256)",
+            "value": 184919187,
+            "unit": "ns",
+            "range": "± 10712604.551473185"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryRegistrationGrowthBenchmarks.Redis(Registrations: 256)",
+            "value": 204630558.33333334,
+            "unit": "ns",
+            "range": "± 8638576.857971592"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.KafkaAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 57.502185662587486,
+            "unit": "ns",
+            "range": "± 0.0483463869183819"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.KafkaAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 245.49391396840414,
+            "unit": "ns",
+            "range": "± 43.61464446305829"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.KafkaAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 57.18630236387253,
+            "unit": "ns",
+            "range": "± 0.1483889697334744"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.KafkaAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 459.51850096384686,
+            "unit": "ns",
+            "range": "± 6.379439466671054"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.ChannelBenchmarks.RoundTrip_ViaBuilder",
+            "value": 3633.4674084981284,
+            "unit": "ns",
+            "range": "± 6.221373210461737"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.ChannelBenchmarks.RoundTrip_ViaSubscriber",
+            "value": 3454.1743761698403,
+            "unit": "ns",
+            "range": "± 28.196821157721555"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.LedgerGrowthBenchmarks.RunOfNSteps(Steps: 50, ResultBytes: 1024, StepsPerLedger: 0)",
+            "value": 3015032.6588541665,
+            "unit": "ns",
+            "range": "± 4774.357423019297"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.LedgerGrowthBenchmarks.RunOfNSteps(Steps: 50, ResultBytes: 1024, StepsPerLedger: 8)",
+            "value": 563435.1097005209,
+            "unit": "ns",
+            "range": "± 4085.8773116788525"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.LedgerGrowthBenchmarks.RunOfNSteps(Steps: 200, ResultBytes: 1024, StepsPerLedger: 0)",
+            "value": 54194114.44444445,
+            "unit": "ns",
+            "range": "± 5304641.729820503"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.LedgerGrowthBenchmarks.RunOfNSteps(Steps: 200, ResultBytes: 1024, StepsPerLedger: 8)",
+            "value": 2344820.8971354165,
+            "unit": "ns",
+            "range": "± 12497.421289543745"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.LedgerGrowthBenchmarks.RunOfNSteps(Steps: 400, ResultBytes: 1024, StepsPerLedger: 0)",
+            "value": 204736552,
+            "unit": "ns",
+            "range": "± 5673475.178798617"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.LedgerGrowthBenchmarks.RunOfNSteps(Steps: 400, ResultBytes: 1024, StepsPerLedger: 8)",
+            "value": 4582547.151041667,
+            "unit": "ns",
+            "range": "± 10021.417445883299"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RedisRecoveryScanBenchmarks.Scan(Registrations: 1024, RoundTripMilliseconds: 1)",
+            "value": 17843301.28125,
+            "unit": "ns",
+            "range": "± 155817.02119803004"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RedisRecoveryScanBenchmarks.OneRoundTripPerKey(Registrations: 1024, RoundTripMilliseconds: 1)",
+            "value": 1110705269.6666667,
+            "unit": "ns",
+            "range": "± 2973504.786974175"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RedisRecoveryScanBenchmarks.Scan(Registrations: 8192, RoundTripMilliseconds: 1)",
+            "value": 135305851.11111113,
+            "unit": "ns",
+            "range": "± 308889.5648180568"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RedisRecoveryScanBenchmarks.OneRoundTripPerKey(Registrations: 8192, RoundTripMilliseconds: 1)",
+            "value": 8917978929.333334,
+            "unit": "ns",
+            "range": "± 9206191.016839556"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.InMemoryStore_SaveGetDelete(Entries: 128)",
+            "value": 1137.3488496144612,
+            "unit": "ns",
+            "range": "± 9.776898140910497"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.InMemoryStore_Scan(Entries: 128)",
+            "value": 142993.71464029947,
+            "unit": "ns",
+            "range": "± 230.9923377343248"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.Watchdog_Evaluate_MixedSnapshot(Entries: 128)",
+            "value": 3292.5637029012046,
+            "unit": "ns",
+            "range": "± 35.62713934865236"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.HealthCheck_Evaluate_Healthy(Entries: 128)",
+            "value": 177.82917022705078,
+            "unit": "ns",
+            "range": "± 0.8148400594157971"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.HealthCheck_Evaluate_Degraded(Entries: 128)",
+            "value": 1947.4060312906902,
+            "unit": "ns",
+            "range": "± 6.604467789753014"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.InMemoryStore_SaveGetDelete(Entries: 1024)",
+            "value": 1143.2808418273926,
+            "unit": "ns",
+            "range": "± 2.660568293358616"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.InMemoryStore_Scan(Entries: 1024)",
+            "value": 1186799.3359375,
+            "unit": "ns",
+            "range": "± 7865.208758142541"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.Watchdog_Evaluate_MixedSnapshot(Entries: 1024)",
+            "value": 31605.372701009113,
+            "unit": "ns",
+            "range": "± 101.70171506407267"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.HealthCheck_Evaluate_Healthy(Entries: 1024)",
+            "value": 178.0212064186732,
+            "unit": "ns",
+            "range": "± 0.35588744801976574"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.HealthCheck_Evaluate_Degraded(Entries: 1024)",
+            "value": 1932.0145683288574,
+            "unit": "ns",
+            "range": "± 10.880216818633333"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.InMemoryStore_SaveGetDelete(Entries: 8192)",
+            "value": 1156.5977233250935,
+            "unit": "ns",
+            "range": "± 5.601054481732428"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.InMemoryStore_Scan(Entries: 8192)",
+            "value": 9926904.911458334,
+            "unit": "ns",
+            "range": "± 103093.94077698291"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.Watchdog_Evaluate_MixedSnapshot(Entries: 8192)",
+            "value": 414699.61149088544,
+            "unit": "ns",
+            "range": "± 11562.00356540938"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.HealthCheck_Evaluate_Healthy(Entries: 8192)",
+            "value": 183.39425802230835,
+            "unit": "ns",
+            "range": "± 1.0991318552528828"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RecoveryBenchmarks.HealthCheck_Evaluate_Degraded(Entries: 8192)",
+            "value": 1967.7950121561687,
+            "unit": "ns",
+            "range": "± 27.978726322997208"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.PostgreSqlAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 2203.683652242025,
+            "unit": "ns",
+            "range": "± 17.967393317274865"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.PostgreSqlAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 1481.0849208831787,
+            "unit": "ns",
+            "range": "± 12.450807988980614"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.PostgreSqlAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 2148.1513442993164,
+            "unit": "ns",
+            "range": "± 13.654667137603377"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.PostgreSqlAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 1966.3392588297527,
+            "unit": "ns",
+            "range": "± 67.0400035594451"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RabbitMqAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 57.204757829507194,
+            "unit": "ns",
+            "range": "± 0.42725993317589134"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RabbitMqAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 263.4797929128011,
+            "unit": "ns",
+            "range": "± 0.8182822721808365"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RabbitMqAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 54.73440928260485,
+            "unit": "ns",
+            "range": "± 0.390816552056144"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.RabbitMqAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 415.1875750223796,
+            "unit": "ns",
+            "range": "± 10.162701475502091"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.NatsAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 92.92870501677196,
+            "unit": "ns",
+            "range": "± 1.1633816806645545"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.NatsAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 217.57431427637735,
+            "unit": "ns",
+            "range": "± 2.756977665941842"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.NatsAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 93.31653547286987,
+            "unit": "ns",
+            "range": "± 1.4501667374655576"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.NatsAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 566.4201962153116,
+            "unit": "ns",
+            "range": "± 5.590344699717549"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SqlServerAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 2160.9677098592124,
+            "unit": "ns",
+            "range": "± 28.826912441500202"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SqlServerAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 1482.6605224609375,
+            "unit": "ns",
+            "range": "± 4.524960726793439"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SqlServerAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 2112.0976359049478,
+            "unit": "ns",
+            "range": "± 32.088057672219264"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.SqlServerAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 1922.2567602793376,
+            "unit": "ns",
+            "range": "± 11.392472261080394"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.ContextPropagationBenchmarks.Capture_NoPropagators",
+            "value": 0.37327441573143005,
+            "unit": "ns",
+            "range": "± 0.0026560963872645105"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.ContextPropagationBenchmarks.Capture_TwoPropagators",
+            "value": 70.05837893486023,
+            "unit": "ns",
+            "range": "± 0.5051025061668167"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.ContextPropagationBenchmarks.Restore_TwoPropagators",
+            "value": 98.68531703948975,
+            "unit": "ns",
+            "range": "± 0.22687153068130528"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.GooglePubSubAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 41.532244284947716,
+            "unit": "ns",
+            "range": "± 0.34746140616892685"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.GooglePubSubAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 252.11964337031046,
+            "unit": "ns",
+            "range": "± 8.030559971108156"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.GooglePubSubAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 41.56503474712372,
+            "unit": "ns",
+            "range": "± 0.38436822205895704"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.GooglePubSubAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 454.0952779452006,
+            "unit": "ns",
+            "range": "± 8.571474459824815"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.TypedPublisher_RoundTrip(Fanout: 1)",
+            "value": 3491.894905090332,
+            "unit": "ns",
+            "range": "± 12.027100548204078"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.RawIngress_RoundTrip(Fanout: 1)",
+            "value": 3312.178911844889,
+            "unit": "ns",
+            "range": "± 3.4209341674358327"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.TypedPublisher_Fanout(Fanout: 1)",
+            "value": 3661.2683461507163,
+            "unit": "ns",
+            "range": "± 12.278133033189155"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.Exception_Fanout(Fanout: 1)",
+            "value": 10118.340998331705,
+            "unit": "ns",
+            "range": "± 41.52647588047305"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.TypedPublisher_RoundTrip(Fanout: 4)",
+            "value": 3661.6305135091147,
+            "unit": "ns",
+            "range": "± 110.663340212124"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.RawIngress_RoundTrip(Fanout: 4)",
+            "value": 3390.6895713806152,
+            "unit": "ns",
+            "range": "± 20.056748227914305"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.TypedPublisher_Fanout(Fanout: 4)",
+            "value": 10083.007609049479,
+            "unit": "ns",
+            "range": "± 19.631561454263746"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.Exception_Fanout(Fanout: 4)",
+            "value": 25371.980438232422,
+            "unit": "ns",
+            "range": "± 166.0556607976709"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.TypedPublisher_RoundTrip(Fanout: 16)",
+            "value": 3487.11896387736,
+            "unit": "ns",
+            "range": "± 9.234346093140259"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.RawIngress_RoundTrip(Fanout: 16)",
+            "value": 3277.208657582601,
+            "unit": "ns",
+            "range": "± 9.932704211759551"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.TypedPublisher_Fanout(Fanout: 16)",
+            "value": 35967.39048258463,
+            "unit": "ns",
+            "range": "± 97.88849458152146"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.IngressBenchmarks.Exception_Fanout(Fanout: 16)",
+            "value": 77188.07503255208,
+            "unit": "ns",
+            "range": "± 355.4061960208668"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.AzureServiceBusAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 1)",
+            "value": 848.8043762842814,
+            "unit": "ns",
+            "range": "± 5.343373315267486"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.AzureServiceBusAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 1)",
+            "value": 1391.3611844380696,
+            "unit": "ns",
+            "range": "± 4.37063565097206"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.AzureServiceBusAckDispatchBenchmarks.AckAfterHandlerCompletes_Callback(BackgroundWorkers: 8)",
+            "value": 831.8364194234213,
+            "unit": "ns",
+            "range": "± 1.9593720889815105"
+          },
+          {
+            "name": "AsyncResponse.Benchmarks.AzureServiceBusAckDispatchBenchmarks.AckAfterEnqueue_Callback(BackgroundWorkers: 8)",
+            "value": 1788.5360927581787,
+            "unit": "ns",
+            "range": "± 19.916672155360025"
           }
         ]
       }
