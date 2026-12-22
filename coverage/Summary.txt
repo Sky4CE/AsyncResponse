@@ -1,22 +1,22 @@
 Summary - AsyncResponse (Release / net8.0+net10.0 / unit+integration)
-  Generated on: 12/22/2026 - 08:46:45
-  Coverage date: 12/22/2026 - 08:23:53 - 12/22/2026 - 08:44:33
+  Generated on: 12/22/2026 - 11:44:21
+  Coverage date: 12/22/2026 - 11:23:49 - 12/22/2026 - 11:39:27
   Parser: MultiReport (16x Cobertura)
   Assemblies: 27
   Classes: 540
   Files: 263
   Line coverage: 98.5%
-  Covered lines: 39738
-  Uncovered lines: 585
+  Covered lines: 39739
+  Uncovered lines: 584
   Coverable lines: 40323
   Total lines: 84111
-  Branch coverage: 93.7% (15562 of 16599)
-  Covered branches: 15562
+  Branch coverage: 93.7% (15568 of 16599)
+  Covered branches: 15568
   Total branches: 16599
   Method coverage: 99.6% (5413 of 5434)
-  Full method coverage: 95.5% (5192 of 5434)
+  Full method coverage: 95.6% (5195 of 5434)
   Covered methods: 5413
-  Fully covered methods: 5192
+  Fully covered methods: 5195
   Total methods: 5434
 
 AsyncResponse.Abstractions                                                                                100%
@@ -58,7 +58,7 @@ AsyncResponse.Abstractions                                                      
   AsyncResponse.WorkerJobTooLargeException                                                                100%
 
 AsyncResponse.Channels.MongoDB                                                                           98.8%
-  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      98.1%
+  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      98.2%
   AsyncResponse.Channels.DbRecoveryStateStoreBase                                                        98.9%
   AsyncResponse.Channels.MongoDB.MongoChannelMessageDocument                                              100%
   AsyncResponse.Channels.MongoDB.MongoChannelSubscriberDocument                                           100%
@@ -80,7 +80,7 @@ AsyncResponse.Channels.MongoDB                                                  
   AsyncResponse.Internal.UtcBsonDateSerializer                                                            100%
   Microsoft.Extensions.DependencyInjection.MongoDbAsyncResponseChannelServiceCollectionExtensions         100%
 
-AsyncResponse.Channels.NATS                                                                              98.5%
+AsyncResponse.Channels.NATS                                                                              98.3%
   AsyncResponse.Channels.NATS.INatsRawRequester                                                             0%
   AsyncResponse.Channels.NATS.INatsResponseChannelClient                                                  100%
   AsyncResponse.Channels.NATS.NatsAsyncResponseChannel                                                   97.9%
@@ -91,13 +91,13 @@ AsyncResponse.Channels.NATS                                                     
   AsyncResponse.Channels.NATS.NatsKvEntry                                                                 100%
   AsyncResponse.Channels.NATS.NatsKvStoreAdapter                                                          100%
   AsyncResponse.Channels.NATS.NatsRawRequester                                                           97.5%
-  AsyncResponse.Channels.NATS.NatsRecoveryStateStore                                                     99.6%
+  AsyncResponse.Channels.NATS.NatsRecoveryStateStore                                                     98.9%
   AsyncResponse.Channels.NATS.NatsResponseChannelClient                                                  98.3%
   AsyncResponse.Channels.NATS.NatsSubjectSchema                                                           100%
   Microsoft.Extensions.DependencyInjection.NatsAsyncResponseChannelServiceCollectionExtensions            100%
 
-AsyncResponse.Channels.PostgreSQL                                                                        98.1%
-  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      96.7%
+AsyncResponse.Channels.PostgreSQL                                                                        98.2%
+  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      96.8%
   AsyncResponse.Channels.DbRecoveryStateStoreBase                                                        98.9%
   AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannel                                        100%
   AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannelOptions                                 100%
@@ -311,8 +311,8 @@ AsyncResponse.DurableFlows.SqlServer                                            
   AsyncResponse.Internal.SqlServerRelationVerifier                                                       82.5%
   Microsoft.Extensions.DependencyInjection.SqlServerDurableFlowServiceCollectionExtensions                100%
 
-AsyncResponse.Testing                                                                                    98.7%
-  AsyncResponse.Testing.AsyncResponseTestHarness                                                         99.1%
+AsyncResponse.Testing                                                                                    98.8%
+  AsyncResponse.Testing.AsyncResponseTestHarness                                                         99.4%
   AsyncResponse.Testing.AsyncResponseTestHarnessOptions                                                   100%
   AsyncResponse.Testing.FlowProbe                                                                        98.6%
   AsyncResponse.Testing.FlowProbeEvent                                                                    100%
@@ -490,11 +490,11 @@ AsyncResponse.Transports.PostgreSQL                                             
   AsyncResponse.Transports.PostgreSQL.PostgreSqlReplyTargetProvider                                       100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlResponseIngressSubscriber                                 100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions                                         100%
-  AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService                                          99%
+  AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService                                        98.1%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportDelivery                                         100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportOptionsValidator                                 100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportRetry                                            100%
-  AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore                                           96.6%
+  AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore                                           96.8%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerSubscriber                                          100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerTransport                                           100%
   AsyncResponse.Transports.SubscriberSupervisor                                                           100%
