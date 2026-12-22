@@ -213,10 +213,11 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     random jitter, and reports a background service that failed: in its timeout messages, and by throwing
     when it is disposed. `RealTimeGuard` accepts `Timeout.InfiniteTimeSpan`.
   - *Tests and CI.* The load-test gate fails a scenario that completed no request. The watchdog tests no
-    longer wait out a random start delay of up to 30 seconds. CI artifacts expire after 14 days (on the
-    90-day default they filled the storage quota, and every job failed at its upload). `coverlet`,
-    ReportGenerator and the pinned GitHub Actions are current, and Dependabot no longer proposes the
-    majors `Directory.Packages.props` holds back on purpose.
+    longer wait out a random start delay of up to 30 seconds, and several unit tests no longer fail when
+    the machine is slow. CI artifacts expire after 14 days (on the 90-day default they filled the
+    storage quota, and every job failed at its upload). `coverlet`, ReportGenerator and the pinned
+    GitHub Actions are current, and Dependabot no longer proposes the majors `Directory.Packages.props`
+    holds back on purpose.
 - **Round-67 review (2026-10-08, second pass over the round-66 fixes): a stale reconnect no longer
   ends the Redis failover grace, and RabbitMQ's park-at-cap path closes two gaps.**
   - *Redis channel.* A `ConnectionRestored` for an earlier blip that is handled after a newer

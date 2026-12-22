@@ -621,10 +621,12 @@ public sealed class PostgreSqlDispatcherTests
         Assert.True(calls.Renew >= 2);
         Assert.Equal(1, calls.Ack);
 
-        // The renewal loop stops with the handler; no further renewals happen afterwards.
+        // The renewal loop stops with the handler. It is not waited for before the ack, so one renewal
+        // that was on its way may still land (fenced, and harmless); a loop that went on would add one
+        // every 33 ms.
         var renewalsAfterAck = calls.Renew;
         await Task.Delay(200);
-        Assert.Equal(renewalsAfterAck, calls.Renew);
+        Assert.InRange(calls.Renew, renewalsAfterAck, renewalsAfterAck + 1);
     }
 
     [Fact]

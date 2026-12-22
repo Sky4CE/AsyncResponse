@@ -98,6 +98,8 @@
     <PackageVersion Include="Aspire.Hosting.Redis" Version="13.6.5" />
     <PackageVersion Include="Aspire.Hosting.Testing" Version="13.6.5" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
+    <!-- Test AppHost only: overrides the 2.5.x copy that Aspire brings. Held at 3.x, because Aspire
+         and StreamJsonRpc are built against 2.5 and each major moves further away from that. -->
     <PackageVersion Include="MessagePack" Version="3.1.12" />
     <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="10.0.16" />
     <!-- Capped at the 2.x line by ASP.NET Core, NOT by choice: Microsoft.AspNetCore.OpenApi 10.0.16

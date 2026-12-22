@@ -440,13 +440,11 @@ public class KafkaSubscriberTests
             await handlerStarted.Task.WaitAsync(HangGuard);
 
             // Past the inline budget: with the handler still parked, the poll count must keep
-            // climbing. The old loop was blocked inside the handler and froze it here.
+            // climbing. The old loop was blocked inside the handler and froze it here. How fast it
+            // climbs is the machine's business, so it is waited for, not counted over a fixed time.
             await Task.Delay(TimeSpan.FromMilliseconds(1500));
             var pollsAfterDetach = consumer.ConsumeCalls;
-            await Task.Delay(TimeSpan.FromMilliseconds(500));
-            Assert.True(
-                consumer.ConsumeCalls > pollsAfterDetach + 5,
-                $"Consume was called {consumer.ConsumeCalls - pollsAfterDetach} time(s) in 500 ms while the handler ran; the poll loop is stalled.");
+            await KafkaTestData.WaitUntilAsync(() => consumer.ConsumeCalls > pollsAfterDetach + 5, HangGuard);
             Assert.Empty(consumer.StoredOffsets); // not settled yet
 
             releaseHandler.SetResult();
@@ -654,8 +652,9 @@ public class KafkaSubscriberTests
         await subscriber.StartAsync(CancellationToken.None);
         try
         {
-            await KafkaTestData.WaitUntilAsync(() => producer.PublishAttempts >= 3, HangGuard);
-            Assert.True(first.IsPartitionPaused(0));
+            // Both are waited for: the poll thread pauses the partition once its 20 ms wait is over,
+            // and on a loaded runner that can be after the third attempt, made on the thread pool.
+            await KafkaTestData.WaitUntilAsync(() => producer.PublishAttempts >= 3 && first.IsPartitionPaused(0), HangGuard);
             Assert.Empty(first.StoredOffsets);
 
             producer.PublishException = null;

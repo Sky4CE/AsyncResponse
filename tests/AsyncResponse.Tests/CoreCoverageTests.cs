@@ -133,7 +133,9 @@ public sealed class CoreCoverageTests
             .ThrowsAsync(new InvalidOperationException("release failed"));
         var options = new DurableFlowOptions
         {
-            ExecutionLeaseDuration = TimeSpan.FromMilliseconds(100),
+            // Long, so that only the refused renewal can lose the lease: a short one also expires by
+            // itself, before the second renewal, when a loaded machine stalls for as long as it lasts.
+            ExecutionLeaseDuration = TimeSpan.FromMinutes(1),
             ExecutionLeaseRenewInterval = TimeSpan.FromMilliseconds(5)
         };
         var lease = new FlowExecutionLease(store.Object, "flow", "lease", options, NullLogger.Instance);

@@ -26,6 +26,11 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "Microsoft.SourceLink.GitHub"
         update-types: ["version-update:semver-major"]
+      # Security floors that exist for net8.0 only, for which 11.x has no build.
+      - dependency-name: "System.Text.Json"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Microsoft.Bcl.Cryptography"
+        update-types: ["version-update:semver-major"]
       # From 4.1 the AWS SDK pulls a System.IO.Hashing that warns in every net8.0 application.
       - dependency-name: "AWSSDK.*"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
@@ -39,6 +44,9 @@ updates:
         update-types: ["version-update:semver-major"]
       # 17.x requires the Aspire CLI bundle the AppHosts decline.
       - dependency-name: "Aspire.*"
+        update-types: ["version-update:semver-major"]
+      # Test AppHost only: overrides the 2.5.x copy Aspire brings, which Aspire is built against.
+      - dependency-name: "MessagePack"
         update-types: ["version-update:semver-major"]
     groups:
       aspire:

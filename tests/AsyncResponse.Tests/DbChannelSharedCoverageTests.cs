@@ -193,7 +193,9 @@ public sealed partial class DbChannelSharedCoverageTests
         var fullSweeps = 0;
         var targetedPasses = 0;
         var traffic = System.Diagnostics.Stopwatch.StartNew();
-        while (traffic.Elapsed < TimeSpan.FromMilliseconds(800))
+        // Until both kinds of pass have been seen, not for a fixed time: on a loaded machine every
+        // single pass can take longer than the 40 ms poll, and then each is rightly a due sweep.
+        while ((fullSweeps < 2 || targetedPasses == 0) && traffic.Elapsed < TimeSpan.FromSeconds(30))
         {
             // Unrelated local traffic: a targeted signal is already queued before every pass.
             harness.Invoke("SignalDispatcher", "corr-busy");
@@ -900,6 +902,7 @@ public sealed partial class DbChannelSharedCoverageTests
     {
         var clock = new AsyncResponse.Testing.VirtualTimeProvider();
         await using var harness = Harness.Create(Provider.MongoDb, false, TimeSpan.FromSeconds(30), timeProvider: clock);
+        harness.SetOption("HistoryReconciliationInterval", TimeSpan.FromHours(1)); // 5 real seconds by default: one more read on a slow machine.
         var started = clock.GetUtcNow();
         var rows = Enumerable.Range(0, 200).Select(i => HistoryRow(started, i)).ToList();
         var delivered = 0;
@@ -1019,6 +1022,7 @@ public sealed partial class DbChannelSharedCoverageTests
     {
         var clock = new AsyncResponse.Testing.VirtualTimeProvider();
         await using var harness = Harness.Create(Provider.MongoDb, false, TimeSpan.FromSeconds(30), timeProvider: clock);
+        harness.SetOption("HistoryReconciliationInterval", TimeSpan.FromHours(1)); // 5 real seconds by default: one more read on a slow machine.
         var rows = Enumerable.Range(0, 1100).Select(i => HistoryRow(clock.GetUtcNow(), i)).ToList();
         foreach (var row in rows) row.CreatedAtUtc = clock.GetUtcNow().UtcDateTime;
         var delivered = 0;
@@ -1039,6 +1043,7 @@ public sealed partial class DbChannelSharedCoverageTests
     {
         var clock = new AsyncResponse.Testing.VirtualTimeProvider();
         await using var harness = Harness.Create(Provider.MongoDb, false, TimeSpan.FromSeconds(30), timeProvider: clock);
+        harness.SetOption("HistoryReconciliationInterval", TimeSpan.FromHours(1)); // 5 real seconds by default: one more read on a slow machine.
         var rows = Enumerable.Range(1, 5).Select(i => HistoryRow(clock.GetUtcNow(), i)).ToList();
         var subscription = harness.Subscription("corr", clock.GetUtcNow()).Instance;
         harness.SetProcessHook(subscription, () => Task.CompletedTask);

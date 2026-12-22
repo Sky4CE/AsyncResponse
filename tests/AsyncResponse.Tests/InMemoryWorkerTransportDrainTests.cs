@@ -423,27 +423,37 @@ public sealed class InMemoryWorkerTransportDrainTests
         var retention = transport.BeginRetainingDelayedJobs();
 
         // Saturate the thread pool so anything the host QUEUES (instead of running inline) cannot
-        // execute during the start→stop window: once PendingWorkItemCount is positive, every pool
-        // thread is occupied and later work items wait behind the blockers. The pool may already
+        // execute during the start→stop window: once blockers are left waiting for a thread, every
+        // pool thread is occupied and later work items wait behind them. The pool may already
         // have grown far past ProcessorCount by the time this test runs (earlier tests' blocking
         // waits make it inject threads), so a fixed 2×ProcessorCount blockers sometimes all found
-        // an idle thread and nothing ever queued — keep adding blockers until something does.
+        // an idle thread and nothing ever queued — keep adding blockers until a whole round of them
+        // waits. The blockers are counted themselves: the pool's PendingWorkItemCount is raised for
+        // an instant by any unrelated item, too.
         using var gate = new ManualResetEventSlim(initialState: false);
         var blockers = new List<Task>();
+        var blocking = 0;
+        int WaitingBlockers() => blockers.Count - Volatile.Read(ref blocking);
         try
         {
             var saturated = DateTime.UtcNow.AddSeconds(10);
-            while (ThreadPool.PendingWorkItemCount == 0 && DateTime.UtcNow < saturated && blockers.Count < 4096)
+            while (WaitingBlockers() < Environment.ProcessorCount && DateTime.UtcNow < saturated && blockers.Count < 4096)
             {
                 for (var i = 0; i < Environment.ProcessorCount; i++)
-                    blockers.Add(Task.Run(() => gate.Wait()));
+                {
+                    blockers.Add(Task.Run(() =>
+                    {
+                        Interlocked.Increment(ref blocking);
+                        gate.Wait();
+                    }));
+                }
 
                 var settle = DateTime.UtcNow.AddMilliseconds(50);
-                while (ThreadPool.PendingWorkItemCount == 0 && DateTime.UtcNow < settle)
+                while (WaitingBlockers() > 0 && DateTime.UtcNow < settle)
                     Thread.Yield();
             }
 
-            Assert.True(ThreadPool.PendingWorkItemCount > 0, "could not saturate the thread pool");
+            Assert.True(WaitingBlockers() > 0, "could not saturate the thread pool");
 
             await host.StartAsync(CancellationToken.None);
             var stopping = host.StopAsync(CancellationToken.None);
