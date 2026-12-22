@@ -45,6 +45,8 @@ internal sealed class MongoDbTransportStore : IDisposable
     private readonly MongoDbAsyncResponseTransportOptions _options;
     private readonly ILogger<MongoDbTransportStore>? _logger;
     private readonly SemaphoreSlim _ensureGate = new(1, 1);
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
     private readonly IMongoClient? _ownedClient;
     private bool _created;
     private long _lastDeadLetterPruneStamp;
@@ -110,6 +112,7 @@ internal sealed class MongoDbTransportStore : IDisposable
             .WithReadPreference(ReadPreference.Primary)
             .WithWriteConcern(MongoWriteConcerns.PrimaryAcknowledged(database));
         _ownedClient = ownedClient;
+        _lifetimeToken = _lifetime.Token;
     }
 
     public async Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
@@ -215,8 +218,11 @@ internal sealed class MongoDbTransportStore : IDisposable
         {
             // A deployment that cannot even list indexes (no listIndexes privilege, server
             // unreachable at first use) must not lose the actual operation to the check: the
-            // caller's own store call surfaces any real connectivity failure.
-            _logger?.LogDebug(ex, "Skipping index verification for the manually managed MongoDB transport collection; listIndexes was not available.");
+            // caller's own store call surfaces any real connectivity failure. Guarded, because a
+            // logging provider that throws lands here too (from the warning above).
+            SafeLog.Try((Logger: _logger, Error: ex), static state => state.Logger?.LogDebug(
+                state.Error,
+                "Skipping index verification for the manually managed MongoDB transport collection; listIndexes was not available."));
         }
     }
 
@@ -232,6 +238,9 @@ internal sealed class MongoDbTransportStore : IDisposable
         CancellationToken cancellationToken,
         TimeSpan? delay = null)
     {
+        // Read here, before the first await (see DbAmbientTransaction.Current). The driver joins no
+        // System.Transactions transaction; the prune keeps to the same rule as in the other stores.
+        var ambient = DbAmbientTransaction.Current;
         await InsertAsync(id, queue, payload, headers, deadLetterReason: null, cancellationToken, delay).ConfigureAwait(false);
 
         // The document is committed: nothing after this line may fail the publish. A prune that
@@ -244,6 +253,8 @@ internal sealed class MongoDbTransportStore : IDisposable
             PruneDeadLetterBatchAsync,
             _logger,
             "MongoDB",
+            ambient,
+            _lifetimeToken,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -393,8 +404,8 @@ internal sealed class MongoDbTransportStore : IDisposable
 
     /// <summary>
     /// Buries a claimed document the class map cannot read (see <see cref="TryClaimAsync"/>) and
-    /// removes it by the <c>lock_id</c> this claim stamped. The dead-letter copy keeps what can be
-    /// kept — the payload (as-is when it is a string, as JSON otherwise), the headers (read
+    /// removes it under the <c>lock_id</c> this claim stamped. The dead-letter copy keeps what can
+    /// be kept — the payload (as-is when it is a string, as JSON otherwise), the headers (read
     /// leniently), the reason, and the raw <c>_id</c> — under an id derived from the raw
     /// <c>_id</c>, so a crash between the insert and the delete re-buries onto the same document
     /// (the same insert-first idempotency as <see cref="DeadLetterAsync"/>). Settlement runs on
@@ -415,7 +426,7 @@ internal sealed class MongoDbTransportStore : IDisposable
         catch (Exception buryFailure)
         {
             SafeLog.Try(
-                (Logger: _logger, ReadError: error.Message, Failure: buryFailure, DocumentId: rawId.ToString(), Queue: queue),
+                (Logger: _logger, ReadError: DbDeadLetterReason.For(error), Failure: buryFailure, DocumentId: rawId.ToString(), Queue: queue),
                 static state => state.Logger?.LogError(
                     state.Failure,
                     "MongoDB transport document {DocumentId} on queue {Queue} could not be read as a transport message ({ReadError}), and burying it failed; it stays claimed until its lease lapses and the next claim buries it again.",
@@ -428,7 +439,7 @@ internal sealed class MongoDbTransportStore : IDisposable
 
     private async Task BuryUnreadableCoreAsync(BsonDocument raw, BsonValue rawId, Guid lockId, string queue, Exception error)
     {
-        var reason = $"The document could not be read as a transport message: {error.Message}";
+        var reason = $"The document could not be read as a transport message: {DbDeadLetterReason.For(error)}";
 
         if (_options.DeadLetterEnabled)
         {
@@ -453,8 +464,15 @@ internal sealed class MongoDbTransportStore : IDisposable
             await InsertAsync(UnreadableDeadLetterId(rawId), _options.DeadLetterQueue, payload, deadHeaders, reason, CancellationToken.None).ConfigureAwait(false);
         }
 
+        // By _id, the one of the two that is indexed: a delete on lock_id alone would read the whole
+        // collection, dead letters kept for good included, for every unreadable document. lock_id
+        // is the fence.
         await _rawLeaseMessages.DeleteOneAsync(
-            new BsonDocument("lock_id", new BsonBinaryData(lockId, GuidRepresentation.Standard)),
+            new BsonDocument
+            {
+                ["_id"] = rawId,
+                ["lock_id"] = new BsonBinaryData(lockId, GuidRepresentation.Standard)
+            },
             CancellationToken.None).ConfigureAwait(false);
 
         SafeLog.Try(() =>
@@ -685,9 +703,10 @@ internal sealed class MongoDbTransportStore : IDisposable
             return true;
         }
 
+        var reason = DbDeadLetterReason.For(exception);
         var deadHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
         {
-            ["AR-DeadLetter-Reason"] = Sanitize(exception.Message),
+            ["AR-DeadLetter-Reason"] = Sanitize(reason),
             ["AR-DeadLetter-Source-Queue"] = sourceQueue
         };
 
@@ -695,8 +714,21 @@ internal sealed class MongoDbTransportStore : IDisposable
         {
             if (!deleteOriginal)
             {
-                await InsertAsync(Guid.NewGuid(), _options.DeadLetterQueue, payload, deadHeaders, exception.Message, cancellationToken).ConfigureAwait(false);
-                return true;
+                // The early ACK already deleted the document, so this copy is the job's only record
+                // and nothing comes back to write it later: a transient fault is retried like a
+                // publish. One id for every attempt, so a retry after a lost reply cannot write a
+                // second copy.
+                var copyId = Guid.NewGuid();
+                return await MongoDbTransportRetry.ExecuteAsync(
+                    async token =>
+                    {
+                        await InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, token).ConfigureAwait(false);
+                        return true;
+                    },
+                    _options.PublishMaxAttempts,
+                    _options.PublishRetryBaseDelay,
+                    _options.PublishRetryMaxDelay,
+                    cancellationToken).ConfigureAwait(false);
             }
 
             // MongoDB has no cross-document transaction we can rely on here (the transport must also
@@ -706,7 +738,7 @@ internal sealed class MongoDbTransportStore : IDisposable
             // swallowed — the DLQ never accumulates copies of one poison message. Insert stays
             // FIRST for that reason: delete-first would lose the message outright in the same window.
             var deadLetterId = DeadLetterId(id);
-            await InsertAsync(deadLetterId, _options.DeadLetterQueue, payload, deadHeaders, exception.Message, cancellationToken).ConfigureAwait(false);
+            await InsertAsync(deadLetterId, _options.DeadLetterQueue, payload, deadHeaders, reason, cancellationToken).ConfigureAwait(false);
 
             // ...but the burial only counts if the fenced delete matched. A stale claim (the lease
             // lapsed and a peer re-claimed the document) must no-op here exactly as the fenced ack
@@ -753,13 +785,16 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// <paramref name="onNotification"/> whenever a document is inserted into
     /// <paramref name="queue"/>. Runs until cancellation or a stream error; callers treat the wake
     /// as an optimization over <see cref="MongoDbSubscriberOptions.EmptyPollDelay"/> polling.
+    /// <paramref name="onWatching"/> runs once the stream is open: it has no resume point, so it
+    /// never reports a document inserted before that.
     /// </summary>
-    public async Task WatchQueueAsync(string queue, Func<Task> onNotification, CancellationToken cancellationToken)
+    public async Task WatchQueueAsync(string queue, Func<Task> onNotification, CancellationToken cancellationToken, Action? onWatching = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         using var cursor = await _messages.WatchAsync(
             BuildQueueWatchPipeline(queue),
             cancellationToken: cancellationToken).ConfigureAwait(false);
+        onWatching?.Invoke();
         while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
         {
             foreach (var change in cursor.Current)
@@ -888,9 +923,14 @@ internal sealed class MongoDbTransportStore : IDisposable
     private static readonly IReadOnlyDictionary<string, string> EmptyHeaders =
         new Dictionary<string, string>(0, StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Disposes the Mongo client when the store created (and therefore owns) it.</summary>
+    /// <summary>
+    /// Ends a prune that outlived its publish, and disposes the Mongo client when the store created
+    /// (and therefore owns) it.
+    /// </summary>
     public void Dispose()
     {
+        _lifetime.Cancel();
+        _lifetime.Dispose();
         _ensureGate.Dispose();
         (_ownedClient as IDisposable)?.Dispose();
     }
@@ -907,7 +947,10 @@ internal sealed class MongoDbTransportStore : IDisposable
 /// The instants are pinned to BSON dates (<see cref="UtcBsonDateSerializer"/>), whatever
 /// <see cref="DateTime"/> serializer the host registered globally: the server stamps them with
 /// <c>$$NOW</c>, and under a host's own string serializer every claimed document failed to map —
-/// so the claim buried every job as unreadable, unexecuted.
+/// so the claim buried every job as unreadable, unexecuted. The ids are pinned to standard binary
+/// the same way (<see cref="StandardBsonGuidSerializer"/>): with the driver's own attribute for it,
+/// a <see cref="Guid"/> serializer registered by the host makes the class map, and with it every
+/// operation, fail.
 /// </para>
 /// </remarks>
 [BsonIgnoreExtraElements]
@@ -915,7 +958,7 @@ internal sealed class MongoTransportMessageDocument
 {
     [BsonId]
     [BsonElement("_id")]
-    [BsonGuidRepresentation(GuidRepresentation.Standard)]
+    [BsonSerializer(typeof(StandardBsonGuidSerializer))]
     public Guid Id { get; set; }
 
     [BsonElement("queue")]
@@ -944,7 +987,7 @@ internal sealed class MongoTransportMessageDocument
     public DateTime? LockedUntilUtc { get; set; }
 
     [BsonElement("lock_id")]
-    [BsonGuidRepresentation(GuidRepresentation.Standard)]
+    [BsonSerializer(typeof(NullableStandardBsonGuidSerializer))]
     public Guid? LockId { get; set; }
 
     [BsonElement("attempts")]

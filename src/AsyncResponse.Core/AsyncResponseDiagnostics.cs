@@ -52,7 +52,7 @@ public static class AsyncResponseDiagnostics
 
     private static readonly Counter<long> UnroutableResponsesCounter =
         Meter.CreateCounter<long>("asyncresponse.ingress.unroutable_responses", unit: "{message}",
-            description: "Inbound response messages acknowledged without routing because they carry no correlation id (deliberate poison guard — redelivery could never route them).");
+            description: "Inbound response messages acknowledged without routing because their correlation id is missing or outside the portable contract (deliberate poison guard — redelivery could never route them).");
 
     private static readonly Counter<long> OversizedInboundCounter =
         Meter.CreateCounter<long>("asyncresponse.ingress.oversized_messages", unit: "{message}",
@@ -438,6 +438,23 @@ public static class AsyncResponseDiagnostics
         }
     }
 
+    /// <summary>
+    /// The exception's stack trace, or <c>null</c> when the <see cref="Exception.StackTrace"/>
+    /// override throws. Read by every channel that publishes a failure: the trace is optional
+    /// diagnostics, and a throwing getter must not stop the failure itself from reaching the waiter.
+    /// </summary>
+    internal static string? SafeStackTrace(Exception exception)
+    {
+        try
+        {
+            return exception.StackTrace;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     internal static void SetError(Activity? activity, string errorType, string? description = null)
     {
         activity?.SetTag("error.type", errorType);
@@ -502,8 +519,9 @@ public static class AsyncResponseDiagnostics
     }
 
     /// <summary>
-    /// Records an inbound response acknowledged without routing because it carried no correlation
-    /// id — every occurrence is a producer-side contract violation worth alerting on.
+    /// Records an inbound response acknowledged without routing because its correlation id is missing
+    /// or outside the portable contract (<see cref="CorrelationIdGuard"/>) — every occurrence is a
+    /// producer-side contract violation worth alerting on.
     /// </summary>
     internal static void RecordUnroutableResponse()
     {

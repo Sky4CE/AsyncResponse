@@ -28,7 +28,12 @@ public interface IAsyncResponsePublisher
     /// and failure callbacks — or retains the registration for a non-terminal checkpoint
     /// (<see cref="RecoveryAction.KeepWaiting"/>).
     /// </summary>
-    /// <typeparam name="T">The payload type.</typeparam>
+    /// <typeparam name="T">
+    /// The payload type, and the type the payload is serialized as: members only a derived runtime
+    /// type declares are not published, unless this type names it with <c>[JsonDerivedType]</c>. A
+    /// payload held as <see cref="IAsyncResponsePayload"/>, which declares no data, is serialized as
+    /// the payload base type that names its runtime type that way, or as the runtime type itself.
+    /// </typeparam>
     /// <param name="response">The payload to publish.</param>
     /// <param name="correlationId">
     /// The correlation id identifying the response channel to publish on. Required — there is no
@@ -43,10 +48,12 @@ public interface IAsyncResponsePublisher
 
     /// <summary>
     /// Publishes a <em>technical</em> failure on the channel associated with the specified
-    /// correlation id. Active subscribers' waits fault with <paramref name="exception"/> — the
-    /// database channels' exceptions travel through the same delivery watermark as responses,
-    /// with the same sequence-arbitrated tick tie (see <c>docs/recovery.md</c>); with no
-    /// subscribers, the persisted failure callback is invoked.
+    /// correlation id. Active subscribers' waits fault with a plain <see cref="Exception"/> that
+    /// carries the message of <paramref name="exception"/>; the exception's type does not cross any
+    /// channel, the in-memory one included, so a waiter cannot catch it by type. The database
+    /// channels' exceptions travel through the same delivery watermark as responses, with the same
+    /// sequence-arbitrated tick tie (see <c>docs/recovery.md</c>); with no subscribers, the
+    /// persisted failure callback is invoked.
     /// <para>
     /// <b>Reserve this for genuinely exceptional, unexpected conditions</b> (a dependency is down, a
     /// message could not be deserialized, an invariant was violated) — not for expected business

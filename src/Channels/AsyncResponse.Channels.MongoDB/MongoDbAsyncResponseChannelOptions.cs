@@ -109,8 +109,9 @@ public sealed class MongoDbAsyncResponseChannelOptions : DurableAsyncResponseCha
     public TimeSpan? FullSweepInterval { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Number of pending response messages loaded per subscribed correlation id per dispatch pass.
-    /// Default: 64.
+    /// Rows one query reads when the channel looks for a correlation id's responses. A dispatch
+    /// pass reads up to 16 such pages of new rows and one page of retained history for each
+    /// subscribed correlation id; what is left waits for the id's next pass. Default: 64.
     /// </summary>
     public int PendingMessageBatchSize { get; set; } = 64;
 

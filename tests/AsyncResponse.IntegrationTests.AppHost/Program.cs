@@ -104,15 +104,14 @@ builder.Services.Configure<LoggerFilterOptions>(options =>
 //
 // SUTs run natively only where the full driver stack is Native AOT-capable (vendor matrix in
 // docs/aot.md). Verified natively today: the NATS and PostgreSQL channel/transport pairs. Pinned
-// to JIT, each for a driver-level reason observed empirically in this harness:
+// to JIT:
 //  - MongoDB: MongoDB.Driver serializes BSON through reflection (not trim/AOT-compatible).
 //  - SqlServer: Microsoft.Data.SqlClient fails the TDS pre-login handshake in a native binary.
-//  - Every Redis-channel SUT (including all broker-transport variants, which pair with the Redis
-//    channel): StackExchange.Redis 3.x throws MissingFieldException('_invocationList') under
-//    Native AOT — its net8+ Delegates helper UnsafeAccessor-reads CoreCLR's MulticastDelegate
-//    internals, which do not exist in the Native AOT runtime. Revisit when fixed upstream; a
-//    channel-remap mode (PostgreSQL channel under the broker transports) could verify the
-//    transports natively before then.
+//  - Every Redis-channel SUT, including all broker-transport variants, which pair with the Redis
+//    channel. No known driver reason is left: StackExchange.Redis 3.0.x threw
+//    MissingFieldException('_invocationList') in a native binary, and the version referenced now
+//    ran the Redis channel and Streams transport natively outside this harness (docs/aot.md).
+//    Flip their aotCapable flags once the AOT workflow has run them against the full fleet.
 var sutMode = Env("ASYNCRESPONSE_ITEST_SUT", "project").ToLowerInvariant();
 var sutAotPath = Environment.GetEnvironmentVariable("ASYNCRESPONSE_ITEST_SUT_PATH");
 

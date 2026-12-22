@@ -60,6 +60,26 @@ public class AsyncResponseIngressErrorTests
     }
 
     [Fact]
+    public async Task HandleResponseMessageAsync_ChannelOutOfReachForTheWholeLadder_GoesBackToTheTransport()
+    {
+        // The escalation is one more publish into the same channel. Sent just as the channel came back
+        // (this publisher accepts it), it failed the waiter with a connection error for a response the
+        // worker had produced, and the delivery was acknowledged.
+        var outage = new IOException("connection reset by peer");
+        Assert.False(ChannelOutage.Mark(outage));
+        var rawPublisher = new ThrowingRawPublisher(outage);
+        var publisher = new RecordingPublisher();
+        var ingress = CreateIngress(rawPublisher, publisher);
+
+        var propagated = await Assert.ThrowsAsync<IOException>(
+            () => ingress.HandleResponseMessageAsync("""{"Status":2}""", "corr-outage"));
+
+        Assert.Same(outage, propagated);
+        Assert.Equal(4, rawPublisher.RawJsonCalls);
+        Assert.Null(publisher.Exception);
+    }
+
+    [Fact]
     public async Task HandleResponseMessageAsync_PersistentTransientFailure_FinalizesAfterRetryBudget()
     {
         var original = new TimeoutException("store down");

@@ -21,10 +21,13 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
     private readonly IRabbitMqConnectionFactory _connectionFactory;
     private readonly TimeSpan _discardedChannelDisposeDelay;
     private readonly SemaphoreSlim _connectionGate = new(1, 1);
+
+    /// <summary>Cancelled when disposal starts: ends a connection or channel build still in progress.</summary>
+    private readonly CancellationTokenSource _stopping = new();
+    private readonly CancellationToken _stoppingToken;
     private IRabbitMqConnection? _connection;
     private IRabbitMqChannel? _channel;
     private int _disposeGate;
-    private bool _disposed;
 
     /// <summary>Runs the RabbitMqWorkerTransport operation.</summary>
     public RabbitMqWorkerTransport(IOptions<RabbitMqAsyncResponseOptions> options)
@@ -40,6 +43,7 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
         _options = options.Value;
         ValidatePublishOptions(_options);
         _connectionFactory = connectionFactory;
+        _stoppingToken = _stopping.Token;
         // Long enough for a publisher that took the lock-free fast path with the discarded
         // channel to have failed its BasicPublish on it and moved on; tests shorten it.
         _discardedChannelDisposeDelay = discardedChannelDisposeDelay ?? TimeSpan.FromSeconds(30);
@@ -71,7 +75,7 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
     /// The broker's <c>consumer_timeout</c> as mirrored by
     /// <see cref="RabbitMqAsyncResponseOptions.BrokerConsumerTimeout"/>, divided by the worker
     /// subscriber's <see cref="RabbitMqSubscriberOptions.PrefetchCount"/>: past the timeout RabbitMQ
-    /// closes the consumer's channel and requeues every still-unacknowledged delivery. The broker
+    /// ends the consumer and requeues the delivery for another one, under the running handler. The broker
     /// starts that clock when it SENDS a delivery, not when its handler starts, and the subscriber
     /// runs its prefetched deliveries one at a time — so up to <c>PrefetchCount</c> handlers age
     /// against one timeout, and a per-handler ceiling of timeout / prefetch is what keeps the last
@@ -109,9 +113,14 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
         await _connectionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            // The latch, which DisposeAsync raises before it queues for this gate: a publisher queued
+            // ahead of it ends here, instead of making the dispose wait for a connect attempt of its
+            // own — 30 s each while the broker's address is unreachable.
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeGate) != 0, this);
             if (_channel is not null && _channel.IsOpen)
                 return _channel;
+
+            using var connecting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stoppingToken);
 
             // A cached-but-closed channel is treated as absent: a protocol error (404/406 after an
             // exchange delete/redeclare) closes the channel without failing the publish that comes
@@ -127,27 +136,37 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
                 _ = DisposeDiscardedChannelLaterAsync(discarded, _discardedChannelDisposeDelay);
             _channel = null;
 
-            // The connection is replaced only when itself closed: with automatic recovery enabled the
-            // client object stays open while it reconnects, so this only fires when it is truly dead
-            // (e.g. AutomaticRecoveryEnabled = false).
+            // The connection is replaced when it is closed at this moment, which includes one the
+            // client is still recovering: this publish gets a fresh connection now instead of failing
+            // until the recovery succeeds, and the dispose ends that recovery.
             if (_connection is not null && !_connection.IsOpen)
             {
-                await DisposeQuietlyAsync(_connection).ConfigureAwait(false);
+                await RabbitMqBoundedClose.DisposeWithinAsync(_connection, _options.ShutdownTimeout).ConfigureAwait(false);
                 _connection = null;
             }
 
             // ??= only assigns when the await succeeds, so a failed connect leaves _connection null and
             // the next publish retries. A successful connection is reused even if channel/topology setup fails.
-            _connection ??= await _connectionFactory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
-            var created = await _connection.CreateChannelAsync(publisherConfirmations: true, cancellationToken).ConfigureAwait(false);
+            // Every step ends with the token, whether the broker has answered or not: the client ignores
+            // it once a request is sent, and the dispose waits for the gate this publisher holds.
+            _connection ??= await RabbitMqBoundedClose.UntilCancelledAsync(
+                _connectionFactory.CreateConnectionAsync(connecting.Token),
+                _options.ShutdownTimeout,
+                connecting.Token).ConfigureAwait(false);
+            var created = await RabbitMqBoundedClose.UntilCancelledAsync(
+                _connection.CreateChannelAsync(publisherConfirmations: true, connecting.Token),
+                _options.ShutdownTimeout,
+                connecting.Token).ConfigureAwait(false);
             try
             {
-                await RabbitMqTopology.EnsureWorkerAsync(created, _options, cancellationToken).ConfigureAwait(false);
+                await RabbitMqBoundedClose.UntilCancelledAsync(
+                    RabbitMqTopology.EnsureWorkerAsync(created, _options, connecting.Token),
+                    connecting.Token).ConfigureAwait(false);
             }
             catch
             {
                 // Not cached yet, so nothing else ever disposes it: release the channel here or leak it.
-                await DisposeQuietlyAsync(created).ConfigureAwait(false);
+                await RabbitMqBoundedClose.DisposeWithinAsync(created, _options.ShutdownTimeout).ConfigureAwait(false);
                 throw;
             }
 
@@ -155,6 +174,11 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
             // null so a later publish recreates it instead of awaiting a permanently faulted task.
             _channel = created;
             return created;
+        }
+        catch (OperationCanceledException) when (_stoppingToken.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            // Ended by the dispose, not by the caller.
+            throw new ObjectDisposedException(GetType().FullName);
         }
         finally
         {
@@ -223,15 +247,25 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
         if (Interlocked.Exchange(ref _disposeGate, 1) != 0)
             return;
 
+        // The gate may be held by a publisher still building its channel; nothing needs that now.
+        // Publishers read the token captured at construction, never the source.
+        try
+        {
+            _stopping.Cancel();
+        }
+        catch (AggregateException)
+        {
+            // Cancel rethrows what a callback registered by that build threw, once all of them have
+            // run: the build is cancelled, and the connection must still be closed.
+        }
+
+        _stopping.Dispose();
         await _connectionGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            _disposed = true;
-
-            // Each close is bounded app-side by ShutdownTimeout: the client ignores the token while
-            // the channel or connection is still open (RabbitMqBoundedClose), so an unresponsive
-            // broker held this dispose ~50 s. A lapsed close is abandoned, and the connection is
-            // aborted and then disposed in the background.
+            // Each step is bounded app-side by ShutdownTimeout (RabbitMqBoundedClose): against a broker
+            // that stopped answering the client's own channel close waits 20 s. A lapsed close is
+            // abandoned, and the connection is aborted and then disposed in the background.
             var lapsed = false;
             if (_channel is not null)
             {
@@ -246,7 +280,7 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
                 }
 
                 if (!lapsed)
-                    await _channel.DisposeAsync().ConfigureAwait(false);
+                    await RabbitMqBoundedClose.DisposeWithinAsync(_channel, _options.ShutdownTimeout).ConfigureAwait(false);
             }
 
             if (_connection is not null)
@@ -268,9 +302,9 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
 
                 // The abort closes the connection's channels with it, a lapsed channel included.
                 if (lapsed)
-                    RabbitMqBoundedClose.AbortInBackground(_connection, disposeAfter: true);
+                    RabbitMqBoundedClose.AbortInBackground(_connection);
                 else
-                    await _connection.DisposeAsync().ConfigureAwait(false);
+                    await RabbitMqBoundedClose.DisposeWithinAsync(_connection, _options.ShutdownTimeout).ConfigureAwait(false);
             }
         }
         finally
@@ -279,8 +313,8 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
             // waiters, so disposing here would strand publishers parked on the gate forever (and
             // the first woken waiter's finally would throw trying to Release a disposed
             // semaphore, never handing the permit on). Released, each parked waiter wakes in
-            // turn and observes _disposed; the gate holds no unmanaged resources, so leaving it
-            // undisposed leaks nothing.
+            // turn and observes the dispose latch; the gate holds no unmanaged resources, so leaving
+            // it undisposed leaks nothing.
             _connectionGate.Release();
         }
     }

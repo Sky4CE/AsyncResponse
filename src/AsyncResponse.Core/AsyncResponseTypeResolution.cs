@@ -9,10 +9,14 @@ namespace AsyncResponse;
 /// loaded into the process (<c>AppDomain.CurrentDomain.GetAssemblies()</c>), in ANY
 /// <see cref="System.Runtime.Loader.AssemblyLoadContext"/> — a plugin's types are found once its
 /// context has loaded them. A name defined in several loaded assemblies (the same plugin loaded
-/// into two contexts) resolves to the first match in load order. Apps whose callback targets or
-/// payload types are not loaded yet when a persisted name arrives — plugin hosts, dynamic-load
-/// scenarios — can register an extra resolver (or assembly) here so those types resolve too,
-/// instead of the recovery callback silently failing to route.
+/// into two contexts) resolves to the first match in load order. A name found in none of them gets
+/// one more look, after the assemblies the application was compiled against are loaded into the
+/// default context (<c>System.*</c> and <c>Microsoft.*</c> excepted): .NET loads an assembly only
+/// when code using it first runs, so a process that has just restarted does not know every type it
+/// recovers. Apps whose callback targets or payload types live in an assembly they were not
+/// compiled against, and that is not loaded yet when a persisted name arrives — plugin hosts,
+/// dynamic-load scenarios — can register an extra resolver (or assembly) here so those types
+/// resolve too, instead of the recovery callback failing to route.
 /// <para>
 /// This is process-wide and additive: registered resolvers are consulted only when the default scan
 /// does not find the type, so a resolver cannot choose between copies the scan already sees.

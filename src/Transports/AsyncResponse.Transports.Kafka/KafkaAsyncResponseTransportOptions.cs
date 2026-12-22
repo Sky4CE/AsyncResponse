@@ -160,16 +160,20 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// <summary>Maximum delay between produce retry attempts.</summary>
     public TimeSpan PublishRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(1);
 
-    /// <summary>Initial delay after a subscriber loop Kafka failure.</summary>
+    /// <summary>
+    /// Initial delay after a subscriber loop Kafka failure, and before a failed dead-letter produce
+    /// is tried again in <see cref="KafkaAckMode.AckAfterHandlerCompletes"/> mode.
+    /// </summary>
     public TimeSpan SubscriberRetryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(100);
 
-    /// <summary>Maximum delay after repeated subscriber loop Kafka failures.</summary>
+    /// <summary>Maximum delay after repeated subscriber loop Kafka failures, or repeated failures of one dead-letter produce.</summary>
     public TimeSpan SubscriberRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// The hosting shutdown budget that must contain
-    /// <see cref="KafkaSubscriberOptions.BackgroundDrainTimeout"/> when a subscriber uses
-    /// <see cref="KafkaAckMode.AckAfterEnqueue"/>.
+    /// The hosting shutdown budget that must contain the
+    /// <see cref="KafkaSubscriberOptions.BackgroundDrainTimeout"/> of a subscriber that uses
+    /// <see cref="KafkaAckMode.AckAfterEnqueue"/> — of both subscribers together when both do,
+    /// because the host stops them one after the other.
     /// </summary>
     public TimeSpan? HostShutdownTimeout { get; set; } = TimeSpan.FromSeconds(30);
 

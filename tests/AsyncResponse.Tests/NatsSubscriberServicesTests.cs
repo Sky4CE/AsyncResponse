@@ -629,7 +629,7 @@ public class NatsSubscriberServicesTests
     [Fact]
     public async Task WorkerSubscriber_InvalidOptions_FailHostStartupSynchronously()
     {
-        // Red-on-old (Hosting 10.0.10+): validation used to sit at the top of ExecuteAsync, which
+        // Red-on-old (Hosting 10.0.0+): validation used to sit at the top of ExecuteAsync, which
         // BackgroundService.StartAsync no longer runs inline — StartAsync returned without
         // throwing and the misconfiguration surfaced late or never. Validation now runs in
         // StartAsync so a misconfigured subscriber fails host startup synchronously.

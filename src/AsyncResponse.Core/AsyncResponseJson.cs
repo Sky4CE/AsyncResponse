@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
@@ -45,6 +46,25 @@ internal static class AsyncResponseJson
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    /// <summary>
+    /// For what a durable flow stores of its own, the results of its steps and its values, and only for
+    /// that: public fields are included, because a value tuple keeps its items in fields — without them
+    /// <c>("ws-1", 3)</c> was stored as <c>{}</c>, and every re-run of the flow went on with
+    /// <c>(null, 0)</c>. Payloads, jobs and flow input keep the options above: their JSON is an
+    /// agreement with other systems.
+    /// <para>
+    /// One instance for both directions, case-insensitive like every defensive read here, so that a
+    /// field and a property whose names differ by case only are refused when the data is written, not
+    /// when a re-run reads the one into the other.
+    /// </para>
+    /// </summary>
+    private static JsonSerializerOptions FlowData { get; } = new()
+    {
+        TypeInfoResolver = Resolver,
+        PropertyNameCaseInsensitive = true,
+        IncludeFields = true
+    };
+
     /// <summary>Serializes with default settings, resolving metadata through the chain.</summary>
     public static string Serialize<T>(T value)
     {
@@ -78,6 +98,66 @@ internal static class AsyncResponseJson
             throw MemberRegistrationGuidance(runtimeType, ex);
         }
     }
+
+    /// <summary>
+    /// Serializes a step's result or a flow's value, public fields included (see <see cref="FlowData"/>).
+    /// <para>
+    /// Whatever the fields run into — a type the serializer refuses, a name that collides with a
+    /// property's, a cycle, a NaN, a converter that throws — the value is written without them, as it
+    /// was before they counted: what could be stored then still can, and what could not fails with the
+    /// exception it always failed with.
+    /// </para>
+    /// </summary>
+    /// <param name="value">What to store.</param>
+    /// <param name="fieldsLost">
+    /// <c>null</c>, unless the JSON lacks the public fields, all of them. Then it names the type of the
+    /// exception they caused, for the caller to log. Not the exception itself: its message can quote the
+    /// data (a dictionary's key in the path, whatever a converter puts there).
+    /// </param>
+    public static string SerializeFlowData<T>(T value, out string? fieldsLost)
+    {
+        fieldsLost = null;
+        try
+        {
+            return JsonSerializer.Serialize(value, GetTypeInfo<T>(FlowData));
+        }
+        catch (Exception ex)
+        {
+            fieldsLost = ex.GetType().Name;
+            return Serialize(value);
+        }
+    }
+
+    /// <summary>
+    /// Reads back what <see cref="SerializeFlowData{T}"/> wrote, or what an earlier version wrote
+    /// without fields. A read the fields fail — one of an abstract type can be written, not read — is
+    /// repeated without them.
+    /// <para>
+    /// Not for a value tuple, or a collection of them: without its fields there is nothing left of one,
+    /// and the flow would go on with default values where it should hear that the read has failed.
+    /// </para>
+    /// </summary>
+    /// <param name="json">What the ledger holds.</param>
+    /// <param name="fieldsLost">As for <see cref="SerializeFlowData{T}"/>, when the read was repeated.</param>
+    public static T? DeserializeFlowData<T>(string json, out string? fieldsLost)
+    {
+        fieldsLost = null;
+        try
+        {
+            return JsonSafety.SafeDeserialize<T>(json, FlowData);
+        }
+        catch (Exception ex) when (!HoldsValueTuple(typeof(T)))
+        {
+            fieldsLost = ex.GetType().Name;
+            return JsonSafety.SafeDeserialize<T>(json);
+        }
+    }
+
+    /// <summary>Whether <paramref name="type"/> is a value tuple, or an array or generic type over one.</summary>
+    private static bool HoldsValueTuple(Type type)
+        => (type.IsValueType && typeof(ITuple).IsAssignableFrom(type))
+            || (type.HasElementType && HoldsValueTuple(type.GetElementType()!))
+            || Array.Exists(type.GetGenericArguments(), HoldsValueTuple);
 
     /// <summary>
     /// Deserializes with default settings (case-sensitive property matching, like the bare

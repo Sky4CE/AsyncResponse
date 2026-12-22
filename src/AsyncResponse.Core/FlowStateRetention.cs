@@ -3,17 +3,17 @@ namespace AsyncResponse;
 /// <summary>
 /// The ledger retention floor (<see cref="FlowState.RetainUntilUtc"/>) at the write sites.
 /// <para>
-/// A park longer than the ordinary idle <c>StateExpiry</c> — a timer sleep, an awaited step's
-/// window, a child flow's own park — needs the parked run's ledger AND every ancestor waiting on
-/// it to outlive the wait. The TTL stamped by the park's own save covers that only until the
-/// next write: every store recomputes expiry as "now + ttl", and the writers that can race a
-/// park (an ancestor's replay re-parking on a stale child snapshot, an executor's per-attempt
-/// save, a recovery or operator mutation) know nothing about the wait and stamp the plain
-/// <c>StateExpiry</c>. The floor rides in the ledger itself, so whoever writes the ledger next
-/// carries it forward: the TTL a write stamps is raised to reach the floor. That is what makes
-/// a descendant's extension of an ancestor durable across the ancestor's own checkpoints, and
-/// what lets the extension prove — by re-reading the ancestor — that a concurrent write which
-/// beat its compare-and-swap left adequate retention behind.
+/// A wait — a timer sleep, an awaited step's window, a child flow's own park — needs the waiting
+/// run's ledger AND every ancestor waiting on it to outlive it with the full idle
+/// <c>StateExpiry</c> to spare, which the plain TTL of an earlier save does not give. The TTL
+/// stamped by the park's own save covers that only until the next write: every store recomputes
+/// expiry as "now + ttl", and the writers that can race a park (an ancestor's replay re-parking on
+/// a stale child snapshot, an executor's per-attempt save, a recovery or operator mutation) know
+/// nothing about the wait and stamp the plain <c>StateExpiry</c>. The floor rides in the ledger
+/// itself, so whoever writes the ledger next carries it forward: the TTL a write stamps is raised
+/// to reach the floor. That is what makes a descendant's extension of an ancestor durable across
+/// the ancestor's own checkpoints, and what lets the extension prove — by re-reading the ancestor —
+/// that a concurrent write which beat its compare-and-swap left adequate retention behind.
 /// </para>
 /// <para>
 /// Terminal runs ignore the floor: they have no wait in progress, and a failed run should not
@@ -76,8 +76,8 @@ internal static class FlowStateRetention
     /// <summary>
     /// <paramref name="instant"/> + <paramref name="span"/>, saturating at
     /// <see cref="DateTime.MaxValue"/> instead of throwing. The one copy in Core — the in-memory
-    /// store's expiry and lease stamps, the execution lease's deadline and the executor's
-    /// contention deadlines all use it (the provider stores share DurableFlowStoreShared's).
+    /// store's expiry and lease stamps and the executor's contention deadlines use it (the provider
+    /// stores share DurableFlowStoreShared's).
     /// </summary>
     internal static DateTime AddSaturating(DateTime instant, TimeSpan span)
         => span > DateTime.MaxValue - instant ? DateTime.MaxValue : instant + span;

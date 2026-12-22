@@ -1368,7 +1368,7 @@ public sealed class AzureServiceBusTransportTests
         var stopping = subscriber.StopAsync(CancellationToken.None);
         release.TrySetResult();
 
-        // The close hangs past its token (a stalled link detach); the stop still completes.
+        // The close hangs past its token; the stop still completes.
         await stopping.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(1, calls.Complete);
         Assert.Equal(1, receiver.CloseCalls);
@@ -2116,7 +2116,10 @@ public sealed class AzureServiceBusTransportTests
         /// </summary>
         public bool ReturnAllAvailable { get; set; }
 
-        /// <summary>Makes CloseAsync hang past its token, like a link detach the SDK runs with CancellationToken.None.</summary>
+        /// <summary>
+        /// Makes CloseAsync hang past its token. The SDK's own close does not (it waits only for the
+        /// link drain, which observes the token): this drives the bound kept around any close.
+        /// </summary>
         public bool CloseIgnoresToken { get; set; }
 
         /// <summary>Runs just before a receive hands a non-empty batch over — e.g. the host stop beginning mid-receive.</summary>
@@ -2184,7 +2187,7 @@ public sealed class AzureServiceBusTransportTests
     [Fact]
     public async Task WorkerSubscriber_InvalidOptions_FailHostStartupSynchronously()
     {
-        // Red-on-old (Hosting 10.0.10+): validation used to sit at the top of ExecuteAsync, which
+        // Red-on-old (Hosting 10.0.0+): validation used to sit at the top of ExecuteAsync, which
         // BackgroundService.StartAsync no longer runs inline — StartAsync returned without
         // throwing and the misconfiguration surfaced late or never. Validation now runs in
         // StartAsync so a misconfigured subscriber fails host startup synchronously.

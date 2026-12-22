@@ -18,4 +18,16 @@ internal interface IInProcessTimerParkObserver
     /// the step's due time), holding its worker slot.
     /// </summary>
     void OnTimerParkedInProcess(string flowId, string stepName, DateTime waitEndsAtUtc);
+
+    /// <summary>
+    /// The wait of an awaited step of <paramref name="flowId"/> has ended — with a response, a
+    /// fault, or a cancellation — and its execution is running again. Raised before the outcome is
+    /// checkpointed or surfaced to flow code, on every exit. <see cref="IDurableFlowExecutionObserver"/>
+    /// reports only a completed step, and only after its checkpoint: a failure flow code catches
+    /// raises nothing there, so an observer counting parked executions kept counting that step for
+    /// the rest of the run.
+    /// </summary>
+    void OnAwaitedStepWaitEnded(string flowId, string stepName)
+    {
+    }
 }

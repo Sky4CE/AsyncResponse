@@ -48,7 +48,7 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
 
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c> no
+    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
     /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
     /// background-exception handling — or never, when a fast stop discards the queued work —
     /// instead of failing host startup synchronously.
@@ -130,115 +130,202 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
 
     private async Task RunSubscriberAsync(RabbitMqMessageDispatcher dispatcher, string queue, CancellationToken stoppingToken)
     {
-        await using var connection = await _connectionFactory.CreateConnectionAsync(stoppingToken).ConfigureAwait(false);
-        // Publisher confirmations whenever this channel can publish (dead-letter copy or park):
-        // without confirmation tracking an unroutable (mandatory) return raises only an unobserved
-        // basic.return — the publish "succeeded", a successful burial (or park, followed by the
-        // ACK that ends the delivery) was logged for a message the broker discarded. With confirms
-        // the publish throws, and the existing catches log the failure honestly (a failed park is
-        // requeued). Acks/nacks are unaffected by confirm mode, so channels that never publish pay
-        // nothing.
-        await using var channel = await connection.CreateChannelAsync(
-            publisherConfirmations: PublishesFromSubscriberChannel(Options),
-            cancellationToken: stoppingToken).ConfigureAwait(false);
-        await EnsureTopologyAsync(channel, stoppingToken).ConfigureAwait(false);
-        await channel.BasicQosAsync(SubscriberOptions.PrefetchCount, stoppingToken).ConfigureAwait(false);
-
-        // Bound before the first delivery can arrive, released when this attempt ends: background
-        // work that outlives the attempt publishes through the NEXT attempt's channel.
-        using var attached = dispatcher.AttachChannel(channel);
-
-        SafeLog.Try(() => Logger.LogInformation(
-            "RabbitMQ subscriber started. Queue: {Queue}. Role: {Role}. AckMode: {AckMode}.",
-            queue,
-            SubscriberRole,
-            SubscriberOptions.AckMode));
-
-        var consumer = await channel.BasicConsumeAsync(
-            queue,
-            delivery => dispatcher.HandleAsync(delivery, channel, stoppingToken),
-            stoppingToken).ConfigureAwait(false);
-
-        // Park until host shutdown or consumer termination. The termination task is the only signal
-        // that deliveries stopped (broker-side basic.cancel and channel-level closes raise no
-        // exception here), so parking on the stopping token alone would keep a dead subscription
-        // alive forever. A registration-fed TCS instead of an infinite Task.Delay: a faulted
-        // iteration must not leak one timer + token registration per rebuild.
-        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using (stoppingToken.Register(() => stopped.TrySetResult()))
-        {
-            var first = await Task.WhenAny(consumer.Terminated, stopped.Task).ConfigureAwait(false);
-
-            // A client-initiated cancel during shutdown also completes Terminated (cancel-ok raises
-            // UnregisteredAsync), so termination is a failure only while the host is still running.
-            // Throwing hands control to the ExecuteAsync retry loop, which disposes this
-            // connection/channel (via await using) and rebuilds both plus the consumer after backoff.
-            // The dispatcher is NOT drained on this path: it outlives the attempt, its queued
-            // already-ACKed work keeps running, and the next attempt's channel is attached to it.
-            if (first == consumer.Terminated && !stoppingToken.IsCancellationRequested)
-            {
-                var reason = await consumer.Terminated.ConfigureAwait(false);
-                throw new InvalidOperationException(
-                    $"RabbitMQ consumer for queue '{queue}' ({SubscriberRole}) stopped receiving: {reason}.");
-            }
-        }
-
-        using var shutdown = new CancellationTokenSource(Options.ShutdownTimeout);
+        IRabbitMqConnection? connection = null;
+        IRabbitMqChannel? channel = null;
+        RabbitMqConsumer? consumer = null;
+        var closesLapsed = false;
         try
         {
-            await channel.BasicCancelAsync(consumer.ConsumerTag, shutdown.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (stoppingToken.IsCancellationRequested)
-        {
-            // A cancel that fails or outlives ShutdownTimeout must not skip the drain below: thrown
-            // out of here, the channel and connection were disposed first and the drain ran later,
-            // from the service-level `await using` — dead-letter copies found no channel, and the
-            // in-flight wait ran after the close it exists to precede. A consumer still registered
-            // meanwhile is harmless: the awaiting dispatcher starts nothing once stoppingToken is
-            // cancelled, and the queued one leaves whatever arrives after its drain began un-ACKed
-            // until the channel close below requeues it. Guarded, for the same reason: a throwing
-            // logging provider must not skip the drain either.
-            SafeLog.Try(() => Logger.LogWarning(
-                ex,
-                "RabbitMQ consumer cancel for queue {Queue} ({Role}) failed while stopping; draining and closing the channel anyway.",
-                queue,
-                SubscriberRole));
-        }
+            // Every step up to the consume ends with the stop, whether the broker has answered or not:
+            // the client ignores the token once a request is sent, and a stop that waited out the
+            // client's own timeout would drain the jobs already ACKed after the host's budget is gone.
+            connection = await RabbitMqBoundedClose.UntilCancelledAsync(
+                _connectionFactory.CreateConnectionAsync(stoppingToken),
+                Options.ShutdownTimeout,
+                stoppingToken).ConfigureAwait(false);
+            // Publisher confirmations whenever this channel can publish (dead-letter copy or park):
+            // without confirmation tracking an unroutable (mandatory) return raises only an unobserved
+            // basic.return — the publish "succeeded", a successful burial (or park, followed by the
+            // ACK that ends the delivery) was logged for a message the broker discarded. With confirms
+            // the publish throws, and the existing catches log the failure honestly (a failed park is
+            // requeued). Acks/nacks are unaffected by confirm mode, so channels that never publish pay
+            // nothing.
+            channel = await RabbitMqBoundedClose.UntilCancelledAsync(
+                connection.CreateChannelAsync(
+                    publisherConfirmations: PublishesFromSubscriberChannel(Options),
+                    cancellationToken: stoppingToken),
+                Options.ShutdownTimeout,
+                stoppingToken).ConfigureAwait(false);
+            await RabbitMqBoundedClose.UntilCancelledAsync(EnsureTopologyAsync(channel, stoppingToken), stoppingToken).ConfigureAwait(false);
+            await RabbitMqBoundedClose.UntilCancelledAsync(channel.BasicQosAsync(SubscriberOptions.PrefetchCount, stoppingToken), stoppingToken).ConfigureAwait(false);
 
-        // Host stop only (the termination path above threw): drain BEFORE closing the channel and
-        // connection (Kafka parity: "leaving the await-using scope drains ... before the consumer
-        // commits"). ACK-after-enqueue: the background queue, whose dead-letter publishes ride this
-        // consumer channel — closing it first made TryDeadLetterAlreadyAckedAsync find the channel
-        // closed on every graceful shutdown and each already-ACKed failure during the drain lost
-        // its DLX record. ACK-after-handler: the handler still running in a delivery callback, so
-        // its ACK lands before the close instead of the close requeueing a finished job for a peer
-        // to run again. DisposeAsync is idempotent, so the service-level `await using` unwind is a
-        // no-op.
-        await dispatcher.DisposeAsync().ConfigureAwait(false);
+            // Bound before the first delivery can arrive, released when this attempt ends: background
+            // work that outlives the attempt publishes through the NEXT attempt's channel.
+            using var attached = dispatcher.AttachChannel(channel);
 
-        // A fresh budget for the closes (ASB/SQS parity: arm the source right before the call it
-        // bounds). The drain above can run up to BackgroundDrainTimeout, longer than the 5 s
-        // ShutdownTimeout, so the token armed for BasicCancel was already cancelled by the time
-        // it reached CloseAsync — which threw, skipped the connection close, and left both to
-        // the unbounded await-using unwind on every early-ACK shutdown.
-        // The token alone does not bound them, though: the client ignores it while the channel or
-        // connection is still open (RabbitMqBoundedClose), so an unresponsive broker held this stop
-        // ~50 s. One ShutdownTimeout bounds both closes, as the startup budget counts it; past it
-        // they are abandoned, the connection is aborted in the background, and the await-using
-        // unwind finds both already closing.
-        using var closeBudget = new CancellationTokenSource(Options.ShutdownTimeout);
-        var closeStarted = Stopwatch.GetTimestamp();
-        if (!await RabbitMqBoundedClose.WithinAsync(channel.CloseAsync(closeBudget.Token), Options.ShutdownTimeout).ConfigureAwait(false)
-            || !await RabbitMqBoundedClose.WithinAsync(
-                connection.CloseAsync(Options.ShutdownTimeout, closeBudget.Token),
-                Options.ShutdownTimeout - Stopwatch.GetElapsedTime(closeStarted)).ConfigureAwait(false))
-        {
-            RabbitMqBoundedClose.AbortInBackground(connection);
-            SafeLog.Try(() => Logger.LogWarning(
-                "Closing the RabbitMQ channel and connection for queue {Queue} ({Role}) did not complete within ShutdownTimeout ({ShutdownTimeout}); aborting the connection. The broker requeues whatever this consumer left un-ACKed.",
+            SafeLog.Try(() => Logger.LogInformation(
+                "RabbitMQ subscriber started. Queue: {Queue}. Role: {Role}. AckMode: {AckMode}.",
                 queue,
                 SubscriberRole,
-                Options.ShutdownTimeout));
+                SubscriberOptions.AckMode));
+
+            var consuming = channel.BasicConsumeAsync(
+                queue,
+                delivery => dispatcher.HandleAsync(delivery, channel, stoppingToken),
+                stoppingToken);
+            await RabbitMqBoundedClose.UntilCancelledAsync(consuming, stoppingToken).ConfigureAwait(false);
+            consumer = await consuming.ConfigureAwait(false);
+
+            // Park until host shutdown or consumer termination. The termination task is the only signal
+            // that deliveries stopped (broker-side basic.cancel and channel-level closes raise no
+            // exception here), so parking on the stopping token alone would keep a dead subscription
+            // alive forever. A registration-fed TCS instead of an infinite Task.Delay: a faulted
+            // iteration must not leak one timer + token registration per rebuild.
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (stoppingToken.Register(() => stopped.TrySetResult()))
+            {
+                var first = await Task.WhenAny(consumer.Terminated, stopped.Task).ConfigureAwait(false);
+
+                // A client-initiated cancel during shutdown also completes Terminated (cancel-ok raises
+                // UnregisteredAsync), so termination is a failure only while the host is still running.
+                // Throwing hands control to the ExecuteAsync retry loop: the finally below disposes this
+                // connection/channel, and the loop rebuilds both plus the consumer after backoff.
+                // The dispatcher is NOT drained on this path: it outlives the attempt, its queued
+                // already-ACKed work keeps running, and the next attempt's channel is attached to it.
+                if (first == consumer.Terminated && !stoppingToken.IsCancellationRequested)
+                {
+                    var reason = await consumer.Terminated.ConfigureAwait(false);
+                    throw new InvalidOperationException(
+                        $"RabbitMQ consumer for queue '{queue}' ({SubscriberRole}) stopped receiving: {reason}.");
+                }
+            }
+
+            using var shutdown = new CancellationTokenSource(Options.ShutdownTimeout);
+            try
+            {
+                // Bounded here as well: the client ignores the token once the request is sent.
+                if (!await RabbitMqBoundedClose.WithinAsync(channel.BasicCancelAsync(consumer.ConsumerTag, shutdown.Token), Options.ShutdownTimeout).ConfigureAwait(false))
+                    throw new TimeoutException($"The broker did not confirm the consumer cancel within ShutdownTimeout ({Options.ShutdownTimeout}).");
+            }
+            catch (Exception ex) when (stoppingToken.IsCancellationRequested)
+            {
+                // A cancel that fails or outlives ShutdownTimeout must not skip the drain below: thrown
+                // out of here, the channel and connection were disposed first and the drain ran later,
+                // from the service-level `await using` — dead-letter copies found no channel, and the
+                // in-flight wait ran after the close it exists to precede. A consumer still registered
+                // meanwhile is harmless: the awaiting dispatcher starts nothing once stoppingToken is
+                // cancelled, and the queued one leaves whatever arrives after its drain began un-ACKed
+                // until the channel close below requeues it. Guarded, for the same reason: a throwing
+                // logging provider must not skip the drain either.
+                SafeLog.Try(() => Logger.LogWarning(
+                    ex,
+                    "RabbitMQ consumer cancel for queue {Queue} ({Role}) failed while stopping; draining and closing the channel anyway.",
+                    queue,
+                    SubscriberRole));
+            }
+
+            // Host stop only (the termination path above threw): drain BEFORE closing the channel and
+            // connection (Kafka parity: "leaving the await-using scope drains ... before the consumer
+            // commits"). ACK-after-enqueue: the background queue, whose dead-letter publishes ride this
+            // consumer channel — closing it first made TryDeadLetterAlreadyAckedAsync find the channel
+            // closed on every graceful shutdown and each already-ACKed failure during the drain lost
+            // its DLX record. ACK-after-handler: the handler still running, so its ACK lands before the
+            // close instead of the close requeueing a finished job for a peer to run again.
+            // DisposeAsync is idempotent, so the service-level `await using` unwind is a no-op.
+            await dispatcher.DisposeAsync().ConfigureAwait(false);
+
+            // A fresh budget for the closes (ASB/SQS parity: arm the source right before the call it
+            // bounds). The drain above can run up to BackgroundDrainTimeout, longer than the 5 s
+            // ShutdownTimeout, so the token armed for BasicCancel was already cancelled by the time
+            // it reached CloseAsync — which threw, skipped the connection close, and left both to
+            // the dispose on every early-ACK shutdown.
+            // The token alone does not bound them, though (RabbitMqBoundedClose). One ShutdownTimeout
+            // bounds both closes, as the startup budget counts it; past it they are abandoned, and the
+            // connection is aborted and disposed in the background.
+            using var closeBudget = new CancellationTokenSource(Options.ShutdownTimeout);
+            var closeStarted = Stopwatch.GetTimestamp();
+            if (!await RabbitMqBoundedClose.WithinAsync(channel.CloseAsync(closeBudget.Token), Options.ShutdownTimeout).ConfigureAwait(false)
+                || !await RabbitMqBoundedClose.WithinAsync(
+                    connection.CloseAsync(Options.ShutdownTimeout, closeBudget.Token),
+                    Options.ShutdownTimeout - Stopwatch.GetElapsedTime(closeStarted)).ConfigureAwait(false))
+            {
+                closesLapsed = true;
+                RabbitMqBoundedClose.AbortInBackground(connection);
+                SafeLog.Try(() => Logger.LogWarning(
+                    "Closing the RabbitMQ channel and connection for queue {Queue} ({Role}) did not complete within ShutdownTimeout ({ShutdownTimeout}); aborting the connection. The broker requeues whatever this consumer left un-ACKed.",
+                    queue,
+                    SubscriberRole,
+                    Options.ShutdownTimeout));
+            }
+        }
+        finally
+        {
+            // A stop that interrupted the build never reached the drain above. It comes first here as
+            // well: a broker that does not answer costs the disposes below two ShutdownTimeouts, and
+            // jobs already ACKed are lost if the host's budget runs out before they are drained.
+            if (consumer is null && stoppingToken.IsCancellationRequested)
+                await dispatcher.DisposeAsync().ConfigureAwait(false);
+
+            // Bounded: disposing a channel that is still open waits for a close the broker may never
+            // answer. Lapsed closes left both to the background abort, which has no budget to keep.
+            if (!closesLapsed)
+            {
+                if (channel is not null)
+                    await RabbitMqBoundedClose.DisposeWithinAsync(channel, Options.ShutdownTimeout).ConfigureAwait(false);
+                if (connection is not null)
+                    await RabbitMqBoundedClose.DisposeWithinAsync(connection, Options.ShutdownTimeout).ConfigureAwait(false);
+            }
+
+            // Only once the connection is gone. The broker has taken the running handler's delivery
+            // back (after a deleted queue no handler runs any more: RabbitMqConsumer.Terminated), so
+            // nothing is lost by closing first; waiting first would give the client's automatic
+            // recovery the time to reconnect and register this attempt's consumer again, holding a
+            // prefetch of deliveries for a consumer nobody serves.
+            if (consumer is not null)
+                await WaitForRunningHandlerAsync(consumer, queue, stoppingToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Keeps one delivery at a time across a rebuild: waits for the handler the lost consumer left
+    /// running, for at most <see cref="RabbitMqSubscriberOptions.BackgroundDrainTimeout"/>, so that a
+    /// handler about to finish is not overlapped here by the redelivery of its own message. Past the
+    /// bound the next consumer starts beside it, so one that never returns cannot stop consumption.
+    /// Never throws.
+    /// </summary>
+    private async Task WaitForRunningHandlerAsync(RabbitMqConsumer consumer, string queue, CancellationToken stoppingToken)
+    {
+        // At a stop nothing is rebuilt, and the dispatcher's own in-flight wait covers the handler.
+        if (consumer.HandlersDone.IsCompleted || stoppingToken.IsCancellationRequested)
+            return;
+
+        // Clamped rather than validated, like that wait: only early ACK validates this option.
+        var bound = SubscriberOptions.BackgroundDrainTimeout;
+        if (bound <= TimeSpan.Zero)
+            return;
+        if (bound > AsyncResponseChannelOptions.MaxTimerBackedTimeout)
+            bound = AsyncResponseChannelOptions.MaxTimerBackedTimeout;
+
+        SafeLog.Try(() => Logger.LogInformation(
+            "The RabbitMQ consumer for queue {Queue} ({Role}) is gone; waiting up to {DrainTimeout} for the handler it left running before consuming again.",
+            queue,
+            SubscriberRole,
+            bound));
+        try
+        {
+            await consumer.HandlersDone.WaitAsync(bound, stoppingToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            SafeLog.Try(() => Logger.LogWarning(
+                "The RabbitMQ handler on queue {Queue} ({Role}) was still running {DrainTimeout} after its consumer was lost; consuming again beside it.",
+                queue,
+                SubscriberRole,
+                bound));
+        }
+        catch (OperationCanceledException)
+        {
+            // The host is stopping: nothing is rebuilt.
         }
     }
 }
@@ -306,7 +393,7 @@ internal sealed class RabbitMqWorkerSubscriber : RabbitMqSubscriberService
             // the flow engine's hand-over already tried — the hand-back is its fallback when that
             // publish failed, or when the wake-up would only come straight back to this stopping host.
             SafeLog.Try(() => Logger.LogWarning(
-                "The RabbitMQ worker subscriber for {Queue} has {OptionName} = 1, and durable-flow jobs ride this queue: every delivery the broker requeues on its own — a flow handed back at host stop, a delivery prefetched but not yet started when host stop began, a channel closed under a running handler (a stop that outlives its in-flight wait, a connection loss, consumer_timeout) — comes back redelivered, resolves to attempt 2 and is rejected before its handler runs (dead-lettered, or dropped without a dead-letter exchange). A durable flow's wake-up can be lost that way on a routine deploy. Set it to 2 or more, or 0 for unlimited.",
+                "The RabbitMQ worker subscriber for {Queue} has {OptionName} = 1, and durable-flow jobs ride this queue: every delivery the broker requeues on its own — a flow handed back at host stop, a delivery prefetched but not yet started when host stop began, one taken back under a running handler (a stop that outlives its in-flight wait, a connection loss, consumer_timeout) — comes back redelivered, resolves to attempt 2 and is rejected before its handler runs (dead-lettered, or dropped without a dead-letter exchange). A durable flow's wake-up can be lost that way on a routine deploy. Set it to 2 or more, or 0 for unlimited.",
                 Options.WorkerQueue,
                 $"{nameof(RabbitMqAsyncResponseOptions.WorkerSubscriber)}.{nameof(RabbitMqSubscriberOptions.MaxDeliveryAttempts)}"));
         }
@@ -320,7 +407,7 @@ internal sealed class RabbitMqWorkerSubscriber : RabbitMqSubscriberService
             // few seconds (or not at all); what the floor gives up is the guarantee that the last
             // buffered delivery stays inside the timeout when most of the buffer is parked flows.
             SafeLog.Try(() => Logger.LogWarning(
-                "The RabbitMQ worker subscriber for {Queue} prefetches {PrefetchCount} deliveries, which leaves each {Share} of BrokerConsumerTimeout ({ConsumerTimeout}) — below the {InFlightCeiling} the transport advertises to the durable-flow engine as its in-flight ceiling instead (timers wait in process for at most half of it per delivery). When most prefetched deliveries are parked flows, the last one buffered can outlive the broker's consumer_timeout, which closes the channel and requeues every unacknowledged delivery. Lower {PrefetchOption} to {MaxPrefetch} or less, or raise the broker's consumer_timeout together with BrokerConsumerTimeout.",
+                "The RabbitMQ worker subscriber for {Queue} prefetches {PrefetchCount} deliveries, which leaves each {Share} of BrokerConsumerTimeout ({ConsumerTimeout}) — below the {InFlightCeiling} the transport advertises to the durable-flow engine as its in-flight ceiling instead (timers wait in process for at most half of it per delivery). When most prefetched deliveries are parked flows, the last one buffered can outlive the broker's consumer_timeout, which ends the consumer and requeues the delivery. Lower {PrefetchOption} to {MaxPrefetch} or less, or raise the broker's consumer_timeout together with BrokerConsumerTimeout.",
                 Options.WorkerQueue,
                 SubscriberOptions.PrefetchCount,
                 consumerTimeout / SubscriberOptions.PrefetchCount,

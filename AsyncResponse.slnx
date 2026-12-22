@@ -61,6 +61,7 @@
          one, which is exactly what makes it expensive. -->
     <Project Path="tests/AsyncResponse.IntegrationTests.AppHost/AsyncResponse.IntegrationTests.AppHost.csproj" />
     <Project Path="tests/AsyncResponse.Tests/AsyncResponse.Tests.csproj" />
+    <Project Path="tests/ColdStartContracts/ColdStartContracts.csproj" />
   </Folder>
   <Folder Name="/Solution Items/">
     <File Path=".editorconfig" />

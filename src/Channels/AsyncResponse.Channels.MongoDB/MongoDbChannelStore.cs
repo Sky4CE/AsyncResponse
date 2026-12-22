@@ -11,9 +11,9 @@ namespace AsyncResponse.Channels.MongoDB;
 
 /// <summary>One stored response envelope row/document as the channel store returns it.</summary>
 /// <remarks>
-/// <c>EnvelopeJson</c> is the stored envelope, or <c>null</c> for a document the dispatch sweep loaded header-only (an
-/// already-acknowledged one — see <see cref="MongoDbChannelStore.LoadMessagesAsync"/>); the
-/// sweep hydrates the few such documents it still has to deliver through
+/// <c>EnvelopeJson</c> is the stored envelope, or <c>null</c> for a document the dispatch sweep loaded header-only (one
+/// already acknowledged or claimed for recovery — see <see cref="MongoDbChannelStore.LoadMessagesAsync"/>); the
+/// sweep hydrates the few such documents it still has to offer through
 /// <see cref="MongoDbChannelStore.LoadMessagesByIdAsync"/> before handing them to a waiter.
 /// </remarks>
 internal readonly record struct MongoDbChannelMessage(
@@ -304,8 +304,9 @@ internal sealed class MongoDbChannelStore : IDisposable
         {
             // A deployment that cannot even list indexes (no listIndexes privilege, server
             // unreachable at first use) must not lose the actual operation to the check: the
-            // caller's own store call surfaces any real connectivity failure.
-            _logger.LogDebug(ex, "Skipping index verification for the manually managed MongoDB channel collections; listIndexes was not available.");
+            // caller's own store call surfaces any real connectivity failure. A logging provider
+            // that throws lands here too, from the warnings above, so this line is guarded.
+            SafeLog.Try(() => _logger.LogDebug(ex, "Skipping index verification for the manually managed MongoDB channel collections; listIndexes was not available."));
         }
     }
 
@@ -694,12 +695,14 @@ internal sealed class MongoDbChannelStore : IDisposable
 
     /// <summary>
     /// The sweep's projection: every field but the envelope, and the envelope only for a document
-    /// nobody has acknowledged yet. Acknowledged documents are the consumed history the sweep
-    /// re-reads on every tick (they stay in the result so a fan-out waiter in ANOTHER process
-    /// still receives them): shipping their bodies with each sweep made a long-lived progress
-    /// subscription's cost grow with its whole retained history. The shared sweep fetches the
-    /// envelope by id for the rare acknowledged document a live subscription has not seen.
-    /// <c>$ifNull</c> folds a missing <c>acked_at</c> (a pre-settlement document) into null.
+    /// that is still open: neither acknowledged nor claimed for recovery. Acknowledged documents
+    /// are the consumed history the sweep re-reads on every tick (they stay in the result so a
+    /// fan-out waiter in ANOTHER process still receives them): shipping their bodies with each
+    /// sweep made a long-lived progress subscription's cost grow with its whole retained history.
+    /// A recovery-claimed document never gets an <c>acked_at</c>, so it stays in that re-read for
+    /// good, although no waiter can be given it any more. The shared sweep fetches the envelope by
+    /// id for the rare such document a live subscription has not seen. <c>$ifNull</c> folds a
+    /// missing <c>acked_at</c> (a pre-settlement document) into null.
     /// An aggregation expression inside a <c>find</c> projection needs MongoDB 4.4+, which makes
     /// 4.4 the channel's documented server floor (4.2 rejects the projection on every sweep).
     /// </summary>
@@ -715,10 +718,14 @@ internal sealed class MongoDbChannelStore : IDisposable
             ["recovery_claimed"] = 1,
             ["envelope_json"] = new BsonDocument("$cond", new BsonArray
             {
-                new BsonDocument("$eq", new BsonArray
+                new BsonDocument("$and", new BsonArray
                 {
-                    new BsonDocument("$ifNull", new BsonArray { "$acked_at", BsonNull.Value }),
-                    BsonNull.Value
+                    new BsonDocument("$eq", new BsonArray
+                    {
+                        new BsonDocument("$ifNull", new BsonArray { "$acked_at", BsonNull.Value }),
+                        BsonNull.Value
+                    }),
+                    new BsonDocument("$ne", new BsonArray { "$recovery_claimed", true })
                 }),
                 "$envelope_json",
                 BsonNull.Value
@@ -728,8 +735,8 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// <summary>
     /// The full documents (envelope included) for <paramref name="ids"/> under
     /// <paramref name="correlationId"/>, in sweep order — how the dispatch sweep hydrates the
-    /// header-only acknowledged documents it still has to deliver. A document reaped between the
-    /// sweep's page and this read is simply absent.
+    /// header-only documents (acknowledged or claimed for recovery) it still has to offer to a
+    /// waiter. A document reaped between the sweep's page and this read is simply absent.
     /// </summary>
     public async Task<IReadOnlyList<MongoDbChannelMessage>> LoadMessagesByIdAsync(
         string correlationId,
@@ -772,8 +779,13 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// slow-but-live waiter does not deliver a response the recovery callback already handled.
     /// Multiple processes may each win this claim, preserving cross-process fan-out, because it
     /// gates only on <c>recovery_claimed</c>, not on <c>acked_at</c>.
+    /// <para>
+    /// <paramref name="onSending"/> runs right before the claim's command is sent, and
+    /// <paramref name="cancellationToken"/> stops the claim only until then. A claim that fails
+    /// earlier left the message as it was; one that fails later may have been applied.
+    /// </para>
     /// </summary>
-    public async Task<bool> TryClaimForDeliveryAsync(Guid messageId, CancellationToken cancellationToken)
+    public async Task<bool> TryClaimForDeliveryAsync(Guid messageId, CancellationToken cancellationToken, Action? onSending = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         // The sequence value is drawn BEFORE the claim lands, so its position reflects when this
@@ -781,6 +793,7 @@ internal sealed class MongoDbChannelStore : IDisposable
         // counter). An unused draw on an already-acked row leaves a harmless gap; $ifNull keeps
         // the FIRST claim's stamp, mirroring acked_at.
         var ackSeq = await DrawAckSequenceAsync(cancellationToken).ConfigureAwait(false);
+        onSending?.Invoke();
         MongoChannelMessageDocument? claimed;
         try
         {
@@ -788,7 +801,7 @@ internal sealed class MongoDbChannelStore : IDisposable
                 BuildDeliveryClaimFilter(messageId),
                 BuildDeliveryClaimUpdate(ackSeq),
                 new FindOneAndUpdateOptions<MongoChannelMessageDocument> { ReturnDocument = ReturnDocument.After, Projection = IdOnlyProjection },
-                cancellationToken).ConfigureAwait(false);
+                CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex))
         {
@@ -802,7 +815,7 @@ internal sealed class MongoDbChannelStore : IDisposable
             // the claim, reported a response that expired in between as unclaimed although the
             // claim had stamped it — acknowledged and lost. The cost of reading the stamp instead
             // is at worst a re-dispatch of a fan-out response that expired before this claim.
-            claimed = await ReadOnPrimaryAsync(BuildDeliveryClaimReadBackFilter(messageId), IdOnlyProjection, cancellationToken).ConfigureAwait(false);
+            claimed = await ReadOnPrimaryAsync(BuildDeliveryClaimReadBackFilter(messageId), IdOnlyProjection, CancellationToken.None).ConfigureAwait(false);
             LogReplicationTimeout(ex, "delivery claim", messageId);
         }
 
@@ -1184,6 +1197,8 @@ internal sealed class MongoDbChannelStore : IDisposable
 /// <see cref="DateTime"/> serializer the host registered globally: the server stamps them with
 /// <c>$$NOW</c>, so a date filter rendered through a host-wide String representation never matched
 /// (the sweep found no response), and a host's own string serializer threw on every read.
+/// The <see cref="Guid"/> ids are pinned the same way (<see cref="StandardBsonGuidSerializer"/>):
+/// under a host's own <see cref="Guid"/> serializer the class map could not be built at all.
 /// </para>
 /// </remarks>
 [BsonIgnoreExtraElements]
@@ -1197,7 +1212,7 @@ internal sealed class MongoRecoveryStateDocument
     public string CorrelationId { get; set; } = "";
 
     [BsonElement("registration_id")]
-    [BsonGuidRepresentation(GuidRepresentation.Standard)]
+    [BsonSerializer(typeof(StandardBsonGuidSerializer))]
     public Guid RegistrationId { get; set; }
 
     [BsonElement("state_json")]
@@ -1223,6 +1238,8 @@ internal sealed class MongoRecoveryStateDocument
 /// <see cref="DateTime"/> serializer the host registered globally: the server stamps them with
 /// <c>$$NOW</c>, so a date filter rendered through a host-wide String representation never matched
 /// (the sweep found no response), and a host's own string serializer threw on every read.
+/// The <see cref="Guid"/> ids are pinned the same way (<see cref="StandardBsonGuidSerializer"/>):
+/// under a host's own <see cref="Guid"/> serializer the class map could not be built at all.
 /// </para>
 /// </remarks>
 [BsonIgnoreExtraElements]
@@ -1230,13 +1247,13 @@ internal sealed class MongoChannelMessageDocument
 {
     [BsonId]
     [BsonElement("_id")]
-    [BsonGuidRepresentation(GuidRepresentation.Standard)]
+    [BsonSerializer(typeof(StandardBsonGuidSerializer))]
     public Guid Id { get; set; }
 
     [BsonElement("correlation_id")]
     public string CorrelationId { get; set; } = "";
 
-    /// <summary>Null only on a sweep projection of an acknowledged document (<see cref="MongoDbChannelStore.SweepProjection"/>).</summary>
+    /// <summary>Null only on a sweep projection of an acknowledged or recovery-claimed document (<see cref="MongoDbChannelStore.SweepProjection"/>).</summary>
     [BsonElement("envelope_json")]
     public string? EnvelopeJson { get; set; } = "";
 
@@ -1270,6 +1287,8 @@ internal sealed class MongoChannelMessageDocument
 /// <see cref="DateTime"/> serializer the host registered globally: the server stamps them with
 /// <c>$$NOW</c>, so a date filter rendered through a host-wide String representation never matched
 /// (the sweep found no response), and a host's own string serializer threw on every read.
+/// The <see cref="Guid"/> ids are pinned the same way (<see cref="StandardBsonGuidSerializer"/>):
+/// under a host's own <see cref="Guid"/> serializer the class map could not be built at all.
 /// </para>
 /// </remarks>
 [BsonIgnoreExtraElements]
@@ -1283,7 +1302,7 @@ internal sealed class MongoChannelSubscriberDocument
     public string CorrelationId { get; set; } = "";
 
     [BsonElement("registration_id")]
-    [BsonGuidRepresentation(GuidRepresentation.Standard)]
+    [BsonSerializer(typeof(StandardBsonGuidSerializer))]
     public Guid RegistrationId { get; set; }
 
     [BsonElement("instance_id")]

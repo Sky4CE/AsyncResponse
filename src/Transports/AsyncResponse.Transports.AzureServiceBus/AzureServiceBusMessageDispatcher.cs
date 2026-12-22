@@ -288,9 +288,12 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
             {
                 try
                 {
+                    // The description never decides whether the message is buried: an exception
+                    // whose Message getter throws goes by its type name, instead of leaving the job
+                    // to rerun until the entity's own MaxDeliveryCount.
                     await delivery.DeadLetterAsync(
                         "AsyncResponseHandlerFailed",
-                        TruncateDeadLetterDescription(ex.Message)).ConfigureAwait(false);
+                        TruncateDeadLetterDescription(AsyncResponseDiagnostics.SafeDescription(ex, ex.GetType().Name))).ConfigureAwait(false);
                 }
                 catch (Exception settleEx)
                 {
@@ -541,8 +544,9 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
     /// <summary>
     /// Surfaces every entry still queued after the drain budget lapsed through
     /// <c>OnBackgroundFailure</c>, within <paramref name="reserve"/>, and logs the loss at Error
-    /// with its count. Runs inline on the stop path, so a callback that is slow asynchronously is
-    /// cut off at the reserve; entries left then are counted as lost.
+    /// with its count. The callback runs on the thread pool, not on the stop path: one that works
+    /// synchronously, or blocks for good, is cut off at the reserve like one that is slow
+    /// asynchronously. Entries left then are counted as lost.
     /// </summary>
     private async Task SurfaceUndrainedAsync(TimeSpan reserve)
     {
@@ -558,7 +562,7 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
             surfaced++;
             try
             {
-                await SurfaceLapsedAsync(delivery).AsTask().WaitAsync(remaining).ConfigureAwait(false);
+                await Task.Run(() => SurfaceLapsedAsync(delivery).AsTask()).WaitAsync(remaining).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {

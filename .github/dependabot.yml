@@ -9,6 +9,37 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    # Majors that Directory.Packages.props caps on purpose (each reason is next to its pin there).
+    # Only version updates are ignored: Dependabot security updates still arrive.
+    ignore:
+      # Commercial license from 5.0; 4.x is the last Apache-2.0 line.
+      - dependency-name: "NBomber*"
+        update-types: ["version-update:semver-major"]
+      # The next major dropped the net8.0 build the shipped packages still target.
+      - dependency-name: "Microsoft.Data.SqlClient"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Microsoft.Data.Sqlite"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Microsoft.Extensions.*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Npgsql"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Microsoft.SourceLink.GitHub"
+        update-types: ["version-update:semver-major"]
+      # From 4.1 the AWS SDK pulls a System.IO.Hashing that warns in every net8.0 application.
+      - dependency-name: "AWSSDK.*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # One pin per target framework (8.x for net8.0, 10.x for net10.0).
+      - dependency-name: "Microsoft.EntityFrameworkCore.*"
+        update-types: ["version-update:semver-major"]
+      # ASP.NET Core 11 needs a net11.0 sample, and caps Microsoft.OpenApi with it.
+      - dependency-name: "Microsoft.AspNetCore.*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "Microsoft.OpenApi"
+        update-types: ["version-update:semver-major"]
+      # 17.x requires the Aspire CLI bundle the AppHosts decline.
+      - dependency-name: "Aspire.*"
+        update-types: ["version-update:semver-major"]
     groups:
       aspire:
         patterns: ["Aspire.*"]

@@ -17,15 +17,21 @@ to invoke any registered (service, method) pair with attacker-influenced argumen
 
 What bounds that reach:
 
-- **Loaded assemblies only.** A persisted type name resolves only against assemblies already loaded
-  into the process; a name never makes the process load a file its author supplies. One exception
-  is outside the library's control: the framework facades nearly every process has loaded
-  (`netstandard`, `mscorlib`, `System.Runtime`) forward to most of the framework, and asking one for
-  a forwarded name makes the runtime load the defining framework assembly. The resolution that
-  caused the load refuses the result, but the assembly stays loaded, so a later resolution (a
-  redelivery) finds it — the reach extends to the framework's own assemblies, never beyond. Such a
-  type still has to pass the caller's own gate (the payload marker interface, a DI registration, the
-  flow contract) before anything uses it.
+- **Loaded assemblies only.** A persisted type name resolves only against assemblies loaded into the
+  process, and it never chooses what is loaded. A name found in none of them gets one more look,
+  after the process has loaded the assemblies the application was compiled against: .NET loads an
+  assembly only when code using it first runs, so a process that has just restarted does not know
+  the payload types it has to recover. That set was fixed when the application was built — the
+  references of the assemblies in the default load context, followed transitively, leaving out
+  `System.*` and `Microsoft.*` — and it is the same whatever name asked. Each assembly is looked at
+  once, so a stream of unresolvable names does not repeat the work, and Native AOT, where everything
+  is compiled in, skips the step. One exception is outside the library's control: the framework
+  facades nearly every process has loaded (`netstandard`, `mscorlib`, `System.Runtime`) forward to
+  most of the framework, and asking one for a forwarded name makes the runtime load the defining
+  framework assembly. The resolution that caused the load refuses the result, but the assembly stays
+  loaded, so a later resolution (a redelivery) finds it — the reach extends to the framework's own
+  assemblies, never beyond. Whichever way a type was found, it still has to pass the caller's own
+  gate (the payload marker interface, a DI registration, the flow contract) before anything uses it.
 - **Bounded name shape.** Before any cache, resolver, or callback authorization, a persisted name is
   held to at most 4,096 characters, 16 levels of `[` nesting and 64 `[` in total, with by-ref (`&`)
   and pointer (`*`) decorations refused. The runtime's type-name parser recurses per generic
@@ -55,7 +61,8 @@ What you must do:
   recovery state and jobs: a `KeyPrefix` (Redis), subject prefix and recovery bucket (NATS),
   schema/table set (PostgreSQL / SQL Server), database/collection set (MongoDB), distinct queues
   (Azure Service Bus, SQS, RabbitMQ), or topic/consumer-group names (Kafka, Google Pub/Sub).
-- Enable transport-level TLS and credentials end to end.
+- Enable transport-level TLS and credentials end to end. For NATS that means `tls://` URLs: a
+  `nats://` URL can stay in plaintext (see the [NATS channel example](provider-examples.md#nats-channel)).
 - Mind local conveniences too: the repository's `docker-compose.yml` binds its Redis to
   `127.0.0.1` on purpose — an unqualified `6379:6379` publishes on every host interface, and the
   official image runs with protected mode off, so a development Redis reachable from the network
@@ -113,8 +120,10 @@ authorizer.
 Even if a malicious or corrupted entry reaches the store, only the allowlisted surface can be
 driven. A refused worker job is counted as `rejected` on `asyncresponse.worker.jobs` and thrown, so
 the transport redelivers it (a replica configured to allow the target can run it) and then
-dead-letters it; a refused recovery callback is a deterministic fault, logged and acknowledged with
-its registration kept for the watchdog (see [recovery.md](recovery.md#when-the-failure-callback-cannot-be-invoked)).
+dead-letters it. A refused recovery callback is a deterministic fault: a refused *resume* callback
+hands the response to the same registration's failure callback, which consumes the registration when
+it succeeds, and a refused *failure* callback is logged and acknowledged with its registration kept
+for the watchdog (see [recovery.md](recovery.md#when-the-failure-callback-cannot-be-invoked)).
 
 ### The durable-flow executor and the allowlist
 
@@ -270,14 +279,18 @@ would loop; each drop is logged at error level and counted on
 ## Type resolution for plugins / AssemblyLoadContext
 
 Recovery callbacks and worker payloads are persisted as **type name strings** and resolved on the
-receiving side — by default against the assemblies **already loaded** into the process, every
+receiving side — by default against the assemblies **loaded** into the process, every
 component of the name included: a generic argument naming an unloaded assembly makes the whole name
 unresolved rather than loading it. "Loaded" spans every `AssemblyLoadContext`: a plugin's types
 resolve once its context has loaded them, and a name defined in several loaded assemblies (the same
-plugin in two contexts) resolves to the first one loaded. If your callback/payload types may not be
-loaded yet when a persisted name arrives (plugins, add-ins, dynamically loaded modules), register
-them explicitly. Registered resolvers are consulted only when the default scan finds nothing, so
-they cannot pick between copies the scan already sees:
+plugin in two contexts) resolves to the first one loaded. Before a name is given up, the assemblies
+the application references are loaded into the default context and searched too
+(see [what bounds that reach](#secure-your-store-and-transport-first)). Register your
+callback/payload types explicitly when that cannot find them: they live in an assembly the
+application does not reference and that may not be loaded yet when a persisted name arrives (plugins,
+add-ins, dynamically loaded modules), in one named `System.*` or `Microsoft.*`, or in an application
+that itself runs outside the default load context. Registered resolvers are consulted only when the
+default scan finds nothing, so they cannot pick between copies the scan already sees:
 
 ```csharp
 using AsyncResponse;

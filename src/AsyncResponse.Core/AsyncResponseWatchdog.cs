@@ -482,7 +482,10 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
                     // own logging). Unguarded, it escaped ExecuteAsync, whose outer catch takes
                     // only cancellation, and under the default StopHost behaviour a report-only
                     // watchdog took the whole host down; now the loop carries on to its next scan.
-                    _state.Publish(new AsyncResponseWatchdogSnapshot(_timeProvider.GetUtcNow().UtcDateTime, _options.Interval, Report: null, Error: ex.Message));
+                    // The message is read just as carefully: a store exception's Message override can
+                    // throw too, or return null, and a snapshot needs an error where it has no report.
+                    _state.Publish(new AsyncResponseWatchdogSnapshot(
+                        _timeProvider.GetUtcNow().UtcDateTime, _options.Interval, Report: null, Error: AsyncResponseDiagnostics.SafeDescription(ex, ex.GetType().Name)));
                     SafeLog.Try((Logger: _logger, Error: ex, _options.Interval), static state => state.Logger.LogError(
                         state.Error, "Recovery watchdog scan failed; next attempt in {Interval}.", state.Interval));
                 }

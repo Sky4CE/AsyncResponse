@@ -125,9 +125,9 @@ public sealed class RedisChannelCoverageTests
         _store.Setup(store => store.GetAllAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([NewRecoveryState("corr-contradiction")]);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
             () => PublishAsync(CreateChannel(), kind, "corr-contradiction"));
-        Assert.Contains("found no subscribers twice", exception.Message);
+        Assert.Contains("found no subscribers twice", exception.InnerException!.Message);
 
         // Bounded: one re-publish, then the failure surfaces with the registration intact instead
         // of looping or silently dropping the payload.
@@ -175,9 +175,9 @@ public sealed class RedisChannelCoverageTests
         _store.Setup(store => store.GetAllAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([NewRecoveryState("corr-unprobeable")]);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
             () => PublishAsync(CreateChannel(), kind, "corr-unprobeable"));
-        Assert.Contains("could not be probed", exception.Message);
+        Assert.Contains("could not be probed", exception.InnerException!.Message);
 
         _store.Verify(store => store.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -321,10 +321,10 @@ public sealed class RedisChannelCoverageTests
             .ReturnsAsync([NewRecoveryState("corr-contradiction-log")]);
         var logger = new RecordingThrowingLogger<RedisAsyncResponseChannel> { ThrowOnMessageContaining = "found no subscribers twice" };
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
             () => PublishAsync(CreateChannel(logger: logger), kind, "corr-contradiction-log"));
 
-        Assert.Contains("Retry the publish", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("Retry the publish", exception.InnerException!.Message, StringComparison.Ordinal);
     }
 
     [Theory]

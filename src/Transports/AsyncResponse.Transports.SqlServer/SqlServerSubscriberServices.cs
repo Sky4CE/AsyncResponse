@@ -49,7 +49,7 @@ internal abstract class SqlServerSubscriberService : BackgroundService
     /// <inheritdoc />
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c> no
+    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
     /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
     /// background-exception handling — or never, when a fast stop discards the queued work —
     /// instead of failing host startup synchronously.

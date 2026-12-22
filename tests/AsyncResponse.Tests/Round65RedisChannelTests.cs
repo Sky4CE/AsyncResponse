@@ -108,7 +108,7 @@ public sealed class Round65RedisChannelTests
         server.SetupGet(s => s.IsConnected).Returns(true);
         RaiseRedis(multiplexer, server, restored: true);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
+        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
             () => channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr"));
         store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -166,7 +166,7 @@ public sealed class Round65RedisChannelTests
 
         client.Reconnect();
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
+        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
             () => channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr"));
         store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }

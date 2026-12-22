@@ -76,9 +76,9 @@ required, and the flow store is independent of the response channel and worker t
 
 **Clock authority** is who evaluates lease and expiry comparisons. *Database* stores run that math
 on the database server's clock, so worker clock skew cannot fence two nodes onto the same lease.
-(For MongoDB this includes flow creation, which reads the server clock via the `hello` command —
-the store's effective server floor is therefore mongod 4.2.10 / 4.4.2 or newer, matching the
-`$$NOW` requirement of 4.2+.)
+(For MongoDB this includes flow creation, which reads the server clock via the `hello` command.
+The store therefore needs MongoDB 4.4.2 or newer: the driver refuses servers before 4.4, and 4.4.0
+and 4.4.1 do not know `hello`.)
 *App* stores (Cosmos, DynamoDB, EFCore) compare against `DateTime.UtcNow` on the worker because
 their storage APIs offer no usable server-clock expression — a deliberate, documented trade-off in
 each store's source. Multi-node deployments on an app-clock store must keep worker clocks
@@ -167,8 +167,9 @@ The required invariants are:
    fail the run, a wake-up or resume of a run that does not read `Running`, the read-back after a
    start's create found an existing ledger, a re-attaching step checking whether recovery already
    completed it, settling whether a cancelled checkpoint committed, **every** read a parent makes
-   of the child flow it awaits (it memoizes that outcome under fences that cover only itself), and
-   a parked child's ancestor walk before it stops. Finished statuses need it too: after a finished
+   of the child flow it awaits (it memoizes that outcome under fences that cover only itself),
+   a parked child's ancestor walk before it stops, and every awaited step waiting for its response,
+   one minute into the wait and then at gaps of up to 15 minutes. Finished statuses need it too: after a finished
    run's ledger is deleted and its id reused, an older copy shows the *previous* run. The default
    (`LoadAsync`) is right for a backend whose reads cannot return an older copy of a present
    record; a store that cannot deliver the guarantee on some backend configuration should refuse
@@ -365,7 +366,7 @@ CREATE TABLE asyncresponse_flow_state (
     expires_at_utc datetime(6) NOT NULL,
     updated_at_utc datetime(6) NOT NULL,
     revision bigint NOT NULL DEFAULT 0,
-    lease_id varchar(64) NULL,
+    lease_id varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
     lease_expires_at_utc datetime(6) NULL,
     INDEX asyncresponse_flow_state_expires_idx (expires_at_utc)
 );
@@ -388,15 +389,32 @@ renewal landing in the same microsecond) would read as a lost lease. The store r
 string alone, **when the host starts** — not on the first operation, by which time `StartAsync` has
 already published and returned an id for a run that can never execute.
 
+**Ambient transactions.** Keep flow calls out of a `TransactionScope`. The store's connections
+enlist in one (`Auto Enlist` is on by default), and since MySqlConnector 3.0 the enlisted XA
+transaction runs at the scope's isolation level, which is `Serializable` unless you chose another.
+At that level InnoDB turns the store's plain reads into `FOR SHARE` reads that keep their locks
+until the scope ends. A `GetStateAsync(flowId)` inside a scope then blocks that run's checkpoints
+and lease renewals for as long as the scope stays open, and a checkpoint blocked past the command
+timeout (30 seconds by default) abandons the execution, so its step runs again. Suppress the
+ambient transaction around flow calls, or set `Auto Enlist=false` in the store's connection string:
+
+```csharp
+FlowState? state;
+using (new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled))
+    state = await flows.GetStateAsync(flowId);
+```
+
 **Ledger size.** A MySQL write is limited not by `longtext` (4 GB) but by the server's
 `max_allowed_packet` — 4 MB on MySQL 5.7, 16 MB on MariaDB, 64 MB on MySQL 8.0 — which the whole
-statement must fit, with the ledger's quotes and backslashes escaped (doubled). The store reads
-`@@max_allowed_packet` at host start (or, if the server does not answer then, when it first verifies
-its table) and from then on refuses a ledger whose escaped size exceeds it, less 64 KiB, with
-`FlowStateTooLargeException` — in addition to `MaxStateBytes` when you set one — instead of the
-server's opaque "packet bigger than 'max_allowed_packet'" error, which the executor would retry
-into the dead-letter queue. Raise the server variable, or keep large payloads out of flow state, if
-a ledger outgrows it.
+statement must fit, with the ledger's quotes and backslashes escaped (doubled; only the quotes when
+the connection string sets `No Backslash Escapes=true`). The store reads `@@max_allowed_packet` once
+per process: at host start, which waits at most five seconds for it, or else when the store first
+verifies its table. From then on it refuses a ledger whose escaped size exceeds the packet, less
+64 KiB, with a `FlowStateTooLargeException` that names `max_allowed_packet` — in addition to
+`MaxStateBytes` when you set one — instead of the server's opaque "packet bigger than
+'max_allowed_packet'" error, which the executor would retry into the dead-letter queue. If a ledger
+outgrows it, raise the server variable and restart every process that uses the store, or keep large
+payloads out of flow state.
 
 ### SQLite
 
@@ -684,11 +702,17 @@ write path — which is why provisioning refuses both (see
   all lose that race while the lease still reads held and live throws instead of answering
   `false`, so the engine retries it rather than abandoning a healthy execution; an acquire that
   keeps losing still answers `false`.
+- While a partition moves its primary (a failover, an upgrade), the SDK fails a request that needs
+  the primary with `503`, sub-status `21015`, within moments and before sending anything. The store
+  repeats a checkpoint, a create, a lease acquire or the write-path probe described above for about
+  15 seconds, with growing pauses, and a write reads the revision, expiry, lease and ETag again each
+  time. Past that, and for every other error, the exception surfaces and the transport redelivers
+  the wake-up. A lease renewal is retried by the engine until the lease deadline.
 
 ### DynamoDB
 
 The package reuses a registered `IAmazonDynamoDB`; otherwise it uses the normal AWS SDK credential
-and region chain.
+and region chain (see [retries](#retries) for how the two differ).
 
 ```csharp
 builder.Services.AddAsyncResponse()
@@ -709,6 +733,29 @@ against the local Region's replica and concurrent writes to one item resolve las
 workers in two Regions can both win the same create, lease acquire, or revision-checked
 checkpoint — the run executes twice and one checkpoint silently replaces the other. This is the
 same hole as a Cosmos DB account with multiple write regions.
+
+#### Retries
+
+A ledger write that fails abandons the execution, and the redelivery runs the finished step again,
+so the client should ride out a short outage by itself. The AWS SDK no longer does that by default:
+since AWSSDK.Core 4.0.103 a DynamoDB client retries a `5xx` answer or a refused connection three
+times within 0.2 seconds, where earlier versions retried ten times over about a minute.
+
+- **The client the package creates** retries at least ten times: about 13 seconds of backoff on
+  average and 26 at most, longer for throttling. `AWS_MAX_ATTEMPTS`, or `max_attempts` in the shared
+  AWS configuration, can raise the count but not lower it.
+- **A client you register** is used exactly as you configured it, so set the count yourself:
+
+```csharp
+builder.Services.AddSingleton<IAmazonDynamoDB>(_ =>
+    new AmazonDynamoDBClient(new AmazonDynamoDBConfig { MaxErrorRetry = 10 }));
+```
+
+The SDK's retry quota applies on top. All DynamoDB clients of one endpoint in a process share it; it
+covers about 35 such retries, and successful calls refill it. When more than three or four calls fail
+at the same time it runs out first, and the remaining retries are skipped. A busy worker that must
+ride such an outage out can register its own client with `ThrottleRetries = false`; every call then
+uses all of its retries, so each `StartAsync` during a long outage waits them out too.
 
 ### Entity Framework Core
 
@@ -881,7 +928,7 @@ filter expired state; physical cleanup is separate:
 
 | Store | Cleanup |
 |---|---|
-| PostgreSQL, SQL Server, MySQL, SQLite, Oracle, EF Core | Opportunistic expired-row prune on flow creation, throttled by `PruneInterval` (default 5 minutes), draining 1000-row batches while they come back full for up to `PruneBudget` (default 2 seconds; zero = one batch). A failed prune (a deadlock victim, a lock timeout) is skipped until the next interval and never fails the `StartAsync` it rides on. Deleted rows, failures, and a lapsed budget with rows remaining are counted on the `AsyncResponse` meter and logged at Warning. The EF Core prune re-checks expiry on every row it deletes, so a ledger a concurrent create just replaced in place is never removed |
+| PostgreSQL, SQL Server, MySQL, SQLite, Oracle, EF Core | Opportunistic expired-row prune on flow creation, throttled by `PruneInterval` (default 5 minutes), draining 1000-row batches while they come back full for up to `PruneBudget` (default 2 seconds; zero = one batch). A failed prune (a deadlock victim, a lock timeout) is skipped until the next interval and never fails the `StartAsync` it rides on. Deleted rows are counted on the `AsyncResponse` meter; failures, and a lapsed budget with rows remaining, are counted and logged at Warning. The EF Core prune re-checks expiry on every row it deletes, so a ledger a concurrent create just replaced in place is never removed |
 | MongoDB | TTL index on `expires_at_utc`; reads still filter because Mongo's TTL monitor is periodic |
 | Cosmos DB | Container TTL plus a per-item `ttl` value |
 | DynamoDB | Native TTL on `TimeToLiveAttributeName`; expiry is rounded up to avoid shortening the requested lifetime |

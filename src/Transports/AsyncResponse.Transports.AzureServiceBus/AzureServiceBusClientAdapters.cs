@@ -102,6 +102,9 @@ internal sealed class AzureServiceBusReceiverAdapter(
     ServiceBusReceiver inner,
     string? queueOverride = null) : IAzureServiceBusReceiver
 {
+    /// <summary>Set while a close runs, and left set when it failed or never came back: see <see cref="DisposeAsync"/>.</summary>
+    private volatile bool _closeUnfinished;
+
     /// <summary>Receives and wraps messages from Service Bus.</summary>
     public async Task<IReadOnlyList<AzureServiceBusTransportDelivery>> ReceiveMessagesAsync(
         int maxMessages,
@@ -197,11 +200,41 @@ internal sealed class AzureServiceBusReceiverAdapter(
     }
 
     /// <summary>Closes the receiver link.</summary>
-    public Task CloseAsync(CancellationToken cancellationToken = default)
-        => inner.CloseAsync(cancellationToken);
+    public async Task CloseAsync(CancellationToken cancellationToken = default)
+    {
+        _closeUnfinished = true;
+        await inner.CloseAsync(cancellationToken).ConfigureAwait(false);
+        _closeUnfinished = false;
+    }
 
-    /// <summary>Releases resources held by this instance.</summary>
-    public ValueTask DisposeAsync() => inner.DisposeAsync();
+    /// <summary>
+    /// Releases resources held by this instance. The SDK's dispose is a close with no token, and a
+    /// close that failed — its token fired while the link was still draining — marks the SDK's
+    /// receiver open again: awaited, the dispose then waited for that same drain a second time, for
+    /// the SDK's whole operation timeout (60 s by default). After a <see cref="CloseAsync"/> that was
+    /// given up it is therefore only started: the namespace still takes the link's credit back, so
+    /// no message is locked for a receiver nobody reads, and the link is detached if it answers.
+    /// </summary>
+    public ValueTask DisposeAsync()
+    {
+        if (!_closeUnfinished)
+            return inner.DisposeAsync();
+
+        _ = DisposeInBackgroundAsync();
+        return ValueTask.CompletedTask;
+    }
+
+    private async Task DisposeInBackgroundAsync()
+    {
+        try
+        {
+            await inner.DisposeAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // The close that was given up has been reported; the link goes with its connection.
+        }
+    }
 }
 
 internal sealed record AzureServiceBusOutboundMessage(

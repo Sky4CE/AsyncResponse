@@ -413,21 +413,22 @@ internal sealed class LostSubscriberCallbackDispatcher(
             //
             // A payload type name past the resolution limits is never parsed (it can overflow the
             // stack inside the CLR's type-name parser — see IsWithinResolutionLimits), so it
-            // classifies as unresolvable and takes the same conservative route. Said out loud,
-            // because unlike a renamed type this is a recovery row nobody's code wrote.
-            if (recoveryState?.PayloadTypeFullName is { } payloadTypeName
-                && !AsyncResponseTypeResolution.IsWithinResolutionLimits(payloadTypeName))
-            {
-                SafeLog.Try((Logger: _logger, Channel: channel, PayloadTypeName: payloadTypeName), static state => state.Logger.LogError(
-                    "The recovery registration for channel {Channel} names a payload type that is not resolved: {PayloadType}. The response is treated as unclassifiable (do not resume).",
-                    state.Channel,
-                    AsyncResponseTypeResolution.DescribeForDiagnostics(state.PayloadTypeName)));
-            }
-
+            // classifies as unresolvable and takes the same conservative route.
             var classification = recoveryState is null
                 ? default
                 : PayloadRecoveryClassifier.Classify(response, recoveryState.PayloadTypeFullName);
             var action = classification.Action;
+
+            // Said out loud: the response, which may well be a success, is about to take the
+            // failure route because of this deployment, and nothing about the payload shows it.
+            if (classification.TypeUnresolved)
+            {
+                SafeLog.Try((Logger: _logger, Channel: channel, PayloadTypeName: recoveryState?.PayloadTypeFullName), static state => state.Logger.LogError(
+                    "The recovery registration for channel {Channel} names a payload type that is not resolved: {PayloadType}. The response is treated as unclassifiable (do not resume). Check that the type still exists under this name in an assembly this application references, or register a resolver (AsyncResponseTypeResolution).",
+                    state.Channel,
+                    AsyncResponseTypeResolution.DescribeForDiagnostics(state.PayloadTypeName)));
+            }
+
             var callbackPayload = classification.MaterializedPayload ?? (object?)response;
             TagPayloadType(activity, classification.MaterializedPayload, recoveryState, response);
             AsyncResponseDiagnostics.SetLostSubscriberRoute(activity, action);
@@ -460,7 +461,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
                     return new LostSubscriberDispatchResult(action, false);
                 }
 
-                var invoked = await DispatchToFailureCallback(recoveryState, callbackPayload, response, channel, activity).ConfigureAwait(false);
+                var invoked = await DispatchToFailureCallback(recoveryState, classification, response, channel, activity).ConfigureAwait(false);
                 activity?.SetTag("asyncresponse.recovery.callback_invoked", invoked);
                 return new LostSubscriberDispatchResult(action, invoked);
             }
@@ -477,7 +478,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
                 {
                     SafeLog.Try((Logger: _logger, Channel: channel), static state => state.Logger.LogWarning(
                         "No subscribers for channel {Channel}; payload is resumable but no resume callback is registered — routing to the failure callback.", state.Channel));
-                    var fallbackInvoked = await DispatchToFailureCallback(recoveryState, callbackPayload, response, channel, activity).ConfigureAwait(false);
+                    var fallbackInvoked = await DispatchToFailureCallback(recoveryState, classification, response, channel, activity).ConfigureAwait(false);
                     activity?.SetTag("asyncresponse.recovery.callback_invoked", fallbackInvoked);
                     return new LostSubscriberDispatchResult(action, fallbackInvoked);
                 }
@@ -569,15 +570,16 @@ internal sealed class LostSubscriberCallbackDispatcher(
     }
 
     /// <summary>
-    /// Routes a payload that declined to resume (<see cref="IAsyncResponsePayload.OnRecovery"/>
-    /// returned <see cref="RecoveryAction.Fail"/>, or it could not be classified) to the failure
-    /// callback, wrapped in an <see cref="AsyncResponseDomainFailureException"/> — so it takes the
-    /// same path as a technical <c>SetException</c>. <paramref name="response"/> is the
-    /// materialized payload when classification succeeded, the raw one otherwise — what the
-    /// callback receives; <paramref name="wirePayload"/> is the payload as the wire carried it,
-    /// what <see cref="AsyncResponseDomainFailureException.PayloadJson"/> reports.
+    /// Routes a response that is not resumed — its payload declined
+    /// (<see cref="IAsyncResponsePayload.OnRecovery"/> returned <see cref="RecoveryAction.Fail"/>),
+    /// could not be classified, or has no resume callback to go to — to the failure callback,
+    /// wrapped in an <see cref="AsyncResponseDomainFailureException"/>, so it takes the same path
+    /// as a technical <c>SetException</c>. The callback receives the materialized payload when
+    /// classification succeeded, the raw one otherwise; <paramref name="wirePayload"/> is the
+    /// payload as the wire carried it, what
+    /// <see cref="AsyncResponseDomainFailureException.PayloadJson"/> reports.
     /// </summary>
-    private async Task<bool> DispatchToFailureCallback(RecoveryState recoveryState, object? response, object? wirePayload, string channel, Activity? activity)
+    private async Task<bool> DispatchToFailureCallback(RecoveryState recoveryState, RecoveryClassification classification, object? wirePayload, string channel, Activity? activity)
     {
         string? payloadJson = null;
         try
@@ -608,28 +610,41 @@ internal sealed class LostSubscriberCallbackDispatcher(
         // a hash). The full JSON still travels on AsyncResponseDomainFailureException.PayloadJson,
         // which deliberately keeps it out of Exception.Message and therefore out of generic
         // exception logging.
+        var reason = DescribeFailureRoute(classification);
         if (recoveryState.FailureCallback == null)
         {
-            SafeLog.Try((Logger: _logger, Channel: channel, Length: payloadJson?.Length ?? 0), static state => state.Logger.LogError(
-                "No subscribers for channel {Channel} and the response declined to resume, but no failure callback is available; the response is NOT routed to resume. Payload: {PayloadLength} UTF-16 code units.", state.Channel, state.Length));
+            SafeLog.Try((Logger: _logger, Channel: channel, Reason: reason, Length: payloadJson?.Length ?? 0), static state => state.Logger.LogError(
+                "No subscribers for channel {Channel} and the response {Reason}, but no failure callback is available; the response is NOT routed to resume. Payload: {PayloadLength} UTF-16 code units.", state.Channel, state.Reason, state.Length));
             return false;
         }
 
-        SafeLog.Try((Logger: _logger, Channel: channel, Length: payloadJson?.Length ?? 0), static state => state.Logger.LogWarning(
-            "No subscribers for channel {Channel}; response declined to resume, invoking failure callback. Payload: {PayloadLength} UTF-16 code units.", state.Channel, state.Length));
+        SafeLog.Try((Logger: _logger, Channel: channel, Reason: reason, Length: payloadJson?.Length ?? 0), static state => state.Logger.LogWarning(
+            "No subscribers for channel {Channel}; response {Reason}, invoking failure callback. Payload: {PayloadLength} UTF-16 code units.", state.Channel, state.Reason, state.Length));
 
         // The type name goes into the exception's MESSAGE, which generic exception logging
         // sweeps up: bounded and escaped like every other quote of a persisted name. An ordinary
         // name passes through unchanged.
-        var domainFailure = new AsyncResponseDomainFailureException(
-            recoveryState.CorrelationId,
-            recoveryState.PayloadTypeFullName is { } registeredTypeName
-                ? AsyncResponseTypeResolution.DescribeForDiagnostics(registeredTypeName)
-                : null,
-            payloadJson);
+        var payloadTypeName = recoveryState.PayloadTypeFullName is { } registeredTypeName
+            ? AsyncResponseTypeResolution.DescribeForDiagnostics(registeredTypeName)
+            : null;
+        var domainFailure = classification.Action == RecoveryAction.Fail
+            ? new AsyncResponseDomainFailureException(recoveryState.CorrelationId, payloadTypeName, payloadJson)
+            : new AsyncResponseDomainFailureException(recoveryState.CorrelationId, payloadTypeName, payloadJson, reason);
 
-        return await InvokeFailureCallbackAsync(recoveryState, response, domainFailure, channel, activity).ConfigureAwait(false);
+        return await InvokeFailureCallbackAsync(recoveryState, classification.MaterializedPayload ?? wirePayload, domainFailure, channel, activity).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Why a response is not resumed, worded to follow "the response" in a log line and in the
+    /// exception message a failure callback stores. "Declined" is said only when the payload did.
+    /// </summary>
+    private static string DescribeFailureRoute(RecoveryClassification classification) => classification switch
+    {
+        { Action: RecoveryAction.Fail } => "declined to resume",
+        { Action: RecoveryAction.Resume } => "asked to resume, but no resume callback is registered",
+        { TypeUnresolved: true } => "could not be classified (its payload type does not resolve in this process)",
+        _ => "could not be classified"
+    };
 
     /// <summary>
     /// Settles a resume that can never be wired up (<see cref="IsPermanentCallbackFailure"/>:
@@ -883,8 +898,9 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// it. Reusing the live instance leaked state that never crosses the wire
     /// (<c>[JsonIgnore]</c>) into recovery routing, and serializing the RUNTIME type dropped the
     /// polymorphic discriminators only the declared-type contract emits — either way the verdict
-    /// depended on which side of a serialization boundary the publisher sat. Raw ingress payloads
-    /// (<see cref="JsonElement"/> / JSON string) already are wire representations.
+    /// depended on which side of a serialization boundary the publisher sat. The marker interface is
+    /// the one declared type that leaves the choice to the payload (<see cref="PayloadWireType"/>). Raw
+    /// ingress payloads (<see cref="JsonElement"/> / JSON string) already are wire representations.
     /// </summary>
     private static object? WirePayload<T>(T response)
     {
@@ -893,7 +909,9 @@ internal sealed class LostSubscriberCallbackDispatcher(
 
         try
         {
-            return AsyncResponseJson.Serialize(response);
+            return PayloadWireType.IsMarker<T>()
+                ? AsyncResponseJson.Serialize(response, PayloadWireType.Of(response))
+                : AsyncResponseJson.Serialize(response);
         }
         catch
         {

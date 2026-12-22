@@ -83,14 +83,13 @@ public sealed class AsyncResponseRecoveryHealthCheck(AsyncResponseWatchdogState 
                 data: BuildData(snapshot));
         }
 
-        if (snapshot.Error is not null)
+        if (snapshot.Error is not null || snapshot.Report is not { } report)
         {
             return HealthCheckResult.Degraded(
-                $"Async-response watchdog scan failed: {snapshot.Error}",
+                $"Async-response watchdog scan failed: {snapshot.Error ?? "no reason recorded"}",
                 data: BuildData(snapshot));
         }
 
-        var report = snapshot.Report!;
         if (report.StaleEntries.Count > 0)
         {
             return HealthCheckResult.Degraded(

@@ -1201,6 +1201,64 @@ public class RedisDispatcherTests
         }
     }
 
+    [Theory]
+    [InlineData(Timeout.Infinite)]
+    [InlineData(250)]
+    public async Task Queued_DrainLapse_CallbacksThatHoldTheirThread_DoNotHoldTheStop(int holdsForMilliseconds)
+    {
+        // Round 68: the callbacks ran on the stop path, where the reserve cannot bound one that never
+        // hands its thread back. One that blocks kept DisposeAsync from returning at all; forty of
+        // 250 ms took ten seconds of a 500 ms reserve.
+        const int queued = 40;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var over = new ManualResetEventSlim();
+        var reports = 0;
+        var logger = new RecordingThrowingLogger<RedisDispatcherTests>();
+        var options = new RedisSubscriberOptions().UseAckAfterEnqueue(1, queued + 1, TimeSpan.FromSeconds(2)); // a 500 ms reserve
+        options.OnBackgroundFailure = _ =>
+        {
+            Interlocked.Increment(ref reports);
+            over.Wait(holdsForMilliseconds);
+            return ValueTask.CompletedTask;
+        };
+        var dispatcher = RedisMessageDispatcher.Create(
+            async (_, _) =>
+            {
+                started.TrySetResult();
+                await release.Task.ConfigureAwait(false);
+            },
+            new RedisTransportTests.FakeRedisStreamDatabase(),
+            new RedisAsyncResponseTransportOptions { DeadLetterStream = "dead" },
+            options,
+            logger,
+            "worker-stream",
+            "worker-group",
+            RedisSubscriberRole.Worker);
+
+        try
+        {
+            await dispatcher.HandleAsync(Delivery("1-0", attempt: 1), CancellationToken.None);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            for (var entry = 2; entry <= queued + 1; entry++)
+                await dispatcher.HandleAsync(Delivery($"{entry}-0", attempt: 1), CancellationToken.None);
+
+            await Task.Run(async () => await dispatcher.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.InRange(Volatile.Read(ref reports), 1, queued - 1);
+
+            // The reports it gave up on are counted, once: otherwise nothing says that they were never made.
+            Assert.Equal(1, logger.CountEntries(LogLevel.Warning, "OnBackgroundFailure was not invoked for "));
+            if (holdsForMilliseconds == Timeout.Infinite)
+                Assert.True(logger.HasEntry(LogLevel.Warning, $"OnBackgroundFailure was not invoked for {queued - 1} "));
+        }
+        finally
+        {
+            over.Set();
+            release.TrySetResult();
+        }
+    }
+
     public static TheoryData<string, string> EarlyAckFailureArms() => new()
     {
         { "hand-back", "handed_back_after_commit" },

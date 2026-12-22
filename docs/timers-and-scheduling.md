@@ -70,11 +70,11 @@ another consumer while the first handler is still sleeping:
 |---|---|
 | Google Pub/Sub | `MaxTotalAckExtension` (default 60 minutes). |
 | RabbitMQ | `consumer_timeout` (default 30 minutes) — mirror your broker's value in [`BrokerConsumerTimeout`](configuration.md#transport-options). The clock starts when the broker *sends* a delivery, so prefetched deliveries age while they wait: the transport advertises `BrokerConsumerTimeout / WorkerSubscriber.PrefetchCount`, never less than one minute nor more than the timeout. In ack-after-handler mode a startup warning flags a share below that floor; set `PrefetchCount = 1` for longer in-process hops. |
-| SQS | 12 hours (the visibility-timeout maximum). |
+| SQS | 12 hours (the visibility-timeout maximum) with `VisibilityRenewalInterval` set. With only `VisibilityTimeout` set, that timeout. With neither, 12 hours is advertised but the queue's own visibility timeout applies — set `VisibilityTimeout` to advertise the real value. |
 | Azure Service Bus | None with lock renewal (the default). With `LockRenewalInterval = null` the entity's lock duration applies, advertised as its 5-minute maximum. |
 
-RabbitMQ and Service Bus advertise no ceiling under early ACK (`AckAfterEnqueue`), where nothing
-stays unsettled at the broker. (Service Bus and standard SQS queues suspend long timers, so their
+None of them advertises a ceiling under early ACK (`AckAfterEnqueue`), where nothing stays unsettled
+at the broker. (Service Bus and standard SQS queues suspend long timers, so their
 ceilings matter only for in-process waits: short remainders and awaited steps.)
 
 A transport that knows its ceiling advertises it (`IWorkerTransportInFlightLimit`), and the engine
@@ -240,10 +240,14 @@ Gregorian cycle, so only genuinely impossible dates ("Feb 30") are rejected.
   so editing the code mid-run cannot double- or under-sleep an in-flight run.
 - **Schedules are at-most-once.** Occurrences that pass while *no* replica is up are skipped on
   restart, by design — the run history shows the gap. A late timer fire (seconds) still starts its
-  own occurrence; a loop that wakes so late that several occurrences are due (a paused VM, a clock
-  jump) starts only the latest. An occurrence the loop reached but could not publish is re-driven in
-  process (see above); a published start whose job was then lost in transit is found by the startup
-  probe.
+  own occurrence, and an occurrence that falls due while an earlier start is still running (a broker
+  outage can hold one for minutes) starts right after it; a loop so late that several occurrences are
+  due (a paused VM, a clock jump) starts only the latest. An occurrence the loop reached but could not
+  publish is re-driven in process (see above); a published start whose job was then lost in transit is
+  found by the startup probe.
+- **A system clock that is set back does not silence a schedule.** The loop notices a step of more
+  than a minute at its next wake-up (within the hour), logs a warning, and continues on the new time.
+  An occurrence that already ran keeps its id, so it does not run twice.
 - **Renaming a schedule** changes the ids future occurrences dedup on; in-flight runs are
   unaffected.
 - **Suspended-timer wake-ups are broker messages.** Their loss modes are the transport's loss

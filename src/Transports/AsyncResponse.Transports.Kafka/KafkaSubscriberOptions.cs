@@ -9,8 +9,10 @@ public enum KafkaAckMode
     /// Commit the offset only after the AsyncResponse handler completes. If the handler throws, the
     /// message is retried in-process with backoff (Kafka offsets cannot NACK a single message);
     /// after <see cref="KafkaSubscriberOptions.MaxDeliveryAttempts"/> the message is produced to
-    /// the dead-letter topic and its offset is committed so the partition keeps moving. Messages
-    /// are processed serially per partition. A handler still running after
+    /// the dead-letter topic and its offset is committed so the partition keeps moving. While that
+    /// produce keeps failing, the message's partition — and no other — waits at it: the produce is
+    /// tried again with backoff, the handler is not run again, and each failure is logged at Error.
+    /// Messages are processed serially per partition. A handler still running after
     /// <see cref="KafkaSubscriberOptions.DetachHandlerAfter"/> is detached: its partition is
     /// paused, the handler (retries included) runs on while the poll thread keeps polling — the
     /// consumer's other partitions, its <c>max.poll.interval.ms</c> liveness, and rebalance
@@ -118,16 +120,18 @@ public sealed class KafkaSubscriberOptions
 
     /// <summary>
     /// In <see cref="KafkaAckMode.AckAfterHandlerCompletes"/> mode, how long a subscriber whose
-    /// poll loop <em>failed</em> (a consume error, a dropped broker connection) waits for its
-    /// detached handlers to settle before it closes the consumer and rebuilds it. Handlers that
-    /// settle within the budget get their offsets stored and committed by the close, exactly as
-    /// after a stop; the rest are abandoned — their offsets stay unstored, the messages redeliver
-    /// on the rebuilt consumer (an abandoned handler may still be running then; see the
-    /// at-least-once notes in transport-semantics.md), and each one's eventual outcome is logged.
-    /// Without the bound the fault teardown waited for every detached handler with no limit, so a
-    /// transient broker failure disabled the subscriber for as long as an unrelated long handler
-    /// — a durable-flow step awaiting a remote response — took, and the configured reconnect
-    /// policy (<c>SubscriberRetryBaseDelay</c> → <c>SubscriberRetryMaxDelay</c>) never ran. A
+    /// poll loop <em>failed</em> waits for its detached handlers to settle before it closes the
+    /// consumer and rebuilds it. The loop fails on an error the Kafka client reports from a poll: the
+    /// topic or the group is not authorized, the topic does not exist, the committed offsets could
+    /// not be fetched, <see cref="MaxPollInterval"/> was exceeded. A dropped broker connection is
+    /// not one of them; the client reconnects by itself. Handlers that settle within the budget get
+    /// their offsets stored and committed by the close, exactly as after a stop; the rest are
+    /// abandoned — their offsets stay unstored, the messages redeliver on the rebuilt consumer (an
+    /// abandoned handler may still be running then; see the at-least-once notes in
+    /// transport-semantics.md), and each one's eventual outcome is logged. Without the bound the
+    /// rebuild would wait for as long as an unrelated long handler — a durable-flow step awaiting a
+    /// remote response — takes, and the configured retry policy
+    /// (<c>SubscriberRetryBaseDelay</c> → <c>SubscriberRetryMaxDelay</c>) would not run. A
     /// graceful stop is not bounded here; the host's shutdown budget bounds it. <see cref="TimeSpan.Zero"/>
     /// abandons detached handlers at once. Default: <c>5s</c>.
     /// </summary>

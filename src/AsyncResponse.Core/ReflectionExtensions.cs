@@ -8,11 +8,6 @@ using System.Text.Json;
 namespace AsyncResponse;
 
 /// <summary>
-/// Conversion and invocation helpers for the reflection-based callback machinery:
-/// materializing untyped JSON payloads as CLR types, resolving placeholder parameters, and
-/// invoking <see cref="ReflectionInvocationDto"/>s against the DI container.
-/// </summary>
-/// <summary>
 /// A callback could not be WIRED UP — it is unauthorized, its persisted descriptor is malformed,
 /// its persisted service type no longer resolves on this build, that service is not registered in
 /// DI, or a persisted argument no longer converts to its parameter's type. Distinct from a failure
@@ -38,6 +33,11 @@ internal sealed class CallbackTargetUnresolvableException : InvalidOperationExce
     }
 }
 
+/// <summary>
+/// Conversion and invocation helpers for the reflection-based callback machinery:
+/// materializing untyped JSON payloads as CLR types, resolving placeholder parameters, and
+/// invoking <see cref="ReflectionInvocationDto"/>s against the DI container.
+/// </summary>
 internal static class ReflectionExtensions
 {
     private delegate ValueTask AsyncMethodInvoker(object service, object?[] args);
@@ -277,7 +277,7 @@ internal static class ReflectionExtensions
                         "registration APIs annotate TService with DynamicallyAccessedMembers, WithDurableFlow<TFlow, TInput> roots " +
                         "flows, and the DTO-based registration APIs carry RequiresUnreferencedCode. A name that still cannot be " +
                         "resolved fails closed with an actionable error and a type-resolution-failure diagnostic instead of misbehaving.")]
-    internal static Type? ResolveServiceType(string serviceInterfaceFullName)
+    internal static Type? ResolveServiceType(string serviceInterfaceFullName, bool referencesLoaded = false)
     {
         // Before ANY cache is consulted or filled, and before the parser: a name past the limits
         // can take the process down inside Type.GetType (see IsWithinResolutionLimits), and it
@@ -317,13 +317,18 @@ internal static class ReflectionExtensions
         var resolvedGenerationBeforeScan = Volatile.Read(ref _resolvedServiceTypeGeneration);
 
         // Loaded assemblies only — every component of the name, generic arguments included (see
-        // ResolveLoaded): the wire-supplied name must never make the process load an assembly.
+        // ResolveLoaded): the wire-supplied name must never choose an assembly for the process to load.
         var resolved = AsyncResponseTypeResolution.ResolveLoaded(serviceInterfaceFullName);
         if (resolved is not null)
         {
             CacheServiceType(serviceInterfaceFullName, resolved, resolvedGenerationBeforeScan);
             return resolved;
         }
+
+        // One more look once everything the application was compiled against is loaded, exactly as
+        // ResolvePayloadType does and for the same reasons.
+        if (!referencesLoaded && ReferencedAssemblies.LoadMissing(generationBeforeScan))
+            return ResolveServiceType(serviceInterfaceFullName, referencesLoaded: true);
 
         // Opt-in fallback for callback targets loaded into a non-default AssemblyLoadContext (plugins).
         // A resolver RegisterAssembly installed may load an assembly a generic argument names through
@@ -512,11 +517,6 @@ internal static class ReflectionExtensions
     }
 
     /// <summary>
-    /// The service type's own public instance methods plus, for an interface, those of every base
-    /// interface — the members a caller can legally invoke through it, which is what a persisted
-    /// callback names.
-    /// </summary>
-    /// <summary>
     /// Shared justification: the caller already carries the trimming contract — expression-based
     /// registration annotates TService with DynamicallyAccessedMembers(PublicMethods) and
     /// DTO-based registration carries RequiresUnreferencedCode. A base-interface method trimmed
@@ -527,6 +527,11 @@ internal static class ReflectionExtensions
         "The caller carries the trimming contract (DynamicallyAccessedMembers on TService, or RequiresUnreferencedCode " +
         "for DTO-based registration); a trimmed-away base-interface method fails closed with the same 'no method' error.";
 
+    /// <summary>
+    /// The service type's own public instance methods plus, for an interface, those of every base
+    /// interface — the members a caller can legally invoke through it, which is what a persisted
+    /// callback names.
+    /// </summary>
     [UnconditionalSuppressMessage(
         "Trimming",
         "IL2070:UnrecognizedReflectionPattern",

@@ -2,7 +2,8 @@ name: Benchmarks
 
 # Tracks performance over time. Runs the BenchmarkDotNet micro-benchmarks and the in-process load
 # stress harness, then publishes both to the `gh-pages` branch via github-action-benchmark, which
-# renders charts at https://<owner>.github.io/<repo>/dev/bench/ and alerts on regressions.
+# renders charts at https://<owner>.github.io/<repo>/dev/bench/; each run's job summary compares it
+# with the previous one.
 on:
   push:
     branches: [main]
@@ -56,7 +57,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -107,10 +108,11 @@ jobs:
           # which is what happened on de68674 ("No server is currently available to service your
           # request", raised AFTER "9306b821..0a3e43b3  gh-pages -> gh-pages"). With
           # fail-on-alert: false this job deliberately does not fail ON a regression, so failing
-          # because the NOTIFICATION about one did not post is incoherent. The alert still surfaces
-          # twice without it: as a workflow warning annotation, and in the job summary
-          # (summary-always). Recent runs raised 2, 10 and 30 alerts, so this also stops a
-          # commit collecting dozens of comments nobody reads.
+          # because the NOTIFICATION about one did not post is incoherent. With both switches off
+          # the action skips its alert check altogether, so nothing is annotated either: a
+          # regression shows in the job summary's comparison table (summary-always) and on the
+          # dashboard, and only there. Recent runs raised 2, 10 and 30 alerts, so this also stops
+          # a commit collecting dozens of comments nobody reads.
           comment-on-alert: false
           fail-on-alert: false
           summary-always: true
@@ -176,8 +178,9 @@ jobs:
 
       - name: Upload raw results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: benchmark-results
           path: |
             benchmark-report.json

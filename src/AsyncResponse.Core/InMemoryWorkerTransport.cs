@@ -988,7 +988,7 @@ public sealed class InMemoryWorkerTransportOptions
 /// never break the loop.
 /// <para>
 /// Deliberately a plain <see cref="IHostedService"/>, not a <see cref="BackgroundService"/>:
-/// since Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c>
+/// since Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c>
 /// queues <c>ExecuteAsync</c> to the thread pool and DISCARDS the queued work when the stopping
 /// token fires before the pool runs it. The shutdown-drain hook is installed inside the
 /// execution loop, so a fast start→stop under thread-pool pressure never installed it — pending

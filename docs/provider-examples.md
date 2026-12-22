@@ -92,6 +92,11 @@ builder.Services.AddAsyncResponse()
 Reuse the same multiplexer when the Redis Streams transport is also selected. `KeyPrefix` is a
 deployment contract: every publisher and waiter must use the same value.
 
+In processes that hold waiters, add `sharedSubscriptionConnection=true` to the connection string. A
+waiter whose connection died silently is then back after about 21 seconds instead of 65, as long as the
+process keeps sending commands. It needs RESP3, and it puts command replies under Redis's pub/sub
+output limits: see [Redis pub/sub connection](configuration.md#channel-options).
+
 ### NATS channel
 
 ```csharp
@@ -100,7 +105,12 @@ using NATS.Client.Core;
 var natsUrl = builder.Configuration["Nats:Url"] ?? "nats://localhost:4222";
 
 builder.Services.AddSingleton<INatsConnection>(
-    _ => new NatsConnection(new NatsOpts { Url = natsUrl }));
+    provider => new NatsConnection(new NatsOpts
+    {
+        Url = natsUrl,
+        LoggerFactory = provider.GetRequiredService<ILoggerFactory>(), // NATS.Net logs nothing without it
+        PingInterval = TimeSpan.FromSeconds(60) // finds a dead connection sooner than the default 2 minutes
+    }));
 
 builder.Services.AddAsyncResponse()
     .WithNatsChannel(options =>
@@ -115,6 +125,11 @@ builder.Services.AddAsyncResponse()
 
 The response path uses NATS Core request/reply. Lost-waiter recovery uses a JetStream Key-Value
 bucket, so JetStream must be enabled. Use one replica for a single-node development server.
+
+For TLS use `tls://` URLs. A `nats://` URL upgrades only if the server's plaintext greeting offers TLS,
+so it can stay in plaintext. One `tls://` or `wss://` URL in a comma-separated list requires TLS for
+every server. List every server of a cluster: over TLS, a nats-server older than 2.12 does not announce
+the others on connect.
 
 ### PostgreSQL channel
 
@@ -242,9 +257,11 @@ The transport uses consumer groups, pending-entry reclaim, and a dead-letter str
 Redis 6.2 or later, or a [compatible server](configuration.md#redis-compatible-servers) that
 implements the Streams command set. Reuse the same multiplexer when the Redis channel is selected.
 
-`StreamMaxLength` trims the worker stream by length alone — past the cap Redis deletes the oldest
-entries, unread and pending ones included, with no dead-letter copy — so size it well above the
-deepest backlog a worker outage can build, or set `null`. Leave `ConsumerName` unset (a unique name
+`StreamMaxLength` is the worker stream's capacity. Once the worker consumer group has that many
+unsettled entries, a publish is **refused** (`RedisServerException` starting
+`ASYNCRESPONSE_STREAM_FULL`, after `PublishMaxAttempts`) and nothing is evicted, so size it well
+above the deepest backlog a worker outage can build, or set `null` for no limit (see
+[Redis semantics](transport-semantics.md#redis)). Leave `ConsumerName` unset (a unique name
 is generated per process, and a stopping subscriber removes it from the group once it has no
 pending entries) unless your orchestrator guarantees a unique value per running process.
 
@@ -369,7 +386,11 @@ using NATS.Client.Core;
 var natsUrl = builder.Configuration["Nats:Url"] ?? "nats://localhost:4222";
 
 builder.Services.AddSingleton<INatsConnection>(
-    _ => new NatsConnection(new NatsOpts { Url = natsUrl }));
+    provider => new NatsConnection(new NatsOpts
+    {
+        Url = natsUrl,
+        LoggerFactory = provider.GetRequiredService<ILoggerFactory>() // NATS.Net logs nothing without it
+    }));
 
 builder.Services.AddAsyncResponse()
     .WithInMemoryChannel()
@@ -383,7 +404,8 @@ builder.Services.AddAsyncResponse()
 ```
 
 Reuse the same `INatsConnection` when the NATS channel is selected. The transport uses durable
-JetStream consumers with explicit ACK and delayed NAK redelivery.
+JetStream consumers with explicit ACK and delayed NAK redelivery. For TLS URLs see the
+[NATS channel](#nats-channel).
 
 ### PostgreSQL transport
 
@@ -516,9 +538,9 @@ builder.Services.AddAsyncResponse()
     })
     .WithPostgreSqlDurableFlows(options =>
     {
-        // Must exceed the channel's effective default waiter timeout (DefaultTimeout, else
-        // RecoveryStateExpiry = 14 days above); startup rejects a ledger TTL shorter than the
-        // wait a timeout-less awaited step can make.
+        // Above the channel's effective default waiter timeout (DefaultTimeout, else
+        // RecoveryStateExpiry = 14 days above). Awaited steps are covered either way; a wait made
+        // through IAsyncResponseBuilder inside a StepAsync body is not, so startup warns otherwise.
         options.StateExpiry = TimeSpan.FromDays(30);
         options.ExecutionLeaseDuration = TimeSpan.FromMinutes(1);
         options.ExecutionLeaseRenewInterval = TimeSpan.FromSeconds(20);

@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -65,7 +65,7 @@ jobs:
       - name: Install coverlet
         # --framework net8.0 is required: the tool's own host framework is stamped into every
         # assembly it rewrites, so a net10.0-hosted coverlet makes the net8.0 leg unloadable.
-        run: dotnet tool install --global coverlet.console --version 10.0.1 --framework net8.0
+        run: dotnet tool install --global coverlet.console --version 10.1.1 --framework net8.0
 
       # MTP otherwise executes both target frameworks concurrently. On the 2-core hosted runner that
       # has repeatedly starved real-time durable-flow tests; keep the same coverage, one TFM at a time.
@@ -83,10 +83,14 @@ jobs:
             tests/AsyncResponse.Tests/bin/Release/net10.0 \
             -- dotnet test --project tests/AsyncResponse.Tests/AsyncResponse.Tests.csproj --configuration Release --framework net10.0 --no-build --report-trx --results-directory ${{ github.workspace }}/TestResults
 
+      # Every upload in this repository sets retention-days: artifacts serve the run itself and the
+      # investigation of a recent failure. On the 90-day default they filled the account's storage
+      # quota, and every job then failed at its upload although its tests had passed.
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: test-results
           overwrite: true
           path: ${{ github.workspace }}/TestResults
@@ -95,8 +99,9 @@ jobs:
       # non-recursive: TestResults also holds the TRX attachment folders, and a recursive pattern
       # would ship — and then double-count — anything a runner drops in there.
       - name: Upload unit coverage
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: coverage-unit
           overwrite: true
           path: ${{ github.workspace }}/TestResults/*.cobertura.xml
@@ -115,8 +120,9 @@ jobs:
         run: bash scripts/verify-package-dependencies.sh ./artifacts
 
       - name: Upload packages as build artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: nuget-packages
           overwrite: true
           path: |
@@ -137,7 +143,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -168,7 +174,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -193,7 +199,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -274,8 +280,9 @@ jobs:
 
       - name: Upload integration test results (AOT SUT)
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: integration-test-results-aot
           overwrite: true
           path: ${{ github.workspace }}/TestResults/IntegrationAot
@@ -326,7 +333,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -362,7 +369,7 @@ jobs:
       - name: Install coverlet
         # --framework net8.0 for the same reason as build-and-test: the tool's host framework is
         # stamped into every assembly it rewrites, and the two legs must instrument identically.
-        run: dotnet tool install --global coverlet.console --version 10.0.1 --framework net8.0
+        run: dotnet tool install --global coverlet.console --version 10.1.1 --framework net8.0
 
       - name: Test (integration, ${{ matrix.batch }})
         # This leg boots only its own batch's containers and sample apps; the inventory per batch is
@@ -398,8 +405,9 @@ jobs:
 
       - name: Upload integration test results (${{ matrix.batch }})
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: integration-test-results-${{ matrix.batch }}
           overwrite: true
           path: ${{ github.workspace }}/TestResults/Integration
@@ -409,8 +417,9 @@ jobs:
       # own slice; the coverage job globs coverage-* and merges them, so the published number still
       # reflects the whole suite.
       - name: Upload integration coverage (${{ matrix.batch }})
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: coverage-integration-${{ matrix.batch }}
           overwrite: true
           path: ${{ github.workspace }}/TestResults/Integration/*.cobertura.xml
@@ -442,7 +451,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -475,8 +484,9 @@ jobs:
 
       - name: Upload integration test results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: integration-test-results-${{ matrix.server }}
           overwrite: true
           path: ${{ github.workspace }}/TestResults/Integration-${{ matrix.server }}
@@ -503,19 +513,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
 
       - name: Download coverage
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: coverage-*
           merge-multiple: true
           path: coverage-input
 
       - name: Install ReportGenerator
-        run: dotnet tool install --global dotnet-reportgenerator-globaltool --version 5.5.11
+        run: dotnet tool install --global dotnet-reportgenerator-globaltool --version 5.6.3
 
       - name: Render report
         # Filters, report types and badge thresholds live in the script, shared with the local
@@ -531,8 +541,9 @@ jobs:
         run: cat coverage-report/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: coverage-report
           overwrite: true
           path: coverage-report

@@ -285,13 +285,13 @@ public sealed class RedisChannelCoverageGapTests
         var answering = StandaloneServer("10.0.0.1", connected: true, subscribers: 0);
         var failing = StandaloneServer("10.0.0.2", connected: true, subscribers: 0);
         var channel = CreateProbeChannel(clock, answering, failing);
-        failing.SetupGet(s => s.IsConnected).Returns(false);
 
         // The subscription connection dropping says nothing about the interactive one the probe asks.
         RaiseConnectionFailed(failing, ConnectionType.Subscription);
         Assert.Equal(0, await channel.CountActiveSubscribersAsync("corr"));
 
         // The interactive one does: within the grace the zero is unknown.
+        failing.SetupGet(s => s.IsConnected).Returns(false);
         RaiseConnectionFailed(failing, ConnectionType.Interactive);
         Assert.Equal(-1, await channel.CountActiveSubscribersAsync("corr"));
     }
@@ -320,19 +320,20 @@ public sealed class RedisChannelCoverageGapTests
     [Fact]
     public async Task CountActiveSubscribers_ForgetsEndPointsTheMultiplexerNoLongerLists()
     {
-        var kept = StandaloneServer("10.0.0.1", connected: true, subscribers: 3);
+        var kept = StandaloneServer("10.0.0.1", connected: true, subscribers: 0);
         var dropped = StandaloneServer("10.0.0.2", connected: true, subscribers: 0);
         var channel = CreateProbeChannel(timeProvider: null, kept, dropped);
-        var tracked = (ConcurrentDictionary<EndPoint, long>)typeof(RedisAsyncResponseChannel)
-            .GetField("_endPointDownSince", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .GetValue(channel)!;
-        Assert.Equal(2, tracked.Count);
 
         _multiplexer.Setup(m => m.GetEndPoints(It.IsAny<bool>())).Returns([kept.Object.EndPoint!]);
+        Assert.Equal(0, await channel.CountActiveSubscribersAsync("corr"));
+        _multiplexer.Setup(m => m.GetEndPoints(It.IsAny<bool>())).Returns([kept.Object.EndPoint!, dropped.Object.EndPoint!]);
 
-        Assert.Equal(3, await channel.CountActiveSubscribersAsync("corr"));
-        Assert.True(tracked.ContainsKey(kept.Object.EndPoint!));
-        Assert.False(tracked.ContainsKey(dropped.Object.EndPoint!));
+        // A failure event for an endpoint that is up means a blip, but only on one the channel has
+        // seen connected before: the dropped endpoint starts over, the kept one does not.
+        RaiseConnectionFailed(dropped, ConnectionType.Interactive);
+        Assert.Equal(0, await channel.CountActiveSubscribersAsync("corr"));
+        RaiseConnectionFailed(kept, ConnectionType.Interactive);
+        Assert.Equal(-1, await channel.CountActiveSubscribersAsync("corr"));
     }
 
     // ---------------------------------------------------------------- recovery store

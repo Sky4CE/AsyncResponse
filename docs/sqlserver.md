@@ -132,7 +132,8 @@ sample app ships a small provisioner that creates it for containers/dev). Set
 `AutoCreateSchema = false` when migrations own the schema. Keep channel and transport table names
 distinct even when they share the same schema.
 
-When your migration owns the transport table, match this shape:
+When your migration owns the transport table, match this shape (the channel's tables are in
+[Creating the channel tables yourself](#creating-the-channel-tables-yourself)):
 
 ```sql
 CREATE TABLE dbo.asyncresponse_transport_messages (
@@ -155,12 +156,17 @@ CREATE INDEX asyncresponse_transport_messages_created_idx
 
 Both packages verify their relations against the catalog at first use — with
 `AutoCreateSchema = false` as with `true` (after their own DDL). An absent table is assumed not yet
-migrated and re-checked on the next operation; a present table with the wrong shape throws with the
-fix instead of failing at the first publish or claim. What verification checks:
+migrated and re-checked on the next operation: until then the channel's operations fail naming the
+tables to create, and the transport's with SQL Server's own error. A present table with the wrong
+shape throws with the fix instead of failing at the first publish or claim. What verification checks:
 
 - **Column types, including scale.** A bare `datetime2` is `datetime2(7)`; a reduced scale
   (`datetime2(3)`) is rejected, because SQL Server rounds on store and a lower-scale column could
   round a timestamp below an already-observed watermark.
+- **Column defaults**, exactly as the scripts show them: `created_at` and `recovery_claimed` in the
+  channel; `headers_json`, `created_at`, `available_at`, and `attempts` in the transport. A login
+  without `VIEW DEFINITION` cannot read their text; verification then checks only that a default
+  exists (see [Rights of the runtime login](#rights-of-the-runtime-login)).
 - **Primary keys by key columns only**, so adding your own clustered index (for example on
   `created_at`) beside the nonclustered PK is accepted.
 - **Binary collation on identity columns** — the channel's `correlation_id`, and the durable-flow
@@ -178,6 +184,77 @@ fix instead of failing at the first publish or claim. What verification checks:
 - **The channel's ack sequence** as the monotonic clock it is: `bigint`, `INCREMENT BY 1`,
   `NO CYCLE`, and the `bigint` maximum as `MAXVALUE` (a restricted maximum would pass startup and
   exhaust mid-production with error 11728).
+
+### Creating the channel tables yourself
+
+With `AutoCreateSchema = false` the channel needs these three tables, the sequence, and the four
+indexes before its first operation (names shown for the defaults):
+
+```sql
+CREATE TABLE dbo.asyncresponse_recovery_state (
+    correlation_id nvarchar(400) COLLATE Latin1_General_100_BIN2 NOT NULL,
+    registration_id uniqueidentifier NOT NULL,
+    state_json nvarchar(max) NOT NULL,
+    expires_at datetime2 NOT NULL,
+    registered_at datetime2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    PRIMARY KEY (correlation_id, registration_id)
+);
+CREATE INDEX asyncresponse_recovery_state_expires_idx
+    ON dbo.asyncresponse_recovery_state (expires_at);
+
+CREATE TABLE dbo.asyncresponse_channel_messages (
+    id uniqueidentifier NOT NULL PRIMARY KEY NONCLUSTERED,
+    correlation_id nvarchar(400) COLLATE Latin1_General_100_BIN2 NOT NULL,
+    envelope_json nvarchar(max) NOT NULL,
+    created_at datetime2 NOT NULL DEFAULT SYSUTCDATETIME(),
+    expires_at datetime2 NOT NULL,
+    acked_at datetime2 NULL,
+    acked_seq bigint NULL,
+    recovery_claimed bit NOT NULL DEFAULT 0
+);
+CREATE SEQUENCE dbo.asyncresponse_channel_messages_ack_seq AS bigint START WITH 1;
+CREATE INDEX asyncresponse_channel_messages_correlation_created_idx
+    ON dbo.asyncresponse_channel_messages (correlation_id, created_at);
+CREATE INDEX asyncresponse_channel_messages_expires_idx
+    ON dbo.asyncresponse_channel_messages (expires_at);
+
+CREATE TABLE dbo.asyncresponse_channel_subscribers (
+    correlation_id nvarchar(400) COLLATE Latin1_General_100_BIN2 NOT NULL,
+    registration_id uniqueidentifier NOT NULL,
+    instance_id nvarchar(200) NOT NULL,
+    expires_at datetime2 NOT NULL,
+    PRIMARY KEY (correlation_id, registration_id)
+);
+CREATE INDEX asyncresponse_channel_subscribers_expires_idx
+    ON dbo.asyncresponse_channel_subscribers (expires_at);
+```
+
+The sequence and the indexes are looked up by name: `{message_table}_ack_seq`,
+`{message_table}_correlation_created_idx`, and `{table}_expires_idx`. The indexes must be rowstore,
+non-unique, and unfiltered, over exactly these columns. The default of `registered_at` is optional.
+An extra column is accepted when an insert that does not name it still succeeds: nullable,
+defaulted, identity, or computed.
+
+### Rights of the runtime login
+
+The login in `ConnectionString` needs only data rights once the objects exist:
+
+| Object | Rights |
+|---|---|
+| The channel's three tables, the transport's queue table, the durable-flow table | `SELECT`, `INSERT`, `UPDATE`, `DELETE` |
+| The channel's sequence `{message_table}_ack_seq` | `UPDATE` (for `NEXT VALUE FOR`) |
+
+Membership in `db_datareader` and `db_datawriter` covers all of it. That is enough with
+`AutoCreateSchema = true` too, as long as there is nothing left to create: rights to create the
+schema, tables, indexes, and the sequence are needed for the first start, and for an upgrade that
+adds something ([Upgrading a manually managed schema](#upgrading-a-manually-managed-schema) lists
+what). SQL Server hides an object from a login that has no rights on it, so a forgotten grant is
+reported as a missing table or sequence.
+
+Such a login cannot read the text of a column default: SQL Server shows it only with
+`VIEW DEFINITION` (or `ALTER` or `CONTROL`) on the table. Verification then accepts any default on
+the columns that need one, so a table you created yourself with a different one goes unnoticed.
+`GRANT VIEW DEFINITION ON SCHEMA::dbo TO [app_user];` brings the full check back.
 
 ### Upgrading a manually managed schema
 
@@ -274,7 +351,7 @@ Connection-string notes:
 
 | Setting | Why |
 |---|---|
-| `Max Pool Size` | Size deliberately for all app instances sharing the same server; early-ACK load can otherwise exhaust SQL Server's worker/connection budget. |
+| `Max Pool Size` | Size deliberately for all app instances sharing the same server; early-ACK load can otherwise exhaust SQL Server's worker/connection budget. SqlClient keeps one pool per distinct connection string, and the channel always connects with `Enlist=false`, so it has a pool of its own even when the transport, the durable-flow store, and your application use the same string; the limit applies to each pool. |
 | `TrustServerCertificate=True` | Needed against dev/CI containers with self-signed certificates; use a real certificate in production instead. |
 | `Database=...` | Must name an existing database — the packages create schema/tables, never the database. |
 
@@ -299,14 +376,19 @@ Connection-string notes:
 - **Heartbeats.** Keep `SubscriberHeartbeatInterval` (default 10 s) lower than
   `SubscriberHeartbeatTimeout` (default 30 s); publishers use the subscriber rows to decide whether
   to wait for live delivery. Rows no longer in the process's active snapshot are allowed to expire
-  even if cleanup deletion failed. A failed round is retried on a short backoff (at most 1 s, never
-  later than the interval); the first failure of a run logs a warning, later ones at most one per
-  interval. A publish from the waiter's own process treats its live local subscription as live even
-  while the row has lapsed.
+  even if cleanup deletion failed. A round renews up to 1,000 rows per statement, and each statement
+  may take half of the time between the interval and the timeout (10 s on defaults, never less than
+  1 s), so one that hangs on a dead connection ends while the rows are still valid. After a round cut
+  short that way the limit doubles, within the time the rows have left, so a slow database still
+  gets the renewal through. A failed round is retried on a short backoff (at most 1 s, never later
+  than the interval); the first failure of a run logs a warning, later ones at most one per interval.
+  A publish from the waiter's own process treats its live local subscription as live even while the
+  row has lapsed.
 - **Forward cursor.** Normal scans keep a forward `created_at, id` cursor per local subscription
   group. Caught-up polls revisit only the last database-clock tick, so a same-timestamp message with
   a lower random id is still picked up. New subscriptions reset the cursor to apply each waiter's
-  own watermark; acknowledged messages remain eligible for legitimate cross-process fan-out.
+  own watermark (one that ends does not); acknowledged messages remain eligible for legitimate
+  cross-process fan-out.
 - **Late-commit lookback.** `created_at` is stamped when a response's INSERT runs, not when it
   commits, so a response can become visible *behind* a cursor that already read a later row. For a
   while after the cursor moves (twice the window), a pass revisits a lookback window behind it —
@@ -318,29 +400,39 @@ Connection-string notes:
   not re-queued.
 - **History reconciliation.** `HistoryReconciliationInterval` (default 5 s after the last completed
   reconciliation) starts a retained-history pass, one page per dispatch pass, so large histories add
-  poll intervals to the discovery of late commits; it is linear in retained rows. Size waiter
+  poll intervals to the discovery of late commits; it is linear in retained rows. A value above half
+  of `DeliveryConfirmationTimeout` is treated as that half (2.5 s on defaults) unless the half is
+  within one `ActivePollInterval`: without a push wake, a commit slower than the lookback is found by
+  nothing else, and it has to be found before its publisher gives up on live delivery. Size waiter
   timeouts and `MessageRetention` accordingly. The interval, the lookback window, and seen-message
   aging run on the real monotonic clock, never on an injected `TimeProvider`.
+- **Read time limit.** One loop looks for the responses of every waiter in the process, so its reads
+  have a time limit of their own: half of `DeliveryConfirmationTimeout` (2.5 s on defaults), doubled
+  for a correlation id each time one of its reads runs into it, at most to 16 times that half. A read
+  past the limit is cancelled and counts as a transient failure of that id, so a dead pooled
+  connection does not hold up every other waiter until the command timeout (30 s). With a
+  `DeliveryConfirmationTimeout` below 2 s the limit is 30 s.
 - **Paging and backpressure.** `PendingMessageBatchSize` (default 64) sets the page size; a
   correlation gets at most 16 forward pages plus one reconciliation page per pass before yielding.
   Delivery is serialized per correlation id on a bounded (1,024-item) executor that the sweep admits
   to **without waiting**: when one id's executor is full (a waiter wedged in a slow `Until` predicate
   under a progress flood), the rest of that id's rows stay unclaimed in order and only that id is
-  rescanned after one poll interval, while every other id keeps delivering. Failed delivery claims
-  request an immediate rewind. Acknowledged payload bodies are hydrated only when a waiter needs
-  them, in statements of at most 1,000 ids (SQL Server's 2,100-parameter cap).
-- **Sweep failures.** A full sweep dispatches up to 8 correlation ids at a time, and one id's
-  failure does not stop the others. When the first 8 ids of a pass all fail with a transient fault
-  (the database is down), the rest of the pass is skipped and the logged exception carries the
-  first 3 failures. With `FullSweepInterval` set, a sweep cut short this way, and an id whose own
-  pass failed transiently, is retried after `min(FullSweepInterval, DeliveryConfirmationTimeout /
-  4)` instead of the full throttle. Pool exhaustion (SqlClient's "Timeout expired … obtaining a
-  connection from the pool", an `InvalidOperationException`) is raised as a transient
-  `TimeoutException`, so the retry policies and this breaker count it. A sweep that visited a waiter
-  without failures is recorded on the `asyncresponse.channel.sweep.duration` histogram; one longer
-  than half of `DeliveryConfirmationTimeout` logs a warning (at most once a minute), because past
-  that point responses only the sweep delivers can be claimed for lost-subscriber recovery under
-  live waiters.
+  rescanned after one poll interval, while every other id keeps delivering. A failed delivery claim
+  rewinds the cursor to its row at once. The payload bodies of acknowledged and recovery-claimed
+  rows are hydrated only when a waiter needs them, in statements of at most 1,000 ids (SQL Server's
+  2,100-parameter cap).
+- **Sweep failures.** A pass, whether a full sweep or one over the ids this process has just
+  published to, dispatches up to 8 correlation ids at a time, and one id's failure does not stop the
+  others. When the first 8 ids of a pass all fail with a transient fault (the database is down), the
+  rest of the pass is skipped and the logged exception carries the first 3 failures. With
+  `FullSweepInterval` set, a sweep cut short this way, and an id whose own pass failed transiently,
+  is retried after `min(FullSweepInterval, DeliveryConfirmationTimeout / 4)` instead of the full
+  throttle. Pool exhaustion (SqlClient's "Timeout expired … obtaining a connection from the pool", an
+  `InvalidOperationException`) is raised as a transient `TimeoutException`, so the retry policies and
+  this breaker count it. A sweep that visited a waiter without failures is recorded on the
+  `asyncresponse.channel.sweep.duration` histogram; one longer than half of
+  `DeliveryConfirmationTimeout` logs a warning (at most once a minute), because past that point
+  responses only the sweep delivers can be claimed for lost-subscriber recovery under live waiters.
 - **Confirmation budget.** Keep `DeliveryConfirmationTimeout` long enough for the slowest expected
   live delivery (including one cross-process `ActivePollInterval`), but short enough that a truly
   lost subscriber routes to recovery promptly. The poll sweep is how every cross-process response is
@@ -348,6 +440,19 @@ Connection-string notes:
   `DeliveryConfirmationTimeout` logs a warning when the channel is constructed: a response can then
   reach its publisher's deadline before a sweep visits it, and is claimed for recovery while its
   waiter is live.
+- **Stopping the host.** A delivery claim already sent when the channel is disposed is allowed to
+  finish, for up to `DisposalDrainTimeout`, and the waiter receives its response. If that claim fails
+  or does not finish, nobody knows whether the database applied it, so the waiter faults with
+  `AsyncResponseIndeterminateDeliveryException` instead of being cancelled: a durable flow then
+  restarts the step rather than waiting for a response that may already be consumed. A claim not sent
+  yet, because it is still waiting for a connection, has taken nothing: its waiter is cancelled like
+  any other, and the response goes to recovery.
+- **Database outages.** When a response cannot be published because the database is unreachable or
+  failing over, the ingress retries for a few seconds and then leaves the message to the transport,
+  which delivers it again or dead-letters it by its own policy. The waiter is not failed with the
+  database's error. An error that retrying cannot fix, such as an envelope the database refuses, is
+  still sent to the waiter as the response's failure. A direct `SetResponse` caller gets the driver's
+  own exception either way.
 - **Ambient transactions.** The channel's connections are opened with `Enlist=false`, whatever the
   configured connection string says, so its statements never join an ambient `System.Transactions`
   transaction (`TransactionScope`). Every channel statement is its own autocommit by design — a
@@ -357,8 +462,15 @@ Connection-string notes:
   a scope is stored and delivered at once and is **not** undone if the scope rolls back; publish it
   after the commit when it must depend on the outcome. The channel's background loops never run in
   the context of the request that created the first waiter (its `Activity`, log scope or
-  transaction). The transport is unaffected: its publish follows the configured `Enlist` setting as
-  before.
+  transaction). The transport's publish does follow the configured `Enlist` setting, so a job
+  published inside a scope commits with it. The two pieces of work that ride on a publish stay out
+  of the caller's transaction: the dead-letter prune, which starts in the background once the
+  transaction has ended (during it, the prune could wait for locks the transaction holds), and the
+  startup DDL (rolled back with the caller, it would take the table away from a store that believes
+  it exists). A pooled session keeps the isolation level its last user set, and SQL Server refuses
+  `READPAST` under SERIALIZABLE, which a `TransactionScope` has by default; the transport's claim
+  and prune therefore set READ COMMITTED for themselves, so your transactions may share the
+  transport's connection string.
 - **Transient faults.** Deadlock 1205, lock timeout 1222, Azure SQL throttling codes, and broken
   connections are retried with bounded backoff on the response insert, the recovery claim at the end
   of the confirmation wait, and the transport enqueue; the confirmation poll reads them as "not yet

@@ -38,7 +38,6 @@ public sealed class VirtualTimeProvider : TimeProvider
     private readonly SortedSet<VirtualTimer> _armed = new(VirtualTimerOrder.Instance);
     private DateTimeOffset _utcNow;
     private long _sequence;
-    private long _waitSequence;
 
     /// <summary>Creates a provider starting at <see cref="DefaultStartTime"/>.</summary>
     public VirtualTimeProvider()
@@ -161,9 +160,8 @@ public sealed class VirtualTimeProvider : TimeProvider
     /// <summary>
     /// Advances every time a timer is ARMED — created with a due time, re-armed by
     /// <see cref="ITimer.Change"/>, or re-armed by a periodic fire — and never when one is disposed
-    /// or fires for the last time. The harness's settle reads it beside <see cref="NextTimerDueAt"/>
-    /// to tell "a job just began a virtual-time wait" apart from a timer going away, which moves
-    /// the earliest due time too.
+    /// or fires for the last time. Diagnostic: an arm does not show that a job began to wait — it may be
+    /// the timeout around work the job is about to do — so the harness's settle does not read it.
     /// </summary>
     internal long ArmSequence
     {
@@ -175,23 +173,10 @@ public sealed class VirtualTimeProvider : TimeProvider
     }
 
     /// <summary>
-    /// <see cref="ArmSequence"/> without the engine's hang-guard timers
-    /// (<see cref="EngineGuardTimers"/>: the execution lease's renew and deadline loops, its bounded
-    /// disposal joins). Those are armed by a job that is still running code — taking a worker arms
-    /// a 20-second renew delay, a park arms a 30-second join — so reading them as "a virtual wait
-    /// began" let the settle move the clock under the job. What the settle reads, with
-    /// <see cref="NextWaitDueAt"/>.
+    /// <see cref="NextTimerDueAt"/> without the timers the engine marks as its own
+    /// (<see cref="EngineGuardTimers"/>): the hang guards of a running execution, and waits the harness
+    /// counts by other means. Diagnostic.
     /// </summary>
-    internal long WaitArmSequence
-    {
-        get
-        {
-            lock (_gate)
-                return _waitSequence;
-        }
-    }
-
-    /// <summary><see cref="NextTimerDueAt"/> without the engine's hang-guard timers (see <see cref="WaitArmSequence"/>).</summary>
     internal DateTimeOffset? NextWaitDueAt
     {
         get
@@ -287,7 +272,7 @@ public sealed class VirtualTimeProvider : TimeProvider
         /// <summary>The attributed operation that created this timer (<see cref="StartAttributed"/>), if any.</summary>
         internal object? Owner { get; init; }
 
-        /// <summary>An engine hang guard (<see cref="EngineGuardTimers"/>), which the harness's settle does not count as a wait.</summary>
+        /// <summary>One of the engine's own timers (<see cref="EngineGuardTimers"/>), left out of <see cref="NextWaitDueAt"/>.</summary>
         internal bool IsEngineGuard => ReferenceEquals(Owner, EngineGuardTimers.Owner);
         private TimeSpan _period = Timeout.InfiniteTimeSpan;
         private bool _armed;
@@ -327,8 +312,6 @@ public sealed class VirtualTimeProvider : TimeProvider
 
                 DueAt = _owner._utcNow + TimeSpan.FromMilliseconds(dueMilliseconds > 0 ? dueMilliseconds : 0);
                 Sequence = _owner._sequence++;
-                if (!IsEngineGuard)
-                    _owner._waitSequence++;
                 _owner._armed.Add(this);
                 _armed = true;
                 return true;
@@ -342,8 +325,6 @@ public sealed class VirtualTimeProvider : TimeProvider
             {
                 DueAt = now + _period;
                 Sequence = _owner._sequence++;
-                if (!IsEngineGuard)
-                    _owner._waitSequence++;
                 rearmed = true;
                 return;
             }

@@ -29,10 +29,11 @@ public interface IAsyncResponseBuilder
     /// <summary>
     /// Begins configuring an async-response waiter with a freshly generated correlation id
     /// (<see cref="AsyncResponseContext.GenerateCorrelationId"/>). The id is ambient
-    /// (<see cref="AsyncResponseContext.CorrelationId"/>) inside the trigger only, where the
-    /// outgoing request is built; the caller's own ambient id is left untouched, before and after
-    /// the wait, so a worker handler that awaits a nested request still enqueues its follow-up
-    /// work under its own job's correlation id. Combine with
+    /// (<see cref="AsyncResponseContext.CorrelationId"/>) inside the trigger, where the outgoing
+    /// request is built, and inside the <c>Until</c> predicate, and nowhere else; the caller's own
+    /// ambient id is left untouched, before and after the wait, so a worker handler that awaits a
+    /// nested request still enqueues its follow-up work under its own job's correlation id.
+    /// Combine with
     /// <see cref="IAsyncResponseTriggeredBuilder{T}.WaitAsync(Func{AsyncResponseRequestContext, Task})"/>
     /// so simple flows never handle the correlation id themselves:
     /// <c>builder.For&lt;T&gt;().WaitAsync(context =&gt; SendRequest(context.CorrelationId))</c>.
@@ -123,8 +124,8 @@ public interface IAsyncResponseAttachedBuilder<T> where T : IAsyncResponsePayloa
     /// <summary>
     /// Specifies how long to wait before the waiter faults with a <see cref="TimeoutException"/>.
     /// When not specified, the response channel's default applies (for the built-in channels:
-    /// the recovery-state expiry) — waits are never infinite, so a response that never arrives
-    /// fails the flow instead of leaving it stuck.
+    /// <c>DefaultTimeout</c>, or the recovery-state expiry when that is not set) — waits are never
+    /// infinite, so a response that never arrives fails the flow instead of leaving it stuck.
     /// </summary>
     IAsyncResponseAttachedBuilder<T> WithTimeout(TimeSpan timeout);
 
@@ -255,8 +256,11 @@ public interface IRecoverableAsyncResponseAttachedBuilder<T> : IAsyncResponseAtt
     /// Registers the lost-subscriber <em>failure</em> callback: invoked when an exception
     /// envelope — or a payload whose <see cref="IAsyncResponsePayload.OnRecovery"/>
     /// returns <see cref="RecoveryAction.Fail"/> (or that cannot be classified) — arrives while no
-    /// waiter is listening. Domain failures are delivered as
-    /// <see cref="AsyncResponseDomainFailureException"/>.
+    /// waiter is listening. It is also invoked for a payload that asks to resume when no resume
+    /// callback is registered, or when the registered one cannot be wired up (unauthorized,
+    /// unresolvable, not registered, no longer binding). Responses are delivered as
+    /// <see cref="AsyncResponseDomainFailureException"/>, except in that last case, where the
+    /// exception is the wiring fault itself.
     /// </summary>
     [RequiresUnreferencedCode("The callback names its target service and method as strings, resolved by reflection when it fires after a " +
                               "subscriber loss; trimming may have removed them. Use the expression-based overload, which roots the service's " +

@@ -9,7 +9,7 @@ namespace AsyncResponse.Tests;
 public class KafkaSubscriberTests
 {
     // The bound on a wait for something that must happen, never a timing under test. Since
-    // Microsoft.Extensions.Hosting 10.0.10, BackgroundService.StartAsync queues ExecuteAsync to the
+    // Microsoft.Extensions.Hosting 10.0.0, BackgroundService.StartAsync queues ExecuteAsync to the
     // thread pool instead of running it inline, so on net10 a subscriber's first poll waits for a
     // pool thread, and on a loaded CI runner that took longer than the 5 s these waits used
     // to allow. A generous bound costs nothing when the message arrives; a real hang still fails.
@@ -338,7 +338,7 @@ public class KafkaSubscriberTests
             Mock.Of<IAsyncResponseIngress>(),
             options => options.WorkerSubscriber.AckMode = KafkaAckMode.AckAfterEnqueue);
 
-        // Red-on-old (Hosting 10.0.10+): validation used to sit at the top of ExecuteAsync, which
+        // Red-on-old (Hosting 10.0.0+): validation used to sit at the top of ExecuteAsync, which
         // BackgroundService.StartAsync no longer runs inline — StartAsync returned without
         // throwing and the fault surfaced only through ExecuteTask (or never, on a fast stop).
         // Validation now runs in StartAsync so the name of this test is true again.
@@ -352,17 +352,19 @@ public class KafkaSubscriberTests
     /// dead-letter publish fails; offset 11 then succeeds. Pre-fix, the burial failure was swallowed
     /// with offset 10 left unstored, offset 11's settlement stored the partition position past it,
     /// and the auto-committer committed that — a restart skipped offset 10 with no dead-letter copy
-    /// anywhere. The subscriber must now fault at offset 10 (never storing past it) and be rebuilt by
-    /// the supervisor, which re-consumes from the committed position.
+    /// anywhere. The partition must stop at offset 10, never storing past it, for as long as the
+    /// burial fails. Round 68: the subscriber no longer restarts for it — the restart re-ran the
+    /// long handlers of every other partition — so the consumer that hit it is still the only one.
     /// </summary>
     [Fact]
-    public async Task WorkerSubscriber_WhenAFailedMessageCannotBeDeadLettered_NeverCommitsPastIt_AndRestarts()
+    public async Task WorkerSubscriber_WhenAFailedMessageCannotBeDeadLettered_NeverCommitsPastIt_AndDoesNotRestart()
     {
         var first = new FakeKafkaConsumerClient();
         first.Enqueue(KafkaTestData.Message("workers", offset: 10, payload: "poison", ("correlationId", "corr-poison")));
         first.Enqueue(KafkaTestData.Message("workers", offset: 11, payload: "fine", ("correlationId", "corr-fine")));
         var second = new FakeKafkaConsumerClient();
         var factory = new FakeKafkaConsumerClientFactory(first, second);
+        var producer = new FakeKafkaProducerClient { PublishException = new InvalidOperationException("dead-letter topic gone") };
 
         var ingress = new Mock<IAsyncResponseIngress>();
         ingress.Setup(i => i.HandleWorkerMessageAsync("poison")).ThrowsAsync(new InvalidOperationException("handler boom"));
@@ -373,6 +375,7 @@ public class KafkaSubscriberTests
             o.WorkerTopic = "workers";
             o.WorkerConsumerGroup = "workers-group";
             o.WorkerSubscriber.MaxDeliveryAttempts = 1;
+            o.WorkerSubscriber.DetachHandlerAfter = TimeSpan.FromMilliseconds(20);
             o.WorkerSubscriber.HandlerRetryBaseDelay = TimeSpan.FromMilliseconds(1);
             o.WorkerSubscriber.HandlerRetryMaxDelay = TimeSpan.FromMilliseconds(2);
             o.PublishRetryBaseDelay = TimeSpan.FromMilliseconds(1);
@@ -381,7 +384,7 @@ public class KafkaSubscriberTests
         var subscriber = new KafkaWorkerSubscriber(
             Options.Create(options),
             factory,
-            new FakeKafkaProducerClient { PublishException = new InvalidOperationException("dead-letter topic gone") },
+            producer,
             new FakeKafkaAdminClient(),
             ingress.Object,
             NullLogger<KafkaWorkerSubscriber>.Instance);
@@ -389,16 +392,18 @@ public class KafkaSubscriberTests
         await subscriber.StartAsync(CancellationToken.None);
         try
         {
-            // The supervisor rebuilt the consumer: the first one faulted at offset 10.
-            await KafkaTestData.WaitUntilAsync(() => factory.CreatedRoles.Count >= 2, TimeSpan.FromSeconds(10));
+            // The burial has failed several times over, and the poll loop is still the first one.
+            await KafkaTestData.WaitUntilAsync(() => producer.PublishAttempts >= 3 && first.IsPartitionPaused(0), HangGuard);
+            Assert.Single(factory.CreatedRoles);
+            Assert.False(first.Closed);
         }
         finally
         {
             await subscriber.StopAsync(CancellationToken.None);
         }
 
-        // Nothing was ever stored on the faulted consumer: offset 11 was never handled behind the
-        // unresolved offset 10, so its close committed nothing past the poison message.
+        // Nothing was ever stored: offset 11 was never handled behind the unresolved offset 10, so
+        // the close at the stop committed nothing past the poison message.
         Assert.Empty(first.StoredOffsets);
         Assert.True(first.Closed);
         ingress.Verify(i => i.HandleWorkerMessageAsync("fine"), Times.Never);
@@ -611,15 +616,16 @@ public class KafkaSubscriberTests
     }
 
     [Fact]
-    public async Task WorkerSubscriber_DetachedHandlerThatCannotBeDeadLettered_RestartsWithoutCommittingPastIt()
+    public async Task WorkerSubscriber_DetachedHandlerThatCannotBeDeadLettered_HoldsItsPartitionWithoutCommittingPastIt()
     {
-        // The round-35 contract through the detached path: the burial failure surfaces from the
-        // poll thread's settlement tick, the consumer closes without storing the offset, and the
-        // supervisor rebuilds it.
+        // The same contract through the detached path: while the burial fails the partition stays
+        // paused with the offset unstored, on the same consumer, and once the dead-letter topic is
+        // back the offset is stored and the partition resumed without a restart.
         var first = new FakeKafkaConsumerClient();
         first.Enqueue(KafkaTestData.Message("workers", offset: 10, payload: "poison"));
         var second = new FakeKafkaConsumerClient();
         var factory = new FakeKafkaConsumerClientFactory(first, second);
+        var producer = new FakeKafkaProducerClient { PublishException = new InvalidOperationException("dead-letter topic gone") };
 
         var ingress = new Mock<IAsyncResponseIngress>();
         ingress.Setup(i => i.HandleWorkerMessageAsync("poison"))
@@ -640,7 +646,7 @@ public class KafkaSubscriberTests
         var subscriber = new KafkaWorkerSubscriber(
             Options.Create(options),
             factory,
-            new FakeKafkaProducerClient { PublishException = new InvalidOperationException("dead-letter topic gone") },
+            producer,
             new FakeKafkaAdminClient(),
             ingress.Object,
             NullLogger<KafkaWorkerSubscriber>.Instance);
@@ -648,14 +654,20 @@ public class KafkaSubscriberTests
         await subscriber.StartAsync(CancellationToken.None);
         try
         {
-            await KafkaTestData.WaitUntilAsync(() => factory.CreatedRoles.Count >= 2, TimeSpan.FromSeconds(10));
+            await KafkaTestData.WaitUntilAsync(() => producer.PublishAttempts >= 3, HangGuard);
+            Assert.True(first.IsPartitionPaused(0));
+            Assert.Empty(first.StoredOffsets);
+
+            producer.PublishException = null;
+            await KafkaTestData.WaitUntilAsync(() => first.StoredOffsets.Count == 1 && !first.IsPartitionPaused(0), HangGuard);
+            Assert.Single(factory.CreatedRoles);
         }
         finally
         {
             await subscriber.StopAsync(CancellationToken.None);
         }
 
-        Assert.Empty(first.StoredOffsets);
+        Assert.Equal(new FakeKafkaConsumerClient.StoredOffset("workers", 0, 10), Assert.Single(first.StoredOffsets));
         Assert.True(first.Closed);
     }
 
@@ -946,10 +958,11 @@ public class KafkaSubscriberTests
 
             host.StopApplication();
             await KafkaTestData.WaitUntilAsync(() => consumer.Paused);
+            Assert.False(consumer.Closed); // the running handler's offset still has to be stored
             releaseSlow.SetResult();
             await KafkaTestData.WaitUntilAsync(() => consumer.StoredOffsets.Count == 1);
-            var polls = consumer.ConsumeCalls;
-            await KafkaTestData.WaitUntilAsync(() => consumer.ConsumeCalls > polls + 3);
+            // The loop is past the held message: with nothing detached any more it has left the group.
+            await KafkaTestData.WaitUntilAsync(() => consumer.Closed, HangGuard);
         }
         finally
         {

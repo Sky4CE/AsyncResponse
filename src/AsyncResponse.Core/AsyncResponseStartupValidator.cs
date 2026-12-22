@@ -19,10 +19,10 @@ internal sealed class AsyncResponseChannelMarker(string name)
     /// <summary>
     /// The channel's RESOLVED default waiter timeout (<c>DefaultTimeout ?? RecoveryStateExpiry</c>),
     /// declared by the channel registration from its bound options — the window a timeout-less
-    /// wait actually runs for. The startup validator requires the durable-flow ledger TTL to
+    /// wait actually runs for. The startup validator warns when the durable-flow ledger TTL does not
     /// out-live it, and the flow engine extends a parked ledger by it, without either referencing
-    /// channel option types. <c>null</c> when the registration declares nothing; both consumers
-    /// then skip their checks.
+    /// channel option types. <c>null</c> when the registration declares nothing; neither consumer
+    /// then acts on it.
     /// </summary>
     public TimeSpan? EffectiveDefaultWaitTimeout { get; init; }
 }
@@ -350,6 +350,23 @@ internal sealed class AsyncResponseStartupValidator(
     DurableFlowObserverLifetimeAudit? _observerAudit = null,
     IServiceProvider? _serviceProvider = null) : IHostedService
 {
+    /// <summary>
+    /// The setup guidance for a missing channel. Thrown by the registrations that need the channel as
+    /// well: the host constructs every hosted service before it starts this validator, and one that
+    /// takes the ingress or the builder otherwise fails there, on a container error that names an
+    /// internal interface.
+    /// </summary>
+    internal const string NoChannelGuidance =
+        "AsyncResponse has no response channel registered. After AddAsyncResponse(), call " +
+        ".WithInMemoryChannel() (AsyncResponse.Core) or .WithRedisChannel() (AsyncResponse.Channels.Redis). " +
+        "Without a channel, waiters can never receive a response.";
+
+    /// <summary>The setup guidance for a missing flow store; shared like <see cref="NoChannelGuidance"/>.</summary>
+    internal const string NoDurableFlowStoreGuidance =
+        "AsyncResponse has no durable-flow state store registered. After AddAsyncResponse(), call " +
+        ".WithInMemoryDurableFlows() (AsyncResponse.Core), a provider registration such as " +
+        ".WithPostgreSqlDurableFlows(...), or .WithDurableFlows<TStore>() for an application-owned store.";
+
     /// <summary>Starts this service.</summary>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -366,10 +383,7 @@ internal sealed class AsyncResponseStartupValidator(
         var channelNames = _channels.Select(c => c.Name).Distinct(StringComparer.Ordinal).ToArray();
 
         if (channelNames.Length == 0)
-            throw new InvalidOperationException(
-                "AsyncResponse has no response channel registered. After AddAsyncResponse(), call " +
-                ".WithInMemoryChannel() (AsyncResponse.Core) or .WithRedisChannel() (AsyncResponse.Channels.Redis). " +
-                "Without a channel, waiters can never receive a response.");
+            throw new InvalidOperationException(NoChannelGuidance);
 
         if (channelNames.Length > 1)
             throw new InvalidOperationException(
@@ -392,12 +406,7 @@ internal sealed class AsyncResponseStartupValidator(
 
         var flowStores = _flowStores.DistinctBy(store => store.StoreType).ToArray();
         if (flowStores.Length == 0)
-        {
-            throw new InvalidOperationException(
-                "AsyncResponse has no durable-flow state store registered. After AddAsyncResponse(), call " +
-                ".WithInMemoryDurableFlows() (AsyncResponse.Core), a provider registration such as " +
-                ".WithPostgreSqlDurableFlows(...), or .WithDurableFlows<TStore>() for an application-owned store.");
-        }
+            throw new InvalidOperationException(NoDurableFlowStoreGuidance);
 
         if (flowStores.Length > 1)
         {
@@ -415,7 +424,7 @@ internal sealed class AsyncResponseStartupValidator(
         if (_flowOptions?.LastOrDefault() is { } engineOptions)
             FlowStateConcurrency.ValidateOptions(engineOptions);
         ValidateEarlyAckDeclarations();
-        ValidateAwaitedStepLedgerCoverage();
+        WarnIfAWaitInsideAStepOutlivesTheLedger();
 
         // Construct the flow store once, here: every provider store validates its options in its
         // constructor, but the store is otherwise resolved only inside per-execution scopes — so a
@@ -442,15 +451,6 @@ internal sealed class AsyncResponseStartupValidator(
         }
     }
 
-    /// <summary>
-    /// An awaited step with no explicit timeout and no <see cref="DurableFlowOptions.DefaultStepTimeout"/>
-    /// waits out the CHANNEL's default timeout, so the ledger's idle TTL must out-live that window:
-    /// with <see cref="DurableFlowOptions.StateExpiry"/> at or below it, the row (and the lease
-    /// renewal anchored on it) is pruned mid-wait — the run becomes unrecoverable and no
-    /// step-timeout fault ever fires. Channels declare their resolved default through the marker;
-    /// a channel that declares nothing skips the check, and a configured
-    /// <c>DefaultStepTimeout</c> makes the channel default unreachable, so the check does not apply.
-    /// </summary>
     /// <summary>
     /// The engine resolves <see cref="DurableFlowOptions"/> through <c>GetRequiredService</c> — the
     /// LAST registration — while this validator enumerates them. A second <c>WithDurableFlows</c>
@@ -505,10 +505,19 @@ internal sealed class AsyncResponseStartupValidator(
         }
     }
 
-    private void ValidateAwaitedStepLedgerCoverage()
+    /// <summary>
+    /// The engine keeps the ledger of an AWAITED step for its whole wait plus
+    /// <see cref="DurableFlowOptions.StateExpiry"/>, whatever timeout the wait resolves to. It cannot
+    /// see a wait flow code makes through the builder inside a <c>StepAsync</c> body: nothing extends
+    /// the ledger while that body runs (a lease renewal does not), so one that waits as long as
+    /// <c>StateExpiry</c> finds the ledger expired and the run lost. Without a timeout of its own such
+    /// a wait takes the CHANNEL's default, so a <c>StateExpiry</c> at or below that default is worth a
+    /// warning — but no failed start, as most apps never wait inside a step. Channels declare their
+    /// resolved default through the marker; one that declares nothing is skipped.
+    /// </summary>
+    private void WarnIfAWaitInsideAStepOutlivesTheLedger()
     {
-        var flowOptions = _flowOptions?.LastOrDefault();
-        if (flowOptions is null || flowOptions.DefaultStepTimeout is not null)
+        if (_flowOptions?.LastOrDefault() is not { } flowOptions)
             return;
 
         foreach (var channel in _channels)
@@ -517,13 +526,11 @@ internal sealed class AsyncResponseStartupValidator(
                 || flowOptions.StateExpiry > effectiveDefault)
                 continue;
 
-            throw new InvalidOperationException(
-                $"{nameof(DurableFlowOptions)}.{nameof(DurableFlowOptions.StateExpiry)} ({flowOptions.StateExpiry}) does not exceed the " +
-                $"{channel.Name} channel's effective default waiter timeout ({effectiveDefault} — DefaultTimeout, or RecoveryStateExpiry " +
-                "when DefaultTimeout is null). An awaited step without an explicit timeout waits out that default, and a ledger whose TTL " +
-                "does not out-live the wait is pruned mid-wait: the run becomes unrecoverable and no step-timeout fault ever fires. " +
-                $"Raise StateExpiry above the channel default, shorten the channel default, or set " +
-                $"{nameof(DurableFlowOptions)}.{nameof(DurableFlowOptions.DefaultStepTimeout)}.");
+            _logger?.LogWarning(
+                "DurableFlowOptions.StateExpiry ({StateExpiry}) does not exceed the {Channel} channel's effective default waiter timeout ({DefaultWaitTimeout} — DefaultTimeout, or RecoveryStateExpiry when DefaultTimeout is null). Awaited steps are covered: their ledger is kept for the whole wait plus StateExpiry. A wait made through IAsyncResponseBuilder inside a StepAsync body is not: without a timeout of its own it can outlast the run's ledger, which expires during the step, and the run is lost. Raise StateExpiry above the channel default, shorten the channel default, or give such waits a shorter timeout.",
+                flowOptions.StateExpiry,
+                channel.Name,
+                effectiveDefault);
         }
     }
 
@@ -575,14 +582,6 @@ internal sealed class AsyncResponseStartupValidator(
     }
 
     /// <summary>
-    /// Fails fast on watchdog misconfiguration: a non-positive interval spins the scan loop, a
-    /// non-positive stale threshold flags every entry, and an out-of-range delay (negative, or
-    /// beyond the timer ceiling) throws deep inside <see cref="Task.Delay(TimeSpan)"/> long after
-    /// registration. <c>StaleAfter</c> is only ever compared against entry age, so it needs no
-    /// ceiling; <c>Interval</c> and <c>StartupDelay</c> arm timers, and zero is a valid startup
-    /// delay ("scan immediately").
-    /// </summary>
-    /// <summary>
     /// Rejects an inbound size budget that would silently swallow traffic. The guard acknowledges
     /// oversized messages without dispatch, so a zero or negative limit does not fail loudly — it
     /// quietly drops EVERY non-empty message on both the response and worker routes and reports
@@ -601,6 +600,14 @@ internal sealed class AsyncResponseStartupValidator(
         }
     }
 
+    /// <summary>
+    /// Fails fast on watchdog misconfiguration: a non-positive interval spins the scan loop, a
+    /// non-positive stale threshold flags every entry, and an out-of-range delay (negative, or
+    /// beyond the timer ceiling) throws deep inside <see cref="Task.Delay(TimeSpan)"/> long after
+    /// registration. <c>StaleAfter</c> is only ever compared against entry age, so it needs no
+    /// ceiling; <c>Interval</c> and <c>StartupDelay</c> arm timers, and zero is a valid startup
+    /// delay: the first scan then waits only for its share of the jitter.
+    /// </summary>
     private static void ValidateWatchdogOptions(AsyncResponseWatchdogOptions watchdog)
     {
         const string optionsPath = $"{nameof(AsyncResponseOptions)}.{nameof(AsyncResponseOptions.Watchdog)}";

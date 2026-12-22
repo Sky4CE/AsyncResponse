@@ -11,8 +11,9 @@ namespace AsyncResponse.Transports.Kafka;
 /// <remarks>
 /// The correlation id is carried in a message header and doubles as the partition key, so all jobs
 /// of one flow stay ordered within their partition; jobs without a correlation id are spread
-/// round-robin. The producer is idempotent with <c>acks=all</c>, and transient broker failures are
-/// retried with bounded exponential backoff before the exception is returned to the caller.
+/// randomly over the partitions. The producer is idempotent with <c>acks=all</c>, and transient
+/// broker failures are retried with bounded exponential backoff before the exception is returned to
+/// the caller.
 /// </remarks>
 public sealed class KafkaWorkerTransport : IWorkerTransport
 {
@@ -92,11 +93,10 @@ public sealed class KafkaWorkerTransport : IWorkerTransport
     /// Refuses a job whose dead-letter copy could never fit the producer's <c>message.max.bytes</c>
     /// (from <see cref="KafkaAsyncResponseTransportOptions.ConfigureProducer"/>, default 1,000,000):
     /// the copy carries the record plus the burial headers, and only the two exception-text headers
-    /// can be shortened. A job within that margin of the limit was accepted here, failed its
-    /// handler, and could then never be buried — librdkafka rejects the copy locally on every
-    /// attempt — so the worker subscriber restarted on it for ever, re-running the handler each
-    /// time, with its partition stalled. Checked only while dead-lettering is enabled (without it
-    /// nothing is ever copied, and librdkafka still enforces the limit itself).
+    /// can be shortened. A job within that margin of the limit, accepted here, would fail its
+    /// handler and could then never be buried — librdkafka rejects the copy locally on every
+    /// attempt — so its partition would stay stalled on it. Checked only while dead-lettering is
+    /// enabled (without it nothing is ever copied, and librdkafka still enforces the limit itself).
     /// </summary>
     private void ThrowIfCannotBeBuried(string? key, byte[] payload, IReadOnlyList<KafkaTransportHeader> headers)
     {
@@ -149,7 +149,7 @@ internal sealed class KafkaRecordTooLargeException(string topic, long recordByte
     : InvalidOperationException(
         $"The worker job for Kafka topic '{topic}' encodes to about {recordBytes} bytes (key, value and headers), and its dead-letter copy " +
         $"would add up to {burialBytes} bytes of burial headers — over the producer's message.max.bytes ({messageMaxBytes}), so a failed " +
-        "run of it could never be buried and the worker subscriber would restart on it for ever. Nothing was published. Put large " +
+        "run of it could never be buried and would stall its partition for good. Nothing was published. Put large " +
         "arguments behind a claim check (persist the data and pass a reference), or raise MessageMaxBytes through " +
         $"{nameof(KafkaAsyncResponseTransportOptions)}.{nameof(KafkaAsyncResponseTransportOptions.ConfigureProducer)} (and the topics' " +
         "max.message.bytes on the broker).")

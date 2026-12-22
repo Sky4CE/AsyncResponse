@@ -40,10 +40,9 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
     /// <summary>Handles the delivered message.</summary>
     protected abstract Task HandleMessageAsync(AzureServiceBusTransportDelivery delivery, CancellationToken cancellationToken);
 
-    /// <summary>Runs this background operation until cancellation is requested.</summary>
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c> no
+    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
     /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
     /// background-exception handling — or never, when a fast stop discards the queued work —
     /// instead of failing host startup synchronously.
@@ -196,10 +195,13 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
             // Whenever the host stop ends the attempt — an OCE out of the receive, or the loop
             // condition after a batch whose handler outlived the stop — close under the budget
             // the validator sums for it. Left to `await using`, ServiceBusReceiver.DisposeAsync
-            // closes with no token at all, so a namespace stalling the link drain or detach held
-            // the stop past the host budget. (Closed here, the later dispose is a no-op.)
-            if (stoppingToken.IsCancellationRequested)
-                await CloseReceiverAsync(receiver, queue, stopBudget.Remaining()).ConfigureAwait(false);
+            // closes with no token at all, so a namespace stalling the link drain held the stop
+            // past the host budget — and, after a receive fault, the retry. Bounded here, the later
+            // dispose waits for nothing: the receiver is closed, or its close has been given up.
+            await CloseReceiverAsync(
+                receiver,
+                queue,
+                stoppingToken.IsCancellationRequested ? stopBudget.Remaining() : Options.ShutdownTimeout).ConfigureAwait(false);
         }
     }
 
@@ -221,9 +223,9 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
         var shutdown = new CancellationTokenSource(budget, Clock);
         try
         {
-            // The token bounds the link drain; WaitAsync bounds the rest, since the SDK detaches
-            // the link with CancellationToken.None. Called even with nothing left: the close marks
-            // the receiver closed, so the later `await using` dispose cannot close it unbounded.
+            // The token bounds the link drain, the one step the SDK waits for; WaitAsync also
+            // covers a close that ignores its token. Called even with nothing left: only a close
+            // given up here keeps the later `await using` dispose from waiting for the drain unbounded.
             await receiver.CloseAsync(shutdown.Token).WaitAsync(budget, Clock).ConfigureAwait(false);
             shutdown.Dispose();
         }
@@ -329,13 +331,17 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
                 // renewal beat racing the handler's Complete/Abandon/DeadLetter found the message
                 // still unsettled, renewed a lock the settle had just released and logged it as
                 // lost mid-processing — a false alarm on every such race. The settlement delegates
-                // mark the message first; the sweep re-checks the mark before each renew and
-                // treats a failure behind it as the race it is (SQS tracked-delivery parity).
+                // mark the message first, and the sweep treats a failure behind the mark as the
+                // race it is (SQS tracked-delivery parity). A Complete or DeadLetter does not stop
+                // the renewing: the SDK waits 60 s on each try of a hanging one, as long as the
+                // default LockDuration, and a lock left to lapse meanwhile fails the next try with
+                // MessageLockLost — a finished, or given-up, job then runs again. An Abandon does
+                // stop it: that job is to run again, which a lapsed lock brings about as well.
                 var tracked = delivery with
                 {
                     CompleteAsync = () =>
                     {
-                        progress.SuppressRenewal(batchIndex);
+                        progress.MarkSettlementSent(batchIndex);
                         return delivery.CompleteAsync();
                     },
                     AbandonAsync = () =>
@@ -345,7 +351,7 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
                     },
                     DeadLetterAsync = (reason, description) =>
                     {
-                        progress.SuppressRenewal(batchIndex);
+                        progress.MarkSettlementSent(batchIndex);
                         return delivery.DeadLetterAsync(reason, description);
                     }
                 };
@@ -469,10 +475,11 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
                 await Task.Delay(renewalInterval, Clock, cancellationToken).ConfigureAwait(false);
 
                 // Renew from the first unsettled message onward: that covers the message currently in
-                // the handler plus everything still waiting its turn. A message whose handler has
-                // begun settling it is skipped (re-read per message: the handler loop moves on while
-                // the sweep renews one RPC at a time); a renewal that still races the settle RPC
-                // merely fails, and is logged only at Debug — nothing is lost.
+                // the handler plus everything still waiting its turn. A message being abandoned is
+                // skipped (re-read per message: the handler loop moves on while the sweep renews one
+                // RPC at a time); one being completed or dead-lettered is renewed until that has
+                // returned. A renewal that comes after the settle RPC merely fails, and is logged
+                // only at Debug — nothing is lost.
                 for (var i = progress.SettledCount; i < messages.Count; i++)
                 {
                     // The batch finished or the subscriber is stopping: exit quietly between messages
@@ -495,14 +502,16 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
                     }
                     catch (Exception ex) when (IsSettling(progress, i, cancellationToken))
                     {
-                        // The renew raced the handler's own settlement (or the batch's end), which
-                        // released the lock first: nothing is being processed under it any more.
-                        progress.SuppressRenewal(i);
+                        // The renew raced the handler's own settlement, or the batch's end. Only a
+                        // lost lock ends the renewal while the settlement is still on its way;
+                        // anything else is worth another beat.
+                        if (ex is ServiceBusException { Reason: ServiceBusFailureReason.MessageLockLost })
+                            progress.SuppressRenewal(i);
                         SafeLog.Try(
                             (Logger, ex, message.MessageId, queue),
                             static state => state.Logger.LogDebug(
                                 state.ex,
-                                "Renewing the lock of Azure Service Bus message {MessageId} on {Queue} failed after its settlement had begun; nothing is left to renew.",
+                                "Renewing the lock of Azure Service Bus message {MessageId} on {Queue} failed after its settlement had begun; the outcome of the settlement decides whether it redelivers.",
                                 state.MessageId,
                                 state.queue));
                     }
@@ -547,7 +556,10 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
     /// the sweep's own lock-lost mark is set only after this check.
     /// </summary>
     private static bool IsSettling(BatchProgress progress, int index, CancellationToken cancellationToken)
-        => index < progress.SettledCount || progress.IsRenewalSuppressed(index) || cancellationToken.IsCancellationRequested;
+        => index < progress.SettledCount
+            || progress.IsSettlementSent(index)
+            || progress.IsRenewalSuppressed(index)
+            || cancellationToken.IsCancellationRequested;
 
     /// <summary>
     /// One <see cref="AzureServiceBusAsyncResponseOptions.ShutdownTimeout"/> shared by the stop
@@ -571,6 +583,7 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
     private sealed class BatchProgress(int batchSize)
     {
         private readonly bool[] _renewalSuppressed = new bool[batchSize];
+        private readonly bool[] _settlementSent = new bool[batchSize];
         private int _settledCount;
 
         public int SettledCount => Volatile.Read(ref _settledCount);
@@ -579,11 +592,19 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
 
         /// <summary>
         /// Marks the message at <paramref name="index"/> as beyond renewal — its lock lost, or its
-        /// handler settling it; the sweep leaves it alone.
+        /// job being abandoned; the sweep leaves it alone.
         /// </summary>
         public void SuppressRenewal(int index) => Volatile.Write(ref _renewalSuppressed[index], true);
 
         public bool IsRenewalSuppressed(int index) => Volatile.Read(ref _renewalSuppressed[index]);
+
+        /// <summary>
+        /// Marks that the Complete or DeadLetter of the message at <paramref name="index"/> is on its
+        /// way. Read only to judge a renewal that failed; it does not stop the renewing.
+        /// </summary>
+        public void MarkSettlementSent(int index) => Volatile.Write(ref _settlementSent[index], true);
+
+        public bool IsSettlementSent(int index) => Volatile.Read(ref _settlementSent[index]);
     }
 }
 

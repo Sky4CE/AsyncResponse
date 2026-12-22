@@ -77,15 +77,14 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
     protected CancellationToken IntakeClosing => _intakeGate?.HostStopping ?? CancellationToken.None;
 
     /// <summary>
-    /// True when the channel <paramref name="delivery"/> arrived on is already gone. RabbitMQ.Client
-    /// (7.x) keeps dispatching the deliveries it had buffered when a channel shuts down — its
-    /// consumer dispatcher only refuses NEW ones, and cancels each buffered delivery's
-    /// <see cref="RabbitMqDelivery.CancellationToken"/> — while the broker has already requeued every
-    /// un-ACKed delivery of that channel for the next attempt or a peer. A handler started on one of
-    /// them runs the job a second time beside that redelivery, and its settle can only fail; so it
-    /// is started and settled not at all. The token is the precise signal (it also covers an
-    /// automatically recovered channel object that reports open again); <c>IsOpen</c> covers a
-    /// caller that passes no token.
+    /// True when the broker has already taken <paramref name="delivery"/> back: the channel it arrived
+    /// on is gone, or its consumer was cancelled for holding a delivery past the broker's
+    /// <c>consumer_timeout</c>. The deliveries this process had received but not started still wait
+    /// their turn here, while the broker hands them to the next attempt or a peer. A handler started on one of them runs the job a second time beside that redelivery, and
+    /// its settle can only fail; so it is started and settled not at all. The delivery's
+    /// <see cref="RabbitMqDelivery.CancellationToken"/> is the precise signal (it also covers a consumer
+    /// cancelled on a channel that stays open, and an automatically recovered channel object that
+    /// reports open again); <c>IsOpen</c> covers a caller that passes no token.
     /// </summary>
     protected static bool DeliveryChannelGone(RabbitMqDelivery delivery, IRabbitMqChannel channel)
         => delivery.CancellationToken.IsCancellationRequested || !channel.IsOpen;
@@ -95,7 +94,7 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
         => SafeLog.Try(
             (Logger, delivery.DeliveryTag, Queue: _queue),
             static state => state.Logger.LogDebug(
-                "RabbitMQ delivery {DeliveryTag} on {Queue} was buffered by the client when its channel shut down; not starting it — the broker already requeued it.",
+                "RabbitMQ delivery {DeliveryTag} on {Queue} was still waiting for its turn when its channel or consumer was lost; not starting it — the broker redelivers it.",
                 state.DeliveryTag,
                 state.Queue));
 
@@ -472,8 +471,8 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
     /// <summary>
     /// Binds the channel of the subscriber attempt that is about to consume; disposing the returned
     /// handle unbinds it when that attempt ends. The dispatcher lives as long as the hosted
-    /// subscriber and is fed by every attempt, so only a dispatcher that works after the delivery
-    /// callback returns needs to know which channel is the live one.
+    /// subscriber and is fed by every attempt, so only a dispatcher that still works on a delivery
+    /// after <see cref="HandleAsync"/> returned needs to know which channel is the live one.
     /// </summary>
     public virtual IDisposable AttachChannel(IRabbitMqChannel channel) => NoChannelAttachment.Instance;
 
@@ -650,13 +649,13 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         }
     }
 
-    /// <summary>Delivery callbacks currently inside <see cref="HandleAsync"/>.</summary>
+    /// <summary>Deliveries currently inside <see cref="HandleAsync"/>.</summary>
     private int _inFlight;
 
     /// <summary>Set once by <see cref="DisposeAsync"/>: no further delivery starts its handler.</summary>
     private int _stopping;
 
-    /// <summary>Completed by the last in-flight callback to leave once <see cref="_stopping"/> is set.</summary>
+    /// <summary>Completed by the last in-flight delivery to leave once <see cref="_stopping"/> is set.</summary>
     private TaskCompletionSource? _idle;
 
     private static TimeSpan ResolveInFlightDrainTimeout(
@@ -705,14 +704,14 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         CancellationToken subscriberCancellationToken)
     {
         // Counted BEFORE the stop check (DisposeAsync sets the flag, then reads the count), so a
-        // callback racing the stop either sees the flag or is waited for — never neither.
+        // delivery racing the stop either sees the flag or is waited for — never neither.
         Interlocked.Increment(ref _inFlight);
         try
         {
-            // A stopping subscriber starts nothing new: RabbitMQ.Client keeps dispatching the
-            // deliveries it had already buffered after the consumer cancel, and a handler started
-            // now would be cut off by the channel close anyway — its side effects run, the broker
-            // requeues it, and a peer runs it again. Left un-ACKed, it is redelivered unstarted.
+            // A stopping subscriber starts nothing new: the deliveries it had received before the
+            // consumer cancel still come up one by one, and a handler started now would be cut off
+            // by the channel close anyway — its side effects run, the broker requeues it, and a peer
+            // runs it again. Left un-ACKed, it is redelivered unstarted.
             if (subscriberCancellationToken.IsCancellationRequested || Volatile.Read(ref _stopping) != 0)
                 return;
 
@@ -722,9 +721,9 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             if (IntakeClosed)
                 return;
 
-            // The delivery's channel already died (a broker restart, a network blip,
-            // consumer_timeout, a 406): the client still hands over what it had buffered, but the
-            // broker requeued it at the close. Started nothing, settled nothing.
+            // The broker already took the delivery back (a broker restart, a network blip,
+            // consumer_timeout, a 406): it was received, but the next attempt or a peer gets it
+            // again. Started nothing, settled nothing.
             if (DeliveryChannelGone(delivery, channel))
             {
                 ReportDeliveryChannelGone(delivery);
@@ -742,10 +741,10 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
 
     /// <summary>
     /// The subscriber is stopping and its consumer has been canceled: waits (bounded) for the
-    /// handler still running in a delivery callback, so its ACK lands on the still-open channel
-    /// instead of the close requeueing a delivery whose work is about to finish — a peer then ran
-    /// the job a second time on every deploy. Past the bound the close goes ahead, and the broker
-    /// redelivers the still-unacknowledged delivery (at-least-once). Idempotent.
+    /// handler still running, so its ACK lands on the still-open channel instead of the close
+    /// requeueing a delivery whose work is about to finish — a peer then ran the job a second time
+    /// on every deploy. Past the bound the close goes ahead, and the broker redelivers the
+    /// still-unacknowledged delivery (at-least-once). Idempotent.
     /// </summary>
     public override async ValueTask DisposeAsync()
     {
@@ -947,8 +946,8 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 // while its channel stays open — leaving it unsettled only pinned one prefetch
                 // credit, and PrefetchCount failed parks later the consumer received nothing at
                 // all, most likely during the very incident that is filling the park queue. The
-                // pause keeps the requeue → redeliver → failed-park loop off broker rate; it runs
-                // inside the delivery callback, so this channel's deliveries wait with it.
+                // pause keeps the requeue → redeliver → failed-park loop off broker rate; deliveries
+                // are handled one at a time, so this consumer's others wait with it.
                 var retryDelay = AsyncResponseRetry.Backoff(
                     Interlocked.Increment(ref _consecutiveParkFailures),
                     TransportOptions.SubscriberRetryBaseDelay,
@@ -1000,9 +999,9 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
 
     private async ValueTask TryNackAsync(RabbitMqDelivery delivery, IRabbitMqChannel channel, bool requeue)
     {
-        // Never throw from here: this runs inside the client's delivery callback, and an escaped
-        // exception would leave the delivery neither ACKed nor NACKed — a prefetch credit pinned
-        // with no app-visible trace and the requeue/reject decision silently lost.
+        // Never throw from here: whatever escapes a delivery is swallowed by the consumer's pump and
+        // would leave the delivery neither ACKed nor NACKed — a prefetch credit pinned with no
+        // app-visible trace and the requeue/reject decision silently lost.
         // A closed channel already returned every un-ACKed delivery to the queue; NACKing it would throw.
         if (!channel.IsOpen)
         {
@@ -1137,20 +1136,14 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
         if (IntakeClosed)
             return;
 
-        // The delivery's channel already died: enqueued and ACKed (the ACK only fails), it ran
-        // beside the copy the broker requeued at the close. Started nothing, settled nothing.
+        // The broker already took the delivery back: enqueued and ACKed (an ACK the broker refuses
+        // or ignores), it would run beside the redelivery. Started nothing, settled nothing.
         if (DeliveryChannelGone(delivery, channel))
         {
             ReportDeliveryChannelGone(delivery);
             return;
         }
 
-        // The client owns the delivery body's memory only until the consumer callback returns
-        // ("Accessing the body at a later point is unsafe as its memory can be already
-        // released" — RabbitMQ.Client v7). This dispatcher hands the delivery to background
-        // workers that read the body after the callback, so materialize a private copy now.
-        // The awaiting dispatcher consumes the body inside the callback and stays zero-copy.
-        delivery = delivery with { Body = delivery.Body.ToArray() };
         _channel = channel;
 
         Interlocked.Increment(ref _pendingCount);
@@ -1158,9 +1151,10 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
         {
             // Saturated: wait for a worker to free a slot instead of NACKing. The early ACK below has
             // already released the prefetch credit, so QoS cannot bound a NACK/redeliver cycle — the
-            // broker would redeliver within ~1 RTT and spin at network rate. RabbitMQ.Client dispatches
-            // a channel's deliveries sequentially, so blocking here pauses this channel's delivery
-            // loop, which is the actual backpressure (mirrors the Kafka pause and the NATS wait).
+            // broker would redeliver within ~1 RTT and spin at network rate. A consumer's deliveries
+            // are handled one at a time, so waiting here leaves the ones behind this one un-ACKed
+            // until prefetch stops the broker sending more, which is the actual backpressure
+            // (mirrors the Kafka pause and the NATS wait).
             SafeLog.Try(
                 this,
                 static dispatcher => dispatcher.Logger.LogDebug(
@@ -1173,8 +1167,8 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
             // after the broker already requeued that un-ACKed delivery for the next attempt — and
             // the job would run twice. And with host stop (a worker subscriber only): a delivery
             // received but not yet enqueued is handed back, never settled first. The delivery's own
-            // token is the earliest "channel died" signal (the client cancels it at the shutdown,
-            // before the attempt notices and unwinds its attachment).
+            // token is the earliest sign that the broker took it back (cancelled as the channel dies
+            // or the consumer times out, before the attempt notices and unwinds its attachment).
             using var parked = CancellationTokenSource.CreateLinkedTokenSource(
                 [subscriberCancellationToken, AttachmentEnded(channel), IntakeClosing, delivery.CancellationToken]);
             try
@@ -1186,8 +1180,7 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
                 // Subscriber stopping, its attempt ending, host stop, or dispatcher draining while
                 // parked: the delivery was never enqueued (and never ACKed), so hand it back to the
                 // broker — one NACK, not a spin (should the broker hand it straight back, the checks
-                // above leave it un-ACKed). A closed channel requeues the un-ACKed delivery on its
-                // own; never throw from here, this runs inside the client's delivery callback.
+                // above leave it un-ACKed). One the broker has already taken back needs none.
                 Interlocked.Decrement(ref _pendingCount);
                 await TryRequeueAsync(delivery, channel).ConfigureAwait(false);
                 return;
@@ -1413,7 +1406,7 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
     /// Cancelled when the attempt that attached <paramref name="channel"/> ends — and already
     /// cancelled for a channel that is not the attached one. Every attempt attaches its channel
     /// before it consumes, so a delivery whose channel is not attached arrived on an attempt that has
-    /// already unwound: the client's buffered tail of a dead channel, which the broker requeued. A
+    /// already unwound: the unhandled tail of a dead channel, which the broker requeued. A
     /// never-cancelled token there let its park outlive the channel, land in the queue later and run
     /// the job beside the redelivery.
     /// </summary>
@@ -1488,8 +1481,9 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
 
     private async ValueTask TryRequeueAsync(RabbitMqDelivery delivery, IRabbitMqChannel channel)
     {
-        // A closed channel already returned every un-ACKed delivery to the queue; NACKing it would
-        // throw (or, on a recovered channel object, name a stale delivery tag).
+        // The broker requeued it when it closed the channel, or does when this attempt closes the
+        // channel of a consumer it cancelled; NACKing it would throw (or name a delivery tag that is
+        // no longer this consumer's).
         if (DeliveryChannelGone(delivery, channel))
             return;
 
@@ -1597,21 +1591,30 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
 
         if (settled is not null)
         {
-            var notified = 0;
-            foreach (var (delivery, lapsed) in settled)
-            {
-                if (budget.IsCancellationRequested)
-                    break;
+            // Off the stop path (StopTimeReports): a callback that works synchronously, or blocks its
+            // thread, would hold the stop before there is anything to stop waiting for.
+            var budgetToken = budget.Token;
+            var invoked = 0;
+            await StopTimeReports.RunAsync(
+                async () =>
+                {
+                    foreach (var (delivery, lapsed) in settled)
+                    {
+                        if (budgetToken.IsCancellationRequested)
+                            break;
 
-                await NotifyBackgroundFailureAsync(delivery, lapsed, _queueName, _role, budget.Token).ConfigureAwait(false);
-                notified++;
-            }
+                        Interlocked.Increment(ref invoked);
+                        await NotifyBackgroundFailureAsync(delivery, lapsed, _queueName, _role, budgetToken).ConfigureAwait(false);
+                    }
+                },
+                budgetToken).ConfigureAwait(false);
 
-            if (notified < settled.Count)
+            var left = settled.Count - Volatile.Read(ref invoked);
+            if (left > 0)
             {
                 SafeLog.Try(() => Logger.LogWarning(
                     "OnBackgroundFailure was not invoked for {Count} lapsed already-ACKed RabbitMQ deliveries on {Queue}: the {Reserve} reserved after the drain budget lapsed ran out first. Their dead-letter outcome is logged per delivery above.",
-                    settled.Count - notified,
+                    left,
                     _queueName,
                     reserve));
             }

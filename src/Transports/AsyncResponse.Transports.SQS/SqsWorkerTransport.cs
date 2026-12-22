@@ -306,13 +306,22 @@ public sealed class SqsWorkerTransport : IWorkerTransport, IDelayedWorkerTranspo
         }
     }
 
-    /// <summary>Classifies AWS SQS send failures worth retrying at the transport level.</summary>
+    /// <summary>
+    /// Classifies AWS SQS send failures worth retrying at the transport level: throttling (by SQS,
+    /// or by the KMS key of an encrypted queue), a 5xx, and a connection that was refused, reset or
+    /// could not be resolved — which the SDK hands over as the raw network exception once its own
+    /// tries, only milliseconds apart, are spent. A <see cref="TimeoutException"/> is left out: the
+    /// SDK has then waited out its request timeout (100 s) on every try, and each further round
+    /// would hold the publisher for minutes.
+    /// </summary>
     internal static bool IsTransient(Exception exception)
-        => exception is AmazonSQSException sqsException
-            && (sqsException.Retryable is not null
-                || sqsException.StatusCode >= HttpStatusCode.InternalServerError
-                || string.Equals(sqsException.ErrorCode, "RequestThrottled", StringComparison.Ordinal)
-                || string.Equals(sqsException.ErrorCode, "ThrottlingException", StringComparison.Ordinal));
+        => exception is HttpRequestException or IOException or System.Net.Sockets.SocketException
+            || (exception is AmazonSQSException sqsException
+                && (sqsException.Retryable is not null
+                    || sqsException.StatusCode >= HttpStatusCode.InternalServerError
+                    || sqsException is Amazon.SQS.Model.KmsThrottledException
+                    || string.Equals(sqsException.ErrorCode, "RequestThrottled", StringComparison.Ordinal)
+                    || string.Equals(sqsException.ErrorCode, "ThrottlingException", StringComparison.Ordinal)));
 
     /// <summary>Releases resources held by this instance.</summary>
     public async ValueTask DisposeAsync()

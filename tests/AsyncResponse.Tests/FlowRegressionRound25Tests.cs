@@ -139,13 +139,16 @@ public sealed class FlowRegressionRound25Tests
         return services.BuildServiceProvider();
     }
 
-    private static AsyncResponseStartupValidator CreateValidator(IServiceProvider provider)
+    private static AsyncResponseStartupValidator CreateValidator(
+        IServiceProvider provider,
+        ILogger<AsyncResponseStartupValidator>? logger = null)
         => new(
             provider.GetServices<AsyncResponseChannelMarker>(),
             provider.GetServices<AsyncResponseTransportMarker>(),
             provider.GetServices<AsyncResponseDurableFlowStoreMarker>(),
             provider.GetRequiredService<IOptions<AsyncResponseOptions>>(),
-            provider.GetServices<DurableFlowOptions>());
+            provider.GetServices<DurableFlowOptions>(),
+            logger);
 
     [Fact]
     public async Task StoreLifetimeChangedAfterTheFluentChain_FailsFastAtStartup()
@@ -314,35 +317,39 @@ public sealed class FlowRegressionRound25Tests
         Assert.Equal(FlowRunStatus.Succeeded, await run.WaitForFinishedAsync());
     }
 
-    [Fact]
-    public async Task TimeoutLessAwaits_LedgerTtlNotAboveTheChannelDefault_FailFastAtStartup()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LedgerTtlNotAboveTheChannelDefault_WarnsAtStartup_AboutWaitsMadeInsideAStep(bool withDefaultStepTimeout)
     {
-        // Regression (r25): with no per-call timeout and no DefaultStepTimeout, the channel
-        // resolves the wait to its own default — and nothing cross-validated that window against
-        // StateExpiry. A 30-day channel default under a 14-day ledger TTL pruned the row (and the
-        // lease anchor) mid-wait: the run was unrecoverable and no step-timeout fault ever fired.
+        // A 30-day channel default over a 14-day ledger TTL used to fail the start, because an awaited
+        // step without a timeout was said to out-live its ledger. It cannot: the engine keeps that
+        // ledger for the whole wait plus StateExpiry. What nothing extends is the ledger behind a wait
+        // made through the builder inside a StepAsync body, and DefaultStepTimeout, which used to
+        // switch the rule off, does not bound such a wait. So the combination starts, with a warning
+        // that names the wait it is about.
+        var log = new CollectingLogger();
         await using var provider = BuildValidatorProvider(
             channelDefaultTimeout: TimeSpan.FromDays(30),
             stateExpiry: TimeSpan.FromDays(14),
-            defaultStepTimeout: null);
+            defaultStepTimeout: withDefaultStepTimeout ? TimeSpan.FromDays(7) : null);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => CreateValidator(provider).StartAsync(CancellationToken.None));
+        await CreateValidator(provider, log.For<AsyncResponseStartupValidator>()).StartAsync(CancellationToken.None);
 
-        Assert.Contains(nameof(DurableFlowOptions.StateExpiry), ex.Message, StringComparison.Ordinal);
-        Assert.Contains("default waiter timeout", ex.Message, StringComparison.Ordinal);
+        var warning = Assert.Single(log.Messages);
+        Assert.Contains(nameof(DurableFlowOptions.StateExpiry), warning, StringComparison.Ordinal);
+        Assert.Contains("inside a StepAsync body", warning, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task LedgerCoverage_PassesWhenTheTtlExceedsTheDefault_OrAStepTimeoutIsConfigured()
+    public async Task LedgerTtlAboveTheChannelDefault_StartsWithoutAWarning()
     {
-        await using (var covered = BuildValidatorProvider(TimeSpan.FromDays(30), TimeSpan.FromDays(31), defaultStepTimeout: null))
-            await CreateValidator(covered).StartAsync(CancellationToken.None);
+        var log = new CollectingLogger();
+        await using var covered = BuildValidatorProvider(TimeSpan.FromDays(30), TimeSpan.FromDays(31), defaultStepTimeout: null);
 
-        // A configured DefaultStepTimeout makes the channel default unreachable for awaited
-        // steps, so the combination is legitimate.
-        await using (var stepBound = BuildValidatorProvider(TimeSpan.FromDays(30), TimeSpan.FromDays(14), defaultStepTimeout: TimeSpan.FromDays(7)))
-            await CreateValidator(stepBound).StartAsync(CancellationToken.None);
+        await CreateValidator(covered, log.For<AsyncResponseStartupValidator>()).StartAsync(CancellationToken.None);
+
+        Assert.Empty(log.Messages);
     }
 
     private static ServiceProvider BuildValidatorProvider(

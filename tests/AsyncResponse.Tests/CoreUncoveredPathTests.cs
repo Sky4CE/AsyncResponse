@@ -81,12 +81,15 @@ public sealed class CoreUncoveredPathTests
                 {
                     Enabled = true,
                     StartupDelay = TimeSpan.Zero,
-                    // The first scan runs immediately after StartupDelay; Interval only paces the
-                    // SECOND. Keep it far beyond the test's lifetime so exactly one scan can ever
-                    // run — with a 20 ms interval, a loaded runner could squeeze a second scan in
-                    // before StopAsync, and the exactly-one activity assertion below flaked
+                    // The first scan runs right after StartupDelay plus the jitter; Interval only
+                    // paces the SECOND. Keep it far beyond the test's lifetime so exactly one scan
+                    // can ever run — with a 20 ms interval, a loaded runner could squeeze a second
+                    // scan in before StopAsync, and the exactly-one activity assertion below flaked
                     // (observed on CI's macos-latest).
                     Interval = TimeSpan.FromMinutes(5),
+                    // The default jitter is 10% of that interval: the first scan came up to 30 real
+                    // seconds in, right at the deadline below.
+                    IntervalJitter = TimeSpan.Zero,
                     StaleAfter = StaleAfter
                 }
             }),

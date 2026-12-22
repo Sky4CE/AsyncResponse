@@ -97,10 +97,13 @@ receives **that materialized instance** — regardless of the callback parameter
 Declaring the parameter as `object`, `IAsyncResponsePayload`, a base class, or the concrete type all
 work; guards like `payload is OrderResult` behave identically to the live path.
 
-So one `object`-typed callback can serve several payload types. If the recorded payload type
-cannot be resolved or materialized (renamed or removed across a deploy, or a generic argument from
-an assembly this process has not loaded — resolution never loads one), the response goes to the
-failure callback with the raw payload attached; an unresolvable name is counted on
+So one `object`-typed callback can serve several payload types. The payload type does not have to be
+loaded yet: a process that has just restarted loads the assemblies the application references the
+first time a recorded name is not found, and then looks again. If the type still cannot be resolved
+(renamed or removed across a deploy, or defined in an assembly the application does not reference)
+or the payload does not materialize as it, the response goes to the failure callback with the raw
+payload attached, as an `AsyncResponseDomainFailureException` whose message says it could not be
+classified. An unresolvable name is also logged at error level and counted on
 `asyncresponse.type_resolution.unresolved` (see [security.md](security.md#type-resolution-for-plugins--assemblyloadcontext)).
 
 ## Registering recovery callbacks
@@ -246,6 +249,10 @@ to read every registration (the newer one a rolling upgrade is bringing up) sett
   [recovery-state durability](#recovery-state-durability)) — throws
   `RecoveryStateUnconfirmedException` and is handled the same way: nothing dispatched, the
   ingress's ladder, then redelivery without `SetException` escalation.
+- So is a response channel that stays out of reach for the whole ladder: a lost connection, a client
+  timeout, a database that is failing over. The failure would travel through that same channel, and
+  one that got through just as it came back would fail the waiter of a response that had never been
+  delivered.
 - A refused lookup still yields to a live waiter that subscribed in the snapshot race: the response
   is handed back for live delivery rather than failed.
 - The broker ingress propagates the exception without `SetException` escalation (that dispatch would
@@ -367,36 +374,59 @@ Recovery state lives in the durable channel's store and survives a redeploy:
   again (see [shared-correlation recovery](#shared-correlation-recovery)).
 
   **Waiter-liveness probing** asks every endpoint `PUBSUB NUMSUB` concurrently. A positive count
-  anywhere proves a live waiter; a zero is conclusive only once every endpoint that could hold the
-  subscription has answered:
+  anywhere proves a live waiter. A zero is conclusive only once every endpoint that may hold the
+  subscription, as far as this process knows, has answered: the primary-flagged ones, and each replica
+  that this process has known as a primary (a node that is demoted in place keeps its subscriptions) or
+  has seen a subscriber on. It does not wait for any other replica, although one can hold a waiter: a
+  node demoted before this process started, or one the waiter moved to with no probe since.
 
-  - Every primary-flagged endpoint must answer, except one this process saw disconnect **at least
+  - Each of these endpoints must answer, except one this process saw disconnect **at least
     90 seconds** ago. The grace covers a failover whose waiters have not yet re-subscribed on the
     promoted node (StackExchange.Redis moves subscriptions once it learns the new topology — at the
     latest on its `ConfigCheckSeconds` check, 60 s by default); raise `ConfigCheckSeconds` and a
-    waiter can take longer than the grace to follow. The clock starts at the multiplexer's
-    `ConnectionFailed` and resets when the endpoint is seen connected again. An endpoint this
+    waiter can take longer than the grace to follow. The clock starts when this process notices the
+    outage: at the multiplexer's `ConnectionFailed` or, for a node that went silent without one, at
+    the first lost-subscriber publish or watchdog scan that finds it disconnected. The grace keeps
+    running when the new topology calls the node a replica or no longer lists it. An endpoint this
     process never saw connected gets no grace.
-  - A primary-flagged endpoint that came back from a disconnection this process saw keeps its own
-    zero **unknown for 90 seconds** after the restore. The outage that dropped this process's
-    connection (a restart, a patch, a failover behind one DNS name) dropped every client's,
-    and each re-subscribes on its own reconnect schedule (StackExchange.Redis backs off up to 10 s
-    between attempts by default; a client whose socket died silently notices only at its next
-    keep-alive). The process that reconnects first would otherwise publish into that gap, read
-    `PUBLISH 0` and `NUMSUB 0`, and consume a live waiter's registration: the recovery callback
-    ran and the waiter, back a moment later, timed out as well. The first connection starts no
-    grace. A waiter-only blip (only the waiter's connection dropped) is invisible to the publisher
-    and not covered.
+  - A primary that is back keeps a zero **unknown for 90 seconds** after the reconnect, even when the
+    multiplexer replaced the connection without reporting a failure. The outage that dropped this
+    process's connection (a restart, a patch, a failover behind one DNS name) dropped every client's,
+    and each re-subscribes on its own reconnect schedule: StackExchange.Redis backs off up to 10 s
+    between attempts by default, and a client whose connection died silently needs about 65 s to
+    notice ([one setting](configuration.md#channel-options) shortens that). The process that reconnects
+    first would otherwise publish into that gap, read `PUBLISH 0` and `NUMSUB 0`, and consume a live
+    waiter's registration: the recovery callback ran and the waiter, back a moment later, timed out as
+    well. The first connection starts no grace. A waiter-only blip (only the waiter's connection
+    dropped) is invisible to the publisher and not covered.
+  - A node that is back as a replica keeps the time of its outage instead. Until it has stayed up for
+    90 seconds, or a probe has seen a subscriber on it again, it counts as a replica that holds no
+    waiter, so one that keeps restarting does not hold the grace open.
   - Past the grace, outside a cluster one answering primary is the whole answer. In a cluster, with
     a primary-flagged endpoint disconnected, the `CLUSTER NODES` table is read and disconnected
     endpoints are excused only when every slot owner it lists answered. Without the table, an
     endpoint still flagged as a replica is not treated as a possible owner.
-  - Anything less is **unprobeable**: a lost-subscriber publish throws for its caller to retry (the
-    transport redelivers it) instead of consuming a possibly live waiter's registration. Inside the
-    grace a lost response therefore survives only through the response transport's redelivery,
-    whose budget should outlast 90 s — the NATS, PostgreSQL, SQL Server and MongoDB transport
-    defaults (5 attempts × 5 s) do not, nor do Kafka's in-process retries or Service Bus's immediate
-    redeliveries; a response still unrecovered when the budget runs out is dead-lettered.
+  - Anything less is **unprobeable**: a lost-subscriber publish throws
+    `RecoveryStateUnconfirmedException` for its caller to retry (the transport redelivers it, and the
+    ingress never answers it with a failure for the waiter) instead of consuming a possibly live
+    waiter's registration. Inside the grace a lost response therefore survives only through the
+    response transport's redelivery, whose budget should outlast 90 s — the NATS, PostgreSQL, SQL
+    Server and MongoDB transport defaults (5 attempts × 5 s) do not, nor do Kafka's in-process retries
+    or Service Bus's immediate redeliveries; a response still unrecovered when the budget runs out is
+    dead-lettered. That includes a response no waiter is registered for, such as a late duplicate:
+    inside the grace it is retried, and dead-lettered once its delivery budget is spent, instead of
+    dropped.
+
+  **A waiter on another node.** The waiter is not always on the node a publish goes to. With a primary
+  and replicas, StackExchange.Redis moves its subscription to a connected replica when the primary's
+  pub/sub connection is gone for longer than a reconnect takes. That keeps the waiter reachable
+  through a failover, but when the old primary comes back instead, the subscription stays on the
+  replica until the wait ends. In a cluster, it stays on a slot owner that is demoted in place (a
+  planned `CLUSTER FAILOVER`). `PUBLISH` counts only the subscribers of the node it runs on, so an
+  ordinary publish then reports nobody. The channel asks every node, finds the waiter, and publishes
+  once more straight to the node that has it. Such a waiter receives every message twice, first
+  through replication or the cluster bus and then directly: a terminal response completes it at the
+  first copy, and an `Until` predicate sees each progress message twice.
 - **NATS** — a JetStream key-value bucket (`RecoveryBucket`), with a per-entry expiry layered over
   the bucket's `MaxAge`. Updates are revision-conditioned (KV compare-and-set with retries, paced
   like Redis's), so concurrent registrations for one correlation id all survive. Registrations are keyed by
@@ -420,15 +450,25 @@ Recovery state lives in the durable channel's store and survives a redeploy:
   publish: a response a subscriber received but did not acknowledge within
   `DeliveryConfirmationTimeout` counts as delivered and never reaches recovery — including one sent
   to a waiter whose host died without closing its connection, until the server drops that stale
-  subscription at its ping timeout (see [configuration.md](configuration.md#channel-options)).
+  subscription at its ping timeout (see [configuration.md](configuration.md#channel-options)). Before
+  it counts a response as delivered this way, the channel takes up to 2 more seconds to ping the server
+  and to ask once more whether anybody is subscribed. If nobody is, the response goes to recovery after
+  all. If this process's own connection was replaced meanwhile or does not answer, the message may
+  never have reached the server: the publish throws `RecoveryStateUnconfirmedException` and the
+  response is redelivered.
   For **90 seconds after this process's connection reconnects** (never after the first connect),
   "no responders" is unprobeable too: the outage that dropped this connection usually dropped the
   waiters' connections as well, and NATS.Net re-subscribes only once its own reconnect lands, so a
   publisher back first would otherwise consume a live waiter's registration. A lost-subscriber
-  publish inside the window throws and the response survives through the transport's redelivery
-  (the budget note above applies). One server of a cluster restarting while this process stays
-  connected elsewhere gives no client-side signal, so that case is not covered. A waiter timeout
-  longer than `RecoveryStateExpiry` outlives its registration (the bucket's `MaxAge` removes it
+  publish inside the window throws `RecoveryStateUnconfirmedException` and the response survives
+  through the transport's redelivery (the budget note above applies); the ingress never answers it
+  with a failure for the waiter. That includes a response no waiter is registered for, such as a late
+  duplicate: inside the window it is retried, and dead-lettered once its delivery budget is spent,
+  instead of dropped. An idle waiter process whose server vanished without closing the connection can
+  come back later than that; see NATS keep-alive in
+  [configuration.md](configuration.md#channel-options). One server of a cluster restarting while this
+  process stays connected elsewhere gives no client-side signal, so that case is not covered. A waiter
+  timeout longer than `RecoveryStateExpiry` outlives its registration (the bucket's `MaxAge` removes it
   first), so the tail of such a wait has no recovery; the wait still runs, and the channel logs a
   warning the first time it sees one. Raise `RecoveryStateExpiry` (recreating the bucket) to cover
   long waits, including durable-flow steps whose `DefaultStepTimeout` is longer.

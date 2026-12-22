@@ -91,8 +91,10 @@ public sealed class GooglePubSubSubscriberOptions
     /// <see cref="GooglePubSubAckMode.AckAfterHandlerCompletes"/> mode it bounds the wait for the
     /// handlers still running before the subscriber client is stopped, so their Acks land first —
     /// shortened to what <see cref="GooglePubSubAsyncResponseOptions.HostShutdownTimeout"/> still
-    /// leaves after <see cref="GooglePubSubAsyncResponseOptions.ShutdownTimeout"/>, never validated
-    /// (a stop that cannot wait only costs a redelivery). Default: <c>20s</c>.
+    /// leaves after <see cref="GooglePubSubAsyncResponseOptions.ShutdownTimeout"/> and, on the
+    /// response subscriber (stopped first), after the stop path of a worker subscriber that uses
+    /// <see cref="GooglePubSubAckMode.AckAfterEnqueue"/>. Never validated in this mode (a stop that
+    /// cannot wait only costs a redelivery). Default: <c>20s</c>.
     /// </summary>
     public TimeSpan BackgroundDrainTimeout { get; set; } = TimeSpan.FromSeconds(20);
 

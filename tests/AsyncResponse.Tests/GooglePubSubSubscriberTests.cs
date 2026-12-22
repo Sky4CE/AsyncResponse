@@ -784,7 +784,7 @@ public class GooglePubSubSubscriberTests
         // Queued behind the running handler — and ACKed at the broker already.
         Assert.Equal(SubscriberClient.Reply.Ack, await firstHandler(Body("second"), CancellationToken.None));
 
-        first.Fault(new InvalidOperationException("streaming pull UNAVAILABLE"));
+        first.Fault(new InvalidOperationException("streaming pull PERMISSION_DENIED"));
 
         // The supervisor rebuilt the client: the attempt ended, the host did not.
         var secondHandler = await WaitForHandlerAsync(second);
@@ -1000,7 +1000,11 @@ public class GooglePubSubSubscriberTests
 
         Assert.Equal(
             TimeSpan.FromSeconds(expectedSeconds),
-            GooglePubSubSubscriberService.ResolveInFlightDrainBudget(options, subscriberOptions, TimeSpan.FromSeconds(sinceHostStopSeconds)));
+            GooglePubSubSubscriberService.ResolveInFlightDrainBudget(
+                options,
+                subscriberOptions,
+                GooglePubSubSubscriberRole.Worker,
+                TimeSpan.FromSeconds(sinceHostStopSeconds)));
     }
 
     [Fact]
@@ -1340,7 +1344,7 @@ public class GooglePubSubSubscriberTests
                     failures.Add(context.Message.MessageId);
                 return ValueTask.CompletedTask;
             }
-        }.UseAckAfterEnqueue(1, 8, TimeSpan.FromMilliseconds(400));
+        }.UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(2)); // the last quarter of it surfaces what is still queued
         var dispatcher = GooglePubSubMessageDispatcher.Create(
             async (_, _) =>
             {
@@ -1356,7 +1360,7 @@ public class GooglePubSubSubscriberTests
         try
         {
             Assert.Equal(SubscriberClient.Reply.Ack, await dispatcher.HandleAsync(new PubsubMessage { MessageId = "m1" }, CancellationToken.None));
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
             Assert.Equal(SubscriberClient.Reply.Ack, await dispatcher.HandleAsync(new PubsubMessage { MessageId = "m2" }, CancellationToken.None));
             Assert.Equal(SubscriberClient.Reply.Ack, await dispatcher.HandleAsync(new PubsubMessage { MessageId = "m3" }, CancellationToken.None));
 
@@ -1369,6 +1373,48 @@ public class GooglePubSubSubscriberTests
         }
         finally
         {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task Dispatcher_AckAfterEnqueue_DrainLapse_ACallbackThatBlocksItsThread_DoesNotHoldTheStop()
+    {
+        // The callback ran on the stop path up to its first await, where nothing bounds it: one that
+        // blocks its thread never let the dispose return.
+        var never = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatcher = GooglePubSubMessageDispatcher.Create(
+            async (_, _) =>
+            {
+                started.TrySetResult();
+                await release.Task.ConfigureAwait(false);
+            },
+            new GooglePubSubAsyncResponseOptions(),
+            new GooglePubSubSubscriberOptions
+            {
+                OnBackgroundFailure = _ =>
+                {
+                    never.Wait();
+                    return ValueTask.CompletedTask;
+                }
+            }.UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(1)),
+            new CapturingLogger<GooglePubSubWorkerSubscriber>(),
+            "workers",
+            GooglePubSubSubscriberRole.Worker);
+
+        try
+        {
+            await dispatcher.HandleAsync(new PubsubMessage { MessageId = "m1" }, CancellationToken.None);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            await dispatcher.HandleAsync(new PubsubMessage { MessageId = "m2" }, CancellationToken.None);
+
+            await Task.Run(async () => await dispatcher.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            never.Set();
             release.TrySetResult();
         }
     }
@@ -1814,7 +1860,7 @@ public class GooglePubSubSubscriberTests
                 return Task.FromResult<IGooglePubSubSubscriberClient>(new FakeSubscriberClient());
             });
 
-        // Red-on-old (Hosting 10.0.10+): validation used to sit at the top of ExecuteAsync, which
+        // Red-on-old (Hosting 10.0.0+): validation used to sit at the top of ExecuteAsync, which
         // BackgroundService.StartAsync no longer runs inline — StartAsync returned without
         // throwing and the misconfiguration surfaced late or never. Validation now runs in
         // StartAsync, so it fails host startup synchronously — before the client factory runs.
@@ -2040,8 +2086,19 @@ public class GooglePubSubSubscriberTests
         /// <summary>Completes when the client is stopped.</summary>
         public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        /// <summary>Fails the running streaming pull, like a network blip or UNAVAILABLE does mid-run.</summary>
-        public void Fault(Exception exception) => _run.TrySetException(exception);
+        /// <summary>
+        /// Ends the running streaming pull with an error the real SDK does not retry (a revoked
+        /// permission, a deleted subscription; it rides out UNAVAILABLE by itself): the handlers'
+        /// token is cancelled at once, the pull's task fails only once every handler has returned.
+        /// </summary>
+        public void Fault(Exception exception)
+        {
+            _handlerCancellation.Cancel();
+            Task[] running;
+            lock (_running)
+                running = [.. _running];
+            _ = Task.WhenAll(running).ContinueWith(_ => _run.TrySetException(exception), TaskScheduler.Default);
+        }
     }
 
     private sealed class FaultingSubscriberClient : IGooglePubSubSubscriberClient
@@ -2111,7 +2168,7 @@ public class GooglePubSubSubscriberTests
     [Fact]
     public async Task WorkerSubscriber_InvalidOptions_FailHostStartupSynchronously()
     {
-        // Red-on-old (Hosting 10.0.10+): validation used to sit at the top of ExecuteAsync, which
+        // Red-on-old (Hosting 10.0.0+): validation used to sit at the top of ExecuteAsync, which
         // BackgroundService.StartAsync no longer runs inline — StartAsync returned without
         // throwing and the misconfiguration surfaced late or never. Validation now runs in
         // StartAsync so a misconfigured subscriber fails host startup synchronously.

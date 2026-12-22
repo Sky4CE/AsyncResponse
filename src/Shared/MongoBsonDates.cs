@@ -28,6 +28,10 @@ namespace AsyncResponse.Internal;
 /// operation. The driver's serializers are sealed, so this delegates to a privately held one
 /// instead of deriving from it.
 /// </para>
+/// <para>
+/// The <see cref="Guid"/> ids of the channel's and the transport's documents are pinned the same
+/// way, by <c>StandardBsonGuidSerializer</c>; the durable-flow documents have none.
+/// </para>
 /// </summary>
 internal sealed class UtcBsonDateSerializer : SerializerBase<DateTime>
 {

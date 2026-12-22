@@ -55,7 +55,7 @@ internal abstract class KafkaSubscriberService : BackgroundService
 
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c> no
+    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
     /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
     /// background-exception handling — or never, when a fast stop discards the queued work —
     /// instead of failing host startup synchronously.
@@ -152,10 +152,13 @@ internal abstract class KafkaSubscriberService : BackgroundService
             }
             catch (Exception) when (!stoppingToken.IsCancellationRequested)
             {
-                // The poll loop failed (a consume error, a dropped connection, a burial that
-                // failed for good) and the supervisor will rebuild the consumer after its backoff.
+                // The poll loop failed — an error the client reports from a poll (an authorization
+                // failure, a missing topic, committed offsets it could not fetch,
+                // max.poll.interval.ms exceeded; it rides out a dropped connection by itself), or
+                // under early ACK a malformed message's burial that failed for good — and the
+                // supervisor will rebuild the consumer after its backoff.
                 // Teardown is BOUNDED here, unlike the graceful stop's: waiting for every detached
-                // handler with no limit parked the reconnect behind an unrelated long handler — a
+                // handler with no limit parked the rebuild behind an unrelated long handler — a
                 // durable-flow step awaiting a remote response — and the configured retry policy
                 // never ran. Handlers that settle within the budget get their offsets stored
                 // (the close below commits them); the rest are abandoned with their offsets
@@ -175,7 +178,14 @@ internal abstract class KafkaSubscriberService : BackgroundService
                 // shutdown budget bounds it. DisposeAsync is idempotent, so the service-level
                 // `await using` of the ACK-after-enqueue dispatcher is a no-op after this.
                 if (!faulted)
+                {
                     await dispatcher.DisposeAsync().ConfigureAwait(false);
+
+                    // Cancelled already by a stop, but not when the loop left the group ahead of it:
+                    // a handler a rebalance has orphaned must not go on retrying a message that now
+                    // belongs to another member.
+                    session.Cancel();
+                }
             }
         }
         finally
@@ -196,8 +206,21 @@ internal abstract class KafkaSubscriberService : BackgroundService
         {
             // Handlers that outlived their inline budget are settled here, on the poll thread —
             // the only thread that touches the consumer — before the next poll: offset stored,
-            // partition resumed. A settlement that failed for good throws and faults the loop.
+            // partition resumed.
             dispatcher.SettleCompleted();
+
+            // Host stop has begun and no handler is left worth staying for: leave the group now instead
+            // of at this subscriber's own stop. A partition has exactly one owner, so no live replica
+            // can run the jobs of this member's partitions while it stays, and the worker subscriber
+            // stops last. The jobs would wait for the whole rest of the host to stop — for a web
+            // host's drain, whose requests may be waiting for those very jobs.
+            if (dispatcher.CanLeaveGroup)
+            {
+                SafeLog.Try(() => Logger.LogInformation(
+                    "Kafka worker subscriber for {Topic} is leaving its consumer group: the host is stopping and it has no handler left to settle, so a live replica can take its partitions over.",
+                    Topic));
+                return;
+            }
 
             KafkaIncomingMessage? message;
             if (!dispatcher.CanAcceptMore)
@@ -212,14 +235,15 @@ internal abstract class KafkaSubscriberService : BackgroundService
                 // fetching into the full queue and park the poll thread on the bounded write. (A
                 // partition the pause already covered keeps it across a revoke and a
                 // re-assignment: librdkafka holds an application pause on the partition, and the
-                // adapter lifts it on one that comes back after the resume below.) Pause is a
+                // adapter lifts it on one that comes back after the resume below. One handed back
+                // while a handler is detached on it is left out until its first message.) Pause is a
                 // local librdkafka call (no broker round trip), so the per-tick re-assert is cheap.
                 consumer.PauseAssignment();
                 if (dispatcher.IntakeClosed && !intakeStopLogged)
                 {
                     intakeStopLogged = true;
                     SafeLog.Try(() => Logger.LogInformation(
-                        "Kafka worker subscriber for {Topic} stopped taking new deliveries: the host is stopping. Its assignment is paused and the consumer keeps polling until the subscriber stops; anything consumed from here on is left unsettled for the partition's next owner.",
+                        "Kafka worker subscriber for {Topic} stopped taking new deliveries: the host is stopping. Its assignment is paused; anything consumed from here on is left unsettled for the partition's next owner.",
                         Topic));
                 }
                 else if (!paused)
@@ -231,8 +255,9 @@ internal abstract class KafkaSubscriberService : BackgroundService
 
                 paused = true;
 
-                // Once the host is stopping and nothing detached is left to settle, nothing can
-                // lift the pause any more: a full poll timeout per tick keeps the member alive.
+                // Once the host is stopping nothing can lift the pause any more, and without a
+                // detached handler to settle (early ACK; the other mode has left the group by now)
+                // a full poll timeout per tick keeps the member alive.
                 message = consumer.Consume(dispatcher.IntakeClosed && !dispatcher.HasDetachedWork
                     ? SubscriberOptions.PollTimeout
                     : SubscriberOptions.BackpressurePollDelay);
@@ -269,6 +294,10 @@ internal abstract class KafkaSubscriberService : BackgroundService
                 // published for a live replica — ran into the stopping host's hand-back and became
                 // a dead-letter copy stranding its flow; under ack-after-handler it spent a
                 // delivery and made the graceful stop wait for it.
+                // Its offset is still looked at: a rebalance during the stop — another replica of the
+                // same deploy leaving — hands partitions straight back, and the first message of one
+                // tells whether the handler still finishing on it may store its own offset.
+                dispatcher.ObserveUnsettled(message);
                 SafeLog.Try((Logger, Message: message), static state => state.Logger.LogDebug(
                     "Kafka message {Topic}[{Partition}]@{Offset} was consumed after the host began stopping; left unsettled for the partition's next owner.",
                     state.Message.Topic,

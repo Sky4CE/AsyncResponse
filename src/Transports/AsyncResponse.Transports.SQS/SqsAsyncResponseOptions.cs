@@ -144,8 +144,12 @@ public sealed class SqsAsyncResponseOptions
     /// <summary>Maximum attempts for SQS send operations. Set to 1 to disable transport-level retries.</summary>
     public int PublishMaxAttempts { get; set; } = 3;
 
-    /// <summary>Initial delay before retrying a failed send operation.</summary>
-    public TimeSpan PublishRetryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(50);
+    /// <summary>
+    /// Initial delay before retrying a failed send operation. Default: <c>500ms</c>, longer than on
+    /// the other transports: the AWS SDK makes its own tries only milliseconds apart, so this delay
+    /// is what lets a publish ride out an endpoint that refuses connections for a second or so.
+    /// </summary>
+    public TimeSpan PublishRetryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(500);
 
     /// <summary>Maximum delay between send retry attempts.</summary>
     public TimeSpan PublishRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(1);
@@ -174,7 +178,9 @@ public sealed class SqsAsyncResponseOptions
     /// subscriber: one <see cref="ShutdownTimeout"/> in
     /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/>, and
     /// <see cref="SqsSubscriberOptions.BackgroundDrainTimeout"/> plus one
-    /// <see cref="ShutdownTimeout"/> in <see cref="SqsAckMode.AckAfterEnqueue"/>. It also bounds how
+    /// <see cref="ShutdownTimeout"/> in <see cref="SqsAckMode.AckAfterEnqueue"/> — the SUM of both
+    /// subscribers' when both use that mode, because the host stops them one after the other inside
+    /// this one budget. It also bounds how
     /// long a delivery the durable-flow engine hands back at host stop stays invisible when its
     /// <see cref="SqsSubscriberOptions.VisibilityTimeout"/> is longer. Defaults to the Generic Host
     /// default of 30 seconds. Set to <c>null</c> only when this budget is validated externally (the

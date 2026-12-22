@@ -32,4 +32,11 @@
     <PackageReference Include="Microsoft.Extensions.Options" />
   </ItemGroup>
 
+  <!-- Security floors over the vulnerable versions Oracle.ManagedDataAccess.Core brings in on net8.0.
+       The advisories and the removal note live in Directory.Packages.props. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
+    <PackageReference Include="System.Text.Json" />
+  </ItemGroup>
+
 </Project>

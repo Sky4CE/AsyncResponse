@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Text;
 
 namespace AsyncResponse;
 
@@ -110,6 +111,13 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         // on some channels entirely, insta-timing-out a fully registered waiter.
         AsyncResponseChannelOptions.EnsureWaiterTimeoutSupported(timeout.Value);
 
+        // The registration is saved ONCE and never refreshed. Saved with RecoveryStateExpiry alone
+        // (30 minutes by default here), a longer wait outlived its own registration: a response
+        // landing in the tail of the wait after the waiter was lost found nothing to route against
+        // and was dropped. It lasts as long as the wait instead, as on Redis and the database
+        // channels.
+        var registrationExpiry = timeout.Value > _options.RecoveryStateExpiry ? timeout.Value : _options.RecoveryStateExpiry;
+
         var activity = AsyncResponseDiagnostics.StartActivity("asyncresponse.wait", correlationId: correlationId);
         activity?.SetTag("asyncresponse.channel", "inmemory");
         AsyncResponseDiagnostics.SetPayloadType(activity, typeof(T));
@@ -144,7 +152,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                     RegisteredAtUtc = _timeProvider.GetUtcNow().UtcDateTime,
                     Context = _propagation.Capture()
                 },
-                _options.RecoveryStateExpiry).ConfigureAwait(false);
+                registrationExpiry).ConfigureAwait(false);
 
             if (subscription.CleanupStarted)
             {
@@ -209,7 +217,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             // first left a zombie subscription behind a throwing logger — no timer armed, read as
             // a live waiter by the probe forever, silently consuming the next response for the id.
             AsyncResponseDiagnostics.SetError(activity, ex);
-            await subscription.DisposeCleanupAsync().ConfigureAwait(false);
+            await subscription.DisposeCleanupAsync(keepRecovery: false).ConfigureAwait(false);
 
             // The filter above ran BEFORE this drain: a delivery still inside the Until predicate
             // (holding the dispatch gate) when the save failed had not settled the wait yet, and
@@ -647,10 +655,10 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
     /// <para>
     /// Needed because this channel arms its waiter timeouts on the injected TimeProvider, and a
     /// test harness shares that clock across incarnations. With no abandon hook, the dead
-    /// incarnation's timers stayed armed on the shared clock: advancing time fired them, completed
-    /// a ResponseTask the docs promise never completes after a restart, and — worse — ran the
-    /// cleanup that DELETES the registration from the shared recovery store, so the late response
-    /// the restart test exists to assert found nothing and was dropped.
+    /// incarnation's timers stayed armed on the shared clock: advancing time fired them, timed out
+    /// waits a restart is documented to cancel, and — worse — ran the cleanup that DELETES the
+    /// registration from the shared recovery store, so the late response the restart test exists
+    /// to assert found nothing and was dropped.
     /// </para>
     /// <para>The DB channels model the same rule as DrainThenCleanupAsync(deleteRecoveryState: false).</para>
     /// </summary>
@@ -681,12 +689,14 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
     /// The declared-type wire serializer for typed fan-out, cached per declared type so the
     /// dispatch chain passes a static delegate — allocation-free on the publish hot path. Mirrors
     /// <c>AsyncResponseEnvelope&lt;T&gt;</c>: the payload is serialized as the publisher's
-    /// declared type, never the runtime type.
+    /// declared type, never the runtime type — except when that is the marker interface, which
+    /// declares no data and leaves the choice to <see cref="PayloadWireType"/>.
     /// </summary>
     private static class DeclaredWireSerializer<TDeclared>
     {
-        public static readonly Func<object?, byte[]> Instance =
-            static response => AsyncResponseJson.SerializeToUtf8Bytes((TDeclared)response!);
+        public static readonly Func<object?, byte[]> Instance = PayloadWireType.IsMarker<TDeclared>()
+            ? static response => Encoding.UTF8.GetBytes(AsyncResponseJson.Serialize(response!, PayloadWireType.Of((IAsyncResponsePayload)response!)))
+            : static response => AsyncResponseJson.SerializeToUtf8Bytes((TDeclared)response!);
     }
 
     private sealed class SubscriptionGroup
@@ -934,7 +944,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             // in every span status.
             var remoteFailure = new Exception(AsyncResponseDiagnostics.SafeDescription(exception, exception.GetType().Name));
             var remoteStackTrace = RemoteStackTrace.ForWire(
-                SafeStackTrace(exception),
+                AsyncResponseDiagnostics.SafeStackTrace(exception),
                 _owner._options.IncludeRemoteStackTrace,
                 _owner._options.MaxRemoteStackTraceLength);
             if (!string.IsNullOrEmpty(remoteStackTrace))
@@ -948,19 +958,6 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             AsyncResponseDiagnostics.SetError(_activity, "remote_failure", DiagnosticText.EscapedExcerpt(remoteFailure.Message, RemoteFailureStatusLength));
             TrySetException(remoteFailure);
             return CleanupOnceAsTask();
-        }
-
-        private static string? SafeStackTrace(Exception exception)
-        {
-            try
-            {
-                return exception.StackTrace;
-            }
-            catch (Exception)
-            {
-                // A broken override: the stack trace is optional diagnostics, never the outcome.
-                return null;
-            }
         }
 
         /// <summary>
@@ -1063,12 +1060,16 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         }
 
         /// <summary>Runs subscription, recovery-state, timeout, and activity cleanup once.</summary>
-        public ValueTask CleanupOnceAsync()
+        public ValueTask CleanupOnceAsync() => CleanupOnceCoreAsync(keepRecovery: false);
+
+        // One latch for both forms: whichever runs first decides, so a dispose after a keeping one
+        // finds the cleanup done and deletes nothing.
+        private ValueTask CleanupOnceCoreAsync(bool keepRecovery)
         {
             Task cleanupTask;
             lock (_cleanupSync)
             {
-                cleanupTask = _cleanupTask ??= StartCleanupAsync();
+                cleanupTask = _cleanupTask ??= StartCleanupAsync(keepRecovery);
             }
 
             return cleanupTask.IsCompletedSuccessfully
@@ -1092,11 +1093,22 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         /// to a fresh idempotent restart. The abandoned no-op marker runs harmlessly whenever the
         /// wedged dispatch finally releases the gate.
         /// </para>
+        /// <para>
+        /// <paramref name="keepRecovery"/> leaves the recovery registration armed unless a delivery
+        /// settled the wait (<see cref="IRecoveryRetainingWaiter"/>).
+        /// </para>
         /// </summary>
-        public async ValueTask DisposeCleanupAsync()
+        public async ValueTask DisposeCleanupAsync(bool keepRecovery)
         {
             if (Volatile.Read(ref _cleanupStarted) == 0)
             {
+                // The registration that stays is what later responses are meant for, so this wait
+                // stops being their subscriber BEFORE the drain: one published while a slow
+                // predicate finishes would otherwise queue behind it and be dropped by the cleanup.
+                // An ordinary dispose keeps the opposite order (see StartCleanupAsync).
+                if (keepRecovery)
+                    _owner.RemoveSubscription(CorrelationId, Id);
+
                 var drainTimeout = _owner._options.DisposalDrainTimeout;
                 try
                 {
@@ -1122,16 +1134,16 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                             "Disposal drain for correlationId {CorrelationId} did not finish within {DrainTimeout}; faulting the waiter as indeterminate.",
                             state.CorrelationId,
                             state.DrainTimeout));
-                        await CleanupOnceAsync().ConfigureAwait(false);
+                        await CleanupOnceCoreAsync(keepRecovery).ConfigureAwait(false);
                         return;
                     }
                 }
             }
 
-            await CleanupOnceAsync().ConfigureAwait(false);
+            await CleanupOnceCoreAsync(keepRecovery).ConfigureAwait(false);
         }
 
-        private async Task StartCleanupAsync()
+        private async Task StartCleanupAsync(bool keepRecovery)
         {
             // Full fence, not Volatile.Write: the other half of the Dekker pair with ArmTimeout
             // (store _timeoutTimer, then read _cleanupStarted) — see the comment there.
@@ -1150,7 +1162,12 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                 // this order the window shows a subscriber that drops the message (CleanupStarted)
                 // — a late or duplicate terminal message is droppable; a resurrected recovery
                 // callback is not.
-                await _owner._recoveryStateStore.TryDeleteAsync(CorrelationId, Id).ConfigureAwait(false);
+                //
+                // A keeping dispose skips the delete unless a delivery settled the wait. Judged
+                // after the cancel above, which makes the answer final: once it has won, nothing
+                // can deliver to this wait any more.
+                if (!keepRecovery || SettledByDelivery(Completion))
+                    await _owner._recoveryStateStore.TryDeleteAsync(CorrelationId, Id).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -1197,6 +1214,11 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             lock (_cleanupSync)
             {
                 _cleanupTask ??= Task.CompletedTask;
+
+                // Together with the latch: a dispose that finds it set returns at once, and its
+                // caller reads ResponseTask next. Cancelled only after the timer below, the task
+                // could still be pending then, although a dispose always leaves it terminal.
+                TrySetCanceled();
             }
 
             Interlocked.Exchange(ref _cleanupStarted, 1);
@@ -1205,9 +1227,11 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             if (Volatile.Read(ref _timeoutTimer) is { } timer)
                 await timer.DisposeAsync().ConfigureAwait(false);
 
-            TrySetCanceled();
             AsyncResponseDiagnostics.StopActivity(_activity);
         }
+
+        /// <summary>The concrete waiter task, for judging how the wait ended.</summary>
+        protected abstract Task Completion { get; }
 
         /// <summary>Stores the timeout exception on the concrete waiter task.</summary>
         protected abstract void SetTimeoutException(Exception exception);
@@ -1345,6 +1369,9 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         public Task<T> ResponseTask => _tcs.Task;
 
         /// <inheritdoc />
+        protected override Task Completion => _tcs.Task;
+
+        /// <inheritdoc />
         public override Task DispatchResponseAsync(object? response, byte[]? wireBytes, CancellationToken cancellationToken)
             => DispatchSerialAsync(
                 (Response: response, WireBytes: wireBytes),
@@ -1363,7 +1390,14 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                 return DispatchResponseCoreAsync(response, wireBytes);
 
             Task? dispatch = null;
-            ExecutionContext.Run(_capturedContext, _ => dispatch = DispatchResponseCoreAsync(response, wireBytes), null);
+            ExecutionContext.Run(
+                _capturedContext,
+                _ =>
+                {
+                    EnterWaitContext();
+                    dispatch = DispatchResponseCoreAsync(response, wireBytes);
+                },
+                null);
             return dispatch!;
         }
 
@@ -1383,9 +1417,22 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                 return DispatchRawJsonResponseCoreAsync(response);
 
             Task? dispatch = null;
-            ExecutionContext.Run(_capturedContext, _ => dispatch = DispatchRawJsonResponseCoreAsync(response), null);
+            ExecutionContext.Run(
+                _capturedContext,
+                _ =>
+                {
+                    EnterWaitContext();
+                    dispatch = DispatchRawJsonResponseCoreAsync(response);
+                },
+                null);
             return dispatch!;
         }
+
+        // The Until predicate runs under the wait's own correlation id, as on every other channel:
+        // the captured context holds the caller's ambient id, so a job the predicate enqueues would
+        // otherwise be stamped with that one, or with none. Set inside the Run above and never
+        // reset, because Run puts the publisher's context back when it returns.
+        private void EnterWaitContext() => AsyncResponseContext.SetCorrelationId(CorrelationId);
 
         private Task DispatchResponseCoreAsync(object? response, byte[]? wireBytes)
         {
@@ -1517,11 +1564,15 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
 
 internal sealed class InMemoryAsyncResponseWaiter<T>(
     Task<T> _responseTask,
-    Func<ValueTask> _cleanupAsync) : IAsyncResponseWaiter<T> where T : IAsyncResponsePayload
+    Func<bool, ValueTask> _disposeAsync) : IAsyncResponseWaiter<T>, IRecoveryRetainingWaiter where T : IAsyncResponsePayload
 {
     public Task<T> ResponseTask => _responseTask;
 
     /// <inheritdoc />
     public ValueTask DisposeAsync()
-        => _cleanupAsync();
+        => _disposeAsync(false);
+
+    /// <inheritdoc />
+    public ValueTask DisposeKeepingRecoveryAsync()
+        => _disposeAsync(true);
 }

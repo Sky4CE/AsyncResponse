@@ -731,9 +731,11 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
 
     /// <summary>
     /// Reports the entries the dispose reserve routed through OnBackgroundFailure, each bounded by
-    /// what remains of the reserve. A callback that outlives it is abandoned — it keeps running,
-    /// and never faults (<see cref="InvokeBackgroundFailureAsync"/> logs its own failure) — and it
-    /// and the reports behind it are counted in one Error.
+    /// what remains of the reserve — and run on the thread pool, not on the stop path, where a
+    /// callback that works synchronously or blocks could not be bounded at all. A callback that
+    /// outlives the reserve is abandoned — it keeps running, and never faults
+    /// (<see cref="InvokeBackgroundFailureAsync"/> logs its own failure) — and it and the reports
+    /// behind it are counted in one Error.
     /// </summary>
     private async Task ReportUndrainedAsync(List<NatsJobDelivery> routed, Exception lapsed, TimeSpan routingReserve, CancellationToken reserve)
     {
@@ -742,10 +744,11 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
 
         for (var i = 0; i < routed.Count; i++)
         {
+            var delivery = routed[i];
             try
             {
                 reserve.ThrowIfCancellationRequested();
-                await InvokeBackgroundFailureAsync(routed[i], lapsed).WaitAsync(reserve).ConfigureAwait(false);
+                await Task.Run(() => InvokeBackgroundFailureAsync(delivery, lapsed), CancellationToken.None).WaitAsync(reserve).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (reserve.IsCancellationRequested)
             {

@@ -22,7 +22,15 @@ namespace AsyncResponse;
 /// otherwise gets a <see cref="JsonElement"/> and every type guard in the consuming flow silently
 /// fails (the 292332 flow-deadlock incident).
 /// </param>
-internal readonly record struct RecoveryClassification(RecoveryAction? Action, object? MaterializedPayload);
+internal readonly record struct RecoveryClassification(RecoveryAction? Action, object? MaterializedPayload)
+{
+    /// <summary>
+    /// Whether the verdict is missing because the registered payload type name does not resolve to
+    /// a payload type in this process — a fault of the deployment, not of the payload, which the
+    /// dispatcher reports as such.
+    /// </summary>
+    public bool TypeUnresolved { get; init; }
+}
 
 /// <summary>
 /// Resolves the lost-subscriber recovery route for a response payload by materializing its wire
@@ -107,7 +115,7 @@ internal static class PayloadRecoveryClassifier
             var registeredType = ResolvePayloadType(payloadTypeFullName!);
             if (registeredType is null || !typeof(IAsyncResponsePayload).IsAssignableFrom(registeredType))
             {
-                return new RecoveryClassification(null, null);
+                return new RecoveryClassification(null, null) { TypeUnresolved = true };
             }
 
             return payload.ConvertTo(registeredType) is IAsyncResponsePayload materialized
@@ -128,7 +136,7 @@ internal static class PayloadRecoveryClassifier
         Justification = "The persisted payload type name comes from a recoverable-waiter registration whose payload type " +
                         "parameter is statically referenced by the registering app; an unresolvable name is answered with " +
                         "null — the conservative 'do not resume' route — plus a type-resolution-failure diagnostic.")]
-    internal static Type? ResolvePayloadType(string payloadTypeFullName)
+    internal static Type? ResolvePayloadType(string payloadTypeFullName, bool referencesLoaded = false)
     {
         // Before any cache or the parser, exactly as ResolveServiceType does and for the same
         // reason — and with more at stake here: this name is resolved BEFORE a callback is chosen,
@@ -184,8 +192,16 @@ internal static class PayloadRecoveryClassifier
         var resolvedGenerationBeforeScan = Volatile.Read(ref _resolvedPayloadTypeGeneration);
 
         // Loaded assemblies only — every component of the name, generic arguments included (see
-        // ResolveLoaded): a persisted name must never make the process load an assembly.
+        // ResolveLoaded): a persisted name must never choose an assembly for the process to load.
         var resolved = AsyncResponseTypeResolution.ResolveLoaded(payloadTypeFullName);
+
+        // One more look once everything the application was compiled against is loaded: right after
+        // a restart the payload type's assembly usually is not (see ReferencedAssemblies). Started
+        // over instead of rescanned here, because the gate above has to judge a generic definition
+        // that is loaded by now, and a miss stamped with the generation read before the loads
+        // would never count as a known one.
+        if (resolved is null && !referencesLoaded && ReferencedAssemblies.LoadMissing(generationBeforeScan))
+            return ResolvePayloadType(payloadTypeFullName, referencesLoaded: true);
 
         // Opt-in fallback for payload types loaded into a non-default AssemblyLoadContext (plugins).
         // A resolver RegisterAssembly installed may load an assembly a generic argument names through

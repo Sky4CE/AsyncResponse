@@ -62,9 +62,16 @@ internal sealed class MongoNamespaceRegistry : IMongoNamespaceRegistry
     /// The one implementation every store's ownership claim calls, so a derivation drift (SRV
     /// seedlist normalization, <c>DirectConnection</c>, host casing) can no longer desync the
     /// keys and silently turn collision detection into a no-op.
+    /// <para>
+    /// Built from <see cref="MongoServerAddress.Host"/> and <see cref="MongoServerAddress.Port"/>,
+    /// not from the address's <c>ToString()</c>: the driver redacts that to a fixed text (since
+    /// 3.14.1), the same for every server. All clusters would then share one key, and two
+    /// components on DIFFERENT clusters that use the same database and collection names would fail
+    /// startup as a collision that does not exist.
+    /// </para>
     /// </summary>
     internal static string ClusterKey(IMongoDatabase database)
-        => string.Join(",", database.Client.Settings.Servers.Select(static s => s.ToString()).OrderBy(static s => s, StringComparer.Ordinal));
+        => string.Join(",", database.Client.Settings.Servers.Select(static s => $"{s.Host}:{s.Port}").OrderBy(static s => s, StringComparer.Ordinal));
 
     /// <summary>MongoDB's SHARDED namespace byte limit; see <see cref="ValidateEffectiveNamespace"/>.</summary>
     internal const int ShardedNamespaceByteLimit = 235;

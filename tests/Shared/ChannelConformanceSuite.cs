@@ -132,6 +132,39 @@ public abstract class ChannelConformanceSuite
         Assert.Contains("final", observed);
     }
 
+    [Fact]
+    public async Task Contract_UntilPredicateSeesTheWaitsCorrelationId()
+    {
+        // A job the predicate enqueues is stamped with the ambient correlation id, so that has to be
+        // the wait's own on every channel — not the caller's, which the wait must leave alone, and
+        // not whatever is ambient where the response happens to be published. Both ways a response
+        // enters are covered: raw broker JSON and a typed publish.
+        await using var harness = await CreateHarnessAsync();
+        var correlationId = NewCorrelationId("until-ambient");
+        var ambient = new ConcurrentQueue<string?>();
+        AsyncResponseContext.SetCorrelationId("conformance-caller");
+
+        await using var waiter = await harness.Subscriber.CreateResponseWaiter<ConformanceResult>(
+            correlationId,
+            payload =>
+            {
+                ambient.Enqueue(AsyncResponseContext.CorrelationId);
+                return new ValueTask<bool>(payload.Status == ConformanceStatus.Completed);
+            },
+            WaiterTimeout);
+
+        await harness.RawPublisher.SetRawResponseJson("""{"Status":1,"Message":"raw progress"}""", correlationId);
+        await EventuallyAsync(
+            () => Task.FromResult(!ambient.IsEmpty),
+            "the raw response reaches the Until predicate");
+        await harness.Publisher.SetResponse(Result(ConformanceStatus.Completed, "typed"), correlationId);
+        await waiter.ResponseTask.WaitAsync(WaitBudget);
+
+        Assert.True(ambient.Count >= 2, $"the predicate ran {ambient.Count} time(s)");
+        Assert.All(ambient, id => Assert.Equal(correlationId, id));
+        Assert.Equal("conformance-caller", AsyncResponseContext.CorrelationId);
+    }
+
     // ----- c. SetException faults the waiter -----
 
     [Fact]
@@ -146,15 +179,38 @@ public abstract class ChannelConformanceSuite
 
         var exception = await Assert.ThrowsAnyAsync<Exception>(() => waiter.ResponseTask.WaitAsync(WaitBudget));
 
-        // The preserved message is the cross-channel contract. The concrete exception type is
-        // representational: the in-memory channel faults the waiter with the original instance,
-        // while wire channels rehydrate the failure envelope — which intentionally carries only
-        // the message and an optional remote stack trace, never the CLR type — as a base
-        // System.Exception. Pinning the type would freeze a serialization-boundary artifact,
-        // not behavior.
+        // The preserved message is the cross-channel contract. The publisher's exception type
+        // crosses no channel: the failure envelope intentionally carries only the message and an
+        // optional remote stack trace, and the in-memory channel rebuilds the failure from the same
+        // two. Pinning the rebuilt type would freeze a serialization-boundary artifact, not
+        // behavior.
         Assert.Equal("remote boom", exception.Message);
         Assert.IsNotType<TimeoutException>(exception);
         Assert.IsNotType<OperationCanceledException>(exception);
+    }
+
+    [Fact]
+    public async Task Contract_SetExceptionWithThrowingGetters_FaultsTheWaiterWithTheTypeName()
+    {
+        // An exception type whose own getters throw must not cost the waiter its answer: read
+        // unguarded, the publish itself failed and the wait ran into its timeout.
+        await using var harness = await CreateHarnessAsync();
+        var correlationId = NewCorrelationId("unreadable-exception");
+
+        await using var waiter = await harness.Subscriber.CreateResponseWaiter<ConformanceResult>(
+            correlationId, timeout: WaiterTimeout);
+        await harness.Publisher.SetException(new UnreadableConformanceException(), correlationId);
+
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => waiter.ResponseTask.WaitAsync(WaitBudget));
+
+        Assert.Equal(nameof(UnreadableConformanceException), exception.Message);
+    }
+
+    private sealed class UnreadableConformanceException : Exception
+    {
+        public override string Message => throw new InvalidOperationException("the message getter is broken");
+
+        public override string? StackTrace => throw new InvalidOperationException("the stack trace getter is broken");
     }
 
     // ----- d. Timeout -----
@@ -647,6 +703,64 @@ public abstract class ChannelConformanceSuite
     }
 
     [Fact]
+    public async Task Contract_APayloadHeldAsTheMarkerInterface_KeepsItsData()
+    {
+        // A worker that handles any result holds it as IAsyncResponsePayload, and that is then the
+        // type it is published as. The marker declares no data, so serialized by its contract the
+        // payload was `{}` and the waiter completed with a default object nobody had sent.
+        await using var harness = await CreateHarnessAsync();
+        IAsyncResponsePayload held = Result(ConformanceStatus.Completed, "held");
+        var liveId = NewCorrelationId("marker-live");
+
+        await using var waiter = await harness.Subscriber.CreateResponseWaiter<ConformanceResult>(
+            liveId, timeout: WaiterTimeout);
+        await harness.Publisher.SetResponse(held, liveId);
+
+        var result = await waiter.ResponseTask.WaitAsync(WaitBudget);
+        Assert.Equal(ConformanceStatus.Completed, result.Status);
+        Assert.Equal("held", result.Message);
+
+        // With nobody listening the data also decides the route: the default object asks to fail.
+        var lostId = NewCorrelationId("marker-lost");
+        await ArmRecoveryCallbacksAsync(harness, lostId);
+        await harness.Publisher.SetResponse(held, lostId);
+
+        await EventuallyAsync(
+            () => Task.FromResult(harness.Spy.Resumed.Count + harness.Spy.Failures.Count == 1),
+            "the lost response routes to a recovery callback");
+        Assert.Empty(harness.Spy.Failures);
+        Assert.Equal("held", Assert.IsType<ConformanceResult>(Assert.Single(harness.Spy.Resumed)).Message);
+    }
+
+    [Fact]
+    public async Task Contract_APolymorphicPayloadHeldAsTheMarkerInterface_KeepsItsDiscriminator()
+    {
+        // Its base type is what the waiter was declared for, and names the payload's type with
+        // [JsonDerivedType]. Written by the runtime type alone the discriminator was missing: the live
+        // waiter could not read the payload, and with nobody listening the failure callback ran for a
+        // successful response.
+        await using var harness = await CreateHarnessAsync();
+        IAsyncResponsePayload held = new ConformancePolyResult { Message = "held" };
+        var liveId = NewCorrelationId("marker-poly-live");
+
+        await using var waiter = await harness.Subscriber.CreateResponseWaiter<ConformancePolyBase>(
+            liveId, timeout: WaiterTimeout);
+        await harness.Publisher.SetResponse(held, liveId);
+
+        Assert.Equal("held", Assert.IsType<ConformancePolyResult>(await waiter.ResponseTask.WaitAsync(WaitBudget)).Message);
+
+        var lostId = NewCorrelationId("marker-poly-lost");
+        await ArmRecoveryCallbacksAsync(harness, lostId, typeof(ConformancePolyBase));
+        await harness.Publisher.SetResponse(held, lostId);
+
+        await EventuallyAsync(
+            () => Task.FromResult(harness.Spy.Resumed.Count + harness.Spy.Failures.Count == 1),
+            "the lost response routes to a recovery callback");
+        Assert.Empty(harness.Spy.Failures);
+        Assert.Equal("held", Assert.IsType<ConformancePolyResult>(Assert.Single(harness.Spy.Resumed)).Message);
+    }
+
+    [Fact]
     public async Task Contract_StragglersAfterLiveCompletion_AreDroppedAndCorrelationIdStaysReusable()
     {
         // Broker redelivery and slow remotes produce stragglers: a duplicate of the terminal
@@ -1095,14 +1209,14 @@ public abstract class ChannelConformanceSuite
     /// <see cref="IRecoveryStateStore"/> every channel package registers — the uniform public
     /// recovery-arming surface (and the exact state a recoverable waiter would persist).
     /// </summary>
-    private static Task ArmRecoveryCallbacksAsync(ChannelConformanceHarness harness, string correlationId)
+    private static Task ArmRecoveryCallbacksAsync(ChannelConformanceHarness harness, string correlationId, Type? payloadType = null)
         => harness.RecoveryStateStore.SaveAsync(
             correlationId,
             new RecoveryState
             {
                 RegistrationId = Guid.NewGuid(),
                 CorrelationId = correlationId,
-                PayloadTypeFullName = typeof(ConformanceResult).FullName,
+                PayloadTypeFullName = (payloadType ?? typeof(ConformanceResult)).FullName,
                 RegisteredAtUtc = DateTime.UtcNow,
                 ResumeCallback = new ReflectionCallDto
                 {

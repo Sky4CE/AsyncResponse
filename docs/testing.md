@@ -120,11 +120,18 @@ crash-at-every-checkpoint matrix in the library's own
 steps, so chained work is honored inside one call: a durable timer wakes, the flow re-suspends
 for the next chunk, a retry backoff elapses and redelivers, a cron loop fires and re-arms.
 Before each step it waits for any job still running code to reach its next wait, so the clock
-never moves under a step body: calling `AdvanceAsync` straight after `StartFlowAsync`, or across a
-cron occurrence whose run sleeps, anchors every timer on the instant the flow actually reached it.
-The engine's own hang guards (the execution lease's renewal and deadline timers, its bounded
-disposal joins) are not waits of the job and never end that wait early; they still fire, in
-order, as the clock moves.
+never moves under a step body, a trigger, or whatever a flow does after catching a failed step:
+calling `AdvanceAsync` straight after `StartFlowAsync`, or across a cron occurrence whose run sleeps,
+anchors every timer on the instant the flow actually reached it, however many runs are in flight.
+
+The harness knows the engine's own waits — an awaited step, an in-process timer, a retry backoff, a
+delivery polling for another execution's lease. It does not guess at others: a timer that code arms
+itself is as often a timeout around work it is about to do as a wait. So a job that waits on
+something else counts as running, and gets half a second of real time at every step of the clock
+before the clock moves on. That is ample for a fake with a little real latency. It is also what each
+step costs while a trigger or step body waits on the injected `TimeProvider`, or a plain worker job
+awaits a response through the builder: such code still gets where it is going, only slower. When a
+harness wait times out, its message says how often a job used up that half second.
 
 ```csharp
 var run = await harness.StartFlowAsync<ReminderFlow, ReminderInput>(new("acme"));
@@ -175,9 +182,11 @@ even past `DelayedJobCapacity` — a broker keeps every scheduled message). The 
 callback runs while no engine is up; advance `harness.Clock` there to model an outage.
 
 ```csharp
-var subscriber = harness.Services.GetRequiredService<IRecoverableAsyncResponseSubscriber>();
-_ = await subscriber.CreateRecoverableResponseWaiter<OperationResult>(
-    correlationId, resumeCallback: resume);                // …and the process "dies"
+// IOrderRecovery is your own service, registered in options.ConfigureServices.
+_ = harness.Builder
+    .For<OperationResult>(correlationId)
+    .OnLostSubscriberResume<IOrderRecovery>(r => r.ResumeAsync(Placeholder.Payload<OperationResult>()!))
+    .WaitAsync();                                          // …and the process "dies"
 
 await harness.SimulateRestartAsync();
 
@@ -241,8 +250,12 @@ recorded anything in it; until then it answers the wait that survived the restar
 arriving while the process is down. A wait a failed attempt released (an awaited step that timed
 out, or received a failure the flow does not treat as terminal) is not live either: `ReplyAsync`
 and `WaitForAwaitingStepAsync` wait for the retry to park the step again under a fresh correlation
-id, so advance the clock past the redelivery backoff. `Events` and `StepExecutions` keep the whole
-history across restarts.
+id, so advance the clock past the redelivery backoff. Nor is a wait whose failure the flow caught
+and went on from (a best-effort step): `ReplyAsync` answers the step the flow waits on next, and
+`WaitForAwaitingStepAsync` waits for the named step to park again. `Events` and `StepExecutions` keep
+the whole history across restarts — but not across runs: starting a flow with `StartFlowAsync` under
+an id whose earlier run is gone from the store (expired after `StateExpiry`, or deleted) forgets what
+was recorded for that run, so the handle answers for the new one only.
 
 Because the harness breaks the dead incarnation's leases *for* the new one, it cannot reach one
 window a real crash opens: the dead process's lease stays persisted and unexpired, and the run's
@@ -293,7 +306,18 @@ exact `TargetPath` into its assembly metadata (`EmbedCrashWorkerPath` in its csp
 
 - Every harness wait (`WaitFor*`, `WaitForWorkerIdleAsync`) is bounded by
   `options.RealTimeGuard` (default 10 s of *real* time) and fails with a diagnosis — a hung test
-  tells you it hung and why, usually "advance the clock first".
+  tells you it hung and why, usually "advance the clock first". `Timeout.InfiniteTimeSpan` removes
+  the bound, for stepping through a test in a debugger; any other value must be positive.
+- Hosted services you register are run the way the Generic Host runs them: all constructed first,
+  then options registered with `ValidateOnStart` validated, then started — and stopped in reverse —
+  with the `IHostedLifecycleService` callbacks around both. A background service whose
+  `ExecuteAsync` throws stops a real host; here the message of a harness wait that times out names
+  it, and disposing the harness throws `InvalidOperationException`. There is no host beyond that:
+  no `IHostApplicationLifetime` (nothing signals `ApplicationStopping`), no `HostOptions` (services
+  start one at a time, and `RealTimeGuard` bounds the stop), and no configuration or environment
+  unless you register them.
+- The recovery watchdog scans without its random jitter (`IntervalJitter` is zero unless your own
+  `Configure<AsyncResponseOptions>` sets it), so a test meets the same timers in every run.
 - A publish (`PublishAsync`, `PublishExceptionAsync`, `ReplyAsync`) runs a lost subscriber's
   recovery callbacks inline, and a callback that throws is retried with backoff on the virtual
   clock: while the publish is pending, the harness advances the clock to the timers the publish

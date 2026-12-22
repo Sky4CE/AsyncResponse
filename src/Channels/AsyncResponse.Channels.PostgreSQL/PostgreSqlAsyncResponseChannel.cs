@@ -90,8 +90,8 @@ internal sealed class PostgreSqlAsyncResponseChannel : DbAsyncResponseChannelBas
     }
 
     /// <inheritdoc />
-    protected override IAsyncResponseWaiter<T> CreateWaiter<T>(Task<T> responseTask, Func<ValueTask> cleanupAsync)
-        => new PostgreSqlAsyncResponseWaiter<T>(responseTask, cleanupAsync);
+    protected override IAsyncResponseWaiter<T> CreateWaiter<T>(Task<T> responseTask, Func<bool, ValueTask> disposeAsync)
+        => new PostgreSqlAsyncResponseWaiter<T>(responseTask, disposeAsync);
 
     private async Task ListenLoopAsync(CancellationToken cancellationToken)
     {

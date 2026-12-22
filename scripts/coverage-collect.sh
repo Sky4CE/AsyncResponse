@@ -56,7 +56,7 @@ export PATH="$PATH:$HOME/.dotnet/tools"
 # 'System.Runtime, Version=10.0.0.0'" — coverlet #1990, and the signature to look for if that
 # message ever appears. The net8.0-hosted tool instruments both of this repo's target frameworks,
 # because down-level framework references resolve upward and not the other way round.
-COVERLET_INSTALL="dotnet tool install --global coverlet.console --version 10.0.1 --framework net8.0"
+COVERLET_INSTALL="dotnet tool install --global coverlet.console --version 10.1.1 --framework net8.0"
 if ! command -v coverlet >/dev/null 2>&1; then
   echo "coverlet not found. Install it with:" >&2
   echo "  $COVERLET_INSTALL" >&2

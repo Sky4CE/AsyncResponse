@@ -84,10 +84,9 @@ internal abstract class RedisSubscriberService : BackgroundService
     /// <summary>Handles the delivered message.</summary>
     protected abstract Task HandleMessageAsync(RedisStreamDelivery delivery, CancellationToken cancellationToken);
 
-    /// <summary>Runs this background operation until cancellation is requested.</summary>
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c> no
+    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
     /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
     /// background-exception handling — or never, when a fast stop discards the queued work —
     /// instead of failing host startup synchronously.
@@ -98,6 +97,7 @@ internal abstract class RedisSubscriberService : BackgroundService
         return base.StartAsync(cancellationToken);
     }
 
+    /// <summary>Runs this background operation until cancellation is requested.</summary>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // The dispatcher — and with it the ACK-after-enqueue queue and its workers — belongs to

@@ -181,7 +181,8 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// <see cref="LoadAsync"/> confirms only absence and expiry on the write path (a load that finds
     /// a live document costs nothing extra); this asks the write path FIRST, so the read that follows
     /// is current under Session or Strong consistency. One extra bodiless request, on the engine's
-    /// no-write decision paths only.
+    /// no-write decision paths, and each time an awaited step looks for its response in the ledger: one
+    /// minute into its wait, then at gaps of up to fifteen minutes.
     /// </remarks>
     public Task<FlowState?> LoadCurrentAsync(string flowId, CancellationToken cancellationToken = default)
         => LoadCoreAsync(flowId, current: true, cancellationToken);
@@ -496,8 +497,21 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     {
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "Cosmos DB");
+        var revision = state.Revision;
         var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
+        return await RideOutMissingPrimaryAsync(
+            () => CreateLedgerAsync(container, flowId, stateJson, revision, ttl, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
+    }
 
+    private async Task<bool> CreateLedgerAsync(
+        Container container,
+        string flowId,
+        string stateJson,
+        long revision,
+        TimeSpan ttl,
+        CancellationToken cancellationToken)
+    {
         // Bounded retry: documents carry native Cosmos TTL alongside the logical ExpiresAtUtc, so
         // the server's TTL sweep can physically purge an expired document between our create's
         // 409 and the follow-up read (or the conditional replace). A vanished conflicting
@@ -511,7 +525,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 await Task.Delay(TimeSpan.FromMilliseconds(50 * attempt), cancellationToken).ConfigureAwait(false);
 
             var now = DateTime.UtcNow;
-            var document = CreateDocument(flowId, stateJson, state.Revision, ttl, now);
+            var document = CreateDocument(flowId, stateJson, revision, ttl, now);
             if (attempt == 0)
                 ThrowIfDocumentTooLarge(flowId, document);
             try
@@ -570,7 +584,25 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     {
         DurableFlowStoreShared.ValidateUpdate(flowId, state, expectedRevision, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "Cosmos DB");
+        // Taken with the JSON that carries it: the passes below can be seconds apart, and a ledger
+        // whose stored revision differs from the one inside its JSON cannot be loaded again.
+        var revision = state.Revision;
         var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
+        return await RideOutMissingPrimaryAsync(
+            () => ReplaceLedgerAsync(container, flowId, stateJson, revision, expectedRevision, ttl, leaseId, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> ReplaceLedgerAsync(
+        Container container,
+        string flowId,
+        string stateJson,
+        long revision,
+        long expectedRevision,
+        TimeSpan ttl,
+        string? leaseId,
+        CancellationToken cancellationToken)
+    {
         for (var attempt = 0; attempt < 4; attempt++)
         {
             var now = DateTime.UtcNow;
@@ -593,7 +625,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 document.StateJson = stateJson;
                 document.ExpiresAtUtc = DurableFlowStoreShared.AddSaturating(now, ttl);
                 document.UpdatedAtUtc = now;
-                document.Revision = state.Revision;
+                document.Revision = revision;
                 document.Ttl = CosmosTtlSeconds(ttl);
                 ThrowIfDocumentTooLarge(flowId, document);
                 await container.ReplaceItemAsync(
@@ -625,8 +657,65 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         return false;
     }
 
+    /// <summary>
+    /// Runs one request that only the partition's primary answers — a ledger write, or the question
+    /// <see cref="ExistsOnWritePathAsync"/> asks — and runs it again while there is no primary.
+    /// <para>
+    /// While a partition's primary moves (a failover, an upgrade), the SDK refreshes the addresses
+    /// once and, finding none, fails the request with 503/21015 within moments, before sending
+    /// anything. No other region can take it: the store runs on one write region. Letting that
+    /// through costs far more than the wait. A checkpoint that throws abandons the execution, and
+    /// the redelivery runs the finished step's body again. Any of the others spends a delivery
+    /// attempt when it throws, and a transport that redelivers at once (Azure Service Bus, five
+    /// attempts by default) can spend them all inside one failover and dead-letter the run's only
+    /// wake-up.
+    /// </para>
+    /// <para>
+    /// This one sub-status only: any other failure may follow a write the service applied. The
+    /// WHOLE request is repeated, a write's reads included, so revision, expiry, lease and ETag are
+    /// judged afresh on every pass. Renewals and releases stay out of it: the engine retries a
+    /// failed renewal itself until the lease deadline, and a lease nobody released expires.
+    /// </para>
+    /// </summary>
+    private async Task<bool> RideOutMissingPrimaryAsync(Func<Task<bool>> request, CancellationToken cancellationToken)
+    {
+        var startedAt = Clock.GetTimestamp();
+        for (var failures = 1; ; failures++)
+        {
+            try
+            {
+                return await request().ConfigureAwait(false);
+            }
+            catch (CosmosException ex) when (
+                ex.StatusCode == HttpStatusCode.ServiceUnavailable
+                && ex.SubStatusCode == PrimaryNotFoundSubStatus
+                && Clock.GetElapsedTime(startedAt) < MissingPrimaryRetryBudget)
+            {
+            }
+
+            await Task.Delay(
+                AsyncResponseRetry.Backoff(failures, TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(2)),
+                Clock,
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Sub-status of the SDK's 503 for a request that found no primary replica (<c>Server_PrimaryNotFound</c>).</summary>
+    private const int PrimaryNotFoundSubStatus = 21015;
+
+    /// <summary>How long <see cref="RideOutMissingPrimaryAsync"/> keeps trying; past it the 503 surfaces.</summary>
+    internal static readonly TimeSpan MissingPrimaryRetryBudget = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// The clock of <see cref="RideOutMissingPrimaryAsync"/>'s waits (test seam). Expiry and lease
+    /// comparisons do not use it; see the time-authority note on this class.
+    /// </summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     public Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
-        => UpdateLeaseAsync(flowId, leaseId, leaseDuration, acquire: true, cancellationToken);
+        => RideOutMissingPrimaryAsync(
+            () => UpdateLeaseAsync(flowId, leaseId, leaseDuration, acquire: true, cancellationToken),
+            cancellationToken);
 
     public Task<bool> TryRenewLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
         => UpdateLeaseAsync(flowId, leaseId, leaseDuration, acquire: false, cancellationToken);
@@ -756,7 +845,10 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// <see cref="LoadCurrentAsync"/>) — never on a plain load that found a live document.
     /// </para>
     /// </summary>
-    private static async Task<bool> ExistsOnWritePathAsync(Container container, string flowId, CancellationToken cancellationToken)
+    private Task<bool> ExistsOnWritePathAsync(Container container, string flowId, CancellationToken cancellationToken)
+        => RideOutMissingPrimaryAsync(() => AskWritePathAsync(container, flowId, cancellationToken), cancellationToken);
+
+    private static async Task<bool> AskWritePathAsync(Container container, string flowId, CancellationToken cancellationToken)
     {
         try
         {

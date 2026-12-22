@@ -432,14 +432,19 @@ public class KafkaCoverageGapTests
     }
 
     [Fact]
-    public async Task Awaiting_Dispose_DetachedBurialThatFailedForGood_LeavesTheOffsetUnstored()
+    public async Task Awaiting_Dispose_DetachedBurialThatStillFailsAtTheStop_LeavesTheOffsetUnstored()
     {
+        // Round 68: a burial that fails for good is retried in place, so the stop is what ends it —
+        // as a cancellation, not as a failed handler — and the message redelivers.
         var consumer = new FakeKafkaConsumerClient();
         var producer = new FakeKafkaProducerClient { PublishException = new InvalidOperationException("dead-letter topic gone") };
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var logger = new GapLogger();
         var options = KafkaTestData.NewOptions();
         options.PublishMaxAttempts = 1;
+        options.SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(1);
+        options.SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(2);
+        using var stopping = new CancellationTokenSource();
         var dispatcher = KafkaMessageDispatcher.Create(
             async (_, _) =>
             {
@@ -455,30 +460,33 @@ public class KafkaCoverageGapTests
             Group,
             KafkaSubscriberRole.Worker);
 
-        dispatcher.Accept(KafkaTestData.Delivery(Topic, 9), CancellationToken.None);
+        dispatcher.Accept(KafkaTestData.Delivery(Topic, 9), stopping.Token);
         Assert.True(dispatcher.HasDetachedWork);
 
         release.SetResult();
+        await KafkaTestData.WaitUntilAsync(() => producer.PublishAttempts >= 2, Wait);
+        await stopping.CancelAsync();
         await dispatcher.DisposeAsync().AsTask().WaitAsync(Wait);
 
         Assert.Empty(consumer.StoredOffsets);
-        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error
-            && e.Message.Contains("worker-topic[0]@9 failed while the subscriber was stopping", StringComparison.Ordinal)
-            && e.Exception is KafkaDeadLetterPublishFailedException);
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Information
+            && e.Message.Contains("worker-topic[0]@9 was canceled by the stop", StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task Awaiting_FaultTeardown_LogsEachAbandonedHandlersEventualOutcome_EvenWhenTheLoggerThrows()
     {
         // Abandoned at once (no fault drain budget), each handler's outcome is still reported when
-        // it settles: a hand-back as a cancellation, a failed burial as a failure — and a logger that
-        // throws from that continuation must not fault it.
+        // it settles: a hand-back as a cancellation, and so a burial that keeps failing, which the
+        // cancelled session ends (round 68: it is retried in place until then) — and a logger that
+        // throws from the continuation must not fault it.
         var consumer = new FakeKafkaConsumerClient();
         var producer = new FakeKafkaProducerClient { PublishException = new InvalidOperationException("dead-letter topic gone") };
         var releases = Enumerable.Range(0, 3).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
         var logger = new GapLogger { ThrowWhen = message => message.StartsWith("Abandoned Kafka handler for worker-topic[2]", StringComparison.Ordinal) };
         var options = KafkaTestData.NewOptions();
         options.PublishMaxAttempts = 1;
+        using var session = new CancellationTokenSource();
         await using var dispatcher = KafkaMessageDispatcher.Create(
             async (delivery, _) =>
             {
@@ -506,11 +514,12 @@ public class KafkaCoverageGapTests
             KafkaSubscriberRole.Worker);
 
         for (var partition = 0; partition < 3; partition++)
-            dispatcher.Accept(KafkaTestData.Delivery(Topic, 10 + partition, partition: partition), CancellationToken.None);
+            dispatcher.Accept(KafkaTestData.Delivery(Topic, 10 + partition, partition: partition), session.Token);
         Assert.Equal(3, Assert.IsType<AwaitingKafkaMessageDispatcher>(dispatcher).DetachedCount);
 
         await dispatcher.TeardownAfterFaultAsync();
         Assert.False(dispatcher.HasDetachedWork);
+        await session.CancelAsync(); // as the subscriber does once the teardown has returned
 
         foreach (var release in releases)
             release.SetResult();
@@ -519,9 +528,8 @@ public class KafkaCoverageGapTests
 
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Information
             && e.Message.StartsWith("Abandoned Kafka handler for worker-topic[0]@10 stopped on cancellation after the consumer it was consumed on was rebuilt", StringComparison.Ordinal));
-        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning
-            && e.Message.StartsWith("Abandoned Kafka handler for worker-topic[1]@11 failed after the consumer it was consumed on was rebuilt", StringComparison.Ordinal)
-            && e.Exception is KafkaDeadLetterPublishFailedException);
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Information
+            && e.Message.StartsWith("Abandoned Kafka handler for worker-topic[1]@11 stopped on cancellation after the consumer it was consumed on was rebuilt", StringComparison.Ordinal));
         Assert.Contains(logger.Entries, e => e.Message.StartsWith("Abandoned Kafka handler for worker-topic[2]@12 completed", StringComparison.Ordinal));
         Assert.Empty(consumer.StoredOffsets);
     }

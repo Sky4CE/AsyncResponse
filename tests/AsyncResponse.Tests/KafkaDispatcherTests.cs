@@ -560,31 +560,40 @@ public class KafkaDispatcherTests
     }
 
     [Fact]
-    public async Task Awaiting_DeadLetterPublishFailsPermanently_FaultsTheDispatch_SoNoLaterSettlementCommitsPastIt()
+    public async Task Awaiting_DeadLetterPublishKeepsFailing_StaysUnsettled_SoNoLaterSettlementCommitsPastIt()
     {
         var consumer = new FakeKafkaConsumerClient();
         var producer = new FakeKafkaProducerClient { PublishException = new InvalidOperationException("broker gone") };
+        var logger = new ListLogger();
+        var options = KafkaTestData.NewOptions();
+        options.SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(1);
+        options.SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(2);
         await using var dispatcher = CreateDispatcher(
             (_, _) => throw new InvalidOperationException("handler boom"),
             FastRetries(new KafkaSubscriberOptions { MaxDeliveryAttempts = 1 }),
+            options: options,
             consumer: consumer,
-            producer: producer);
+            producer: producer,
+            logger: logger);
 
         // Round 35: round 31 swallowed this burial failure and merely left the offset unstored —
         // which protects nothing on Kafka, because a later successful settlement on the same
         // partition stores a HIGHER offset and the auto-committer commits past the failed message
-        // (see the subscriber-level pin in KafkaSubscriberTests). The failure now faults the
-        // dispatch so the poll loop stops at this message and the supervisor restarts the
-        // consumer after its backoff. Pre-fix failure: HandleAsync returned normally.
-        var ex = await Assert.ThrowsAsync<KafkaDeadLetterPublishFailedException>(
-            () => dispatcher.HandleAsync(KafkaTestData.Delivery(Topic, offset: 1), CancellationToken.None));
+        // (see the subscriber-level pin in KafkaSubscriberTests). Round 68: it no longer faults the
+        // dispatch either — that rebuilt the consumer of every other partition. The message simply
+        // stays unsettled, its burial tried again and each failure an Error naming the remedy.
+        var settling = dispatcher.HandleAsync(KafkaTestData.Delivery(Topic, offset: 1), CancellationToken.None);
+        await KafkaTestData.WaitUntilAsync(() => producer.PublishAttempts >= 3, TimeSpan.FromSeconds(30));
 
-        Assert.Equal(Topic, ex.Topic);
-        Assert.Equal(1, ex.Offset);
-        Assert.IsType<InvalidOperationException>(ex.InnerException);
-        // The offset stays unstored so the restarted consumer re-consumes the message and retries
-        // the burial.
+        Assert.False(settling.IsCompleted);
         Assert.Empty(consumer.StoredOffsets);
+        Assert.Contains(logger.Entries, entry => entry.Level == LogLevel.Error
+            && entry.Message.Contains($"Failed to dead-letter Kafka message {Topic}[0]@1", StringComparison.Ordinal)
+            && entry.Message.Contains("fix the dead-letter topic", StringComparison.Ordinal));
+
+        producer.PublishException = null;
+        await settling.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, Assert.Single(consumer.StoredOffsets).Offset);
     }
 
     [Fact]
@@ -1372,13 +1381,17 @@ public class KafkaDispatcherTests
     }
 
     [Fact]
-    public async Task Awaiting_SettleCompleted_RethrowsADetachedBurialFailure_WithoutStoringTheOffset()
+    public async Task Awaiting_SettleCompleted_ADetachedBurialThatKeepsFailing_HoldsItsPartition_WithoutStoringTheOffset()
     {
-        // The detached path keeps the round-35 contract: a message that exhausted its attempts and
-        // could not be dead-lettered faults the poll loop (through the tick) with its offset
-        // unstored, so no later settlement on the partition commits past it.
+        // The detached path: a message that exhausted its attempts and cannot be dead-lettered
+        // keeps its partition detached — paused, its offset unstored, so no later settlement on the
+        // partition commits past it — until the burial lands. Round 68: the tick no longer throws
+        // for it, which faulted the poll loop of every other partition too.
         var consumer = new FakeKafkaConsumerClient();
         var producer = new FakeKafkaProducerClient { PublishException = new InvalidOperationException("dead-letter topic gone") };
+        var options = KafkaTestData.NewOptions();
+        options.SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(1);
+        options.SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(2);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var dispatcher = CreateDispatcher(
             async (_, _) =>
@@ -1391,6 +1404,7 @@ public class KafkaDispatcherTests
                 DetachHandlerAfter = TimeSpan.FromMilliseconds(20),
                 MaxDeliveryAttempts = 1
             },
+            options: options,
             consumer: consumer,
             producer: producer);
 
@@ -1398,24 +1412,25 @@ public class KafkaDispatcherTests
         Assert.True(dispatcher.HasDetachedWork);
 
         release.SetResult();
-        Exception? faulted = null;
         await KafkaTestData.WaitUntilAsync(() =>
         {
-            try
-            {
-                dispatcher.SettleCompleted();
-                return false;
-            }
-            catch (Exception ex)
-            {
-                faulted = ex;
-                return true;
-            }
-        });
+            dispatcher.SettleCompleted();
+            return producer.PublishAttempts >= 3;
+        }, TimeSpan.FromSeconds(30));
 
-        Assert.IsType<KafkaDeadLetterPublishFailedException>(faulted);
+        Assert.True(dispatcher.HasDetachedWork);
+        Assert.True(consumer.IsPartitionPaused(0));
         Assert.Empty(consumer.StoredOffsets);
-        Assert.False(dispatcher.HasDetachedWork);
+
+        producer.PublishException = null;
+        await KafkaTestData.WaitUntilAsync(() =>
+        {
+            dispatcher.SettleCompleted();
+            return !dispatcher.HasDetachedWork;
+        }, TimeSpan.FromSeconds(30));
+
+        Assert.Equal(7, Assert.Single(consumer.StoredOffsets).Offset);
+        Assert.False(consumer.IsPartitionPaused(0));
     }
 
     [Fact]
@@ -2146,21 +2161,24 @@ public class KafkaDispatcherTests
         // Regression (r2 S7#4): only the two exception headers were cut to fit message.max.bytes;
         // the fixed burial headers were not. A record within ~270 bytes of the limit (a foreign
         // one, or one published with a larger limit) produced a copy librdkafka rejects locally on
-        // every attempt, so the subscriber restarted on it for ever — and the error told the
-        // operator to "fix the dead-letter topic", which cannot help. It now fails before the
-        // produce with the size cause and the ConfigureProducer remedy (the stall itself is the
-        // standing position-commit design).
+        // every attempt, so its partition never got past it — and the error told the operator to
+        // "fix the dead-letter topic", which cannot help. It now fails before the produce with the
+        // size cause and the ConfigureProducer remedy (the stall itself is the standing
+        // position-commit design). Observed through the malformed-message discard, the burial that
+        // still reports its failure by throwing.
         var options = KafkaTestData.NewOptions();
         options.ConfigureProducer = config => config.MessageMaxBytes = 10_000;
         var producer = new FakeKafkaProducerClient();
         await using var dispatcher = CreateDispatcher(
-            (_, _) => throw new InvalidOperationException("boom"),
+            (_, _) => Task.CompletedTask,
             FastRetries(new KafkaSubscriberOptions { MaxDeliveryAttempts = 1 }),
             options: options,
             producer: producer);
 
-        var ex = await Assert.ThrowsAsync<KafkaDeadLetterPublishFailedException>(() =>
-            dispatcher.HandleAsync(KafkaTestData.Delivery(Topic, offset: 1, payload: new string('p', 9_900)), CancellationToken.None));
+        var ex = await Assert.ThrowsAsync<KafkaDeadLetterPublishFailedException>(() => dispatcher.DiscardUnprocessableAsync(
+            KafkaTestData.Message(Topic, offset: 1, payload: new string('p', 9_900)),
+            new InvalidDataException("boom"),
+            CancellationToken.None));
 
         var tooLarge = Assert.IsType<KafkaDeadLetterTooLargeException>(ex.InnerException);
         Assert.Equal(10_000, tooLarge.MessageMaxBytes);
@@ -2539,6 +2557,66 @@ public class KafkaDispatcherTests
         {
             release.TrySetResult();
             callbacksHang.TrySetResult();
+        }
+    }
+
+    [Theory]
+    [InlineData(Timeout.Infinite)]
+    [InlineData(250)]
+    public async Task Queued_DrainLapse_CallbacksThatHoldTheirThread_DoNotHoldTheStop(int holdsForMilliseconds)
+    {
+        // Round 68: the callbacks ran on the stop path, where the reserve cannot bound one that never
+        // hands its thread back. One that blocks kept DisposeAsync from returning at all; forty of
+        // 250 ms took ten seconds of a 500 ms reserve. The stop also has to say how many reports it
+        // gave up on: every entry's own line claims it is surfaced, and nothing else denies it.
+        const int queued = 40;
+        var logger = new ListLogger();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var over = new ManualResetEventSlim();
+        var reports = 0;
+        var subscriber = new KafkaSubscriberOptions().UseAckAfterEnqueue(1, queued + 1, TimeSpan.FromSeconds(2)); // a 500 ms reserve
+        subscriber.OnBackgroundFailure = _ =>
+        {
+            Interlocked.Increment(ref reports);
+            over.Wait(holdsForMilliseconds);
+            return ValueTask.CompletedTask;
+        };
+        var dispatcher = CreateDispatcher(
+            async (delivery, _) =>
+            {
+                if (delivery.Offset == 0)
+                {
+                    started.TrySetResult();
+                    await release.Task.ConfigureAwait(false); // ignores the drain token, like the ingress
+                }
+            },
+            subscriber,
+            producer: new FakeKafkaProducerClient(),
+            logger: logger);
+
+        try
+        {
+            await dispatcher.HandleAsync(KafkaTestData.Delivery(Topic, offset: 0), CancellationToken.None);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            for (var offset = 1; offset <= queued; offset++)
+                await dispatcher.HandleAsync(KafkaTestData.Delivery(Topic, offset), CancellationToken.None);
+
+            await Task.Run(async () => await dispatcher.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.InRange(Volatile.Read(ref reports), 1, queued - 1);
+            var givenUp = Assert.Single(logger.Entries, entry => entry.Message.StartsWith("OnBackgroundFailure was not invoked for ", StringComparison.Ordinal));
+            Assert.Equal(LogLevel.Warning, givenUp.Level);
+            var count = int.Parse(givenUp.Message.Split(' ')[5], System.Globalization.CultureInfo.InvariantCulture);
+            if (holdsForMilliseconds == Timeout.Infinite)
+                Assert.Equal(queued - 1, count); // the first callback never returned, so no other was made
+            else
+                Assert.InRange(count, 1, queued - 1);
+        }
+        finally
+        {
+            over.Set();
+            release.TrySetResult();
         }
     }
 

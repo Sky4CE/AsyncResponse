@@ -3,16 +3,23 @@ using Npgsql;
 namespace AsyncResponse.Internal;
 
 /// <summary>
-/// In-transaction catalog verification that every relation a PostgreSQL store just ensured
-/// actually IS what its DDL intended. <c>CREATE ... IF NOT EXISTS</c> matches ANY relation with
-/// the name (tables, indexes, and sequences share one namespace per schema) and explicitly
-/// guarantees nothing about an existing object's shape — a same-name table missing operational
-/// columns, an index with different key columns, uniqueness, a predicate or access method, or a
-/// sequence with the wrong increment/cache/cycle/bounds is silently accepted by the DDL and
-/// fails (or corrupts ordering) only at runtime. Runs under the schema-keyed advisory DDL lock
-/// shared by every AsyncResponse PostgreSQL store, so other components' objects are either
-/// committed and visible or serialized behind this transaction. Source-linked into the channel,
-/// transport, and durable-flow packages (separate packages cannot share compiled code).
+/// Catalog verification that every relation a PostgreSQL store needs actually IS what its DDL
+/// intends. <c>CREATE ... IF NOT EXISTS</c> matches ANY relation with the name (tables, indexes,
+/// and sequences share one namespace per schema) and explicitly guarantees nothing about an
+/// existing object's shape — a same-name table missing operational columns, an index with
+/// different key columns, uniqueness, a predicate or access method, or a sequence with the wrong
+/// increment/cache/cycle/bounds is silently accepted by the DDL and fails (or corrupts ordering)
+/// only at runtime. Source-linked into the channel, transport, and durable-flow packages (separate
+/// packages cannot share compiled code).
+/// <para>
+/// Which lock covers the catalog reads depends on the caller's path. After DDL that had no table
+/// work to do, they run in its transaction, under the schema-keyed advisory lock every
+/// AsyncResponse PostgreSQL store shares, so other components' objects are either committed and
+/// visible or serialized behind it. After table work (added columns, conversions, index builds)
+/// they run in that work's transaction, under a key scoped to the component's own table: another
+/// component's DDL can be in flight then, and is not seen until it commits. On an
+/// operator-managed schema they take no advisory lock at all.
+/// </para>
 /// </summary>
 internal static class PostgreSqlRelationVerifier
 {

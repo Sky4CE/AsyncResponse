@@ -51,6 +51,14 @@ internal sealed class RedisChannelMessageQueueSubscriber(ISubscriber _subscriber
     /// <summary>Runs the SubscribeAsync operation.</summary>
     public async Task<IRedisChannelSubscription> SubscribeAsync(RedisChannel channel, Func<RedisChannel, RedisValue, Task> onMessage)
     {
+        // Deliberately without CommandFlags.DemandMaster. With a primary and replicas,
+        // StackExchange.Redis moves a subscription to a connected replica when the primary's
+        // pub/sub connection is gone for longer than a reconnect takes. That keeps the waiter
+        // reachable through a failover, on a node that may be the one promoted; bound to a primary
+        // it would hear nothing until the client learned of the new one, which outside a cluster
+        // can take a whole ConfigCheckSeconds (60 s by default). If the old primary comes back
+        // instead, the subscription stays on the replica, and the publisher's second attempt
+        // reaches it there.
         var queue = await _subscriber.SubscribeAsync(channel).ConfigureAwait(false);
         queue.OnMessage(message => onMessage(message.Channel, message.Message));
         return new Subscription(queue);

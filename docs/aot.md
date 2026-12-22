@@ -94,9 +94,9 @@ Two operational caveats under Native AOT:
 
 - A worker/recovery deployment that only *executes* callbacks enqueued by a different app must
   itself reference the callback target types statically (registering them in DI is the natural
-  way); type names cannot resurrect trimmed code — nor do they load assemblies: a persisted name
-  is resolved only against what the process has already loaded (see
-  [security.md](security.md#type-resolution-for-plugins--assemblyloadcontext)).
+  way); type names cannot resurrect trimmed code, and there is no assembly left to load: the second
+  look a JIT-compiled process takes, at the assemblies the application references, does not exist here
+  (see [security.md](security.md#type-resolution-for-plugins--assemblyloadcontext)).
 - Callback methods returning `ValueTask<T>` with a *value-type* `T` need that exact instantiation
   compiled into the app; `Task`/`Task<T>`/`ValueTask` returns have no such constraint. Failures
   are loud, not silent.
@@ -117,13 +117,14 @@ pinned on the types). An AOT app that renders health reports as JSON registers t
 ## Vendor SDK compatibility
 
 The packages themselves are trim/AOT-clean; what limits a *fully* native deployment is the broker
-driver underneath. Current state, as exercised by the AOT integration run:
+driver underneath. Current state (the first column says how it was exercised):
 
 | Status | Provider (driver) | Detail |
 | --- | --- | --- |
 | Verified natively in CI | NATS (NATS.Net), PostgreSQL (Npgsql) | Channel + transport pairs run as Native AOT SUTs against the real servers. |
-| JIT-only today (driver defect, observed empirically in this harness) | Redis (StackExchange.Redis 3.x), SQL Server (Microsoft.Data.SqlClient), MongoDB (MongoDB.Driver) | SE.Redis's net8+ `Delegates` helper reads CoreCLR's `MulticastDelegate._invocationList` via `UnsafeAccessor`; that private field does not exist in the Native AOT runtime, so pub/sub completion throws `MissingFieldException` (no upstream guard as of 3.0.17). SqlClient fails the TDS pre-login handshake in a native binary. MongoDB.Driver serializes BSON through reflection. All three run as JIT SUTs in the AOT pass, so their tests still execute. |
-| Not yet verified natively (harness pairing) | RabbitMQ, Kafka, SQS, Google Pub/Sub, Azure Service Bus, Redis Streams transport | These transport SUTs pair with the Redis *channel*, so the SE.Redis defect keeps them JIT for now. The broker SDKs carry no known AOT blockers (librdkafka is native code; AWS SDK v4, gRPC/protobuf, RabbitMQ.Client v7 and Azure.Messaging.ServiceBus are trim-friendly); a channel-remap mode (PostgreSQL channel under each broker transport) could verify them natively before the SE.Redis fix lands. |
+| Verified natively by hand, not in CI yet | Redis (StackExchange.Redis 3.6.0): channel and Redis Streams transport | A native two-host program ran 200 waits answered from the other host, 50 stream jobs and a durable flow against a real Redis 8.2, over RESP3 and RESP2 (macOS arm64). The `MissingFieldException` that 3.0.x clients threw in a native binary is gone: the client no longer reads the private `MulticastDelegate._invocationList` field. The Redis SUTs still run as JIT apps in the AOT integration pass. |
+| JIT-only today (observed in this harness) | SQL Server (Microsoft.Data.SqlClient), MongoDB (MongoDB.Driver) | SqlClient fails the TDS pre-login handshake in a native binary. MongoDB.Driver serializes BSON through reflection. Both run as JIT SUTs in the AOT pass, so their tests still execute. |
+| Not yet verified natively (harness pairing) | RabbitMQ, Kafka, SQS, Google Pub/Sub, Azure Service Bus | These transport SUTs pair with the Redis *channel*, and the harness still runs every Redis SUT as a JIT app. The broker SDKs carry no known AOT blockers (librdkafka is native code; AWS SDK v4, gRPC/protobuf, RabbitMQ.Client v7 and Azure.Messaging.ServiceBus are trim-friendly). |
 
 The AOT smoke app additionally proves the in-memory channel, transport, and durable-flow store
 natively on every CI run.

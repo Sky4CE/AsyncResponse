@@ -2376,7 +2376,7 @@ public class RedisAsyncResponseChannelWaiterTests
             .Setup(s => s.GetAllAsync("corr-failover", It.IsAny<CancellationToken>()))
             .ReturnsAsync([registration]);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
+        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
             () => channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr-failover"));
 
         _store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);

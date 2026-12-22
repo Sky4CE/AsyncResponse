@@ -141,10 +141,12 @@ internal sealed class AsyncResponseContextPropagation
         }
         catch (Exception ex)
         {
-            logger?.LogError(
-                ex,
+            // Guarded: a logging provider that throws here escaped the caller's `using` and failed
+            // a dispatch whose work had already completed, which then ran a second time.
+            SafeLog.Try((Logger: logger, Error: ex, ScopeType: scope.GetType().FullName), static state => state.Logger?.LogError(
+                state.Error,
                 "An AsyncResponse context propagator scope ({ScopeType}) failed to dispose; ambient context it restored may still be attached to this thread.",
-                scope.GetType().FullName);
+                state.ScopeType));
         }
     }
 

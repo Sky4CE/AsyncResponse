@@ -93,10 +93,10 @@ public sealed class RabbitMqSubscriberOptions
     /// not increment <c>x-death</c>, the resolved attempt never exceeds 2 on its own, so values above 2 only take
     /// effect when the dead-letter path forms a TTL-retry cycle that re-delivers the message (each dead-letter
     /// hop increments <c>x-death</c>). A value above 2 without such a cycle behaves like 2 and logs a startup
-    /// warning. Negative values fail startup. On RabbitMQ 4.x quorum queues the broker applies its own
-    /// <c>delivery-limit</c> (20 by default) regardless of this setting, so "unlimited" is bounded there: past
-    /// the limit the broker dead-letters the message, or drops it when no dead-letter exchange is set —
-    /// configure a dead-letter exchange, or raise/disable <c>delivery-limit</c> by policy. Ignored for
+    /// warning. Negative values fail startup. On RabbitMQ 4.0-4.2 quorum queues the broker's own
+    /// <c>delivery-limit</c> (20 by default) also bounds these requeues: past the limit the broker dead-letters
+    /// the message, or drops it when no dead-letter exchange is set. From RabbitMQ 4.3 a <c>basic.nack</c> requeue
+    /// no longer counts toward that limit, so <c>0</c> really is unlimited there: set a positive cap. Ignored for
     /// <see cref="RabbitMqAckMode.AckAfterEnqueue"/>, which acknowledges before handling, so the broker never
     /// redelivers a failed handler's message; its dead-letter copy, if it comes back through the dead-letter
     /// exchange (a TTL-retry cycle) and fails again, is parked instead of copied into that cycle a second time
@@ -112,8 +112,9 @@ public sealed class RabbitMqSubscriberOptions
 
     /// <summary>
     /// Maximum number of deliveries waiting in the background queue for
-    /// <see cref="RabbitMqAckMode.AckAfterEnqueue"/>. When full, the channel's delivery loop pauses
-    /// (deliveries are dispatched per channel, sequentially) until a worker frees capacity.
+    /// <see cref="RabbitMqAckMode.AckAfterEnqueue"/>. When full, the next delivery waits until a worker
+    /// frees capacity, and the ones behind it wait with it: all of them stay unacknowledged, so the
+    /// broker sends no more than <see cref="PrefetchCount"/>.
     /// </summary>
     public int BackgroundQueueCapacity { get; set; }
 
@@ -124,7 +125,9 @@ public sealed class RabbitMqSubscriberOptions
     /// mode it bounds the wait for the handler still running when the subscriber stops, so its ACK lands
     /// before the channel closes — shortened to what <see cref="RabbitMqAsyncResponseOptions.HostShutdownTimeout"/>
     /// leaves after the two <see cref="RabbitMqAsyncResponseOptions.ShutdownTimeout"/> spends and, when the other
-    /// subscriber ACKs early, the stop path reserved for it. Default: <c>20s</c>.
+    /// subscriber ACKs early, the stop path reserved for it. In that mode it also bounds, unshortened, the wait
+    /// for the handler a lost consumer (a closed channel, a broker-side cancel) left running before the
+    /// subscriber consumes again. Default: <c>20s</c>.
     /// </summary>
     public TimeSpan BackgroundDrainTimeout { get; set; } = TimeSpan.FromSeconds(20);
 

@@ -16,8 +16,11 @@ public sealed class FlowStateTooLargeException : InvalidOperationException
 
     /// <summary>The flow whose ledger was rejected.</summary>
     public string FlowId { get; }
-    /// <summary>The serialized size measured by the provider.</summary>
+    /// <summary>The serialized size as the provider measured it (for a statement limit, with its escaping).</summary>
     public long SerializedSizeBytes { get; }
-    /// <summary>The configured size budget.</summary>
+    /// <summary>
+    /// The size budget the ledger exceeded: the one configured on the store, or the one a limit of
+    /// the server leaves (MySQL's <c>max_allowed_packet</c>), which the message then names.
+    /// </summary>
     public long MaxStateBytes { get; }
 }

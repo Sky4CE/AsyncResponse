@@ -310,12 +310,12 @@ public class RabbitMqClientAdapterTests
             .ReturnsAsync("consumer-tag");
         var adapter = new RabbitMqChannelAdapter(channel.Object);
 
-        RabbitMqDelivery? received = null;
+        var handled = new TaskCompletionSource<RabbitMqDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
         var consumer = await adapter.BasicConsumeAsync(
             "q",
             delivery =>
             {
-                received = delivery;
+                handled.TrySetResult(delivery);
                 return Task.CompletedTask;
             },
             cts.Token);
@@ -335,8 +335,9 @@ public class RabbitMqClientAdapterTests
             properties,
             body);
 
-        Assert.NotNull(received);
-        Assert.Equal("consumer-tag", received!.ConsumerTag);
+        // The client's callback only hands the delivery over; the handler runs on its own.
+        var received = await handled.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal("consumer-tag", received.ConsumerTag);
         Assert.Equal(42UL, received.DeliveryTag);
         Assert.True(received.Redelivered);
         Assert.Equal("ex", received.Exchange);
@@ -377,6 +378,26 @@ public class RabbitMqClientAdapterTests
     }
 
     [Fact]
+    public async Task ChannelAdapter_AShutdownTheConsumerHearsOfFirst_IsNotReportedAsACancel()
+    {
+        // The client unregisters the consumers of a channel that shuts down, through the event a
+        // broker's cancel raises too. The restart warning quotes the reason, so it must not blame a
+        // consumer timeout or a deleted queue for a 406.
+        var (adapter, channel) = ConsumableChannel();
+        var consumer = await adapter.BasicConsumeAsync("q", _ => Task.CompletedTask);
+        var eventingConsumer = Assert.IsType<AsyncEventingBasicConsumer>(channel.Captured);
+        var shutdown = new ShutdownEventArgs(ShutdownInitiator.Peer, 406, "PRECONDITION_FAILED");
+        channel.Mock.SetupGet(c => c.IsOpen).Returns(false);
+        channel.Mock.SetupGet(c => c.CloseReason).Returns(shutdown);
+
+        await eventingConsumer.HandleChannelShutdownAsync(channel.Mock.Object, shutdown);
+
+        var reason = await consumer.Terminated.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Contains("406", reason, StringComparison.Ordinal);
+        Assert.DoesNotContain("cancel", reason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void ChannelAdapter_IsOpen_ForwardsToInner()
     {
         var channel = new Mock<IChannel>();
@@ -412,7 +433,9 @@ public class RabbitMqClientAdapterTests
         public IAsyncBasicConsumer? Captured { get; private set; }
 
         public ConsumableChannelMock()
-            => Mock
+        {
+            Mock.SetupGet(c => c.IsOpen).Returns(true);
+            Mock
                 .Setup(c => c.BasicConsumeAsync(
                     It.IsAny<string>(),
                     It.IsAny<bool>(),
@@ -432,5 +455,6 @@ public class RabbitMqClientAdapterTests
                     IAsyncBasicConsumer consumer,
                     CancellationToken _) => Captured = consumer)
                 .ReturnsAsync("consumer-tag");
+        }
     }
 }

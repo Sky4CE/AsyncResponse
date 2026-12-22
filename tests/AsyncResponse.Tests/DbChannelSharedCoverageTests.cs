@@ -358,14 +358,6 @@ public sealed partial class DbChannelSharedCoverageTests
     }
 
     /// <summary>
-    /// The compensation must run even when the heartbeat round FAILS: SQL Server commits
-    /// per-batch, MongoDB bulk-writes unordered, and any provider can fail after some upserts
-    /// landed — so a registration dropped mid-round may already be resurrected when the round
-    /// throws. Deterministic on the Mongo harness (the bulk-write mock "lands" the upsert, drops
-    /// the registration, then fails the round); the loop's failure-path ordering is shared
-    /// source, and the compensation logic itself is pinned per-assembly by the ×3 test above.
-    /// </summary>
-    /// <summary>
     /// Regression (review fix): <c>DropLocalSubscriptionsAsync</c> must retire each dropped
     /// subscription's executor-registry registration, exactly as <c>RemoveSubscription</c> does.
     /// A leftover refcount defeated the tombstone its own <c>RemoveAsync</c> sets, so a later
@@ -388,6 +380,14 @@ public sealed partial class DbChannelSharedCoverageTests
         Assert.Empty(harness.Subscriptions);
     }
 
+    /// <summary>
+    /// The compensation must run even when the heartbeat round FAILS: SQL Server commits
+    /// per-batch, MongoDB bulk-writes unordered, and any provider can fail after some upserts
+    /// landed — so a registration dropped mid-round may already be resurrected when the round
+    /// throws. Deterministic on the Mongo harness (the bulk-write mock "lands" the upsert, drops
+    /// the registration, then fails the round); the loop's failure-path ordering is shared
+    /// source, and the compensation logic itself is pinned per-assembly by the ×3 test above.
+    /// </summary>
     [Fact]
     public async Task Heartbeat_CompensatesEvenWhenTheRoundFails()
     {
@@ -2116,9 +2116,10 @@ public sealed partial class DbChannelSharedCoverageTests
     }
 
     /// <summary>
-    /// The targeted pass (a burst of signals, or rescans, during an outage) walks its ids in turn,
-    /// so it stops after exactly the first wave; the ids it skips had their signals consumed, so
-    /// the next pass is a full sweep. Red on the round's code: all 20 ids were loaded.
+    /// The targeted pass (a burst of signals, or rescans, during an outage) runs its ids side by
+    /// side like the full sweep, so it stops after the first wave of failures and whatever was in
+    /// flight beside it; the ids it skips had their signals consumed, so the next pass is a full
+    /// sweep. Red on the round's code: all 20 ids were loaded.
     /// </summary>
     [Fact]
     public async Task TargetedPass_AStoreOutage_StopsAfterTheFirstWave_AndRequestsAFullSweep()
@@ -2141,7 +2142,7 @@ public sealed partial class DbChannelSharedCoverageTests
         await Assert.ThrowsAsync<AggregateException>(
             () => harness.InvokeAsync("DispatchPendingMessagesAsync", new HashSet<string>(ids, StringComparer.Ordinal), CancellationToken.None));
 
-        Assert.Equal(8, loads);
+        Assert.InRange(loads, 8, 15);
         harness.Invoke("SignalDispatcher", "corr-0");
         Assert.Null(await harness.CollectDispatchScopeAsync());
     }
@@ -2550,7 +2551,7 @@ public sealed partial class DbChannelSharedCoverageTests
 
         await Assert.ThrowsAsync<AggregateException>(() => harness.InvokeAsync("DispatchPendingMessagesAsync", scope, CancellationToken.None));
 
-        Assert.Equal(8, loads);
+        Assert.InRange(loads, 8, 15);
         harness.Invoke("SignalDispatcher", "corr-0");
         Assert.Null(await harness.CollectDispatchScopeAsync());
     }
@@ -3118,14 +3119,14 @@ public sealed partial class DbChannelSharedCoverageTests
         MongoDb
     }
 
+    /// <summary>Target of <see cref="Harness.SetProcessHook"/>: bound to <paramref name="body"/>, ignores the message.</summary>
+    private static Task InvokeProcessHook<TMessage>(Func<Task> body, TMessage _) => body();
+
     /// <summary>
     /// One constructed channel per provider assembly plus the reflection needed to drive the shared
     /// base. "Failing" points the relational providers at a closed port and arms the Mongo mocks to
     /// throw, so every store call faults deterministically without a container.
     /// </summary>
-    /// <summary>Target of <see cref="Harness.SetProcessHook"/>: bound to <paramref name="body"/>, ignores the message.</summary>
-    private static Task InvokeProcessHook<TMessage>(Func<Task> body, TMessage _) => body();
-
     private sealed class Harness : IAsyncDisposable
     {
         private readonly Type _channelType;
@@ -3755,7 +3756,7 @@ public sealed partial class DbChannelSharedCoverageTests
             {
                 foreach (var tag in tags)
                 {
-                    if (tag.Key == "asyncresponse.channel" && Equals(tag.Value, "mongodb"))
+                    if (tag.Key == "channel" && Equals(tag.Value, "mongodb"))
                     {
                         lock (collected)
                             collected.Add(value);

@@ -66,10 +66,12 @@ public sealed class MySqlDurableFlowOptions : DurableFlowOptions, IFlowStateSize
     /// MySQL write is not the 4 GB a <c>longtext</c> can hold but the server's
     /// <c>max_allowed_packet</c> (4 MB on MySQL 5.7, 16 MB on MariaDB, 64 MB on MySQL 8.0), which
     /// the whole INSERT/UPDATE statement must fit — with the ledger's quotes and backslashes
-    /// escaped. The store reads <c>@@max_allowed_packet</c> once (at host start, or when it first
-    /// verifies its table) and from then on also refuses a ledger whose ESCAPED size exceeds it,
-    /// less 64 KiB for the rest of the statement. Without that check such a write failed with a
-    /// packet or connection error every redelivery, naming neither the ledger nor its size.
+    /// escaped (the quotes alone under <c>No Backslash Escapes=true</c>). The store reads
+    /// <c>@@max_allowed_packet</c> once (at host start, or when it first verifies its table;
+    /// restart the process after raising it) and from then on also refuses a ledger whose ESCAPED
+    /// size exceeds it, less 64 KiB for the rest of the statement. Without that check such a
+    /// write failed with a packet or connection error every redelivery, naming neither the ledger
+    /// nor its size.
     /// </summary>
     public long? MaxStateBytes { get; set; }
 
@@ -139,6 +141,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
 
     private readonly MySqlDurableFlowOptions _options;
     private readonly SemaphoreSlim _ensureGate = new(1, 1);
+    private readonly bool _noBackslashEscapes;
     private long _lastPruneTicks;
     private volatile bool _created;
 
@@ -159,7 +162,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
 
     /// <summary>
     /// The bytes one INSERT or UPDATE can spend on the ledger under <paramref name="maxAllowedPacket"/>,
-    /// measured the way it travels (<see cref="EscapedLedgerBytes"/>). 0 when the packet leaves no
+    /// measured the way it travels (<see cref="LedgerBytesInStatement"/>). 0 when the packet leaves no
     /// room at all (no check is applied then; the server's own error stands).
     /// </summary>
     internal static long PacketLedgerBudget(long maxAllowedPacket)
@@ -185,12 +188,29 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     }
 
     /// <summary>
+    /// <see cref="EscapedLedgerBytes"/> for this store's connection string. With <c>No Backslash
+    /// Escapes=true</c> (for a server running <c>sql_mode=NO_BACKSLASH_ESCAPES</c>) MySqlConnector
+    /// doubles the quotes alone, so each backslash counts once.
+    /// </summary>
+    private long LedgerBytesInStatement(string stateJson)
+    {
+        var escaped = EscapedLedgerBytes(stateJson);
+        return _noBackslashEscapes ? escaped - stateJson.AsSpan().Count('\\') : escaped;
+    }
+
+    /// <summary>
     /// Learns <see cref="PacketLedgerBudget"/> while the host starts, so the starter's pre-publish
     /// check (<see cref="ValidateCreate"/>) already applies it to the first start in the process —
     /// learned only by the first schema verification, an oversized first start published and then
     /// failed in the worker. Refuses nothing: a server that is briefly unreachable, or will not
     /// say, leaves the budget to the first schema verification (see
-    /// <see cref="IFlowStateStoreStartupProbe"/>), bounded so it cannot hold the start.
+    /// <see cref="IFlowStateStoreStartupProbe"/>).
+    /// <para>
+    /// The WAIT is what <see cref="StartupProbeTimeout"/> and the caller's token bound, not only
+    /// the read: MySqlConnector reads the server's greeting without a token, so a server (or a
+    /// load balancer in front of a dead one) that accepts the connection and says nothing would
+    /// otherwise hold the host start for the whole connection timeout.
+    /// </para>
     /// </summary>
     async Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
     {
@@ -198,14 +218,17 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
             return;
 
         cancellationToken.ThrowIfCancellationRequested();
-        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        bounded.CancelAfter(StartupProbeTimeout);
+        var read = LearnPacketLedgerBudgetAsync(cancellationToken);
+
+        // A read the start stops waiting for ends later with nobody awaiting it.
+        _ = read.ContinueWith(
+            static abandoned => _ = abandoned.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
         try
         {
-            await using var connection = await OpenConnectionAsync(bounded.Token).ConfigureAwait(false);
-            var budget = await ReadPacketLedgerBudgetAsync(connection, bounded.Token).ConfigureAwait(false);
-            if (budget > 0)
-                Interlocked.CompareExchange(ref _packetLedgerBudget, budget, 0);
+            await read.WaitAsync(StartupProbeTimeout, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -215,8 +238,22 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         }
     }
 
-    /// <summary>How long the host-start packet read may take before it is left to the first operation.</summary>
-    internal static readonly TimeSpan StartupProbeTimeout = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// The host start's packet read. It owns its token source and its connection, so both are
+    /// released when the read ends, even if the start stopped waiting for it long before.
+    /// </summary>
+    private async Task LearnPacketLedgerBudgetAsync(CancellationToken cancellationToken)
+    {
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bounded.CancelAfter(StartupProbeTimeout);
+        await using var connection = await OpenConnectionAsync(bounded.Token).ConfigureAwait(false);
+        var budget = await ReadPacketLedgerBudgetAsync(connection, bounded.Token).ConfigureAwait(false);
+        if (budget > 0)
+            Interlocked.CompareExchange(ref _packetLedgerBudget, budget, 0);
+    }
+
+    /// <summary>Longest the host start waits for the packet read before leaving it to the first operation (settable as a test seam).</summary>
+    internal TimeSpan StartupProbeTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>Refuses a ledger that cannot fit the server's packet, by name and size, before any I/O.</summary>
     private void EnsureFitsPacket(string flowId, string stateJson)
@@ -225,9 +262,19 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         if (budget <= 0)
             return;
 
-        var size = EscapedLedgerBytes(stateJson);
+        var size = LedgerBytesInStatement(stateJson);
         if (size > budget)
-            throw new FlowStateTooLargeException(flowId, size, budget, "MySQL");
+        {
+            // The exception's text goes on with "MaxStateBytes limit of N bytes". Nobody configured
+            // this one and raising the option changes nothing, so the server's variable, its value
+            // and what lifts it come first.
+            throw new FlowStateTooLargeException(
+                flowId,
+                size,
+                budget,
+                $"MySQL server's max_allowed_packet ({budget + PacketStatementHeadroomBytes} bytes, {PacketStatementHeadroomBytes} of them kept free for the rest of the statement; " +
+                "the ledger counts as sent, escaped). Raise it on the server and restart this process to lift the resulting");
+        }
     }
 
     public MySqlFlowStateStore(IOptions<MySqlDurableFlowOptions> options, ILogger<MySqlFlowStateStore>? logger = null)
@@ -235,6 +282,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         _logger = logger;
         _options = options.Value;
         _options.Validate();
+        _noBackslashEscapes = new MySqlConnectionStringBuilder(_options.ConnectionString!).NoBackslashEscapes;
     }
 
     public async Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)

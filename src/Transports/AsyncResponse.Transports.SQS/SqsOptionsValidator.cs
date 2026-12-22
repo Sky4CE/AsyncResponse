@@ -225,16 +225,38 @@ internal static class SqsOptionsValidator
                 AsyncResponseChannelOptions.EnsureTimerBacked(subscriberOptions.BackgroundDrainTimeout, optionPath, nameof(SqsSubscriberOptions.BackgroundDrainTimeout));
 
                 // The receive loop stops with the host token and the SDK client needs no bounded
-                // close, but shutdown spends BOTH the background drain and the visibility-renewal
-                // join's ShutdownTimeout (Azure Service Bus parity) — validating only the drain let
-                // a raised ShutdownTimeout blow the host budget and force-terminate mid-join,
-                // redelivering handled-but-undeleted work.
+                // close, but shutdown spends BOTH the background drain and one ShutdownTimeout for
+                // handing a batch's unstarted messages back (there is no renewal to join in early
+                // ACK; Azure Service Bus parity) — validating only the drain let a raised
+                // ShutdownTimeout blow the host budget and cut the drain off.
+                // The worker and response subscribers are two hosted services that the host stops
+                // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK both stop
+                // paths are summed (Kafka/RabbitMQ parity): each validated alone let the second
+                // subscriber's drain be cut off with already-deleted messages still queued, which
+                // SQS cannot redeliver. An ack-after-handler sibling is not added, as on the other
+                // transports: one early-ACK role may use the whole budget, and must keep starting.
+                var shutdownPath = $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.ShutdownTimeout)}";
+                var (other, otherPath) = role is SqsSubscriberRole.Worker
+                    ? (transportOptions.ResponseSubscriber, $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.ResponseSubscriber)}")
+                    : (transportOptions.WorkerSubscriber, $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.WorkerSubscriber)}");
+                List<(string, TimeSpan)> components =
+                [
+                    ($"{optionPath}.{nameof(SqsSubscriberOptions.BackgroundDrainTimeout)}", subscriberOptions.BackgroundDrainTimeout),
+                    (shutdownPath, transportOptions.ShutdownTimeout),
+                ];
+                if (other is { AckMode: SqsAckMode.AckAfterEnqueue } && !ReferenceEquals(other, subscriberOptions))
+                {
+                    // Checked first, so the sum below only ever adds timer-backed values.
+                    AsyncResponseChannelOptions.EnsureTimerBacked(other.BackgroundDrainTimeout, otherPath, nameof(SqsSubscriberOptions.BackgroundDrainTimeout));
+                    components.Add(($"{otherPath}.{nameof(SqsSubscriberOptions.BackgroundDrainTimeout)}", other.BackgroundDrainTimeout));
+                    components.Add(($"{shutdownPath} (other subscriber's hand-back)", transportOptions.ShutdownTimeout));
+                }
+
                 ShutdownBudgetValidator.Validate(
                     "SQS",
                     $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.HostShutdownTimeout)}",
                     transportOptions.HostShutdownTimeout,
-                    ($"{optionPath}.{nameof(SqsSubscriberOptions.BackgroundDrainTimeout)}", subscriberOptions.BackgroundDrainTimeout),
-                    ($"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.ShutdownTimeout)}", transportOptions.ShutdownTimeout));
+                    [.. components]);
 
                 return;
 

@@ -422,10 +422,11 @@ public sealed class SqsSubscriberTests
     public async Task RenewalSweep_SurvivesAnSdkClientTimeout_AndKeepsRenewingTheRestOfTheBatch()
     {
         // Regression (round 29): the sweep's catch filter excluded EVERY OperationCanceledException,
-        // but the AWS SDK surfaces its own client-side HTTP timeout as TaskCanceledException with
-        // the caller's token untouched. That escaped to the outer catch — whose body is just a
-        // comment — silently ending renewal for the whole remaining batch. Messages 3..N then went
-        // visible mid-processing and a peer re-ran them: systematic duplicate execution, no log.
+        // also one raised with the caller's token untouched. (The AWS SDK reports its client-side
+        // HTTP timeout as a TimeoutException around one; the bare shape is the one the filter let
+        // through.) That escaped to the outer catch — whose body is just a comment — silently
+        // ending renewal for the whole remaining batch. Messages 3..N then went visible
+        // mid-processing and a peer re-ran them: systematic duplicate execution, no log.
         var client = new FakeSqsClient { ReturnAllAvailable = true }; // one receive, whole batch
         var logger = new CollectingLogger<SqsWorkerSubscriber>();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -448,8 +449,8 @@ public sealed class SqsSubscriberTests
             ingress.Object,
             logger);
 
-        // m1 is renewed FIRST in every sweep pass and always fails the way the SDK reports its own
-        // HTTP timeout: TaskCanceledException, with the sweep's token never signalled.
+        // m1 is renewed FIRST in every sweep pass and always fails with a cancellation that is not
+        // the sweep's own: its token is never signalled.
         client.Enqueue(new SqsTransportDelivery(
             FakeSqsClient.UrlFor("workers"),
             "m1-body",
@@ -1371,11 +1372,11 @@ public sealed class SqsSubscriberTests
         // Red-on-old (fixpoint r1 pre-commit, I6): the transient-only filter failed startup at
         // once on two failures that resolve by themselves — the SDK's client-side exception while
         // credentials or the instance-metadata endpoint are not ready yet at pod start, and its own
-        // HTTP timeout, which surfaces as TaskCanceledException with our token untouched.
+        // HTTP timeout: a TimeoutException around a TaskCanceledException, our token untouched.
         Assert.True(SqsQueueProvisioningService.IsTransientProvisioningFailure(
             new Amazon.Runtime.AmazonClientException("Failed to retrieve credentials from EC2 Instance Metadata Service.")));
         Assert.True(SqsQueueProvisioningService.IsTransientProvisioningFailure(
-            new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout.")));
+            new TimeoutException("A task was canceled.", new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout."))));
     }
 
     [Fact]
@@ -1949,7 +1950,7 @@ public sealed class SqsSubscriberTests
     [Fact]
     public async Task WorkerSubscriber_InvalidOptions_FailHostStartupSynchronously()
     {
-        // Red-on-old (Hosting 10.0.10+): validation used to sit at the top of ExecuteAsync, which
+        // Red-on-old (Hosting 10.0.0+): validation used to sit at the top of ExecuteAsync, which
         // BackgroundService.StartAsync no longer runs inline — StartAsync returned without
         // throwing and the misconfiguration surfaced late or never. Validation now runs in
         // StartAsync so a misconfigured subscriber fails host startup synchronously.

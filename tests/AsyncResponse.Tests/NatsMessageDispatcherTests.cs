@@ -1154,6 +1154,51 @@ public class NatsMessageDispatcherTests
     }
 
     [Fact]
+    public async Task DisposeAsync_AnOnBackgroundFailureCallbackThatBlocksItsThread_CannotHoldTheReserve()
+    {
+        // The callback ran on the stop path up to its first await, where the reserve does not bound it:
+        // one that blocks its thread never let the dispose return.
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var never = new ManualResetEventSlim();
+        var subscriber = new NatsSubscriberOptions
+        {
+            OnBackgroundFailure = _ =>
+            {
+                never.Wait();
+                return ValueTask.CompletedTask;
+            }
+        }.UseAckAfterEnqueue(
+            backgroundWorkerCount: 1,
+            backgroundQueueCapacity: 4,
+            backgroundDrainTimeout: TimeSpan.FromSeconds(1));
+        var dispatcher = CreateDispatcher(
+            async (_, _) =>
+            {
+                started.TrySetResult();
+                await release.Task;
+            },
+            subscriber);
+
+        try
+        {
+            await dispatcher.HandleAsync(new RecordingDelivery().Create("running", 1), CancellationToken.None);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            await dispatcher.HandleAsync(new RecordingDelivery().Create("queued", 1), CancellationToken.None);
+
+            await Task.Run(async () => await dispatcher.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(30));
+
+            // Buried first, as ever.
+            Assert.Equal(["queued"], _jetStream.Published.Select(p => p.Payload).ToArray());
+        }
+        finally
+        {
+            never.Set();
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
     public async Task DisposeAsync_WithDeadLetteringDisabled_SaysTheDrainLapsedEntryIsLost_InsteadOfClaimingACopy()
     {
         // Honest dead-letter logs: the reserve's routing logged "Dead-lettering and surfacing via
@@ -1207,7 +1252,12 @@ public class NatsMessageDispatcherTests
             .GetField("_backgroundWorkers", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         var workers = (Task[])workersField.GetValue(dispatcher)!;
         workersField.SetValue(dispatcher, workers.Append(Task.FromException(new InvalidOperationException("worker"))).ToArray());
+        var cancellation = (CancellationTokenSource)typeof(NatsMessageDispatcher)
+            .GetField("_backgroundCts", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(dispatcher)!;
 
         await dispatcher.DisposeAsync();
+
+        Assert.Throws<ObjectDisposedException>(() => cancellation.Token);
     }
 }

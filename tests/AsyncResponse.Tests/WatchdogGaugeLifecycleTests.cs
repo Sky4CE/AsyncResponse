@@ -140,6 +140,9 @@ public sealed class WatchdogGaugeLifecycleTests
                 StartupDelay = TimeSpan.Zero,
                 // These tests inspect the first publication; keep the next scan outside that window.
                 Interval = PublishTimeout + PublishTimeout,
+                // The default jitter, 10% of the interval, is added to the startup delay too: each of
+                // these tests waited up to 6 real seconds for its first scan.
+                IntervalJitter = TimeSpan.Zero,
                 StaleAfter = TimeSpan.FromMinutes(1)
             }
         });

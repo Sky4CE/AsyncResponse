@@ -841,8 +841,8 @@ public sealed class DbTransportSharedCoverageTests
     [InlineData(Provider.MongoDb)]
     public async Task DeadLetteringDisabled_DisposeDrainLines_ClaimNoCopy(Provider provider)
     {
-        // Drain lapse, then the routing reserve lapses too: the worker is still inside the first
-        // handler, so the queued entry cannot be routed within the reserve.
+        // Drain lapse with the worker still inside the first handler: the stop reports the queued
+        // entry itself, and that report fails, so the entry ends with no record.
         var lapseLog = new CollectingLogger();
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var firstRunning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -854,7 +854,7 @@ public sealed class DbTransportSharedCoverageTests
                 firstRunning.TrySetResult();
                 return releaseFirst.Task;
             },
-            onBackgroundFailure: static () => { },
+            onBackgroundFailure: static () => throw new InvalidOperationException("alerting is down"),
             drain: TimeSpan.FromMilliseconds(50),
             log: lapseLog,
             deadLetterEnabled: false);
@@ -1639,10 +1639,6 @@ public sealed class DbTransportSharedCoverageTests
     }
 
     /// <summary>
-    /// Builds the provider's dispatcher over a delivery wired to <paramref name="calls"/>, handles
-    /// one message, and disposes — draining any background worker the early-ACK mode started.
-    /// </summary>
-    /// <summary>
     /// Regression: settlement JOINED the cancelled heartbeat first, for up to LockTimeout. The
     /// in-flight renew pins CancellationToken.None for its connect and command, so against a slow
     /// database a handler that had already SUCCEEDED sat waiting on the renew until the very lease
@@ -1868,6 +1864,10 @@ public sealed class DbTransportSharedCoverageTests
             await Task.Delay(5);
     }
 
+    /// <summary>
+    /// Builds the provider's dispatcher over a delivery wired to <paramref name="calls"/>, handles
+    /// one message, and disposes — draining any background worker the early-ACK mode started.
+    /// </summary>
     private static async Task RunAsync(
         Provider provider,
         CollectingLogger logger,

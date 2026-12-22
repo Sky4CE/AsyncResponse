@@ -53,8 +53,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     /// How long the stop waits for the handlers already running before it stops the client — the
     /// RabbitMQ in-flight wait's rule: <see cref="GooglePubSubSubscriberOptions.BackgroundDrainTimeout"/>,
     /// shortened to what the host budget still leaves after the client stop
-    /// (<c>HostShutdownTimeout − time since the host stop began − ShutdownTimeout</c>). Clamped,
-    /// never validated: a wait that does not fit only costs a redelivery.
+    /// (<c>HostShutdownTimeout − time since the host stop began − ShutdownTimeout</c>), and for the
+    /// response subscriber also to what an early-ACK worker subscriber behind it needs for its own
+    /// stop. Clamped, never validated: a wait that does not fit only costs a redelivery.
     /// </summary>
     /// <remarks>
     /// Bounded by its own option, not by the whole host budget: a handler parked on an awaited
@@ -70,10 +71,26 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     internal static TimeSpan ResolveInFlightDrainBudget(
         GooglePubSubAsyncResponseOptions options,
         GooglePubSubSubscriberOptions subscriberOptions,
+        GooglePubSubSubscriberRole role,
         TimeSpan sinceHostStopBegan)
     {
         var wait = subscriberOptions.BackgroundDrainTimeout;
         var left = (options.HostShutdownTimeout ?? DefaultHostShutdownTimeout) - sinceHostStopBegan - options.ShutdownTimeout;
+
+        // The response subscriber is registered last, so it stops first, and an early-ACK worker
+        // behind it holds jobs Pub/Sub has already forgotten: its validated stop path (client stop,
+        // then drain) must still fit, while cutting this wait short only costs a redelivery. Never
+        // the other way round: when the worker stops, what the response subscriber spent is already
+        // part of sinceHostStopBegan, and reserving it again would leave the worker no wait at all.
+        // (A drain outside the timer range fails the worker's own startup; here it must not overflow.)
+        if (role is GooglePubSubSubscriberRole.ResponseIngress
+            && options.WorkerSubscriber is { AckMode: GooglePubSubAckMode.AckAfterEnqueue } worker
+            && worker.BackgroundDrainTimeout > TimeSpan.Zero
+            && worker.BackgroundDrainTimeout <= AsyncResponseChannelOptions.MaxTimerBackedTimeout)
+        {
+            left -= options.ShutdownTimeout + worker.BackgroundDrainTimeout;
+        }
+
         if (left < wait)
             wait = left;
 
@@ -89,7 +106,7 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     {
         var stoppingAt = Interlocked.Read(ref _hostStoppingAt);
         var sinceHostStopBegan = stoppingAt == HostStopNotSeen ? TimeSpan.Zero : Clock.GetElapsedTime(stoppingAt);
-        return ResolveInFlightDrainBudget(Options, SubscriberOptions, sinceHostStopBegan);
+        return ResolveInFlightDrainBudget(Options, SubscriberOptions, SubscriberRole, sinceHostStopBegan);
     }
 
     protected abstract string SubscriptionId { get; }
@@ -146,10 +163,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
         };
     }
 
-    /// <summary>Runs this background operation until cancellation is requested.</summary>
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c> no
+    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
     /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
     /// background-exception handling — or never, when a fast stop discards the queued work —
     /// instead of failing host startup synchronously.
@@ -203,11 +219,13 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
             SubscriberRole));
 
         // The dispatcher outlives every supervised attempt; only host stop drains it. A streaming-pull
-        // fault (network blip, UNAVAILABLE) ends an attempt, not the host — yet scoped to the attempt,
-        // the early-ACK dispatcher's dispose ran its STOP-TIME drain on each one: consumption paused
-        // for up to BackgroundDrainTimeout, then queued work already ACKed at the broker (which
-        // Pub/Sub will never redeliver) was refused as "drain budget lapsed" on a host that was not
-        // stopping. It captures nothing per attempt, so every rebuilt client feeds the same queue.
+        // fault (one the SDK does not retry itself, as it does a network blip or UNAVAILABLE: a
+        // deleted subscription, a revoked permission) ends an attempt, not the host — yet scoped to
+        // the attempt, the early-ACK dispatcher's dispose ran its STOP-TIME drain on each one:
+        // consumption paused for up to BackgroundDrainTimeout, then queued work already ACKed at the
+        // broker (which Pub/Sub will never redeliver) was refused as "drain budget lapsed" on a host
+        // that was not stopping. It captures nothing per attempt, so every rebuilt client feeds the
+        // same queue.
         // The worker's early-ACK dispatcher also stops acknowledging at ApplicationStopping (the
         // intake gate); a response subscriber keeps serving waiters and is never gated.
         await using var dispatcher = GooglePubSubMessageDispatcher.Create(
@@ -249,11 +267,41 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
                 SubscriberRole,
                 SubscriberOptions.AckMode));
 
-            var runTask = subscriber.StartAsync(dispatcher.HandleAsync);
+            // A pull failure the SDK does not retry ends its client: it cancels the handlers' token at
+            // once, but completes the run task only after every handler has returned — and the ingress
+            // takes no token. Awaiting the run task alone kept the dead client in place, consuming
+            // nothing and logging nothing, for as long as the longest handler ran: a flow waiting on a
+            // timer or a response. The token is the only prompt sign, so it is watched too; the SDK
+            // cancels all handlers of a client together, so the first delivery's token is enough.
+            var clientEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var watched = 0;
+            var runTask = subscriber.StartAsync((message, handlerToken) =>
+            {
+                if (Volatile.Read(ref watched) == 0 && Interlocked.Exchange(ref watched, 1) == 0)
+                    handlerToken.UnsafeRegister(static state => ((TaskCompletionSource)state!).TrySetResult(), clientEnded);
+                return dispatcher.HandleAsync(message, handlerToken);
+            });
 
             try
             {
-                await runTask.WaitAsync(stoppingToken).ConfigureAwait(false);
+                await Task.WhenAny(runTask, clientEnded.Task).WaitAsync(stoppingToken).ConfigureAwait(false);
+
+                // With no handler running, the run task ends right behind the token, and this rethrows
+                // the SDK's own error. With one running, it does not: give the client up now, so the
+                // retry loop replaces it, and log that error whenever it does surface.
+                if (!await CompletesWithinAsync(runTask, dispatcher.InFlightCount > 0 ? MinRunTaskBudget : Options.ShutdownTimeout).ConfigureAwait(false))
+                {
+                    LogErrorOfAbandonedClient(runTask, subscriptionName);
+                    throw new InvalidOperationException(
+                        $"The Pub/Sub client for {subscriptionName} ({SubscriberRole}) ended while {dispatcher.InFlightCount} handler(s) are still running, so it consumes nothing more; replacing it. Its own error is logged once those handlers return.");
+                }
+
+                // It ended without an error, and nobody stopped it: the SDK takes a CANCELLED answer to
+                // a pull's very first request for a stop. Returning would end the supervised loop for
+                // good — the subscriber off, with nothing logged — so this client is replaced like any
+                // other that ended. (If the host stop has begun meanwhile, the supervisor ends quietly.)
+                throw new InvalidOperationException(
+                    $"The Pub/Sub client for {subscriptionName} ({SubscriberRole}) ended without an error although the host is not stopping, so it consumes nothing more; replacing it.");
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -383,6 +431,23 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
         }
     }
 
+    /// <summary>
+    /// Logs why a client given up in <see cref="RunSubscriberAsync"/> had ended: its run task
+    /// carries the SDK's error, but only once the last handler has returned.
+    /// </summary>
+    private void LogErrorOfAbandonedClient(Task runTask, SubscriptionName subscriptionName)
+        => _ = runTask.ContinueWith(
+            ended => SafeLog.Try(
+                (Logger, Error: ended.Exception!.GetBaseException(), Subscription: subscriptionName, Role: SubscriberRole),
+                static state => state.Logger.LogWarning(
+                    state.Error,
+                    "The Pub/Sub client replaced earlier for {Subscription} ({Role}) had ended with this error; the SDK reports it only now that its last handler has returned.",
+                    state.Subscription.ToString(),
+                    state.Role)),
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
     /// <summary>Observes an abandoned task's eventual fault, so it is never reported as unobserved.</summary>
     private static void ObserveAbandoned(Task task)
         => _ = task.ContinueWith(
@@ -392,9 +457,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
             TaskScheduler.Default);
 
     /// <summary>
-    /// The least the run task gets once the stop itself completed: a stop that finished close to
-    /// <c>ShutdownTimeout</c> left the run task a zero budget, so it was reported as not stopping
-    /// before its continuation could run.
+    /// The least a run task that should be ending gets before it counts as still running: a stop
+    /// that finished close to <c>ShutdownTimeout</c> left it a zero budget, so it was reported as
+    /// not stopping before its continuation could run.
     /// </summary>
     private static readonly TimeSpan MinRunTaskBudget = TimeSpan.FromMilliseconds(100);
 

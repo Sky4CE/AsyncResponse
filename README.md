@@ -190,6 +190,21 @@ as plain sequential C#. The library checkpoints named step results and pending w
 work can be skipped and an interrupted flow can continue after a crash or redeploy:
 
 ```csharp
+// What the remote job replies with. Every type a flow awaits overrides OnRecovery(): it says what
+// a late response does to the flow when the process that was waiting for it is gone.
+public sealed class MigrationResult : IAsyncResponsePayload
+{
+    public MigrationStatus Status { get; set; }
+    public string? Message { get; set; }
+
+    public RecoveryAction OnRecovery() => Status switch
+    {
+        MigrationStatus.Running => RecoveryAction.KeepWaiting,     // progress: keep waiting
+        MigrationStatus.Failed => RecoveryAction.Fail,             // never resume a failure
+        _ => RecoveryAction.Resume
+    };
+}
+
 public sealed class TenantProvisioningFlow(
     IWorkspaceService _workspaces,
     IMigrationService _migrations,
@@ -417,10 +432,11 @@ builder.Services.AddHealthChecks()
     .AddAsyncResponseRecoveryCheck();      // optional: surface the watchdog on /readyz
 ```
 
-A durable channel also registers `IRecoverableAsyncResponseBuilder`, which adds the
-`OnLostSubscriber*` callback methods. Keep injecting plain `IAsyncResponseBuilder` for ordinary
-waits — the recovery API doesn't exist on it, so flows that don't opt in can't misuse it at compile
-time. See [docs/recovery.md](docs/recovery.md).
+Every bundled channel also registers `IRecoverableAsyncResponseBuilder`, which adds the
+`OnLostSubscriber*` callback methods; a durable channel is what makes that recovery survive a
+redeploy, since the in-memory channel's registrations die with the process. Keep injecting plain
+`IAsyncResponseBuilder` for ordinary waits — the recovery API doesn't exist on it, so code that
+doesn't opt in can't misuse it at compile time. See [docs/recovery.md](docs/recovery.md).
 
 ### Broker transport — Azure Service Bus
 
@@ -590,7 +606,10 @@ and [transport semantics](docs/transport-semantics.md) for ACK-mode and delivery
 
 ## Define a payload and await it
 
-Every payload implements `IAsyncResponsePayload` — a marker that also keeps scalars out of `For<T>()`:
+Every payload implements `IAsyncResponsePayload`, which also keeps scalars out of `For<T>()`. A
+payload used with lost-subscriber recovery — which includes every type a durable flow awaits — must
+override its `OnRecovery()` as well (see [recovery](docs/recovery.md)); a plain wait like this one
+does not need it:
 
 ```csharp
 public sealed class OrderResult : IAsyncResponsePayload
@@ -726,13 +745,13 @@ a real host boundary as well as through in-process wiring.
 
 ### Beyond the providers
 
-- A CI matrix reruns the Redis-backed suite against **Valkey** on every invocation and weekly;
-  Dragonfly is validated by running the real channel and transport against a live server.
+- A CI job reruns the Redis channel and Redis Streams transport tests against **Valkey** on every
+  invocation and weekly; Dragonfly is validated by running the real channel and transport against a live server.
 - **The same integration suite runs against a Native AOT SUT**: the sample publishes fully
-  trimmed and the Aspire harness boots the native binary wherever the full driver stack is
-  AOT-capable today (NATS and PostgreSQL pairs; the rest stay JIT with the exact driver-level
-  reasons recorded), proving the packages inside a real trimmed app against real brokers, not
-  just under the analyzers — vendor matrix in [docs/aot.md](docs/aot.md).
+  trimmed and the Aspire harness boots the native binary for the NATS and PostgreSQL pairs (the
+  rest run as JIT apps), proving the packages inside a real trimmed app against real brokers, not
+  just under the analyzers. The vendor matrix in [docs/aot.md](docs/aot.md) says what is verified
+  natively for each driver.
 - **Unit tests run on Linux, Windows, and macOS** in CI; the wire-format tests pin byte-for-byte
   JSON compatibility between the source-generated serializer paths and the reflection-based
   output they replaced.
@@ -741,7 +760,8 @@ a real host boundary as well as through in-process wiring.
   destructive recovery scenario.
 - Focused tests also cover option validation, ACK-mode dispatch, metric/span emission, callback
   authorization, unsupported-schema rejection, and recovery cleanup.
-- **CodeQL** static analysis runs on every push and weekly against the shipped packages.
+- **CodeQL** static analysis runs on pushes to `main`, on pull requests, and weekly against the
+  shipped packages.
 
 ## When to use it — and when not
 

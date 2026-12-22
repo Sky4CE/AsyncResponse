@@ -69,7 +69,9 @@ public sealed class EFCoreDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     /// Maximum serialized flow-state size in bytes accepted by writes; oversized ledgers fail fast
     /// with an actionable error instead of an opaque provider error. Default: <c>null</c>
     /// (unlimited — relational text/blob columns are effectively unbounded), settable as an
-    /// operator budget.
+    /// operator budget. Set one on MySQL or MariaDB: there the whole statement must fit the
+    /// server's <c>max_allowed_packet</c>, with the ledger's quotes and backslashes doubled, and
+    /// this store does not check that. A budget just under half of it always fits.
     /// </summary>
     public long? MaxStateBytes { get; set; }
 }

@@ -89,8 +89,8 @@ internal sealed class MongoDbAsyncResponseChannel : DbAsyncResponseChannelBase
             : Task.CompletedTask;
 
     /// <inheritdoc />
-    protected override IAsyncResponseWaiter<T> CreateWaiter<T>(Task<T> responseTask, Func<ValueTask> cleanupAsync)
-        => new MongoDbAsyncResponseWaiter<T>(responseTask, cleanupAsync);
+    protected override IAsyncResponseWaiter<T> CreateWaiter<T>(Task<T> responseTask, Func<bool, ValueTask> disposeAsync)
+        => new MongoDbAsyncResponseWaiter<T>(responseTask, disposeAsync);
 
     /// <summary>
     /// A change stream (re)opened: it carries delivery again, but a re-opened stream has no

@@ -936,7 +936,7 @@ public sealed class AzureServiceBusDispatcherTests
                         failures.Add(context.MessageId);
                     return ValueTask.CompletedTask;
                 }
-            }.UseAckAfterEnqueue(1, 8, TimeSpan.FromMilliseconds(400)),
+            }.UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(2)), // the last quarter of it surfaces what is still queued
             logger,
             "workers",
             AzureServiceBusSubscriberRole.Worker);
@@ -944,7 +944,7 @@ public sealed class AzureServiceBusDispatcherTests
         try
         {
             await dispatcher.HandleAsync(Delivery(new SettlementCalls(), messageId: "m1"), CancellationToken.None);
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
             await dispatcher.HandleAsync(Delivery(new SettlementCalls(), messageId: "m2"), CancellationToken.None);
             await dispatcher.HandleAsync(Delivery(new SettlementCalls(), messageId: "m3"), CancellationToken.None);
 
@@ -956,6 +956,48 @@ public sealed class AzureServiceBusDispatcherTests
         }
         finally
         {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task AckAfterEnqueue_DrainLapse_ACallbackThatBlocksItsThread_DoesNotHoldTheStop()
+    {
+        // The callback ran on the stop path up to its first await, where nothing bounds it: one that
+        // blocks its thread never let the dispose return.
+        var never = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatcher = AzureServiceBusMessageDispatcher.Create(
+            async (_, _) =>
+            {
+                started.TrySetResult();
+                await release.Task.ConfigureAwait(false);
+            },
+            new AzureServiceBusAsyncResponseOptions(),
+            new AzureServiceBusSubscriberOptions
+            {
+                OnBackgroundFailure = _ =>
+                {
+                    never.Wait();
+                    return ValueTask.CompletedTask;
+                }
+            }.UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(1)),
+            new CollectingLogger(),
+            "workers",
+            AzureServiceBusSubscriberRole.Worker);
+
+        try
+        {
+            await dispatcher.HandleAsync(Delivery(new SettlementCalls(), messageId: "m1"), CancellationToken.None);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            await dispatcher.HandleAsync(Delivery(new SettlementCalls(), messageId: "m2"), CancellationToken.None);
+
+            await Task.Run(async () => await dispatcher.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            never.Set();
             release.TrySetResult();
         }
     }

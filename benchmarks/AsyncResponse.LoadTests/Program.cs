@@ -7,8 +7,9 @@ using NBomber.CSharp;
 
 // End-to-end HTTP load tests of the sample app over the REAL stack (durable channels + broker/table
 // transports), driven with NBomber. By default it boots Redis + Pub/Sub emulator + Azure Service Bus
-// emulator + RabbitMQ + NATS + PostgreSQL + SQL Server + Kafka sample SUTs via Aspire (Docker required)
-// and loads a broad, non-destructive scenario mix; pass --url to target an already-running instance instead.
+// emulator + LocalStack (SQS) + RabbitMQ + NATS + PostgreSQL + SQL Server + Kafka + MongoDB sample SUTs
+// via Aspire (Docker required) and loads a broad, non-destructive scenario mix; pass --url to target an
+// already-running instance instead.
 //
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --profile broad --rate 20 --duration 60
@@ -17,6 +18,7 @@ using NBomber.CSharp;
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --profile kafka
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --profile rabbitmq
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --profile redis
+//   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --profile nats
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --profile postgresql
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --profile sqlserver
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --profile sqs
@@ -29,6 +31,7 @@ using NBomber.CSharp;
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --azure-servicebus-url http://localhost:5010 --azure-servicebus-early-ack-url http://localhost:5011 --profile azure-servicebus
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --rabbitmq-url http://localhost:5002 --rabbitmq-early-ack-url http://localhost:5003 --profile rabbitmq
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --redis-url http://localhost:5004 --redis-early-ack-url http://localhost:5005 --profile redis
+//   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --nats-url http://localhost:5006 --nats-early-ack-url http://localhost:5007 --profile nats
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --kafka-url http://localhost:5012 --kafka-early-ack-url http://localhost:5013 --profile kafka
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --postgresql-url http://localhost:5008 --postgresql-early-ack-url http://localhost:5009 --profile postgresql
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --sqlserver-url http://localhost:5014 --sqlserver-early-ack-url http://localhost:5015 --profile sqlserver
@@ -36,9 +39,10 @@ using NBomber.CSharp;
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --mongodb-url http://localhost:5018 --mongodb-early-ack-url http://localhost:5019 --profile mongodb
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --gh-json loadtest
 //
-// The process exits non-zero when the overall failure rate exceeds --max-fail-rate (default 5%)
-// or any single scenario exceeds --max-scenario-fail-rate (default 75%). A handful of transient
-// failures under load (emulator hiccups, ack-after-process backpressure) do not fail the job.
+// The process exits non-zero when the overall failure rate exceeds --max-fail-rate (default 5%),
+// any single scenario exceeds --max-scenario-fail-rate (default 75%), or a scenario completes no
+// request at all. A handful of transient failures under load (emulator hiccups, ack-after-process
+// backpressure) do not fail the job.
 var rate = GetInt("--rate", 20);
 var duration = TimeSpan.FromSeconds(GetInt("--duration", 30));
 var warmup = TimeSpan.FromSeconds(GetInt("--warmup", 5));
@@ -194,7 +198,7 @@ if (existingUrl is not null || existingAzureServiceBusUrl is not null || existin
 }
 else
 {
-    Console.WriteLine("Booting Redis + Google Pub/Sub emulator + Azure Service Bus emulator + LocalStack (SQS) + RabbitMQ + NATS + PostgreSQL + Kafka + sample SUTs via Aspire (Docker required)...");
+    Console.WriteLine("Booting Redis + Google Pub/Sub emulator + Azure Service Bus emulator + LocalStack (SQS) + RabbitMQ + NATS + PostgreSQL + SQL Server + Kafka + MongoDB + sample SUTs via Aspire (Docker required)...");
 
     // The AppHost declares resources per batch — the integration suite splits itself into small
     // batches to bound peak footprint, and requires the batch to be named. The load test is the
@@ -492,8 +496,8 @@ try
         .WithReportFolder("nbomber-report")
         .Run();
 
-    // A broad run drives nine transports — three container/emulator-backed (Azure Service Bus
-    // emulator, LocalStack SQS, Pub/Sub emulator) — on a shared CI runner, so a few transient
+    // A broad run drives ten transports — three of them emulated (Azure Service Bus emulator,
+    // LocalStack SQS, Pub/Sub emulator) — on a shared CI runner, so a few transient
     // failures under load are expected (observation timeouts as ack-after-process paths back up,
     // emulator hiccups). Gating on zero failures makes the job permanently red; gate on SLO-style
     // rates instead. The overall rate catches broad breakage (a downed transport spans several
@@ -525,12 +529,22 @@ try
         .Select(s => s.ScenarioName)
         .ToArray();
 
+    // A scenario without a single completed request is a transport that hung, not one that passed.
+    // NBomber drops the iterations still in flight when the run ends — they count neither as ok nor
+    // as failed — so a dead transport read as 0/0, a 0 % failure rate, and the job went green.
+    var silentScenarios = nodeStats.ScenarioStats
+        .Where(s => s.Ok.Request.Count + s.Fail.Request.Count == 0)
+        .Select(s => s.ScenarioName)
+        .ToArray();
+
     if (overallBreached)
         Console.WriteLine($"FAIL: overall failure rate {overallFailRate:P2} exceeds {maxFailRate:P0}.");
     foreach (var name in breachedScenarios)
         Console.WriteLine($"FAIL: scenario '{name}' exceeds the {maxScenarioFailRate:P0} per-scenario ceiling.");
+    foreach (var name in silentScenarios)
+        Console.WriteLine($"FAIL: scenario '{name}' completed no request at all; its transport hung or never took the load.");
 
-    gateBreached = overallBreached || breachedScenarios.Length > 0;
+    gateBreached = overallBreached || breachedScenarios.Length > 0 || silentScenarios.Length > 0;
     if (!gateBreached && failTotal > 0)
         Console.WriteLine("All failures were within tolerance; load test passes.");
 

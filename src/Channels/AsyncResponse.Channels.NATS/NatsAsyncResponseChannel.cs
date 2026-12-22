@@ -218,6 +218,8 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         int teardownBudgetSpent = 0;
         int registrationDeleted = 0;
         Task? drainDelete = null;
+        int recoveryKept = 0;
+        int deleteUnawaited = 0;
         int overloaded = 0;
         var subscriptionTornDown = false;
         var cleanupGate = new object();
@@ -264,13 +266,14 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         // timeout) return before the task was settled. The core itself never waits on the consume
         // loop: draining happens BEFORE the latch (DrainThenCleanupAsync), because the loop's own
         // finally also enters this latch — a join inside the core would make the loop await a core
-        // that is joining the loop.
-        ValueTask CleanupOnceAsync()
+        // that is joining the loop. answered: a delivery ended the wait, so its registration goes
+        // even where the wait was being given up with recovery kept.
+        ValueTask CleanupOnceAsync(bool answered = false)
         {
             Task task;
             lock (cleanupGate)
             {
-                task = cleanupTask ??= CleanupCoreAsync();
+                task = cleanupTask ??= CleanupCoreAsync(answered);
             }
 
             return task.IsCompletedSuccessfully ? ValueTask.CompletedTask : new ValueTask(task);
@@ -325,9 +328,14 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                     // it — after the waiter is settled, before the stream ends (the attempt never
                     // faults: it logs its own failure). A second drain — a dispose arriving while
                     // the timeout's drain still waits here, with cleanup not yet started — joins
-                    // the same attempt too (see DeleteRegistrationOnceAsync).
-                    var deleteAttempt = DeleteRegistrationOnceAsync();
-                    await deleteAttempt.WaitAsync(budget.Token).ConfigureAwait(false);
+                    // the same attempt too (see DeleteRegistrationOnceAsync). Not deleted at all
+                    // when recovery is kept: a publish landing after the UNSUB is meant to find it.
+                    // Nor here when nobody is to wait for it: the cleanup core issues it then.
+                    if (Volatile.Read(ref recoveryKept) == 0 && Volatile.Read(ref deleteUnawaited) == 0)
+                    {
+                        var deleteAttempt = DeleteRegistrationOnceAsync();
+                        await deleteAttempt.WaitAsync(budget.Token).ConfigureAwait(false);
+                    }
 
                     // ONE budget for the whole disposal: the latched cleanup below skips its own
                     // teardown wait when a drain already spent this budget on the same latched
@@ -408,6 +416,15 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                 onTerminalSettled?.Invoke();
 
             await CleanupOnceAsync().ConfigureAwait(false);
+        }
+
+        // IRecoveryRetainingWaiter: a dispose that leaves the registration for a response still to
+        // come. The mark is never taken back, so neither a timeout firing during this drain nor a
+        // later dispose deletes what was kept; only a delivery that still ends the wait does.
+        ValueTask DrainThenCleanupKeepingRecoveryAsync()
+        {
+            Volatile.Write(ref recoveryKept, 1);
+            return DrainThenCleanupAsync();
         }
 
         async Task CleanupAbandonedRegistrationAsync()
@@ -495,7 +512,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             }
         }
 
-        async Task CleanupCoreAsync()
+        async Task CleanupCoreAsync(bool answered)
         {
             Interlocked.Exchange(ref cleanupStarted, 1);
 
@@ -518,12 +535,14 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                 // teardown goes ahead (the ordering is moot while disconnected: the server has
                 // already dropped this client's interest), the abandoned attempt logs its own
                 // outcome, and the entry's TTL plus the recovery watchdog back it.
-                if (Volatile.Read(ref registrationDeleted) == 0)
+                if (Volatile.Read(ref registrationDeleted) == 0 && (answered || Volatile.Read(ref recoveryKept) == 0))
                 {
                     var deletion = DeleteRegistrationOnceAsync();
                     try
                     {
-                        await deletion.WaitAsync(coreBudget.Token).ConfigureAwait(false);
+                        // Unawaited, it goes on by itself like an attempt whose wait lapsed below.
+                        if (Volatile.Read(ref deleteUnawaited) == 0)
+                            await deletion.WaitAsync(coreBudget.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (coreBudget.IsCancellationRequested)
                     {
@@ -672,7 +691,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             finally
             {
                 if (finished)
-                    await CleanupOnceAsync().ConfigureAwait(false);
+                    await CleanupOnceAsync(answered: true).ConfigureAwait(false);
             }
         }
 
@@ -833,6 +852,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         using var registrationBudget = new CancellationTokenSource(timeout.Value, _timeProvider);
         using var registrationCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken, registrationBudget.Token);
         Task<INatsChannelSubscription>? pendingSubscribe = null;
+        var saveIssued = false;
 
         try
         {
@@ -872,7 +892,6 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                 Context = _propagation.Capture()
             };
             // A wait a delivery already settled and cleaned up needs no registration.
-            var saveIssued = false;
             if (Volatile.Read(ref cleanupStarted) == 0)
             {
                 saveIssued = true;
@@ -955,6 +974,19 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             // behind a throwing logging provider (MEL rethrows provider failures) — no timer armed,
             // read as a live waiter by the probe, silently consuming the next response for the id.
             SafeLog.Try(() => AsyncResponseDiagnostics.SetError(activity, "subscribe_failure", ex.Message));
+
+            // The caller does not wait for the registration's delete: when the connection is what
+            // failed this step, the delete waits for the reconnect. A failed save may have committed,
+            // so its delete is still issued; before the save there is nothing to delete.
+            //
+            // Ending the subscription is local and stays in the foreground: afterwards no response can
+            // reach a wait that nobody holds, and one already being processed still wins below. It
+            // ends before the delete here, unlike elsewhere: a response in between is recovered from
+            // the registration, where this wait would have swallowed it.
+            if (saveIssued)
+                Volatile.Write(ref deleteUnawaited, 1);
+            else
+                Volatile.Write(ref registrationDeleted, 1);
             await DrainThenCleanupAsync(waiterHandedOut: false).ConfigureAwait(false);
 
             // The drain JOINS the consume loop, so a delivery that was still inside the Until
@@ -1005,7 +1037,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             // A response completed and cleaned up between the check and CancelAfter.
         }
 
-        return new NatsAsyncResponseWaiter<T>(UnwrapConsumeLoopFaults(tcs.Task), () => DrainThenCleanupAsync());
+        return new NatsAsyncResponseWaiter<T>(UnwrapConsumeLoopFaults(tcs.Task), () => DrainThenCleanupAsync(), DrainThenCleanupKeepingRecoveryAsync);
     }
 
     /// <summary>
@@ -1074,8 +1106,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         {
             var envelope = new AsyncResponseEnvelope<T> { Success = true, Payload = response };
             var json = AsyncResponseEnvelopeJson.Serialize(envelope);
-            var outcome = await _client.RequestAsync(subject, json, probe: false, _options.DeliveryConfirmationTimeout, cancellationToken).ConfigureAwait(false);
-            activity?.SetTag("asyncresponse.delivery", outcome.ToString());
+            var outcome = await PublishAsync(activity, subject, json, correlationId, cancellationToken).ConfigureAwait(false);
 
             if (outcome == NatsDeliveryOutcome.NoResponders)
             {
@@ -1095,8 +1126,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                     // A waiter subscribed between the request and the recovery-state read —
                     // re-attempt the live publish instead of consuming its registration; only a
                     // second no-responders consumes it.
-                    outcome = await _client.RequestAsync(subject, json, probe: false, _options.DeliveryConfirmationTimeout, cancellationToken).ConfigureAwait(false);
-                    activity?.SetTag("asyncresponse.delivery", outcome.ToString());
+                    outcome = await PublishAsync(activity, subject, json, correlationId, cancellationToken).ConfigureAwait(false);
                     if (outcome != NatsDeliveryOutcome.NoResponders)
                         return;
 
@@ -1126,10 +1156,10 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                             "Delivery for correlationId {CorrelationId} found no subscribers twice while the liveness probe kept reporting one; recovery registrations are left intact.",
                             correlationId));
                         activity?.SetTag("asyncresponse.recovery.liveness_contradiction", true);
-                        throw new InvalidOperationException(
+                        throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
                             $"NATS delivery for correlationId '{correlationId}' found no responders twice while the liveness probe kept " +
                             "reporting a live subscriber; the payload was not delivered and recovery registrations were left intact. Retry " +
-                            "the publish once the waiter's subscription is visible to the publishing endpoint.");
+                            "the publish once the waiter's subscription is visible to the publishing endpoint."));
                     }
                 }
 
@@ -1175,8 +1205,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         try
         {
             var json = SerializeRawSuccessEnvelope(responseJson);
-            var outcome = await _client.RequestAsync(subject, json, probe: false, _options.DeliveryConfirmationTimeout, cancellationToken).ConfigureAwait(false);
-            activity?.SetTag("asyncresponse.delivery", outcome.ToString());
+            var outcome = await PublishAsync(activity, subject, json, correlationId, cancellationToken).ConfigureAwait(false);
 
             if (outcome == NatsDeliveryOutcome.NoResponders)
             {
@@ -1196,8 +1225,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                     // A waiter subscribed between the request and the recovery-state read —
                     // re-attempt the live publish instead of consuming its registration; only a
                     // second no-responders consumes it.
-                    outcome = await _client.RequestAsync(subject, json, probe: false, _options.DeliveryConfirmationTimeout, cancellationToken).ConfigureAwait(false);
-                    activity?.SetTag("asyncresponse.delivery", outcome.ToString());
+                    outcome = await PublishAsync(activity, subject, json, correlationId, cancellationToken).ConfigureAwait(false);
                     if (outcome != NatsDeliveryOutcome.NoResponders)
                         return;
 
@@ -1227,10 +1255,10 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                             "Delivery for correlationId {CorrelationId} found no subscribers twice while the liveness probe kept reporting one; recovery registrations are left intact.",
                             correlationId));
                         activity?.SetTag("asyncresponse.recovery.liveness_contradiction", true);
-                        throw new InvalidOperationException(
+                        throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
                             $"NATS delivery for correlationId '{correlationId}' found no responders twice while the liveness probe kept " +
                             "reporting a live subscriber; the payload was not delivered and recovery registrations were left intact. Retry " +
-                            "the publish once the waiter's subscription is visible to the publishing endpoint.");
+                            "the publish once the waiter's subscription is visible to the publishing endpoint."));
                     }
                 }
 
@@ -1281,13 +1309,13 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             var envelope = new AsyncResponseEnvelope<object>
             {
                 Success = false,
-                ExceptionMessage = exception.Message,
-                ExceptionStackTrace = RemoteStackTrace.ForWire(exception.StackTrace, _options.IncludeRemoteStackTrace, _options.MaxRemoteStackTraceLength),
+                // A throwing or null getter must not keep the failure from the waiter.
+                ExceptionMessage = AsyncResponseDiagnostics.SafeDescription(exception, exception.GetType().Name),
+                ExceptionStackTrace = RemoteStackTrace.ForWire(AsyncResponseDiagnostics.SafeStackTrace(exception), _options.IncludeRemoteStackTrace, _options.MaxRemoteStackTraceLength),
                 Payload = null
             };
             var json = AsyncResponseEnvelopeJson.Serialize(envelope);
-            var outcome = await _client.RequestAsync(subject, json, probe: false, _options.DeliveryConfirmationTimeout, cancellationToken).ConfigureAwait(false);
-            activity?.SetTag("asyncresponse.delivery", outcome.ToString());
+            var outcome = await PublishAsync(activity, subject, json, correlationId, cancellationToken).ConfigureAwait(false);
 
             if (outcome == NatsDeliveryOutcome.NoResponders)
             {
@@ -1306,8 +1334,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                     // A waiter subscribed between the request and the recovery-state read —
                     // re-attempt the live publish instead of consuming its registration; only a
                     // second no-responders consumes it.
-                    outcome = await _client.RequestAsync(subject, json, probe: false, _options.DeliveryConfirmationTimeout, cancellationToken).ConfigureAwait(false);
-                    activity?.SetTag("asyncresponse.delivery", outcome.ToString());
+                    outcome = await PublishAsync(activity, subject, json, correlationId, cancellationToken).ConfigureAwait(false);
                     if (outcome != NatsDeliveryOutcome.NoResponders)
                         return;
 
@@ -1337,10 +1364,10 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                             "Delivery for correlationId {CorrelationId} found no subscribers twice while the liveness probe kept reporting one; recovery registrations are left intact.",
                             correlationId));
                         activity?.SetTag("asyncresponse.recovery.liveness_contradiction", true);
-                        throw new InvalidOperationException(
+                        throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
                             $"NATS delivery for correlationId '{correlationId}' found no responders twice while the liveness probe kept " +
                             "reporting a live subscriber; the payload was not delivered and recovery registrations were left intact. Retry " +
-                            "the publish once the waiter's subscription is visible to the publishing endpoint.");
+                            "the publish once the waiter's subscription is visible to the publishing endpoint."));
                     }
                 }
 
@@ -1369,13 +1396,49 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         }
     }
 
+    /// <summary>
+    /// Publishes one envelope to the waiter's subject and reports how it was received. Throws when
+    /// this process's own connection failed the publish: nothing says the server ever saw it, so
+    /// returning would settle a response that may exist nowhere else. The ingress hands
+    /// <see cref="RecoveryStateUnconfirmedException"/>, and whatever is marked as a
+    /// <see cref="ChannelOutage"/>, back to the transport unchanged; any other exception it answers,
+    /// once its retries are spent, by failing the waiter of a response the worker produced
+    /// successfully. Publishing again can at worst deliver a duplicate, which at-least-once delivery
+    /// allows anyway.
+    /// </summary>
+    private async Task<NatsDeliveryOutcome> PublishAsync(Activity? activity, string subject, string json, string correlationId, CancellationToken cancellationToken)
+    {
+        NatsDeliveryOutcome outcome;
+        try
+        {
+            outcome = await _client.RequestAsync(subject, json, probe: false, _options.DeliveryConfirmationTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        // Whatever the client throws (no connection, a timeout of its own), the publish did not get
+        // through. Marked, not wrapped: a direct caller catches the client's own exception. Only
+        // InvalidDataException is a verdict on the message itself.
+        catch (Exception ex) when (ex is not InvalidDataException && !cancellationToken.IsCancellationRequested && ChannelOutage.Mark(ex))
+        {
+            throw; // never reached: the filter marks and passes
+        }
+
+        activity?.SetTag("asyncresponse.delivery", outcome.ToString());
+        if (outcome != NatsDeliveryOutcome.Unconfirmed)
+            return outcome;
+
+        throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
+            $"The NATS connection dropped or stopped answering while the publish for correlationId '{correlationId}' waited for its " +
+            "acknowledgement, so the message may never have reached the server. Retry the publish."));
+    }
+
     // ---------------------------------------------------------------------------------------
     // IActiveSubscriberProbe
 
     /// <summary>
     /// How long a no-responders answer stays unknown after this process's connection came back
-    /// from a disconnection. The outage that dropped this connection — a server restart, a
-    /// network partition, a single-server deployment's upgrade — usually dropped the waiters'
+    /// from a disconnection. (The answer itself gives the new connection away, ahead of the client's
+    /// reconnect event, once anything was answered on the one before. A process that never got an
+    /// answer on it depends on the event.) The outage that dropped this connection — a server restart,
+    /// a network partition, a single-server deployment's upgrade — usually dropped the waiters'
     /// connections too, and NATS.Net re-subscribes only once its own reconnect lands
     /// (<c>ReconnectWaitMin</c> plus jitter per attempt, longer when the server comes back late).
     /// The process that reconnects first — this one — then requests into a subject nobody has
@@ -1389,7 +1452,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
     /// </summary>
     internal static readonly TimeSpan ReconnectGrace = TimeSpan.FromSeconds(90);
 
-    // Timestamp (injected clock) of the last reconnect this connection reported; NoReconnect until then.
+    // Timestamp (injected clock) at which the last reconnect was noticed; NoReconnect until then.
     private long _reconnectedAt = NoReconnect;
     private const long NoReconnect = long.MinValue;
 
@@ -1457,15 +1520,18 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
     /// using the same presence probe the watchdog uses. An unprobeable result THROWS instead of
     /// reading as "no live waiter", so the failure propagates to the publisher's catch and the
     /// publish retries rather than consuming a live waiter's recovery registration (parity with
-    /// the DB channels, whose re-check calls the store directly).
+    /// the DB channels, whose re-check calls the store directly). It throws
+    /// <see cref="RecoveryStateUnconfirmedException"/>, which the ingress never answers with a
+    /// failure envelope: this state outlasts its retries (<see cref="ReconnectGrace"/>), and the
+    /// waiter it is unsure about would receive that envelope in place of the response.
     /// </summary>
     private async ValueTask<bool> HasLiveSubscriberAsync(string correlationId, CancellationToken cancellationToken)
     {
         var subscribers = await CountActiveSubscribersAsync(correlationId, cancellationToken).ConfigureAwait(false);
         if (subscribers < 0)
         {
-            throw new InvalidOperationException(
-                $"NATS subscriber liveness for correlationId '{correlationId}' could not be probed.");
+            throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
+                $"NATS subscriber liveness for correlationId '{correlationId}' could not be probed."));
         }
 
         return subscribers > 0;

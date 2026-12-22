@@ -65,6 +65,12 @@ public interface IFlowStateStore
     /// checkpoint mid-write reads through it once, before its next step, to settle whether that
     /// write committed.
     /// <para>
+    /// One caller asks on a schedule: every awaited step that is waiting for its response, one minute
+    /// into the wait and then at doubling gaps of at most fifteen minutes, to find a response that
+    /// recovery checkpointed in another process, or a run that someone else ended. That is about a
+    /// hundred of these reads a day for each step that waits that long.
+    /// </para>
+    /// <para>
     /// The default is <see cref="LoadAsync"/>, which is already current in every store whose reads
     /// cannot return an older copy of a present ledger (the relational stores, DynamoDB with
     /// consistent reads). A store whose reads can lag behind another process's writes overrides it —
@@ -119,10 +125,12 @@ public interface IFlowStateStore
     /// <para>
     /// A wake-up that finds the lease held uses this to tell a live holder from a dead one: a
     /// lease whose owner or expiry changes while the wake-up waits was acquired or renewed by a
-    /// live worker, so the wake-up is a duplicate; a lease that never changes belongs to a dead
-    /// holder and is waited out to its <em>persisted</em> expiry, whatever lease duration issued
-    /// it. A store that returns <c>null</c> gives the engine no such evidence, so a wake-up that
-    /// cannot acquire the lease within its own lease window is never acknowledged: it fails with
+    /// live worker, so the wake-up is a duplicate — unless the lease records the wake-up's own job
+    /// (a broker redelivering a job whose handler is still running), which is never acknowledged as
+    /// one; a lease that never changes belongs to a dead holder and is waited out to its
+    /// <em>persisted</em> expiry, whatever lease duration issued it. A store that returns
+    /// <c>null</c> gives the engine no such evidence, so a wake-up that cannot acquire the lease
+    /// within its own lease window is never acknowledged: it fails with
     /// <see cref="DurableFlowLeaseContendedException"/> and the worker transport redelivers it.
     /// </para>
     /// </summary>

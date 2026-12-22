@@ -104,9 +104,10 @@ internal static class OpportunisticPrune
                 }
             }
         }
-        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested)
         {
-            // The caller is going away; its own next statement observes the same token.
+            // The caller is going away; its own next statement observes the same token, which is
+            // also what decides here: SqlClient reports a cancelled command as a SqlException.
             SafeLog.Try((Logger: logger, Error: ex, Description: description, Deleted: deleted, Batches: batches), static state => state.Logger?.LogDebug(
                 state.Error, "{Prune} was cancelled after deleting {Deleted} expired rows in {Batches} batches.", state.Description, state.Deleted, state.Batches));
         }

@@ -41,9 +41,23 @@ public static class AsyncResponseCoreServiceCollectionExtensions
         // Channel-agnostic engine.
         services.TryAddSingleton<AsyncResponseContextPropagation>();
         services.TryAddSingleton<WorkerJobExecutor>();
-        services.TryAddSingleton<IAsyncResponseIngress, AsyncResponseIngress>();
+        // The ingress and the builder name a missing channel themselves: the host constructs every
+        // hosted service before it starts the first one, so with a transport's subscribers (they take
+        // the ingress) or an application service that takes the builder, the container failed on an
+        // internal interface before the startup validator could say what to register.
+        services.TryAddSingleton<IAsyncResponseIngress>(provider => new AsyncResponseIngress(
+            provider.GetService<IRawAsyncResponsePublisher>()
+                ?? throw new InvalidOperationException(AsyncResponseStartupValidator.NoChannelGuidance),
+            provider.GetRequiredService<IAsyncResponsePublisher>(),
+            provider.GetRequiredService<WorkerJobExecutor>(),
+            provider.GetRequiredService<AsyncResponseContextPropagation>(),
+            provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<AsyncResponseIngress>>(),
+            provider.GetService<TimeProvider>(),
+            provider.GetService<IAsyncResponseCallbackAuthorizer>(),
+            provider.GetService<IOptions<AsyncResponseOptions>>()));
         services.TryAddSingleton<IAsyncResponseBuilder>(provider => new AsyncResponseBuilder(
-            provider.GetRequiredService<IAsyncResponseSubscriber>(),
+            provider.GetService<IAsyncResponseSubscriber>()
+                ?? throw new InvalidOperationException(AsyncResponseStartupValidator.NoChannelGuidance),
             provider.GetService<IWorkerTransport>(),
             provider.GetService<IAsyncResponseReplyTargetProvider>(),
             provider.GetRequiredService<AsyncResponseContextPropagation>(),
@@ -252,7 +266,14 @@ public static class AsyncResponseCoreServiceCollectionExtensions
             StartOccurrenceAsync = (flows, flowId, occurrence, cancellationToken) =>
                 flows.StartAsync<TFlow, TInput>(input(occurrence), flowId, cancellationToken)
         });
-        builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<Microsoft.Extensions.Hosting.IHostedService, ScheduledFlowService>());
+        // Names a missing flow store itself, for the reason AddAsyncResponse's ingress names a missing
+        // channel. The typed factory keeps the implementation type TryAddEnumerable dedupes on.
+        builder.Services.TryAddEnumerable(ServiceDescriptor.Singleton<Microsoft.Extensions.Hosting.IHostedService, ScheduledFlowService>(provider => new ScheduledFlowService(
+            provider.GetService<IDurableFlows>()
+                ?? throw new InvalidOperationException(AsyncResponseStartupValidator.NoDurableFlowStoreGuidance),
+            provider.GetServices<ScheduledFlowRegistration>(),
+            provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<ScheduledFlowService>>(),
+            provider.GetService<TimeProvider>())));
         return builder;
     }
 
@@ -378,8 +399,8 @@ public static class AsyncResponseCoreServiceCollectionExtensions
         services.Replace(ServiceDescriptor.Singleton<IAsyncResponseBuilder>(provider => provider.GetRequiredService<IRecoverableAsyncResponseBuilder>()));
 
         // The resolved default waiter timeout is declared through the marker so the startup
-        // validator can require the durable-flow ledger TTL to out-live a timeout-less awaited
-        // step, and the flow engine can extend a parked ledger by it — without either referencing
+        // validator can warn about a durable-flow ledger TTL that a timeout-less wait can out-live,
+        // and the flow engine can extend a parked ledger by it — without either referencing
         // channel option types.
         services.AddSingleton(provider =>
         {

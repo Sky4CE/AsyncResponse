@@ -49,7 +49,20 @@ internal abstract class DbRecoveryStateStoreBase(
         ArgumentException.ThrowIfNullOrWhiteSpace(correlationId);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var jsonStates = await store.LoadRecoveryStatesAsync(correlationId, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<string> jsonStates;
+        try
+        {
+            jsonStates = await store.LoadRecoveryStatesAsync(correlationId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (DbChannelStore.IsTransient(ex) && ChannelOutage.Mark(ex))
+        {
+            // The filter only marks (see ChannelOutage). A publish that finds no live waiter looks
+            // here for one to recover: answered with the database's error, the ingress would run the
+            // failure callback for a response the worker produced successfully. MongoDB refuses such
+            // a lookup with RecoveryStateUnconfirmedException, which has the same effect.
+            throw;
+        }
+
         return DeserializeStates(jsonStates, correlationId);
     }
 

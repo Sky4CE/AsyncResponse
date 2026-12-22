@@ -291,8 +291,9 @@ public sealed partial class DbChannelSharedCoverageTests
         }
 
         /// <summary>
-        /// The targeted pass walks its ids in turn, so an outage stops it after exactly the first
-        /// wave; the skipped ids' signals are consumed, so the next pass is a full sweep.
+        /// The targeted pass runs its ids side by side, so an outage stops it after the first wave of
+        /// failures and whatever was in flight beside it; the skipped ids' signals are consumed, so
+        /// the next pass is a full sweep.
         /// </summary>
         [Theory]
         [InlineData(Provider.PostgreSql)]
@@ -308,8 +309,9 @@ public sealed partial class DbChannelSharedCoverageTests
             var failure = await Assert.ThrowsAsync<AggregateException>(
                 () => harness.InvokeAsync("DispatchPendingMessagesAsync", new HashSet<string>(ids, StringComparer.Ordinal), CancellationToken.None));
 
-            Assert.Equal(8, fixture.Store.Ran("load"));
-            Assert.Contains("the remaining 12 were left to a later pass", failure.Message, StringComparison.Ordinal);
+            var loads = fixture.Store.Ran("load");
+            Assert.InRange(loads, 8, 15);
+            Assert.Contains($"the remaining {20 - loads} were left to a later pass", failure.Message, StringComparison.Ordinal);
             harness.Invoke("SignalDispatcher", "corr-0");
             Assert.Null(await harness.CollectDispatchScopeAsync());
         }
@@ -1244,13 +1246,13 @@ public sealed partial class DbChannelSharedCoverageTests
 
         public ScriptedRelationalStore? Store { get; }
 
-        public static GapFixture Create(Provider provider, TimeSpan pollInterval, TimeSpan? fullSweepInterval = null, int? pendingMessageBatchSize = null, TimeProvider? timeProvider = null)
+        public static GapFixture Create(Provider provider, TimeSpan pollInterval, TimeSpan? fullSweepInterval = null, int? pendingMessageBatchSize = null, TimeProvider? timeProvider = null, string connectionOptions = "")
         {
             if (provider == Provider.MongoDb)
                 return new GapFixture(Harness.Create(provider, failing: false, pollInterval, fullSweepInterval, pendingMessageBatchSize: pendingMessageBatchSize, timeProvider: timeProvider), null);
 
             var store = new ScriptedRelationalStore(provider);
-            return new GapFixture(store.CreateHarness(pollInterval, fullSweepInterval, pendingMessageBatchSize, timeProvider), store);
+            return new GapFixture(store.CreateHarness(pollInterval, fullSweepInterval, pendingMessageBatchSize, timeProvider, connectionOptions), store);
         }
 
         public async ValueTask DisposeAsync()

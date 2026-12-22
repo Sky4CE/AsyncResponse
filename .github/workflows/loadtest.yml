@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -65,7 +65,8 @@ jobs:
       # Boots Redis + a Pub/Sub emulator + Azure Service Bus emulator + LocalStack (SQS) + RabbitMQ +
       # NATS + PostgreSQL + SQL Server + Kafka + MongoDB (single-node replica set) sample SUTs via
       # Aspire, drives them with NBomber, and emits github-action-benchmark JSON. Exits non-zero
-      # (failing the job) if any request failed.
+      # (failing the job) when more than 5% of all requests fail, more than 75% of one scenario's
+      # do, or a scenario completes no request at all (--max-fail-rate, --max-scenario-fail-rate).
       - name: Run NBomber load test
         env:
           LOADTEST_PROFILE: ${{ github.event.inputs.profile || 'broad' }}
@@ -107,7 +108,7 @@ jobs:
           rate="${LOADTEST_RATE:-20}"
           if [ "${GITHUB_EVENT_NAME:-}" = "push" ]; then
             # The broad profile is 60 scenarios, so this is a PER-SCENARIO rate: 5/s offered 300
-            # requests per second to 14 SUT apps plus ~10 broker/database containers on one runner,
+            # requests per second to 20 SUT apps plus ~10 broker/database containers on one runner,
             # and the request/response scenarios each carry ~1 s of simulated remote work. That put
             # the fleet ~30x past its knee: even on runs that PASSED, the Redis-channel scenarios
             # averaged ~31 s per request against the client's ~35 s ceiling, so the gate was decided
@@ -162,10 +163,11 @@ jobs:
           # which is what happened on de68674 ("No server is currently available to service your
           # request", raised AFTER "9306b821..0a3e43b3  gh-pages -> gh-pages"). With
           # fail-on-alert: false this job deliberately does not fail ON a regression, so failing
-          # because the NOTIFICATION about one did not post is incoherent. The alert still surfaces
-          # twice without it: as a workflow warning annotation, and in the job summary
-          # (summary-always). Recent runs raised 2, 10 and 30 alerts, so this also stops a
-          # commit collecting dozens of comments nobody reads.
+          # because the NOTIFICATION about one did not post is incoherent. With both switches off
+          # the action skips its alert check altogether, so nothing is annotated either: a
+          # regression shows in the job summary's comparison table (summary-always) and on the
+          # dashboard, and only there. Recent runs raised 2, 10 and 30 alerts, so this also stops
+          # a commit collecting dozens of comments nobody reads.
           comment-on-alert: false
           fail-on-alert: false
           summary-always: true
@@ -188,7 +190,8 @@ jobs:
 
       - name: Upload NBomber report
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          retention-days: 14
           name: nbomber-report
           path: nbomber-report/**

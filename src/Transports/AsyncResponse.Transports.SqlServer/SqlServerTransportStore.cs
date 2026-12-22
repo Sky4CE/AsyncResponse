@@ -109,9 +109,11 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// Raised after a row is inserted, with the logical queue name. Same-process subscribers use it
     /// to wake immediately instead of waiting out their empty-poll delay; SQL Server has no
     /// LISTEN/NOTIFY, so cross-process wakes rely on polling. A NAK raises nothing (PostgreSQL
-    /// parity), and neither does a delayed publish (see <see cref="WakesSubscribers"/>): the row is
-    /// not claimable until its delay has passed, so a wake sent then only sent every same-process
-    /// subscriber into a claim that found nothing.
+    /// parity), and neither does a delayed publish (see <see cref="WakesSubscribers"/>): after a
+    /// handler failure, as after a delayed publish, the row is not claimable until its delay has
+    /// passed, so a wake sent then only sent every same-process subscriber into a claim that found
+    /// nothing. A stopping host's NAK carries no delay, but the subscribers a wake could reach are
+    /// stopping too; a peer finds that row by polling.
     /// </summary>
     public event Action<string?>? MessagePublished;
 
@@ -151,7 +153,9 @@ internal sealed class SqlServerTransportStore : IDisposable
                 // Again under the gate: a caller that queued behind the attempt that just failed —
                 // and latched the retry-after window — fails here instead of starting the next one.
                 ThrowIfDdlBackingOff();
-                attempt = _ensureAttempt = RunEnsureAttemptAsync();
+                // The attempt is the store's, so it must not join the ambient transaction of the
+                // caller that happened to need it first (see DbAmbientTransaction).
+                attempt = _ensureAttempt = DbAmbientTransaction.RunSuppressedAsync(RunEnsureAttemptAsync);
                 // Every caller may have stopped waiting by the time it fails.
                 _ = attempt.ContinueWith(
                     static failed => _ = failed.Exception,
@@ -754,19 +758,25 @@ internal sealed class SqlServerTransportStore : IDisposable
         CancellationToken cancellationToken,
         TimeSpan? delay = null)
     {
+        // Read here, before the first await (see DbAmbientTransaction.Current).
+        var ambient = DbAmbientTransaction.Current;
         await InsertAsync(id, queue, payload, headers, deadLetterReason: null, notify: WakesSubscribers(delay), cancellationToken, delay).ConfigureAwait(false);
 
         // The row is committed: nothing after this line may fail the publish. A prune that threw
         // (a 1205 deadlock victim, a 1222 lock timeout, the caller's token firing mid-DELETE)
         // reported a FAILED publish for a job that is already claimable — and the transient-fault
         // retry then re-inserted it once a subscriber had consumed and deleted the first copy: one
-        // job, run twice. The prune swallows its own failures (see DbDeadLetterPrune).
+        // job, run twice. The prune swallows its own failures. Inside the caller's transaction, where
+        // the row is not committed yet, it is not awaited: it starts once that transaction has ended
+        // (see DbDeadLetterPrune).
         await DbDeadLetterPrune.RunIfDueAsync(
             ref _lastDeadLetterPruneStamp,
             _options.DeadLetterRetention,
             PruneDeadLetterBatchAsync,
             _logger,
             "SQL Server",
+            ambient,
+            _lifetimeToken,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -778,6 +788,16 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// by the first poll tick after it falls due.
     /// </summary>
     internal static bool WakesSubscribers(TimeSpan? delay) => delay is null;
+
+    /// <summary>
+    /// Opens every batch that uses <c>READPAST</c>. SQL Server refuses that hint under SERIALIZABLE
+    /// (error 650), and a pooled session keeps the isolation level its last user set: an application
+    /// that published inside a <see cref="System.Transactions.TransactionScope"/> (SERIALIZABLE unless
+    /// told otherwise), or ran such a transaction of its own over the same connection string, left it
+    /// to the next claim. The pool hands out the session it got back last, so the claims of a whole
+    /// subscriber kept failing on that one.
+    /// </summary>
+    private const string ReadCommitted = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;";
 
     public async Task<SqlServerTransportDelivery?> TryClaimAsync(string queue, TimeSpan lockTimeout, CancellationToken cancellationToken)
     {
@@ -795,6 +815,7 @@ internal sealed class SqlServerTransportStore : IDisposable
         // when it became due instead of jumping ahead of everything published while it waited.
         command.CommandText =
             $"""
+            {ReadCommitted}
             WITH next AS (
                 SELECT TOP (1) id, payload_json, headers_json, attempts, locked_until, lock_id
                 FROM {MessageTable} WITH (UPDLOCK, ROWLOCK, READPAST)
@@ -976,9 +997,10 @@ internal sealed class SqlServerTransportStore : IDisposable
             return true;
         }
 
+        var reason = DbDeadLetterReason.For(exception);
         var deadHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
         {
-            ["AR-DeadLetter-Reason"] = Sanitize(exception.Message),
+            ["AR-DeadLetter-Reason"] = Sanitize(reason),
             ["AR-DeadLetter-Source-Queue"] = sourceQueue
         };
 
@@ -986,8 +1008,20 @@ internal sealed class SqlServerTransportStore : IDisposable
         {
             if (!deleteOriginal)
             {
-                await InsertAsync(Guid.NewGuid(), _options.DeadLetterQueue, payload, deadHeaders, exception.Message, notify: false, cancellationToken).ConfigureAwait(false);
-                return true;
+                // The early ACK already deleted the row, so this copy is the job's only record and
+                // nothing comes back to write it later: a transient fault is retried like a publish.
+                // One id for every attempt, so a retry after a lost reply cannot write a second copy.
+                var copyId = Guid.NewGuid();
+                return await SqlServerTransportRetry.ExecuteAsync(
+                    async token =>
+                    {
+                        await InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, notify: false, token).ConfigureAwait(false);
+                        return true;
+                    },
+                    _options.PublishMaxAttempts,
+                    _options.PublishRetryBaseDelay,
+                    _options.PublishRetryMaxDelay,
+                    cancellationToken).ConfigureAwait(false);
             }
 
             // The DLQ insert and the original-row delete must commit atomically: split across two
@@ -1020,7 +1054,7 @@ internal sealed class SqlServerTransportStore : IDisposable
             command.Parameters.AddWithValue("@queue", _options.DeadLetterQueue);
             command.Parameters.AddWithValue("@payload_json", payload);
             command.Parameters.AddWithValue("@headers_json", AsyncResponseJson.Serialize(deadHeaders));
-            command.Parameters.AddWithValue("@dead_letter_reason", exception.Message);
+            command.Parameters.AddWithValue("@dead_letter_reason", reason);
             command.Parameters.AddWithValue("@source_id", id);
             command.Parameters.AddWithValue("@lock_id", lockId);
             var buried = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int and 1;
@@ -1065,13 +1099,18 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// storm outgrew while retention was set). The count it returns is what ends the drain, so the
     /// batch turns the row count back on for itself (<c>SqlServerDurableFlows.RowCountOn</c>
     /// parity): under a server-wide NOCOUNT (<c>sp_configure 'user options', 512</c>)
-    /// <c>ExecuteNonQuery</c> returned -1 and every drain stopped after its first batch.
+    /// <c>ExecuteNonQuery</c> returned -1 and every drain stopped after its first batch. The claim's
+    /// lock hints make it skip the rows another session has locked, so that a publish waiting for its
+    /// prune is not held up by somebody else's open transaction. They do not cover every wait:
+    /// READPAST applies to finding the rows, not to the index keys a delete then takes with them, and
+    /// the insert of a publish keeps the next key of the id index locked until its transaction ends.
+    /// That is why a publish inside a transaction does not wait for the prune at all.
     /// </summary>
     private async Task<int> PruneDeadLetterBatchAsync(TimeSpan retention, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SET NOCOUNT OFF; DELETE TOP ({OpportunisticPrune.BatchSize}) FROM {MessageTable} WHERE {ExactQueueMatch} AND created_at < {AddMilliseconds("@negative_retention_ms")};";
+        command.CommandText = $"{ReadCommitted} SET NOCOUNT OFF; DELETE TOP ({OpportunisticPrune.BatchSize}) FROM {MessageTable} WITH (UPDLOCK, ROWLOCK, READPAST) WHERE {ExactQueueMatch} AND created_at < {AddMilliseconds("@negative_retention_ms")};";
         command.Parameters.AddWithValue("@queue", _options.DeadLetterQueue);
         command.Parameters.AddWithValue("@negative_retention_ms", -(long)retention.TotalMilliseconds);
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);

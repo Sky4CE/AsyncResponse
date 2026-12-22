@@ -25,6 +25,10 @@ internal sealed class FakeSqsClient : ISqsClient
     public List<SqsOutboundMessage> SentMessages { get; } = [];
     public int SendAttempts { get; private set; }
     public int SendFailuresBeforeSuccess { get; set; }
+
+    /// <summary>What those first sends throw; a retryable 5xx unless a test says otherwise.</summary>
+    public Func<Exception> SendFailure { get; set; } = () => SqsTransportTests.TransientSqsException("transient send failed");
+
     public Exception? SendException { get; set; }
 
     public SqsReceiveRequest? LastReceiveRequest { get; private set; }
@@ -114,7 +118,7 @@ internal sealed class FakeSqsClient : ISqsClient
         if (SendFailuresBeforeSuccess > 0)
         {
             SendFailuresBeforeSuccess--;
-            throw SqsTransportTests.TransientSqsException("transient send failed");
+            throw SendFailure();
         }
 
         if (SendException is not null)

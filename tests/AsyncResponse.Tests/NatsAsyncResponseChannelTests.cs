@@ -294,8 +294,8 @@ public class NatsAsyncResponseChannelTests
         // consume loop: a terminal delivery still inside the Until predicate when the save failed
         // settled the wait during that drain, and the unconditional rethrow then discarded a
         // response the publisher had been told was delivered. The create now re-checks after the
-        // drain. Deterministic: the predicate is released only from inside the drain's
-        // registration delete — strictly after the filter was evaluated.
+        // drain. Deterministic: the predicate is released only from inside the drain, as it ends
+        // the subscription — strictly after the filter was evaluated.
         var insidePredicate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePredicate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -307,10 +307,7 @@ public class NatsAsyncResponseChannelTests
                 await insidePredicate.Task;
                 throw new InvalidOperationException("recovery save failed");
             });
-        _store
-            .Setup(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(true)
-            .Callback(() => releasePredicate.TrySetResult());
+        _client.SubscriptionDisposing = () => releasePredicate.TrySetResult();
         var channel = CreateChannel();
 
         var waiterTask = channel.CreateResponseWaiter<OperationResult>(
@@ -1402,9 +1399,9 @@ public class NatsAsyncResponseChannelTests
         var channel = CreateChannel();
         var raw = (IRawAsyncResponsePublisher)channel;
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
             () => raw.SetRawResponseJson("""{"Status":2,"Message":"late"}""", "corr-unprobeable"));
-        Assert.Contains("could not be probed", exception.Message);
+        Assert.Contains("could not be probed", exception.InnerException!.Message);
 
         _store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }

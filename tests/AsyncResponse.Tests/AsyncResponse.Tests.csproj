@@ -58,6 +58,13 @@
     <Compile Include="..\Shared\TransportConformanceSuite.cs" Link="Shared\TransportConformanceSuite.cs" />
   </ItemGroup>
 
+  <!-- The cold-start recovery test's payload type, referenced and never used by a running test:
+       Round68ColdStartTests starts this assembly again and needs a referenced assembly that the
+       new process has not loaded. -->
+  <ItemGroup>
+    <ProjectReference Include="..\ColdStartContracts\ColdStartContracts.csproj" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\src\AsyncResponse.Testing\AsyncResponse.Testing.csproj" />
     <ProjectReference Include="..\..\src\Channels\AsyncResponse.Channels.MongoDB\AsyncResponse.Channels.MongoDB.csproj" />

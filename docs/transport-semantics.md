@@ -43,32 +43,34 @@ These hold for every transport in the matrix:
   background handlers while a hosted subscriber stops. Every transport spends three quarters on the
   handlers and reserves one quarter for the entries still queued when that lapses. Kafka, RabbitMQ,
   Redis, NATS and the database transports dead-letter them and report each through
-  `OnBackgroundFailure`; on Kafka, RabbitMQ, Redis and NATS the stop itself does this (a background
-  worker may be stuck in a long handler) and writes each copy *before* awaiting the callback, so a
-  slow callback cannot hold back the only durable record. SQS, Azure Service Bus and Google Pub/Sub
-  cannot dead-letter a message the broker already forgot, so there the stop reports each
-  still-queued entry through `OnBackgroundFailure`. Whatever the reserve does not cover is logged
-  at Error with its count — it is lost at process exit.
+  `OnBackgroundFailure`. The stop itself does this (every background worker may be stuck in a long
+  handler) and writes each copy *before* awaiting the callback, so a slow callback cannot hold back
+  the only durable record. SQS, Azure Service Bus and Google Pub/Sub cannot dead-letter a message
+  the broker already forgot, so there the stop reports each still-queued entry through
+  `OnBackgroundFailure`. Whatever the reserve does not cover is logged at Error with its count — it
+  is lost at process exit.
 - **`HostShutdownTimeout` = 30 s.** A mirror of `Microsoft.Extensions.Hosting`
   `HostOptions.ShutdownTimeout` (whose default is also 30 s). Startup validation sums the
   transport's worst-case shutdown spend and **throws `InvalidOperationException`** if it exceeds
   this mirror, because a drain truncated by the host silently loses already-ACKed work. The check
   runs for early-ACK subscribers on every transport, and in both ack modes on Azure Service Bus,
   SQS and Google Pub/Sub (whose ack-after-handler stop also spends `ShutdownTimeout`). When
-  **both** subscribers use early ACK, Redis, NATS and the database transports sum both roles' spends: the
-  host stops hosted services one after another (`HostOptions.ServicesStopConcurrently = false` by
-  default), and hosted services registered after them spend from the same budget, which
-  validation cannot see. Equality passes; set the mirror to `null` only when the budget is
+  **both** subscribers use early ACK, every transport sums both roles' spends: the host stops
+  hosted services one after another (`HostOptions.ServicesStopConcurrently = false` by default).
+  Hosted services registered after them spend from the same budget, which validation cannot see. Equality passes; set the mirror to `null` only when the budget is
   validated externally.
 - **Drain is a bounded wait, not a cancellation.** On stop the dispatcher closes the queue and
   waits up to the handler share of `BackgroundDrainTimeout` for the queued and in-flight handlers
   to finish naturally. Only then is cancellation signalled to whatever still runs and a warning
   logged ("already ACKed work may be interrupted by host shutdown"). In ack-after-handler mode
-  there is nothing ACKed-but-unprocessed to drain and the subscriber loop simply stops with the
-  host token — except that Kafka waits for detached handlers still in their partition's current
-  assignment (and commits their offsets), RabbitMQ waits, bounded, for the handler running in its
-  delivery callback so that its ACK lands before the channel closes, and Google Pub/Sub waits,
-  bounded, for its running handlers before it stops the client (see their notes).
+  there is nothing ACKed-but-unprocessed to drain: the subscriber starts nothing new and waits for
+  the handler it is running, which takes no token and so is not interrupted by the stop. RabbitMQ
+  waits, bounded, so that the handler's ACK lands before the channel closes, and Google Pub/Sub
+  waits, bounded, for its running handlers before it stops the client; Kafka waits for detached
+  handlers still in their partition's current assignment (and commits their offsets); on every
+  other transport only the handler's return or the host's budget ends the wait (see their notes).
+  The early-ACK sum does not cover that last wait: a response handler still running at stop can use
+  up the budget before an early-ACK worker subscriber, which is stopped after it, drains its queue.
 - **A host-stop hand-back is a stop, not a failure.** When the host begins stopping, a durable
   flow waiting in process on a timer is normally *handed over*: checkpointed, an immediate wake-up
   published, its delivery acknowledged. When that cannot happen — the publish failed, the wait
@@ -204,14 +206,16 @@ are not repeated here except where a transport differs.
   in early ACK. The renewal is not ended by the host stop — a running handler keeps its lock until
   it returns — while messages of the batch that never started are abandoned so a peer takes them
   at once. Renewal failures are logged and processing continues (the message simply redelivers);
-  a lock reported lost (`MessageLockLost`) is logged once and not renewed again; a renewal racing
-  the handler's own Complete/Abandon/DeadLetter is skipped, and one failing behind a settle is
-  logged at Debug.
+  a lock reported lost (`MessageLockLost`) is logged once and not renewed again. Renewing goes on
+  until the message's Complete or DeadLetter has gone through, so a slow one does not let a finished
+  job run again; only an Abandon ends it at once. A renewal failing behind a settlement is logged at
+  Debug.
 - **Shutdown budget.** The renewal join (bounded by `ShutdownTimeout`) runs before the receiver
   close, so in ack-after-handler mode `HostShutdownTimeout` must fit `2 × ShutdownTimeout` with
   renewal on and `1 ×` with `LockRenewalInterval = null`; in early ACK it must fit
   `BackgroundDrainTimeout + ShutdownTimeout` (the hand-back of unstarted messages and the close
-  share that one term).
+  share that one term). A namespace that does not answer the close — at stop, or when a failed
+  subscriber is restarted — is waited for no longer than that and then abandoned with a Warning.
 - **In-flight ceiling with renewal off.** The worker transport then advertises the 5-minute
   `LockDuration` maximum to the durable-flow engine — only an upper bound, since the transport
   never reads the entity's real `LockDuration` (60 s by default) — and the worker subscriber warns
@@ -240,8 +244,17 @@ are not repeated here except where a transport differs.
 
 - The transport intentionally has no `MaxDeliveryAttempts` and no library-managed dead-letter:
   attempts and dead-lettering are the subscription's `RetryPolicy` and `DeadLetterPolicy`,
-  configured in GCP (startup warns when it cannot see a `DeadLetterPolicy`). A failed handler
+  configured in GCP (startup always logs a reminder: the transport never reads the subscription, so
+  the Warning appears even when both policies are configured). A failed handler
   NACKs and Pub/Sub redelivers per those policies.
+- **A pull error the SDK gives up on replaces the client.** The SDK rides out network blips and
+  transient errors such as `UNAVAILABLE` by itself. One it does not retry (permission denied,
+  subscription deleted, credentials refused) ends that client, and the subscriber builds a new one
+  on its backoff (`SubscriberRetryBaseDelay` → `SubscriberRetryMaxDelay`) — with handlers still
+  running, after about one `ShutdownTimeout`. Those handlers run on, but their ACK has no client
+  left to carry it, so Pub/Sub redelivers their messages, possibly while they still run. The SDK
+  reports its own error only once the last of them has returned: the first Warning says that the
+  client ended, a later one why. A client that ends without any error is replaced the same way.
 - In early ACK, streaming-pull flow control is bounded to `BackgroundQueueCapacity`
   (`maxOutstandingElementCount`), and a full background queue **parks the delivery callback until
   capacity frees instead of NACKing** — a queue-full NACK would burn a `DeadLetterPolicy` attempt
@@ -257,7 +270,11 @@ are not repeated here except where a transport differs.
   the running handlers for up to `BackgroundDrainTimeout` — shortened to what
   `HostShutdownTimeout` still leaves after `ShutdownTimeout`, measured from `ApplicationStopping`
   because hosted services stop one after another — and only then stops the client
-  (`NackImmediately`, bounded by `ShutdownTimeout`). The SDK's stop hands every message still in
+  (`NackImmediately`, bounded by `ShutdownTimeout`). The response subscriber stops first, so when
+  the worker subscriber uses early ACK its wait is also shortened by that worker's stop path
+  (`ShutdownTimeout + BackgroundDrainTimeout`), whose jobs Pub/Sub could not redeliver; at the
+  default timeouts nothing is left, and a response handler still running is redelivered unless
+  `HostShutdownTimeout` is raised. The SDK's stop hands every message still in
   leasing back at once for any timeout under its 30-second hard-stop window, dropping the eventual
   ACK of a handler still running, so it must come second. A handler parked on an awaited
   durable-flow response is not interrupted by the host stop: unless its response arrives, it costs
@@ -326,35 +343,50 @@ are not repeated here except where a transport differs.
     second copy alongside the first.
 
   A handler that finishes before any message of the new assignment arrives is treated as
-  orphaned, so its message runs once more afterwards (at-least-once, never concurrently).
+  orphaned, so its message runs once more afterwards (at-least-once, never concurrently). Only
+  during a host stop is its offset kept until that message has decided.
 - **Early-ACK backpressure.** A full background queue pauses consumption on all assigned
   partitions (re-checked every `BackpressurePollDelay` 50 ms) rather than dropping or
   re-fetching. The pause holds across a rebalance (librdkafka keeps it on a partition revoked and
   handed back) and is lifted once the queue has room — on a partition unassigned at that moment,
   as soon as it is assigned again.
-- **Worker intake at host stop.** The assignment is paused while the poll loop keeps polling for
-  group liveness; a record fetched before the pause is neither started nor stored (the partition's
-  next owner redelivers it), and messages held behind a detached handler are not started (the
-  running handler still settles and stores its offset). A handed-back message's partition is
-  parked for the rest of the stop, so no later offset of it is stored past the unsettled message.
-  Two at-least-once edges remain (never a
-  loss): a detached handler whose partition is revoked and re-assigned during the stop cannot be
-  re-adopted, so its message runs again on the next owner; and a malformed message held behind a
-  detached handler is buried off the poll thread, so a revoke during that burial can leave a
-  second dead-letter copy.
+- **Worker intake at host stop.** A Kafka partition has exactly one owner, so no live replica can
+  run its jobs while a stopping host holds it. From `ApplicationStopping` the ack-after-handler
+  worker therefore leaves its consumer group as soon as it has no handler left to settle, without
+  waiting for its own stop; one whose partition has gone to another member does not count. Until
+  then its assignment is paused and it keeps polling: a running handler settles and stores its
+  offset, messages held behind it are not started, and a record consumed after the stop began is
+  neither started nor stored (the partition's next owner redelivers it).
+  Under early ACK the member stays in the group, paused, until its own stop has drained the queue,
+  so its partitions wait that long. A handed-back message's partition is parked for the rest of
+  the stop, so no later offset of it is stored past the unsettled message.
+- **Replicas that stop together.** They leave the group one after the other, and each departure
+  makes the eager assignor revoke every partition and deal them all out again. A job whose partition
+  is handed straight back keeps it as it does outside a stop: in spite of the pause the partition
+  delivers its first message, whose offset decides as above; it is not started. With three or more
+  replicas, partitions also move between the ones that stay. A finished job keeps its offset for as
+  long as its replica is in the group, and is committed if the partition comes back in that time.
+  Three at-least-once edges remain (never a loss):
+  - a replica does not stay in the group for a job whose partition has gone to another one: once it
+    has nothing else to settle it leaves, and that message runs again;
+  - a subscriber's own stop that arrives in the middle of a rebalance does not wait for its outcome,
+    so the message of a job it affects runs again;
+  - a burial runs off the poll thread, so a revoke during it can leave a second dead-letter copy.
 - **The early-ACK queue outlives the consumer.** One dispatcher serves every consumer the
   supervisor builds; a poll-loop fault rebuilds the consumer while the queued, already-committed
   work keeps running. At stop, the reserved quarter dead-letters still-queued messages first, then
   reports each buried one through `OnBackgroundFailure`, waiting for each callback only while the
-  reserve lasts.
+  reserve lasts. Reports it could not make because a callback held its thread are counted in one
+  Warning.
 - **Malformed messages stay in partition order.** A message that cannot be projected (empty
   payload, unresolvable correlation id) is produced to the dead-letter topic and its offset stored,
   ignoring the stopping token like every other settlement. Consumed behind a detached handler of
   the same partition, it is held like a valid delivery and buried in its turn, so the partition is
-  never committed past the unfinished message. At most one burial blocks the poll thread per poll:
-  a malformed message held behind a detached handler is buried detached, like a handler. A
-  `StoreOffset` that throws because a rebalance revoked the partition is logged at Information and
-  the message redelivers to the new owner.
+  never committed past the unfinished message. In ack-after-handler mode a burial runs like a
+  handler: awaited inline for `DetachHandlerAfter`, then detached with its partition paused. Under
+  early ACK it blocks the poll thread, at most one burial per poll. A `StoreOffset` that throws
+  because a rebalance revoked the partition is logged at Information and the message redelivers to
+  the new owner.
 - **Dead-letter copies replace, never stack, burial headers, and fit the producer's size limit.**
   A record replayed from a dead-letter topic (one carrying both `sourceTopic` and `sourceOffset`)
   has its earlier `sourceTopic`/`reason`/`exception*` set replaced; any other record keeps all of
@@ -370,20 +402,23 @@ are not repeated here except where a transport differs.
   a quarter of the effective `max.poll.interval.ms` (`MaxPollInterval`, default 5 min, or the
   value `ConfigureConsumer` sets), so an undeliverable dead-letter topic (auto-create off, a
   leaderless partition, an over-sized payload) cannot evict the consumer mid-burial.
-- **A burial that fails for good faults the subscriber** (ack-after-handler mode and the
-  malformed-message discard). Kafka commits a partition *position*, so leaving the failed offset
-  unstored protects nothing — the next successful settlement would commit past it. Instead the poll
-  loop throws, the consumer closes without storing past the message, and the supervisor rebuilds
-  it after its backoff (`SubscriberRetryBaseDelay` → `SubscriberRetryMaxDelay`); the restarted
-  consumer re-runs the handler up to `MaxDeliveryAttempts` and retries the burial — a loud,
-  bounded-rate loop that parks **every** partition of that subscriber at the poison message until
-  the dead-letter topic is fixed or `message.max.bytes` is raised (each restart logs which).
-  Messages committed at enqueue (early ACK) are outside this rule: their burial failure is logged
-  and surfaced through `OnBackgroundFailure`.
+- **A burial that keeps failing stalls its partition, and only that one** (ack-after-handler
+  mode). Kafka commits a partition *position*, so carrying on without the dead-letter copy would
+  commit past the message. Instead the partition stays paused at it, its offset unstored and later
+  messages held, while the produce is tried again on the subscriber's backoff
+  (`SubscriberRetryBaseDelay` → `SubscriberRetryMaxDelay`). The handler is **not** run again, the
+  other partitions keep flowing, and every failed attempt is an Error naming the remedy, until the
+  dead-letter topic is fixed or `message.max.bytes` is raised. A stop ends the wait and the message
+  redelivers. Early ACK differs: a failed job's offset is already committed, so its burial failure
+  is logged and surfaced through `OnBackgroundFailure`, while a *malformed* message that cannot be
+  buried restarts the subscriber on that backoff until it can (the queued jobs keep running).
 - **A poll-loop failure tears down within `FaultDrainTimeout`** (default 5 s; `0` abandons at
-  once). The consumer is closed and rebuilt by the supervisor after its backoff; detached handlers
-  that settle within the budget get their offsets stored and committed by the close. The rest are
-  abandoned: their offsets stay unstored and their messages redeliver on the rebuilt consumer —
+  once). The loop fails on an error the client reports from a poll (a missing topic, an authorization
+  failure, committed offsets it could not fetch, an exceeded `max.poll.interval.ms`), not on a dropped
+  broker connection, which the client rides out by itself. The consumer is closed and rebuilt by
+  the supervisor after its backoff; detached handlers that settle within the budget get their
+  offsets stored and committed by the close. The rest are abandoned: their offsets stay unstored
+  and their messages redeliver on the rebuilt consumer —
   possibly while the abandoned handler still runs (a durable flow's lease makes that a no-op; a
   plain worker job must be idempotent); their retry ladders are cancelled and each eventual
   outcome is logged. A graceful stop is bounded by the host's shutdown budget instead.
@@ -391,13 +426,20 @@ are not repeated here except where a transport differs.
   produce is bounded (a quarter of `max.poll.interval.ms`, or the stop's reserve), but the bound
   only ends the wait: librdkafka keeps a record it accepted queued until `message.timeout.ms`
   (5 min by default) and may still deliver it. Such a burial is reported as unconfirmed — under
-  ack-after-handler the partition still stalls and the restart buries again, so the dead-letter
-  topic can hold two copies; under early ACK the log says the copy is unconfirmed instead of
-  "lost" (check the dead-letter topic before replaying from `OnBackgroundFailure`). The real
-  outcome is logged at Warning once librdkafka reports it.
+  ack-after-handler the partition stays stalled and the next attempt produces again, so the
+  dead-letter topic can hold more than one copy; under early ACK the log says the copy is
+  unconfirmed instead of "lost" (check the dead-letter topic before replaying from
+  `OnBackgroundFailure`). The real outcome is logged at Warning once librdkafka reports it.
 - **Publish retries are for transient errors only.** `Local_MsgTimedOut` (raised only after
   librdkafka already retried for `message.timeout.ms`), message/record-size and topic/cluster
   authorization errors fail the publish at once instead of burning `PublishMaxAttempts`.
+- **A dead producer is replaced.** librdkafka gives an idempotent producer up for good when the
+  broker loses its sequence state (a partition that lost its tail) or refuses it a producer id (a
+  missing ACL): that instance fails every later produce. The next publish or dead-letter attempt
+  then uses a new one, at most one per second, so neither needs a process restart.
+- **Jobs without a correlation id are spread randomly over the partitions.** The package sets
+  `sticky.partitioning.linger.ms=0`; the client's default sends all of them that are published
+  within 10 ms to one partition, which would run a fan-out of durable flows one after the other.
 - **Consumer groups are not derived from `TopicPrefix`.** Deployments sharing a cluster need
   their own `WorkerConsumerGroup`/`ResponseConsumerGroup` as well as their own prefix: a shared
   group rebalances every member whenever any one of them joins or leaves.
@@ -428,13 +470,17 @@ are not repeated here except where a transport differs.
 - **Unlimited by default.** `MaxDeliveryAttempts = 0` means unlimited requeues — a poison message
   hot-loops until a cap (with a `DeadLetterExchange`) is configured. With a cap but no
   `DeadLetterExchange`, the exhausted message is rejected without requeue and **dropped** (a reject
-  before the handler ran is logged at Error). On RabbitMQ 4.x **quorum queues** the broker enforces
-  its own `delivery-limit` (20 by default) regardless: past it the message is dead-lettered, or
-  dropped when no dead-letter exchange is set — configure one, or raise/disable `delivery-limit`
-  by policy.
-- **`consumer_timeout` counts from the send, not from the handler.** The broker closes a channel
-  whose delivery stays unacknowledged longer than its `consumer_timeout` (mirrored by
-  `BrokerConsumerTimeout`, 30 minutes by default) and requeues every unacknowledged delivery.
+  before the handler ran is logged at Error). On RabbitMQ 4.0-4.2 **quorum queues** the broker's own
+  `delivery-limit` (20 by default) also bounds these requeues: past it the message is dead-lettered,
+  or dropped when no dead-letter exchange is set. From RabbitMQ 4.3 a `basic.nack` requeue no longer
+  counts toward that limit, so `0` really is unlimited there: set a positive cap.
+- **`consumer_timeout` counts from the send, not from the handler.** The broker requeues a delivery
+  that stays unacknowledged longer than its `consumer_timeout` (mirrored by `BrokerConsumerTimeout`,
+  30 minutes by default) and ends the consumer that holds it. Before RabbitMQ 4.3 it closes the
+  channel, which requeues everything unacknowledged on it. From 4.3 only quorum queues have this
+  timeout: the broker requeues the deliveries past it and cancels the consumer, and the subscriber
+  then closes the channel, which requeues the rest. Either way the running handler's job is
+  redelivered while it still runs, and the deliveries waiting behind it are not started here.
   Deliveries are handled one at a time, so prefetched ones age while they wait: the worker
   transport advertises `BrokerConsumerTimeout / PrefetchCount` (default `PrefetchCount` 16) as its
   in-flight ceiling, and durable-flow timers park in process for at most half of that per
@@ -444,11 +490,11 @@ are not repeated here except where a transport differs.
   startup. When the share falls below the floor — `PrefetchCount` above 30 at the default timeout —
   the worker subscriber warns at startup in ack-after-handler mode.
 - **Early-ACK backpressure.** A full background queue parks the delivery on the bounded
-  in-process channel until capacity frees; a NACK with requeue is sent only when that enqueue fails
-  during shutdown/dispose (or the channel it arrived on dies). A parked delivery — and every
-  prefetched one behind it — stays unacknowledged and keeps ageing against `consumer_timeout`:
-  with long background jobs, size `BackgroundQueueCapacity`/`PrefetchCount` so sustained
-  saturation stays well inside it, or disable the timeout for that queue (`x-consumer-timeout`).
+  in-process channel until capacity frees; a NACK with requeue is sent only when a stop cuts that
+  wait short. A parked delivery — and every prefetched one behind it — stays unacknowledged and
+  keeps ageing against `consumer_timeout`: with long background jobs, size
+  `BackgroundQueueCapacity`/`PrefetchCount` so sustained saturation stays well inside it, or disable
+  the timeout for that queue (`x-consumer-timeout`).
 - **The early-ACK queue outlives the channel.** One dispatcher serves every channel the supervisor
   builds, so a broker restart or channel close does not drop already-ACKed work, and a later
   background failure publishes its dead-letter copy through the live channel. A failed job's copy
@@ -457,31 +503,45 @@ are not repeated here except where a transport differs.
   only; a returned copy handed back at host stop, or lapsing in a drain, goes to the dead-letter
   exchange again.
 - **A graceful stop does not cut off the running handler (ack-after-handler).** The stop cancels
-  the consumer and waits for the handler still running in its delivery callback — up to
-  `BackgroundDrainTimeout`, shortened (not validated) to what `HostShutdownTimeout` leaves after
-  the two `ShutdownTimeout` spends — so its ACK lands before the channel closes; deliveries the
-  client had already buffered are not started and are redelivered.
-- **A dead channel's buffered deliveries are never started.** RabbitMQ.Client keeps dispatching
-  the deliveries it had prefetched after a channel dies (a broker restart, a network blip,
-  `consumer_timeout`, a 406) while the broker has already requeued them all. Both ack modes check
-  the delivery's channel first — the client cancels each such delivery's token — and start and
-  settle nothing for it (Debug log), so a channel fault no longer runs up to `PrefetchCount − 1`
-  jobs twice. Under early ACK, a delivery parked on a full queue is handed back as soon as its
-  channel dies or its subscriber attempt has unwound. Past the bound the close goes
-  ahead and the running delivery is redelivered. When `HostShutdownTimeout` leaves no wait at all
-  (for example 10 s against two default 5 s spends) the subscriber says so once at startup
-  (Information). A consumer cancel that fails or outlives `ShutdownTimeout` is logged and the stop
-  still drains before closing; a delivery arriving once the early-ACK drain has begun is left
-  unacknowledged for the close to requeue.
+  the consumer and waits for the handler still running — up to `BackgroundDrainTimeout`, shortened
+  (not validated) to what `HostShutdownTimeout` leaves after the two `ShutdownTimeout` spends — so
+  its ACK lands before the channel closes; deliveries received but not started are redelivered. Past
+  the bound the close goes ahead and the running delivery is redelivered. When `HostShutdownTimeout`
+  leaves no wait at all (for example 10 s against two default 5 s spends) the subscriber says so once
+  at startup (Information). A consumer cancel that fails or outlives `ShutdownTimeout` is logged and
+  the stop still drains before closing; a delivery arriving once the early-ACK drain has begun is
+  left unacknowledged for the close to requeue.
+- **Deliveries the broker took back are never started.** The subscriber takes deliveries off
+  RabbitMQ.Client's dispatch loop as they arrive and runs them one at a time itself, so even under a
+  long handler it learns at once that the channel died (a broker restart, a network blip, a 406) or
+  that the broker cancelled the consumer for `consumer_timeout` (from RabbitMQ 4.3).
+  Both ack modes start and settle nothing for a delivery still waiting its turn at that point (Debug
+  log), so losing a consumer does not run up to `PrefetchCount − 1` jobs twice; under early ACK that
+  includes one parked on a full background queue. In ack-after-handler mode the handler already
+  running carries on, its delivery is redelivered, and the subscriber waits for it, for at most
+  `BackgroundDrainTimeout`, before it consumes again, so a handler about to finish is not overlapped
+  on this host by its own redelivery.
+- **Deliveries from a deleted queue still run.** The broker cancels the consumer then too, but it
+  redelivers nothing from a deleted queue: what the subscriber had received exists only there. It
+  runs all of it and then consumes again. A cancel carries no reason. Before RabbitMQ 4.3 it always
+  means this. From 4.3 it counts as `consumer_timeout` when the oldest unacknowledged delivery has been
+  held for nine tenths of `BrokerConsumerTimeout` or longer, so mirror the broker's value there. Set
+  too low, the jobs waiting behind a long handler are lost with a deleted queue; set too high, they run
+  twice after a timeout.
 - **Shutdown budget.** Shutdown spends `ShutdownTimeout` twice — consumer cancel, then channel and
   connection close after the drain — and early-ACK validation sums both plus
   `BackgroundDrainTimeout` against `HostShutdownTimeout`. `ShutdownTimeout` must be positive and
-  timer-backed in both ack modes. The closes are bounded by the package: RabbitMQ.Client ignores a
-  close's token while the channel or connection is open (the channel close waits its
-  `ContinuationTimeout`, 20 s by default; the connection close at least 30 s), so against an
-  unresponsive broker the closes are abandoned once one `ShutdownTimeout` has passed, with a
-  Warning, and the connection is aborted in the background. The publishing transport's dispose
-  bounds each close the same way.
+  timer-backed in both ack modes. The package keeps to it itself, because RabbitMQ.Client no longer
+  observes a request's token once the request is sent and ignores a channel close's token while the
+  channel is open: left to the client, the cancel and the channel close each wait its
+  `ContinuationTimeout` (20 s by default). Against an unresponsive broker the cancel is abandoned
+  after one `ShutdownTimeout`, and the two closes together after another, each with a Warning; the
+  connection is then aborted in the background. The publishing transport's dispose bounds each of its
+  closes the same way. A connection or channel still being built when the stop or that dispose comes
+  is not waited for: the outstanding request is abandoned, whatever it still creates is disposed in
+  the background, and the subscriber goes straight to its drain. No channel is attached for that
+  drain, so a job that fails or lapses in it is reported (Error log and `OnBackgroundFailure`) but
+  leaves no dead-letter copy.
 - **A host-stop hand-back comes back `redelivered`.** The channel close requeues the unacknowledged
   delivery with `redelivered` set — attempt 2 on the next host (unless `x-death` counts further).
   With `MaxDeliveryAttempts = 1` that is past the cap, so the redelivery is rejected before its
@@ -534,7 +594,10 @@ are not repeated here except where a transport differs.
   of its own; after the first hand-back the subscriber reads and claims nothing more until its own
   stop.
 - **Early-ACK drain lapse.** Entries still queued when the handler share lapses are dead-lettered
-  with reason `drain_budget_lapsed_after_ack` before any callback.
+  with reason `drain_budget_lapsed_after_ack` before any callback. The callbacks then run one after the
+  other, off the stop path. One that blocks its thread delays the stop by at most a second past the
+  reserve, but the reports behind it start only once it returns: a Warning counts those not made when
+  the stop goes on.
 - **Dead-letter failures leave the entry pending.** A dead-letter `XADD` that fails (MISCONF/OOM, a
   timeout, `WRONGTYPE` on the dead-letter key) is logged and leaves the entry pending for the next
   reclaim cycle on every burial path — at-cap and pre-execution burials of both ACK modes and the
@@ -685,9 +748,12 @@ are not repeated here except where a transport differs.
   renewing the message, so the shortened redelivery stays the last change. Waiting for a wedged
   renewal is bounded by `ShutdownTimeout` and host cancellation; if it fails, the failure is logged
   and the original visibility timeout governs redelivery. A renewal that fails — including the AWS
-  SDK's client-side HTTP timeout (`TaskCanceledException`) — is logged and the sweep continues;
-  the heartbeat ends with the batch, not at the host stop, and unstarted messages of the batch are
-  made visible again at once.
+  SDK's client-side HTTP timeout (`TimeoutException`) — is logged and the sweep continues; one SQS
+  refuses because the receipt is no longer valid (the visibility had lapsed) is logged once and not
+  tried again for that message, and one racing the handler's own delete is logged at Debug.
+  Renewing goes on until the delete has gone through, so a slow one does not let a finished job run
+  again; the heartbeat ends with the batch, not at the host stop, and unstarted messages of the
+  batch are made visible again at once.
 - **12-hour in-flight ceiling.** SQS never keeps a message invisible for more than 12 hours from
   its receive, so the heartbeat clamps its last extension, logs one warning ("reached the 12-hour
   SQS in-flight ceiling") and stops renewing; SQS then redelivers the message regardless. The
@@ -696,6 +762,11 @@ are not repeated here except where a transport differs.
   still 12 hours, because the transport never reads the queue's own visibility timeout (30 s unless
   configured). The worker subscriber warns at startup in that last configuration: set
   `WorkerSubscriber.VisibilityTimeout` to the queue's value when durable flows run on SQS.
+- **Publish retries** cover throttling (by SQS, or by the KMS key of an encrypted queue), 5xx
+  answers, and a connection that is refused, reset or cannot be resolved. `PublishRetryBaseDelay`
+  defaults to 500 ms here (50 ms elsewhere) because the AWS SDK makes its own tries only
+  milliseconds apart: three attempts ride out an endpoint that is unreachable for one to two
+  seconds. A client-side timeout is not retried — the SDK has by then waited 100 s on each try.
 - **FIFO worker queues** group jobs by correlation id; every job without one — durable-flow start,
   resume and wake-up jobs among them, unless the flow was started inside a request scope — shares
   the single `FifoMessageGroupIdFallback` group, which SQS delivers strictly one at a time across
@@ -774,10 +845,30 @@ are not repeated here except where a transport differs.
   (or the publisher's token firing mid-prune) is logged and never fails the already-committed
   publish. DDL is owned by `AutoCreateSchema` (PostgreSQL, SQL Server) / `AutoCreateIndexes`
   (MongoDB) — disable when migrations own it.
+- **What stays out of the publisher's transaction.** On PostgreSQL and SQL Server a publish inside a
+  `TransactionScope` joins it (under the configured `Enlist`), so the job commits or rolls back with
+  the caller's own writes. The dead-letter prune and the startup DDL that may run with that publish
+  never do: they use connections of their own, so a failed prune cannot abort the caller's
+  transaction and a rollback cannot take the queue table away. The prune does not even run during
+  the transaction: it starts in the background once the transaction has ended, committed or rolled
+  back, so it cannot wait for locks the transaction holds while the publisher waits for the prune.
+  Without an ambient transaction the publish waits for its prune, which skips rows another session
+  has locked.
+- **The recorded dead-letter reason** (the `AR-DeadLetter-Reason` header and the reason
+  column/field) is the exception's message, cut to 4,096 characters, with characters the store
+  cannot hold replaced. An exception whose message cannot be read is recorded by its type name.
+- **An early-ACKed job's dead-letter copy is retried.** The job's row/document is already gone, so
+  the copy is its only durable record: a transient database fault is retried like a publish
+  (`PublishMaxAttempts` and its backoff), always under the same id. In ack-after-handler mode a
+  failed burial needs no retry: the claim is released and buried at its next delivery.
 - **Early-ACK drain reserve.** The already-ACKed entries still queued when the handler share
-  lapses are dead-lettered (unless `DeadLetterEnabled = false`) and reported via
-  `OnBackgroundFailure` by the background workers within the reserved quarter — their
-  rows/documents were deleted by the early ACK.
+  lapses have no row/document left to be redelivered from, so the stop routes them itself within the
+  reserved quarter, whatever the background workers are doing: every dead-letter copy first (unless
+  `DeadLetterEnabled = false`), then every `OnBackgroundFailure` report, one after the other. The
+  stop waits for a report only while the reserve lasts; the ones left then are still made in turn,
+  only not waited for. A callback that blocks its thread delays the stop by at most a second past the
+  reserve and ties up only that one thread, but the reports behind it start only once it returns.
+  Entries left with neither a copy nor a completed report are counted in one Error line.
 - **Shutdown components.** Only PostgreSQL and MongoDB spend a `ShutdownTimeout` at stop (bounding
   the LISTEN / change-stream task join). SQL Server has no push channel to join and therefore no
   `ShutdownTimeout` option.

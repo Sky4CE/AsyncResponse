@@ -138,12 +138,34 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
 
                 // Pub/Sub spends the background drain plus the bounded subscriber-client stop
                 // (ShutdownTimeout) at shutdown; both must fit inside the host budget.
+                // The worker and response subscribers are two hosted services that the host stops
+                // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK both stop
+                // paths are summed (Kafka/RabbitMQ parity): each validated alone let the second
+                // subscriber's drain be cut off with already-ACKed messages still queued, which
+                // Pub/Sub cannot redeliver. An ack-after-handler sibling is not added: its wait
+                // yields to an early-ACK one (GooglePubSubSubscriberService.ResolveInFlightDrainBudget).
+                var shutdownPath = $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.ShutdownTimeout)}";
+                var (other, otherPath) = role is GooglePubSubSubscriberRole.Worker
+                    ? (transportOptions.ResponseSubscriber, $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.ResponseSubscriber)}")
+                    : (transportOptions.WorkerSubscriber, $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.WorkerSubscriber)}");
+                List<(string, TimeSpan)> components =
+                [
+                    ($"{optionPath}.{nameof(GooglePubSubSubscriberOptions.BackgroundDrainTimeout)}", subscriberOptions.BackgroundDrainTimeout),
+                    (shutdownPath, transportOptions.ShutdownTimeout),
+                ];
+                if (other is { AckMode: GooglePubSubAckMode.AckAfterEnqueue } && !ReferenceEquals(other, subscriberOptions))
+                {
+                    // Checked first, so the sum below only ever adds timer-backed values.
+                    AsyncResponseChannelOptions.EnsureTimerBacked(other.BackgroundDrainTimeout, otherPath, nameof(GooglePubSubSubscriberOptions.BackgroundDrainTimeout));
+                    components.Add(($"{otherPath}.{nameof(GooglePubSubSubscriberOptions.BackgroundDrainTimeout)}", other.BackgroundDrainTimeout));
+                    components.Add(($"{shutdownPath} (other subscriber's client stop)", transportOptions.ShutdownTimeout));
+                }
+
                 ShutdownBudgetValidator.Validate(
                     "Pub/Sub",
                     $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.HostShutdownTimeout)}",
                     transportOptions.HostShutdownTimeout,
-                    ($"{optionPath}.{nameof(GooglePubSubSubscriberOptions.BackgroundDrainTimeout)}", subscriberOptions.BackgroundDrainTimeout),
-                    ($"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.ShutdownTimeout)}", transportOptions.ShutdownTimeout));
+                    [.. components]);
 
                 return;
 
@@ -651,8 +673,9 @@ internal sealed class QueuedGooglePubSubMessageDispatcher : GooglePubSubMessageD
     /// <summary>
     /// Surfaces every entry still queued after the drain budget lapsed through
     /// <c>OnBackgroundFailure</c>, within <paramref name="reserve"/>, and logs the loss at Error
-    /// with its count. Runs inline on the stop path, so a callback that is slow asynchronously is
-    /// cut off at the reserve; entries left then are counted as lost.
+    /// with its count. The callback runs on the thread pool, not on the stop path: one that works
+    /// synchronously, or blocks for good, is cut off at the reserve like one that is slow
+    /// asynchronously. Entries left then are counted as lost.
     /// </summary>
     private async Task SurfaceUndrainedAsync(TimeSpan reserve)
     {
@@ -668,7 +691,7 @@ internal sealed class QueuedGooglePubSubMessageDispatcher : GooglePubSubMessageD
             surfaced++;
             try
             {
-                await SurfaceLapsedAsync(message).AsTask().WaitAsync(remaining).ConfigureAwait(false);
+                await Task.Run(() => SurfaceLapsedAsync(message).AsTask()).WaitAsync(remaining).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {

@@ -1497,28 +1497,43 @@ public sealed class MongoDbChannelCoverageTests
     }
 
     [Fact]
-    public async Task DispatchMessageToSubscribers_CoversDroppedOrSeen()
+    public async Task DispatchMessageToSubscribers_SkipsADroppedSubscriptionAndAnAlreadySeenMessage()
     {
         var fixture = new ChannelFixture();
         var channel = fixture.Channel;
 
         var subscription = fixture.Subscription(_ => new ValueTask<bool>(true));
-        
-        // 1. Mark as dropped
+
+        // 1. A dropped subscription receives nothing.
         SetField(subscription.Instance, "_dropped", true);
-        
+
         var message = Message("null");
         await DispatchAsync(channel, message, subscription.Instance);
+        Assert.False(subscription.Completion.Task.IsCompleted);
 
-        // 2. Mark as not dropped, but make MarkSeen return false (by marking it seen manually first)
+        // 2. A live subscription that has already seen the message does not get it again.
         SetField(subscription.Instance, "_dropped", false);
         Invoke(subscription.Instance, "MarkSeen", message.Id);
-        
+
         await DispatchAsync(channel, message, subscription.Instance);
+        Assert.False(subscription.Completion.Task.IsCompleted);
+
+        // Control: the same envelope under an unseen id does arrive once its claim succeeds (a null
+        // envelope faults the waiter), so the two checks above can fail.
+        fixture.Messages
+            .Setup(c => c.FindOneAndUpdateAsync(
+                It.IsAny<FilterDefinition<MongoChannelMessageDocument>>(),
+                It.IsAny<UpdateDefinition<MongoChannelMessageDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoChannelMessageDocument, MongoChannelMessageDocument>>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new MongoChannelMessageDocument());
+        await DispatchAsync(channel, Message("null"), subscription.Instance);
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(
+            () => subscription.Completion.Task.WaitAsync(TimeSpan.FromSeconds(30)));
     }
 
     [Fact]
-    public async Task DispatchPendingMessagesAsync_CoversScopeFiltering()
+    public async Task DispatchPendingMessagesAsync_NeverQueriesACorrelationIdOutsideItsScope()
     {
         var fixture = new ChannelFixture();
         var channel = fixture.Channel;
@@ -1531,6 +1546,13 @@ public sealed class MongoDbChannelCoverageTests
 
         var scope = new HashSet<string> { "other-corr" };
         await (Task)dispatchMethod.Invoke(channel, [scope, CancellationToken.None])!;
+
+        fixture.Messages.Verify(
+            c => c.FindAsync(
+                It.IsAny<FilterDefinition<MongoChannelMessageDocument>>(),
+                It.IsAny<FindOptions<MongoChannelMessageDocument, MongoChannelMessageDocument>>(),
+                It.IsAny<CancellationToken>()),
+            Times.Never);
     }
 
     [Fact]

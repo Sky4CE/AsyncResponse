@@ -24,7 +24,7 @@ public interface IAsyncResponseIngress
     /// up is settled on its own registration's failure callback by the lost-subscriber dispatch
     /// and never reaches this escalation.
     /// <para>
-    /// A throw means "do not acknowledge — redeliver", and it happens in exactly five cases, none
+    /// A throw means "do not acknowledge — redeliver", and it happens in exactly six cases, none
     /// of which is escalated: the escalation itself failed (the response would otherwise be
     /// acknowledged while existing nowhere); a <c>RecoveryCallbackFailedException</c> — the
     /// lost-subscriber failure callback already exhausted its own in-process retries, and
@@ -32,12 +32,15 @@ public interface IAsyncResponseIngress
     /// which is not a handler failure (a durable flow lost its execution lease, or the host is
     /// stopping); a <see cref="RecoveryStateUnreadableException"/> — the recovery store holds
     /// registrations this build cannot interpret, so a build that can (the newer one a rolling
-    /// upgrade is bringing up) must receive the response; or a
+    /// upgrade is bringing up) must receive the response; a
     /// <see cref="RecoveryStateUnconfirmedException"/> — the store could not confirm its lookup
-    /// (for example a replica-set majority barrier failed), and escalating would run the failure
-    /// callback for a response that was produced successfully. The last two still pass through
-    /// the in-process retry ladder first, which paces the redelivery. The transport's
-    /// redelivery/dead-letter policy then retries the delivery.
+    /// (for example a replica-set majority barrier failed) or the channel could not tell whether a
+    /// waiter is live, and escalating would fail the waiter, or run the failure callback, for a
+    /// response that was produced successfully; or the channel's own infrastructure still being out
+    /// of reach (a lost connection, a client timeout) — an escalation that got through just as it
+    /// came back would do the same. The last three still pass through the in-process retry ladder
+    /// first, which paces the redelivery. The transport's redelivery/dead-letter policy then retries
+    /// the delivery.
     /// </para>
     /// </summary>
     /// <param name="messageJson">The raw message body.</param>

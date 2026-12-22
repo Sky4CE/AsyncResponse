@@ -92,7 +92,9 @@ public sealed class GooglePubSubAsyncResponseOptions
     /// <summary>
     /// The hosting shutdown budget that must contain Pub/Sub client shutdown
     /// (<see cref="ShutdownTimeout"/>) plus <see cref="GooglePubSubSubscriberOptions.BackgroundDrainTimeout"/>
-    /// when a subscriber uses <see cref="GooglePubSubAckMode.AckAfterEnqueue"/>; in
+    /// when a subscriber uses <see cref="GooglePubSubAckMode.AckAfterEnqueue"/> — and the SUM of
+    /// both subscribers' stop paths when both use it, because the host stops them one after the
+    /// other inside this one budget; in
     /// <see cref="GooglePubSubAckMode.AckAfterHandlerCompletes"/> what is left of it — measured from
     /// <c>ApplicationStopping</c> — caps how long the stop waits for in-flight handlers. Defaults to
     /// the Generic Host default of 30 seconds. Set to <c>null</c> only when this budget is

@@ -1355,6 +1355,9 @@ public class RedisRecoveryStateStoreTests
                     Enabled = true,
                     StartupDelay = TimeSpan.Zero,
                     Interval = TimeSpan.FromMinutes(1),
+                    // The default jitter, 10% of the interval, is added to the startup delay too: the
+                    // first scan came up to 6 real seconds in, of the 10 this test waits for it.
+                    IntervalJitter = TimeSpan.Zero,
                     StaleAfter = TimeSpan.FromMinutes(1)
                 }
             }),

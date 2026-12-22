@@ -13,7 +13,8 @@ namespace AsyncResponse.Transports.PostgreSQL;
 /// Applies acknowledgement, redelivery, and dead-letter policy to PostgreSQL transport deliveries.
 /// All machinery lives in <see cref="DbMessageDispatcherBase"/> (shared source, compiled into this
 /// assembly); the global using aliases above bind the provider seam types, and this derivation
-/// supplies only the display strings rendered into logs and telemetry.
+/// supplies the display strings rendered into logs and telemetry and the driver's transient-fault
+/// classifier for settlement retries.
 /// </summary>
 internal sealed class PostgreSqlMessageDispatcher(
     Func<PostgreSqlTransportDelivery, CancellationToken, Task> handler,

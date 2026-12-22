@@ -131,7 +131,15 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         cancellationToken.ThrowIfCancellationRequested();
 
         var recoveryKey = _keys.RecoveryKey(correlationId);
-        return await LoadStatesAsync(recoveryKey, correlationId).ConfigureAwait(false);
+        try
+        {
+            return await LoadStatesAsync(recoveryKey, correlationId).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (RedisAsyncResponseChannel.MarkOutage(ex))
+        {
+            // Read by every publish that reached nobody, so it ends the way the publish itself does.
+            throw;
+        }
     }
 
     /// <inheritdoc />
@@ -494,11 +502,11 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         TypeInfoResolver = JsonTypeInfoResolver.Combine(RedisChannelJsonContext.Default, AsyncResponseJson.Resolver)
     };
 
-    /// <summary>The envelope's metadata off the chained options — the JsonTypeInfo overloads keep this trim/AOT-clean.</summary>
     /// <summary>Legacy bare-array blobs, read with the same case-sensitive matching as before.</summary>
     private static readonly JsonTypeInfo<List<RecoveryState>> _legacyTypeInfo =
         AsyncResponseJson.GetTypeInfo<List<RecoveryState>>(AsyncResponseJson.Default);
 
+    /// <summary>The envelope's metadata off the chained options — the JsonTypeInfo overloads keep this trim/AOT-clean.</summary>
     private static readonly JsonTypeInfo<StoredRecoveryState> _envelopeTypeInfo =
         AsyncResponseJson.GetTypeInfo<StoredRecoveryState>(_envelopeOptions);
 

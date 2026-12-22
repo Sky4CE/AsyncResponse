@@ -77,9 +77,9 @@ public static class NatsAsyncResponseChannelServiceCollectionExtensions
         services.Replace(ServiceDescriptor.Singleton<IAsyncResponseBuilder>(provider => provider.GetRequiredService<IRecoverableAsyncResponseBuilder>()));
 
         // The resolved default waiter timeout is declared through the marker so the startup
-        // validator can require the durable-flow ledger TTL to out-live a timeout-less awaited
-        // step, and the flow engine can extend a parked ledger by it — without either referencing
-        // channel option types.
+        // validator can warn about a durable-flow ledger TTL that a timeout-less wait can
+        // out-live, and the flow engine can extend a parked ledger by it — without either
+        // referencing channel option types.
         services.AddSingleton(provider =>
         {
             var options = provider.GetRequiredService<IOptions<NatsAsyncResponseChannelOptions>>().Value;

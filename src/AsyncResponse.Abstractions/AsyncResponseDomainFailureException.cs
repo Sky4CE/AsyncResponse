@@ -5,7 +5,9 @@ namespace AsyncResponse;
 /// <see cref="IAsyncResponsePublisher.SetResponse{T}"/> reports — via
 /// <see cref="IAsyncResponsePayload.OnRecovery"/> returning <see cref="RecoveryAction.Fail"/> —
 /// that it should <em>not</em> resume the flow, and no subscriber was listening on the correlation channel
-/// (typically after a redeploy/restart).
+/// (typically after a redeploy/restart). Also raised for a response that could not be resumed
+/// although it did not decline: its payload could not be classified (for example because the payload
+/// type no longer resolves), or no resume callback is registered. The message says which.
 /// <para>
     /// Instances of this exception are passed to the failure callback registered through
     /// <see cref="IRecoverableAsyncResponseBuilder"/>, so a failed domain response takes the same
@@ -27,6 +29,24 @@ public sealed class AsyncResponseDomainFailureException : Exception
         PayloadJson = payloadJson;
     }
 
+    /// <summary>
+    /// For a response that did not decline to resume and still cannot be resumed.
+    /// <paramref name="reason"/> completes "arrived while no subscriber was listening and …".
+    /// </summary>
+    internal AsyncResponseDomainFailureException(
+        string? correlationId,
+        string? payloadTypeFullName,
+        string? payloadJson,
+        string reason)
+        : base($"Async response for correlationId '{correlationId}' (payload type '{payloadTypeFullName}') " +
+               $"arrived while no subscriber was listening and {reason}. " +
+               "See the PayloadJson property for the response payload.")
+    {
+        CorrelationId = correlationId;
+        PayloadTypeFullName = payloadTypeFullName;
+        PayloadJson = payloadJson;
+    }
+
     /// <summary>The correlation id of the channel the response was published on.</summary>
     public string? CorrelationId { get; }
 
@@ -34,7 +54,7 @@ public sealed class AsyncResponseDomainFailureException : Exception
     public string? PayloadTypeFullName { get; }
 
     /// <summary>
-    /// JSON snapshot of the payload that declined to resume the flow. This is business data and may
+    /// JSON snapshot of the payload that did not resume the flow. This is business data and may
     /// carry PII — it lives on the property (opt-in to read) and is deliberately <em>not</em>
     /// embedded in <see cref="Exception.Message"/>, so it is not swept into generic exception
     /// logging by default.

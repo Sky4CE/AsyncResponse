@@ -1,3 +1,5 @@
+using Amazon.SQS;
+using Amazon.SQS.Model;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -39,10 +41,9 @@ internal abstract class SqsSubscriberService : BackgroundService
     /// <summary>Handles the delivered message.</summary>
     protected abstract Task HandleMessageAsync(SqsTransportDelivery delivery, CancellationToken cancellationToken);
 
-    /// <summary>Runs this background operation until cancellation is requested.</summary>
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c> no
+    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
     /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
     /// background-exception handling — or never, when a fast stop discards the queued work —
     /// instead of failing host startup synchronously.
@@ -296,9 +297,18 @@ internal abstract class SqsSubscriberService : BackgroundService
                 // heartbeat still counts the message as unsettled (MarkSettled runs only after
                 // HandleAsync returns). Routing the dispatcher's visibility changes through a
                 // suppression mark blocks future renewals; the per-message gate joins any renewal
-                // already in flight before applying the shorter retry delay.
+                // already in flight before applying the shorter retry delay. The delete only marks
+                // that it was sent: a beat racing it finds the message gone, which is its success,
+                // not a lost visibility to warn about. Renewing goes on until the delete has
+                // returned: the SDK waits 100 s on each try of a hanging one, and a visibility left
+                // to lapse meanwhile lets a peer run the finished job again.
                 var tracked = delivery with
                 {
+                    DeleteAsync = () =>
+                    {
+                        progress.MarkDeleteSent(batchIndex);
+                        return delivery.DeleteAsync();
+                    },
                     ChangeVisibilityAsync = async (timeout, token) =>
                     {
                         progress.SuppressRenewal(batchIndex);
@@ -479,8 +489,9 @@ internal abstract class SqsSubscriberService : BackgroundService
 
                 // Renew from the first unsettled message onward: that covers the message currently in
                 // the handler plus everything still waiting its turn. Two settle paths race this
-                // sweep, and only one of them is harmless. A handled message was deleted, so a late
-                // renewal merely fails and is logged — SQS redelivery keeps at-least-once intact. A
+                // sweep, and only one of them is harmless. A handled message is renewed until its
+                // delete has returned; a renewal that comes after the delete merely fails, and is
+                // logged only at Debug — nothing is lost. A
                 // failed message was NOT deleted (its receipt handle stays live) and already carries
                 // the failure path's shortened RedeliveryDelay, so a late renewal here would SUCCEED
                 // and stretch that fast retry back out to the full visibility timeout — the
@@ -530,13 +541,49 @@ internal abstract class SqsSubscriberService : BackgroundService
                             gate.Release();
                         }
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
-                        // Only OUR token ends the sweep. The AWS SDK surfaces its own client-side
-                        // HTTP timeout as TaskCanceledException with the caller's token untouched,
-                        // and excluding every OperationCanceledException let that escape to the
-                        // outer catch — whose body is just a comment — silently ending renewal for
-                        // the whole remaining batch. Messages 3..N then went visible mid-processing
+                        // Our token interrupted the in-flight renewal; not a renewal failure.
+                        return;
+                    }
+                    catch (Exception ex) when (IsSettling(progress, i, cancellationToken))
+                    {
+                        // The beat raced the message's own end: its delete, the retry delay that now
+                        // owns its visibility, or the batch's end. Only a receipt that is gone ends
+                        // the renewal while the delete is still on its way; anything else is worth
+                        // another beat.
+                        if (IsReceiptGone(ex))
+                            progress.SuppressRenewal(i);
+                        SafeLog.Try(
+                            (Logger, ex, delivery.MessageId, queue),
+                            static state => state.Logger.LogDebug(
+                                state.ex,
+                                "Renewing the visibility of SQS message {MessageId} on {Queue} failed after its settlement had begun; the outcome of the settlement decides whether it redelivers.",
+                                state.MessageId,
+                                state.queue));
+                    }
+                    catch (Exception ex) when (IsReceiptGone(ex))
+                    {
+                        // Definitive, not transient: this receipt can never be extended again, and the
+                        // message stays unsettled until its handler returns — hours, for an awaited
+                        // durable-flow step. Say so once and stop asking (Azure Service Bus parity)
+                        // instead of spending a failing call, plus a warning, on every remaining beat.
+                        progress.SuppressRenewal(i);
+                        SafeLog.Try(
+                            (Logger, ex, delivery.MessageId, queue),
+                            static state => state.Logger.LogWarning(
+                                state.ex,
+                                "SQS refuses to extend the visibility of message {MessageId} on {Queue} any further: its receipt is no longer valid, so SQS redelivers it while it is still being processed (at-least-once preserved). Renewal stops for this message.",
+                                state.MessageId,
+                                state.queue));
+                    }
+                    catch (Exception ex)
+                    {
+                        // Only OUR token ends the sweep: a cancellation that is not ours is this one
+                        // renewal's failure, like the AWS SDK's own client-side HTTP timeout (a
+                        // TimeoutException). Excluding every OperationCanceledException let one escape
+                        // to the outer catch — whose body is just a comment — silently ending renewal
+                        // for the whole remaining batch. Messages 3..N then went visible mid-processing
                         // and a peer re-ran them: systematic duplicate execution with no log line.
                         // Same idiom the durable-flow start ladder and the DB channel already use.
                         SafeLog.Try(
@@ -556,17 +603,41 @@ internal abstract class SqsSubscriberService : BackgroundService
         }
     }
 
+    /// <summary>
+    /// Whether a failed renewal of the message at <paramref name="index"/> merely raced its end: the
+    /// handler has begun settling it (or already has), or the batch is over. Read at failure time —
+    /// the sweep's own marks (the 12-hour ceiling, a lost receipt) are set only after this check.
+    /// </summary>
+    private static bool IsSettling(BatchProgress progress, int index, CancellationToken cancellationToken)
+        => index < progress.SettledCount
+            || progress.IsDeleteSent(index)
+            || progress.IsRenewalSuppressed(index)
+            || cancellationToken.IsCancellationRequested;
+
+    /// <summary>
+    /// Whether SQS says this receipt cannot be extended any more: the message is not in flight (its
+    /// visibility lapsed), is gone, or was received again under a newer receipt. SQS reports a
+    /// message that is gone as an invalid parameter value; the one other parameter a renewal sends,
+    /// the timeout, is validated at startup and clamped to the 12-hour ceiling.
+    /// </summary>
+    private static bool IsReceiptGone(Exception exception)
+        => exception is MessageNotInflightException or ReceiptHandleIsInvalidException
+            || (exception is AmazonSQSException sqsException
+                && sqsException.ErrorCode?.StartsWith("InvalidParameterValue", StringComparison.Ordinal) == true);
+
     private sealed class BatchProgress
     {
         // Gates are per message: a stuck renewal for one receipt cannot block another receipt's
         // retry. Do not dispose gates while an abandoned SDK call may still release one.
         private readonly bool[] _renewalSuppressed;
+        private readonly bool[] _deleteSent;
         private readonly SemaphoreSlim[] _visibilityGates;
         private int _settledCount;
 
         public BatchProgress(int batchSize)
         {
             _renewalSuppressed = new bool[batchSize];
+            _deleteSent = new bool[batchSize];
             _visibilityGates = Enumerable.Range(0, batchSize).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
         }
 
@@ -580,6 +651,14 @@ internal abstract class SqsSubscriberService : BackgroundService
         public void SuppressRenewal(int index) => Volatile.Write(ref _renewalSuppressed[index], true);
 
         public bool IsRenewalSuppressed(int index) => Volatile.Read(ref _renewalSuppressed[index]);
+
+        /// <summary>
+        /// Marks that the delete of the message at <paramref name="index"/> is on its way. Read only
+        /// to judge a renewal that failed; it does not stop the renewing.
+        /// </summary>
+        public void MarkDeleteSent(int index) => Volatile.Write(ref _deleteSent[index], true);
+
+        public bool IsDeleteSent(int index) => Volatile.Read(ref _deleteSent[index]);
     }
 }
 

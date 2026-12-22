@@ -40,6 +40,9 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
     /// <summary>How a statement is answered. Default: one row affected, no result set.</summary>
     public Func<Statement, Task<Reply>> Respond { get; set; } = _ => Task.FromResult(Reply.Affected(1));
 
+    /// <summary>Asked for every new connection; <c>false</c> refuses its login. Default: every one is let in.</summary>
+    public Func<Task<bool>> Admit { get; set; } = () => Task.FromResult(true);
+
     public IReadOnlyList<Statement> Statements => _statements.ToArray();
 
     /// <summary>One executed batch or RPC: its text and its parameters by name (without the <c>@</c>).</summary>
@@ -124,6 +127,14 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
             var (loginType, _) = await ReadMessageAsync(stream, token).ConfigureAwait(false);
             if (loginType != 0x10)
                 return;
+            if (!await Admit().WaitAsync(token).ConfigureAwait(false))
+            {
+                // 18456, a failed login, is reported at once; SqlClient retries most other login
+                // errors until its connect timeout.
+                await WritePacketsAsync(stream, 0x04, Response(Reply.Error(18456, "Login failed for user 'fake'.", 14), rpc: false), token).ConfigureAwait(false);
+                return;
+            }
+
             await WritePacketsAsync(stream, 0x04, LoginResponse(), token).ConfigureAwait(false);
 
             // Requests are read on their own loop so an attention (cancel) packet is seen while a

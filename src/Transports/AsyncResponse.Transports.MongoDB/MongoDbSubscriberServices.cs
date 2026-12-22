@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using System.Diagnostics;
 using System.Threading.Channels;
 
 namespace AsyncResponse.Transports.MongoDB;
@@ -20,6 +21,15 @@ internal abstract class MongoDbSubscriberService : BackgroundService
         FullMode = BoundedChannelFullMode.DropWrite
     });
 
+    /// <summary>
+    /// How long a change stream must have been open before its failure starts a new run of reconnect
+    /// backoff instead of continuing the current one: the longest delay that backoff can impose, the
+    /// healthy-run rule <see cref="SubscriberSupervisor"/> applies to the claim loop. A stream that
+    /// opens and fails at once keeps escalating; unrelated drops days apart do not add up to the
+    /// maximum delay. A field only so a test can change it.
+    /// </summary>
+    private readonly TimeSpan _wakeListenerHealthyRun;
+
     /// <param name="options">The transport options.</param>
     /// <param name="store">The queue store.</param>
     /// <param name="logger">The subscriber's logger.</param>
@@ -36,6 +46,7 @@ internal abstract class MongoDbSubscriberService : BackgroundService
         _store = store;
         Logger = logger;
         _intakeGate = intakeGate;
+        _wakeListenerHealthyRun = AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay);
     }
 
     protected MongoDbAsyncResponseTransportOptions Options { get; }
@@ -49,7 +60,7 @@ internal abstract class MongoDbSubscriberService : BackgroundService
     /// <inheritdoc />
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c> no
+    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
     /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
     /// background-exception handling — or never, when a fast stop discards the queued work —
     /// instead of failing host startup synchronously.
@@ -168,13 +179,26 @@ internal abstract class MongoDbSubscriberService : BackgroundService
         var failures = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
+            // Stopwatch timestamp of this attempt's opened stream, if it got that far.
+            long? openedAt = null;
             try
             {
-                await _store.WatchQueueAsync(Queue, () =>
-                {
-                    _signals.Writer.TryWrite(true);
-                    return Task.CompletedTask;
-                }, cancellationToken).ConfigureAwait(false);
+                await _store.WatchQueueAsync(
+                    Queue,
+                    () =>
+                    {
+                        _signals.Writer.TryWrite(true);
+                        return Task.CompletedTask;
+                    },
+                    cancellationToken,
+                    () =>
+                    {
+                        openedAt = Stopwatch.GetTimestamp();
+                        // One claim per (re)open: the stream reports nothing inserted while none was
+                        // open, and those documents would wait out EmptyPollDelay.
+                        _signals.Writer.TryWrite(true);
+                    }).ConfigureAwait(false);
+                // The stream ended without a fault (an invalidate event): open the next one at once.
                 failures = 0;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -193,6 +217,8 @@ internal abstract class MongoDbSubscriberService : BackgroundService
             }
             catch (Exception ex)
             {
+                if (openedAt is { } since && Stopwatch.GetElapsedTime(since) >= _wakeListenerHealthyRun)
+                    failures = 0;
                 failures++;
                 var delay = AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay);
                 // Guarded: a throwing logging provider ended this loop for good (poll-only wakes

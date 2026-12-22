@@ -141,11 +141,15 @@ internal sealed class AsyncResponseIngress(
             //
             // RecoveryStateUnconfirmedException is treated the same way, and for a sharper reason:
             // the store could not confirm its lookup (the MongoDB channel's majority barrier failed —
-            // a deposed primary, a set with no majority). The ladder is a real retry there (the
-            // driver finds the new primary), but the escalation is not: its own dispatch makes the
-            // same lookup, and on a set that had just recovered it would run the FAILURE callback,
-            // with the store's error, for a response the worker produced successfully. Propagated,
-            // the transport redelivers the original response instead.
+            // a deposed primary, a set with no majority), or the channel could not tell whether a
+            // waiter is live. The ladder is a real retry there (the driver finds the new primary),
+            // but the escalation is not: its own dispatch asks the same question, and where the
+            // answer had just come back it would fail the waiter, or run the FAILURE callback, with
+            // the lookup's error, for a response the worker produced successfully. Propagated, the
+            // transport redelivers the original response instead. So is an error the channel marked as
+            // its own outage (ChannelOutage): the escalation is one more publish into the same channel,
+            // and one that got through just as the channel came back failed the waiter of a response
+            // that had never been delivered.
             await AsyncResponseRetry.ExecuteAsync(
                 async _ =>
                 {
@@ -160,7 +164,8 @@ internal sealed class AsyncResponseIngress(
                 CancellationToken.None,
                 _timeProvider).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not (OperationCanceledException or RecoveryCallbackFailedException or RecoveryStateUnreadableException or RecoveryStateUnconfirmedException))
+        catch (Exception ex) when (ex is not (OperationCanceledException or RecoveryCallbackFailedException or RecoveryStateUnreadableException or RecoveryStateUnconfirmedException)
+                                   && !ChannelOutage.IsMarked(ex))
         {
             // Guarded: a throwing provider here skipped the escalation, so the waiter was never
             // told and the delivery was redelivered instead.
@@ -172,7 +177,7 @@ internal sealed class AsyncResponseIngress(
             }
             catch (Exception innerEx)
             {
-                SafeLog.Try((Logger: _logger, Error: innerEx, Original: ex.Message), static state => state.Logger.LogError(
+                SafeLog.Try((Logger: _logger, Error: innerEx, Original: AsyncResponseDiagnostics.SafeDescription(ex, ex.GetType().Name)), static state => state.Logger.LogError(
                     state.Error, "Ingress failed to publish the exception for the inbound message (original error: {OriginalError}).", state.Original));
 
                 // Both the publish and the SetException escalation failed, so returning normally
@@ -253,9 +258,21 @@ internal sealed class AsyncResponseIngress(
             //
             // Deliberately NOT the unsupported-schema rejection, which stays a throw: that envelope
             // is well-formed and a NEWER build can read it, so refusing lets it reach one instead
-            // of being acknowledged away mid-rolling-deploy.
+            // of being acknowledged away mid-rolling-deploy. A newer schema need not have this
+            // build's shape, though, and then it fails the parse above before the executor ever
+            // sees its version — so the version is looked for here, and gets the same answer.
             AsyncResponseDiagnostics.SetError(activity, ex);
             AsyncResponseDiagnostics.RecordWorkerOutcome("rejected");
+            if (UnsupportedSchemaVersion(messageJson) is { } schemaVersion)
+            {
+                SafeLog.Try((Logger: _logger, SchemaVersion: schemaVersion, messageJson.Length), static state => state.Logger.LogWarning(
+                    "Ingress received a worker envelope with unsupported schema version {SchemaVersion} (current: {Current}); rejecting it. Payload: {PayloadLength} UTF-16 code units.",
+                    state.SchemaVersion, WorkerJobEnvelopeSchema.Current, state.Length));
+                throw new InvalidOperationException(
+                    $"Worker job schema version {schemaVersion} is not supported by this build " +
+                    $"(current: {WorkerJobEnvelopeSchema.Current}) and cannot be executed safely.");
+            }
+
             SafeLog.Try((Logger: _logger, Error: ex, messageJson.Length), static state => state.Logger.LogError(
                 state.Error,
                 "Ingress received a worker envelope it cannot parse; it can never be executed and is acknowledged without dispatch. Payload: {PayloadLength} UTF-16 code units.",
@@ -337,6 +354,40 @@ internal sealed class AsyncResponseIngress(
             // jobs as successes, which disabled redelivery entirely and left the waiter to burn
             // its full timeout.
             throw;
+        }
+    }
+
+    /// <summary>
+    /// The schema version of a worker envelope that did not parse as this build's, when it names
+    /// one this build does not support. <c>null</c> for everything no build can read: text that is
+    /// not a JSON object, no version, or a supported version with a broken body.
+    /// </summary>
+    private static int? UnsupportedSchemaVersion(string messageJson)
+    {
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(messageJson);
+            if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                return null;
+
+            int? version = null;
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                // Any casing, and the last one wins, as when the envelope itself is read.
+                if (string.Equals(property.Name, nameof(WorkerJobEnvelope.SchemaVersion), StringComparison.OrdinalIgnoreCase)
+                    && property.Value.ValueKind == System.Text.Json.JsonValueKind.Number
+                    && property.Value.TryGetInt32(out var value))
+                {
+                    version = value;
+                }
+            }
+
+            return version is { } found && !WorkerJobEnvelopeSchema.IsReadable(found) ? found : null;
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException)
+        {
+            // Not JSON, or a property name that is no valid text (an unpaired surrogate escape).
+            return null;
         }
     }
 }

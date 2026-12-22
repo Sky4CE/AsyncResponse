@@ -2,15 +2,17 @@ namespace Microsoft.Extensions.DependencyInjection;
 
 /// <summary>
 /// Fluent registration builder returned by <c>AddAsyncResponse()</c>. Chain a <em>channel</em>
-/// (the response/recovery substrate) and a worker <em>transport</em> (background-job dispatch):
+/// (the response/recovery substrate), a worker <em>transport</em> (background-job dispatch), and a
+/// durable-flow <em>state store</em> (the ledgers of flow runs):
 /// <code>
 /// services.AddAsyncResponse()
-///         .WithInMemoryChannel()      // or .WithRedisChannel(...)
-///         .WithInMemoryTransport();   // or .WithGooglePubSubTransport(...)
+///         .WithInMemoryChannel()        // or .WithRedisChannel(...)
+///         .WithInMemoryTransport()      // or .WithGooglePubSubTransport(...)
+///         .WithInMemoryDurableFlows();  // or .WithPostgreSqlDurableFlows(...)
 /// </code>
-/// Exactly one channel and exactly one worker transport are required — <c>AddAsyncResponse()</c>
-/// alone registers neither, and an app that starts without either one fails fast at host startup.
-/// Background dispatch must be an explicit host-level choice.
+/// Exactly one of each is required — <c>AddAsyncResponse()</c> alone registers none of them, and an
+/// app that starts without any one of them fails fast at host startup. Where responses, jobs, and
+/// flow state live must be an explicit host-level choice.
 /// </summary>
 public sealed class AsyncResponseRegistrationBuilder
 {

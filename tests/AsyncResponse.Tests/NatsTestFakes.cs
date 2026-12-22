@@ -396,6 +396,9 @@ internal sealed class FakeNatsResponseChannelClient : INatsResponseChannelClient
     /// </summary>
     public Func<ValueTask>? SubscriptionDisposeOverride { get; set; }
 
+    /// <summary>Invoked whenever the live subscription is disposed, before its teardown runs.</summary>
+    public Action? SubscriptionDisposing { get; set; }
+
     /// <summary>The lifetime token the channel handed to the live subscription.</summary>
     public CancellationToken SubscriptionLifetime { get; private set; }
 
@@ -494,6 +497,7 @@ internal sealed class FakeNatsResponseChannelClient : INatsResponseChannelClient
         public ValueTask DisposeAsync()
         {
             Interlocked.Increment(ref _owner._subscriptionDisposeCount);
+            _owner.SubscriptionDisposing?.Invoke();
             if (_owner.SubscriptionDisposeOverride is { } teardown)
                 return teardown();
 

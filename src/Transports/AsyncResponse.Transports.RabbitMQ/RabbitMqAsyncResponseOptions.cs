@@ -9,7 +9,11 @@ public sealed class RabbitMqAsyncResponseOptions
 
     /// <summary>
     /// AMQP connection string. When set, it wins over the individual host/user/password settings.
-    /// Default local RabbitMQ: <c>amqp://guest:guest@localhost:5672/</c>.
+    /// Default local RabbitMQ: <c>amqp://guest:guest@localhost:5672/</c>. An <c>amqps://</c> string
+    /// turns TLS on, and is the only way to: the individual settings always connect without it. The
+    /// broker's certificate must then carry the string's host name; one issued for another name, or
+    /// one that does not list the alias or IP address used here, is refused. With or without TLS, an
+    /// AMQP handshake step the broker does not answer within 10 seconds fails the connect attempt.
     /// </summary>
     public string? ConnectionString { get; set; }
 
@@ -146,10 +150,13 @@ public sealed class RabbitMqAsyncResponseOptions
     public TimeSpan SubscriberRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Bounds the connection close while hosted consumers/publishers stop. The close completes in
-    /// milliseconds when healthy; when it does not, the connection is abandoned anyway, so keep
-    /// this short — it counts against the host's shutdown budget. Must be positive and at most the
-    /// .NET timer ceiling; the subscribers validate it at startup in both ack modes. Default: <c>5s</c>.
+    /// Bounds what a stop waits for from the broker: a subscriber's consumer cancel, then its channel
+    /// and connection close together, and each close of the publishing transport. They complete in
+    /// milliseconds when healthy; when they do not, the connection is abandoned anyway, so keep
+    /// this short — a subscriber counts it twice against the host's shutdown budget. A connection or
+    /// channel still being built when the stop comes is abandoned, not waited for; only the dispose of
+    /// what exists of it is, within this bound. Must be positive and at most the .NET timer ceiling;
+    /// the subscribers validate it at startup in both ack modes. Default: <c>5s</c>.
     /// </summary>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -162,17 +169,23 @@ public sealed class RabbitMqAsyncResponseOptions
 
     /// <summary>
     /// The broker's <c>consumer_timeout</c>, mirrored here because the client cannot read it: RabbitMQ
-    /// closes a channel whose delivery stays unacknowledged longer than that (<c>PRECONDITION_FAILED</c>)
-    /// and requeues the delivery, so a worker handler still running past it — in
-    /// <see cref="RabbitMqAckMode.AckAfterHandlerCompletes"/> the delivery stays unacknowledged for the
-    /// handler's whole run — has its job redelivered to another consumer mid-run. The broker starts that
-    /// clock when it sends the delivery, so prefetched deliveries age while they wait their turn: the value
-    /// divided by <see cref="RabbitMqSubscriberOptions.PrefetchCount"/> of <see cref="WorkerSubscriber"/> (never
-    /// less than one minute, nor more than the value itself) is
-    /// advertised through <see cref="IWorkerTransportInFlightLimit.MaxInFlightDuration"/>, so durable-flow
-    /// timers that wait in process plan their waits inside it; nothing in this package enforces it. Default:
+    /// requeues a delivery that stays unacknowledged longer than that and ends its consumer (it closes
+    /// the channel with <c>PRECONDITION_FAILED</c>, or from RabbitMQ 4.3 cancels the consumer), so a
+    /// worker handler still running past it — in <see cref="RabbitMqAckMode.AckAfterHandlerCompletes"/>
+    /// the delivery stays unacknowledged for the handler's whole run — has its job redelivered to
+    /// another consumer mid-run. The broker starts that clock when it sends the delivery, so prefetched
+    /// deliveries age while they wait their turn: the value divided by
+    /// <see cref="RabbitMqSubscriberOptions.PrefetchCount"/> of <see cref="WorkerSubscriber"/> (never less
+    /// than one minute, nor more than the value itself) is advertised through
+    /// <see cref="IWorkerTransportInFlightLimit.MaxInFlightDuration"/>, so durable-flow timers that wait
+    /// in process plan their waits inside it; nothing in this package enforces it. From RabbitMQ 4.3 it
+    /// also tells why the broker cancelled a consumer: with a delivery held for about this long, the
+    /// broker has taken all of them back, and those not started are dropped here; otherwise the queue
+    /// was deleted, and everything received still runs here, because no other copy exists. Default:
     /// <c>30 minutes</c>, the broker's default. Keep it equal to (or below) the broker's setting; set
-    /// <c>null</c> only when the broker's <c>consumer_timeout</c> is disabled. Must be positive.
+    /// <c>null</c> only when no timeout applies: the broker's <c>consumer_timeout</c> is disabled, or the
+    /// worker queue is a classic queue on RabbitMQ 4.3 or later, where only quorum queues have one.
+    /// Must be positive.
     /// </summary>
     public TimeSpan? BrokerConsumerTimeout { get; set; } = TimeSpan.FromMinutes(30);
 

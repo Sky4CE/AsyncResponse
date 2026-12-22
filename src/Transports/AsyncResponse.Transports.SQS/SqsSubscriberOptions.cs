@@ -90,7 +90,8 @@ public sealed class SqsSubscriberOptions
     /// let it become visible — and be processed twice — mid-run. SQS never keeps a message invisible
     /// for more than 12 hours from its receive: the heartbeat clamps its last extension to that
     /// ceiling, logs one warning and stops, and SQS then redelivers the message however alive its
-    /// handler is. The heartbeat is not ended by the host stop: it ends when the handler returns.
+    /// handler is. The heartbeat is not ended by the host stop: it ends when the handler has
+    /// returned and its message has been deleted.
     /// Requires <see cref="VisibilityTimeout"/> to be set and must be shorter than it. Renewal
     /// failures are logged and processing continues — the message simply redelivers, preserving
     /// at-least-once semantics.

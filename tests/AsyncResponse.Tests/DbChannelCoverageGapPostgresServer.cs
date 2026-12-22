@@ -54,6 +54,9 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
     /// <summary>How a statement is answered. Default: completed with no rows.</summary>
     public Func<Statement, Task<Reply>> Respond { get; set; } = statement => Task.FromResult(Reply.Command(statement.Sql));
 
+    /// <summary>Asked for every new connection; <c>false</c> refuses it at startup. Default: every one is let in.</summary>
+    public Func<Task<bool>> Admit { get; set; } = () => Task.FromResult(true);
+
     /// <summary>Every statement received so far, in arrival order.</summary>
     public IReadOnlyList<Statement> Statements => _statements.ToArray();
 
@@ -153,6 +156,14 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
                 if (code == CancelRequestCode)
                     return;
                 break;
+            }
+
+            if (!await Admit().WaitAsync(token).ConfigureAwait(false))
+            {
+                var refusal = new MemoryStream();
+                Write(refusal, 'E', [(byte)'S', .. CString("FATAL"), (byte)'V', .. CString("FATAL"), (byte)'C', .. CString("57P03"), (byte)'M', .. CString("the database system is starting up"), 0]);
+                await stream.WriteAsync(refusal.ToArray(), token).ConfigureAwait(false);
+                return;
             }
 
             var session = Interlocked.Increment(ref _sessions);

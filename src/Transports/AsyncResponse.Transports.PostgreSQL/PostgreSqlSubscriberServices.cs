@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using System.Diagnostics;
 using System.Threading.Channels;
 
 namespace AsyncResponse.Transports.PostgreSQL;
@@ -20,6 +21,15 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
         FullMode = BoundedChannelFullMode.DropWrite
     });
 
+    /// <summary>
+    /// How long a LISTEN must have been up before its failure starts a new run of reconnect backoff
+    /// instead of continuing the current one: the longest delay that backoff can impose, the
+    /// healthy-run rule <see cref="SubscriberSupervisor"/> applies to the claim loop. A connection
+    /// that is accepted and dropped at once keeps escalating; unrelated drops days apart do not add
+    /// up to the maximum delay. A field only so a test can change it.
+    /// </summary>
+    private readonly TimeSpan _wakeListenerHealthyRun;
+
     /// <param name="options">The transport options.</param>
     /// <param name="store">The queue store.</param>
     /// <param name="logger">The subscriber's logger.</param>
@@ -36,6 +46,7 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
         _store = store;
         Logger = logger;
         _intakeGate = intakeGate;
+        _wakeListenerHealthyRun = AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay);
     }
 
     protected PostgreSqlAsyncResponseTransportOptions Options { get; }
@@ -49,7 +60,7 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
     /// <inheritdoc />
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.10, <c>BackgroundService.StartAsync</c> no
+    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
     /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
     /// background-exception handling — or never, when a fast stop discards the queued work —
     /// instead of failing host startup synchronously.
@@ -165,18 +176,29 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
         var failures = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
+            // Stopwatch timestamp of this attempt's established LISTEN, if it got that far.
+            long? listeningSince = null;
             try
             {
                 // Queue-scoped: every logical queue of every process shares the one notification
                 // channel, so an unscoped listener was woken by every publish to ANY queue (each
                 // response publish woke every worker subscriber fleet-wide, and vice versa, as did
                 // other apps sharing the channel) into a claim that found nothing.
-                await _store.ExecuteListenAsync(() =>
-                {
-                    _signals.Writer.TryWrite(true);
-                    return Task.CompletedTask;
-                }, cancellationToken, Queue).ConfigureAwait(false);
-                failures = 0;
+                await _store.ExecuteListenAsync(
+                    () =>
+                    {
+                        _signals.Writer.TryWrite(true);
+                        return Task.CompletedTask;
+                    },
+                    cancellationToken,
+                    Queue,
+                    () =>
+                    {
+                        listeningSince = Stopwatch.GetTimestamp();
+                        // One claim per (re)connect: the NOTIFYs sent while no LISTEN was up are
+                        // gone, and the rows they announced would wait out EmptyPollDelay.
+                        _signals.Writer.TryWrite(true);
+                    }).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -184,6 +206,9 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
             }
             catch (Exception ex)
             {
+                // Judged here because the listen call returns only on shutdown; every failure throws.
+                if (listeningSince is { } since && Stopwatch.GetElapsedTime(since) >= _wakeListenerHealthyRun)
+                    failures = 0;
                 failures++;
                 var delay = AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay);
                 // SafeLog (MongoDB parity): a throwing logging provider ended this loop for good —

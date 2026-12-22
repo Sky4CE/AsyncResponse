@@ -89,7 +89,8 @@ public sealed class AzureServiceBusAsyncResponseOptions
 
     /// <summary>
     /// Bounds receiver/sender close and the lock-renewal task join while a hosted subscriber
-    /// stops; without renewal, handing a batch's unstarted messages back and the receiver close
+    /// stops, and the receiver close before a failed subscriber is restarted; without renewal,
+    /// handing a batch's unstarted messages back and the receiver close
     /// after it share one. These complete in milliseconds when healthy; when they do not, the work
     /// is abandoned anyway, so keep this short — it counts against the host's shutdown budget.
     /// Default: <c>5s</c>.
@@ -104,8 +105,9 @@ public sealed class AzureServiceBusAsyncResponseOptions
     /// join, then the receiver close) or one without; in
     /// <see cref="AzureServiceBusAckMode.AckAfterEnqueue"/>,
     /// <see cref="AzureServiceBusSubscriberOptions.BackgroundDrainTimeout"/> plus one
-    /// <see cref="ShutdownTimeout"/>. Defaults to the Generic Host default of 30 seconds; set it to
-    /// <c>null</c> only when this budget is validated externally.
+    /// <see cref="ShutdownTimeout"/> — the SUM of both subscribers' when both use that mode, because
+    /// the host stops them one after the other inside this one budget. Defaults to the Generic Host
+    /// default of 30 seconds; set it to <c>null</c> only when this budget is validated externally.
     /// </summary>
     public TimeSpan? HostShutdownTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -222,7 +224,8 @@ public sealed class AzureServiceBusSubscriberOptions
     /// subscriber receives one message at a time in that mode). Each beat calls <c>RenewMessageLockAsync</c>
     /// for every received message not settled yet, so a slow handler does not let its lock expire
     /// and cause duplicate processing. The heartbeat is not ended by the host stop: it ends when the
-    /// handler returns. Renewal failures are logged and processing continues — the message simply
+    /// handler has returned and its message is settled, or as soon as a failed one is being
+    /// abandoned. Renewal failures are logged and processing continues — the message simply
     /// redelivers, preserving at-least-once semantics; a lock reported lost is not renewed again.
     /// Set to <c>null</c> to disable renewal. Ignored in
     /// <see cref="AzureServiceBusAckMode.AckAfterEnqueue"/> (messages are already completed).

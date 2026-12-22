@@ -9,9 +9,9 @@ namespace AsyncResponse.Channels.PostgreSQL;
 
 /// <summary>One stored response envelope row/document as the channel store returns it.</summary>
 /// <remarks>
-/// <c>EnvelopeJson</c> is the stored envelope, or <c>null</c> for a row the dispatch sweep loaded header-only (an
-/// already-acknowledged row — see <see cref="PostgreSqlChannelSql.LoadMessagesAsync"/>); the
-/// sweep hydrates the few such rows it still has to deliver through
+/// <c>EnvelopeJson</c> is the stored envelope, or <c>null</c> for a row the dispatch sweep loaded header-only (one
+/// already acknowledged or claimed for recovery — see <see cref="PostgreSqlChannelSql.LoadMessagesAsync"/>); the
+/// sweep hydrates the few such rows it still has to offer through
 /// <see cref="PostgreSqlChannelSql.LoadMessagesByIdAsync"/> before handing them to a waiter.
 /// </remarks>
 internal readonly record struct PostgreSqlChannelMessage(
@@ -316,13 +316,16 @@ internal sealed class PostgreSqlChannelSql
                         new("registration_id", "uuid", Nullable: false, RequiresDeterministicCollation: true),
                         new("state_json", "text", Nullable: false),
                         new("expires_at", "timestamp with time zone", Nullable: false),
-                        new("registered_at", "timestamp with time zone", Nullable: false, DefaultExpression: "now()"),
+                        // No default required: the one insert into this table names the column.
+                        new("registered_at", "timestamp with time zone", Nullable: false),
                     ], PrimaryKey: ["correlation_id", "registration_id"]),
                 new(_options.MessageTable, 'r', Columns:
                     [
                         new("id", "uuid", Nullable: false),
                         new("correlation_id", "text", Nullable: false, RequiresDeterministicCollation: true),
                         new("envelope_json", "text", Nullable: false),
+                        // This version's insert names created_at, but an instance of an older
+                        // version sharing the table during a rolling upgrade relies on the default.
                         new("created_at", "timestamp with time zone", Nullable: false, DefaultExpression: "now()"),
                         new("expires_at", "timestamp with time zone", Nullable: false),
                         new("acked_at", "timestamp with time zone", Nullable: true),
@@ -356,6 +359,7 @@ internal sealed class PostgreSqlChannelSql
             await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
             bool hasColumn;
             bool hasSequence;
+            var absentTables = new List<string>();
             // The probe's command and reader are scoped so they are disposed before the relation
             // verification below reuses this connection — Npgsql allows one command in progress.
             await using (var command = connection.CreateCommand())
@@ -369,16 +373,40 @@ internal sealed class PostgreSqlChannelSql
                       EXISTS (SELECT 1 FROM information_schema.columns
                               WHERE table_schema = @schema AND table_name = @table AND column_name = 'acked_seq'),
                       EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                              WHERE n.nspname = @schema AND c.relname = @sequence AND c.relkind = 'S');
+                              WHERE n.nspname = @schema AND c.relname = @sequence AND c.relkind = 'S'),
+                      EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                              WHERE n.nspname = @schema AND c.relname = @recovery),
+                      EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                              WHERE n.nspname = @schema AND c.relname = @table),
+                      EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                              WHERE n.nspname = @schema AND c.relname = @subscribers);
                     """;
                 command.Parameters.AddWithValue("schema", _options.SchemaName);
                 command.Parameters.AddWithValue("table", _options.MessageTable);
                 command.Parameters.AddWithValue("sequence", AckSequenceName);
+                command.Parameters.AddWithValue("recovery", _options.RecoveryStateTable);
+                command.Parameters.AddWithValue("subscribers", _options.SubscriberTable);
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
                 await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
                 hasColumn = reader.GetBoolean(0);
                 hasSequence = reader.GetBoolean(1);
+                if (!reader.GetBoolean(2))
+                    absentTables.Add(RecoveryTable);
+                if (!reader.GetBoolean(3))
+                    absentTables.Add(MessageTable);
+                if (!reader.GetBoolean(4))
+                    absentTables.Add(SubscriberTable);
             }
+            // Before the upgrade message below: the schema was not created yet (or only in part),
+            // and that message's ALTER TABLE cannot run on a table that does not exist.
+            if (absentTables.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "The PostgreSQL channel schema is managed manually (AutoCreateSchema = false), but these channel tables do not exist: " +
+                    $"{string.Join(", ", absentTables)}. Create the channel's tables, sequence and indexes with the script in " +
+                    "docs/postgresql.md, section 'Creating the channel tables yourself'. The next channel operation checks again.");
+            }
+
             if (!hasColumn || !hasSequence)
             {
                 throw new InvalidOperationException(
@@ -509,11 +537,18 @@ internal sealed class PostgreSqlChannelSql
         // Single statement: the final SELECT both fires the NOTIFY exactly once and returns the
         // fresh row's server-stamped created_at via RETURNING — NULL when the idempotent insert
         // hit a duplicate, which the separate lookup below resolves.
+        //
+        // created_at is clock_timestamp(), not the column's now() default: now() is the start of
+        // the implicit transaction, which the server opens on the statement's text — before the
+        // parameters, the envelope among them, have finished uploading. A large envelope on a slow
+        // link was therefore stamped seconds before it could commit, and became visible BEHIND the
+        // sweep cursor of a waiter that had meanwhile read a later row. expires_at counts from the
+        // same clock, so the upload does not shorten the retention.
         command.CommandText =
             $"""
             WITH inserted AS (
-                INSERT INTO {MessageTable} (id, correlation_id, envelope_json, expires_at)
-                VALUES (@id, @correlation_id, @envelope_json, now() + @retention)
+                INSERT INTO {MessageTable} (id, correlation_id, envelope_json, created_at, expires_at)
+                VALUES (@id, @correlation_id, @envelope_json, clock_timestamp(), clock_timestamp() + @retention)
                 ON CONFLICT (id) DO NOTHING
                 RETURNING created_at
             )
@@ -575,15 +610,16 @@ internal sealed class PostgreSqlChannelSql
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        // The envelope travels only for rows nobody has acknowledged yet. Acknowledged rows are
-        // the consumed history the sweep re-reads on every tick (they stay in the result set so a
-        // fan-out waiter in ANOTHER process still receives them): shipping their bodies with each
-        // sweep made a long-lived progress subscription's cost grow with its whole retained
-        // history. The shared sweep fetches the envelope by id for the rare acknowledged row a
-        // live subscription has not seen.
+        // The envelope travels only for rows that are still open: neither acknowledged nor claimed
+        // for recovery. Acknowledged rows are the consumed history the sweep re-reads on every tick
+        // (they stay in the result set so a fan-out waiter in ANOTHER process still receives them):
+        // shipping their bodies with each sweep made a long-lived progress subscription's cost grow
+        // with its whole retained history. A recovery-claimed row never gets an acked_at, so it
+        // stays in that re-read for good, although no waiter can be given it any more. The shared
+        // sweep fetches the envelope by id for the rare such row a live subscription has not seen.
         command.CommandText =
             $"""
-            SELECT id, correlation_id, CASE WHEN acked_at IS NULL THEN envelope_json::text END, created_at, acked_at, acked_seq
+            SELECT id, correlation_id, CASE WHEN acked_at IS NULL AND NOT recovery_claimed THEN envelope_json::text END, created_at, acked_at, acked_seq
             FROM {MessageTable}
             WHERE correlation_id = @correlation_id
               AND created_at >= @since
@@ -607,8 +643,8 @@ internal sealed class PostgreSqlChannelSql
     /// <summary>
     /// The full rows (envelope included) for <paramref name="ids"/> under
     /// <paramref name="correlationId"/>, in sweep order — how the dispatch sweep hydrates the
-    /// header-only acknowledged rows it still has to deliver. A row pruned between the sweep's
-    /// page and this read is simply absent.
+    /// header-only rows (acknowledged or claimed for recovery) it still has to offer to a waiter.
+    /// A row pruned between the sweep's page and this read is simply absent.
     /// </summary>
     public async Task<IReadOnlyList<PostgreSqlChannelMessage>> LoadMessagesByIdAsync(
         string correlationId,
@@ -656,8 +692,13 @@ internal sealed class PostgreSqlChannelSql
     /// when recovery owns the message, so a slow-but-live waiter does not deliver a response the
     /// recovery callback already handled. Multiple processes may each win this claim, preserving
     /// cross-process fan-out, because it gates only on <c>recovery_claimed</c>, not on <c>acked_at</c>.
+    /// <para>
+    /// <paramref name="onSending"/> runs right before the claim's command is sent, and
+    /// <paramref name="cancellationToken"/> stops the claim only until then. A claim that fails
+    /// earlier left the message as it was; one that fails later may have been applied.
+    /// </para>
     /// </summary>
-    public async Task<bool> TryClaimForDeliveryAsync(Guid messageId, CancellationToken cancellationToken)
+    public async Task<bool> TryClaimForDeliveryAsync(Guid messageId, CancellationToken cancellationToken, Action? onSending = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -677,7 +718,8 @@ internal sealed class PostgreSqlChannelSql
             RETURNING id;
             """;
         command.Parameters.AddWithValue("id", messageId);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        onSending?.Invoke();
+        var result = await command.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false);
         return result is not null and not DBNull;
     }
 

@@ -24,7 +24,7 @@
 # Coverage is collected by coverlet and rendered by ReportGenerator. Everything lands in
 # TestResults/, which is gitignored. The collector needs the tool CI installs:
 #
-#   dotnet tool install --global coverlet.console --version 10.0.1 --framework net8.0
+#   dotnet tool install --global coverlet.console --version 10.1.1 --framework net8.0
 #
 # The --framework is a hard requirement, not tidiness — see scripts/coverage-collect.sh, which owns
 # the collector invocation and is shared with CI.

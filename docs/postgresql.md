@@ -34,7 +34,7 @@ to lost-subscriber recovery. Otherwise it inserts a message row and waits for de
    `recovery_claimed = true` while `acked_at IS NULL` and dispatches the persisted recovery callback.
 
 That last claim is the race guard: a slow live waiter and the recovery callback cannot both own the
-same response. Row expiries and delivery watermarks use the database clock (`now()`), so app-side
+same response. Row expiries and delivery watermarks use the database clock, so app-side
 clock skew cannot drop or resurrect messages. `acked_seq` and each subscription's registration
 draw from the same monotonic sequence, which separates "acked before this waiter registered"
 (history, not redelivered) from "acked to a fan-out group including this waiter" (delivered) even
@@ -130,8 +130,67 @@ distinct even when they share the same schema. With `AutoCreateSchema = false`, 
 the operator-provisioned relations against the catalog at first use — tables, columns, indexes, and
 the deterministic-collation requirement on identity columns (see
 [Operational notes](#operational-notes)). An absent table is assumed not yet migrated and re-checked
-on the next operation; a present table with the wrong shape throws with the fix instead of failing
-at the first publish or claim.
+on the next operation: until then the channel's operations fail naming the tables to create, and the
+transport's with PostgreSQL's own error. A present table with the wrong shape throws with the fix
+instead of failing at the first publish or claim.
+
+### Creating the channel tables yourself
+
+With `AutoCreateSchema = false` the channel needs these three tables, the sequence, and the four
+indexes before its first operation (names shown for the defaults):
+
+```sql
+CREATE TABLE public.asyncresponse_recovery_state (
+    correlation_id text NOT NULL,
+    registration_id uuid NOT NULL,
+    state_json text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    registered_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (correlation_id, registration_id)
+);
+CREATE INDEX asyncresponse_recovery_state_expires_idx
+    ON public.asyncresponse_recovery_state (expires_at);
+
+CREATE TABLE public.asyncresponse_channel_messages (
+    id uuid PRIMARY KEY,
+    correlation_id text NOT NULL,
+    envelope_json text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    acked_at timestamptz NULL,
+    acked_seq bigint NULL,
+    recovery_claimed boolean NOT NULL DEFAULT false
+);
+CREATE SEQUENCE public.asyncresponse_channel_messages_ack_seq AS bigint;
+CREATE INDEX asyncresponse_channel_messages_correlation_created_idx
+    ON public.asyncresponse_channel_messages (correlation_id, created_at);
+CREATE INDEX asyncresponse_channel_messages_expires_idx
+    ON public.asyncresponse_channel_messages (expires_at);
+
+CREATE TABLE public.asyncresponse_channel_subscribers (
+    correlation_id text NOT NULL,
+    registration_id uuid NOT NULL,
+    instance_id text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY (correlation_id, registration_id)
+);
+CREATE INDEX asyncresponse_channel_subscribers_expires_idx
+    ON public.asyncresponse_channel_subscribers (expires_at);
+```
+
+What verification requires of them:
+
+- **Names.** The sequence and the indexes are looked up by name: `{message_table}_ack_seq`,
+  `{message_table}_correlation_created_idx`, and `{table}_expires_idx`.
+- **Columns.** Exactly these types, nullability, and primary keys. An extra column is accepted when
+  an insert that does not name it still succeeds: nullable, defaulted, identity, or generated.
+- **Defaults.** `created_at` and `recovery_claimed` need exactly the defaults shown; the default of
+  `registered_at` is optional.
+- **Indexes.** Plain btree indexes over exactly these columns: not unique, not partial.
+- **Sequence.** `bigint` with increment 1, `CACHE 1`, `NO CYCLE`, and the full `bigint` maximum, all
+  of which the statement above gets by default.
+- **Permanent relations**, not `UNLOGGED` or temporary, and a deterministic collation on
+  `correlation_id` (see [Operational notes](#operational-notes)).
 
 ### Upgrading a manually managed schema
 
@@ -176,6 +235,19 @@ the `CONCURRENTLY` build above **before** rolling out, after the `text` conversi
 that exists but is not yet valid (a `CONCURRENTLY` build still running, or one that failed) is a
 warning, not a failure; a host starting meanwhile neither waits for it nor builds its own. If a
 concurrent build failed, drop the invalid index and run it again.
+
+**Channel `text` columns.** The channel's `envelope_json` (message table) and `state_json` (recovery
+table) are `text` as well. With `AutoCreateSchema = true` the store converts them itself; with
+`AutoCreateSchema = false` it refuses a table still on `jsonb`. Each statement rewrites its table
+under an ACCESS EXCLUSIVE lock, so run them in a maintenance window if the tables are large (names
+shown for the defaults):
+
+```sql
+ALTER TABLE public.asyncresponse_channel_messages
+    ALTER COLUMN envelope_json TYPE text USING envelope_json::text;
+ALTER TABLE public.asyncresponse_recovery_state
+    ALTER COLUMN state_json TYPE text USING state_json::text;
+```
 
 **Transport `text` columns.** `payload_json`/`headers_json` are `text`, like the channel's and the
 durable-flow store's document columns: `jsonb` rejects the `\u0000` escape System.Text.Json emits
@@ -297,26 +369,31 @@ Recommended Npgsql connection-string settings:
 - **Sweep cadence.** `FullSweepInterval` (default 5 s) throttles the safety sweep only while a
   proven `LISTEN` is up. Before the first one and from any listen failure until the next, the sweep
   is the only cross-process wake and runs every `min(FullSweepInterval, DeliveryConfirmationTimeout
-  / 4)` — 1.25 s on defaults. A full sweep dispatches up to 8 correlation ids at a time, and one
-  id's failure does not stop the others. When the first 8 ids of a pass all fail with a transient
-  fault (the database is down), the rest of the pass is skipped and the logged exception carries the
-  first 3 failures; a requested sweep cut short this way, and an id whose own pass failed
-  transiently, is retried after that same floor rather than the full throttle. A sweep that visited
-  a waiter without failures is recorded on the `asyncresponse.channel.sweep.duration` histogram;
-  one longer than half of `DeliveryConfirmationTimeout` logs a warning (at most once a minute),
-  because past that point responses only the sweep delivers can be claimed for lost-subscriber
-  recovery under live waiters.
+  / 4)` — 1.25 s on defaults. A pass, whether a full sweep or one over the ids a burst of
+  notifications named, dispatches up to 8 correlation ids at a time, and one id's failure does not
+  stop the others. When the first 8 ids of a pass all fail with a transient fault (the database is
+  down), the rest of the pass is skipped and the logged exception carries the first 3 failures; a
+  requested sweep cut short this way, and an id whose own pass failed transiently, is retried after
+  that same floor rather than the full throttle. A sweep that visited a waiter without failures is
+  recorded on the `asyncresponse.channel.sweep.duration` histogram; one longer than half of
+  `DeliveryConfirmationTimeout` logs a warning (at most once a minute), because past that point
+  responses only the sweep delivers can be claimed for lost-subscriber recovery under live waiters.
 - **Heartbeats.** Keep `SubscriberHeartbeatInterval` (default 10 s) lower than
   `SubscriberHeartbeatTimeout` (default 30 s); publishers use the subscriber rows to decide whether
   to wait for live delivery. Rows no longer in the process's active snapshot are allowed to expire
-  even if cleanup deletion failed. A failed round is retried on a short backoff (at most 1 s, never
-  later than the interval); the first failure of a run logs a warning, later ones at most one per
-  interval. A publish from the waiter's own process treats its live local subscription as live even
-  while the row has lapsed.
+  even if cleanup deletion failed. A round renews up to 1,000 rows per statement, and each statement
+  may take half of the time between the interval and the timeout (10 s on defaults, never less than
+  1 s), so one that hangs on a dead connection ends while the rows are still valid. After a round cut
+  short that way the limit doubles, within the time the rows have left, so a slow database still
+  gets the renewal through. A failed round is retried on a short backoff (at most 1 s, never later
+  than the interval); the first failure of a run logs a warning, later ones at most one per interval.
+  A publish from the waiter's own process treats its live local subscription as live even while the
+  row has lapsed.
 - **Forward cursor.** Normal scans keep a forward `created_at, id` cursor per local subscription
   group. Caught-up polls revisit only the last database-clock tick, so a same-timestamp message with
   a lower random id is still picked up. New subscriptions reset the cursor to apply each waiter's
-  own watermark; acknowledged messages remain eligible for legitimate cross-process fan-out.
+  own watermark (one that ends does not); acknowledged messages remain eligible for legitimate
+  cross-process fan-out.
 - **Late-commit lookback.** `created_at` is stamped when a response's INSERT runs, not when it
   commits, so a response can become visible *behind* a cursor that already read a later row. For a
   while after the cursor moves (twice the window), a pass revisits a lookback window behind it —
@@ -331,15 +408,21 @@ Recommended Npgsql connection-string settings:
   poll intervals to the discovery of late commits; it is linear in retained rows. Size waiter
   timeouts and `MessageRetention` accordingly. The interval, the lookback window, and seen-message
   aging run on the real monotonic clock, never on an injected `TimeProvider`.
+- **Read time limit.** One loop looks for the responses of every waiter in the process, so its reads
+  have a time limit of their own: half of `DeliveryConfirmationTimeout` (2.5 s on defaults), doubled
+  for a correlation id each time one of its reads runs into it, at most to 16 times that half. A read
+  past the limit is cancelled and counts as a transient failure of that id, so a dead pooled
+  connection does not hold up every other waiter until the command timeout (30 s). With a
+  `DeliveryConfirmationTimeout` below 2 s the limit is 30 s.
 - **Paging and backpressure.** `PendingMessageBatchSize` (default 64) sets the page size; a
   correlation gets at most 16 forward pages plus one reconciliation page per pass before yielding.
   Delivery is serialized per correlation id on a bounded (1,024-item) executor that the sweep admits
   to **without waiting**: when one id's executor is full (a waiter wedged in a slow `Until` predicate
   under a progress flood), the rest of that id's rows stay unclaimed in order and only that id is
   rescanned after one poll interval, while every other id keeps delivering. The same-process fast
-  path also never parks the publisher: at capacity it leaves the stored row to the sweep. Failed
-  delivery claims request an immediate rewind; acknowledged payload bodies are hydrated only when a
-  waiter needs them.
+  path also never parks the publisher: at capacity it leaves the stored row to the sweep. A failed
+  delivery claim rewinds the cursor to its row at once; the payload bodies of acknowledged and
+  recovery-claimed rows are hydrated only when a waiter needs them.
 - **Confirmation budget.** Keep `DeliveryConfirmationTimeout` long enough for the slowest expected
   live delivery, but short enough that a truly lost subscriber routes to recovery promptly. A
   transient fault in the confirmation poll reads as "not yet delivered", and the recovery claim at
@@ -348,6 +431,19 @@ Recommended Npgsql connection-string settings:
   half of `DeliveryConfirmationTimeout` logs a warning when the channel is constructed: in that
   state a response can reach its publisher's deadline before a sweep visits it, and is then claimed
   for recovery while its waiter is live.
+- **Stopping the host.** A delivery claim already sent when the channel is disposed is allowed to
+  finish, for up to `DisposalDrainTimeout`, and the waiter receives its response. If that claim fails
+  or does not finish, nobody knows whether the database applied it, so the waiter faults with
+  `AsyncResponseIndeterminateDeliveryException` instead of being cancelled: a durable flow then
+  restarts the step rather than waiting for a response that may already be consumed. A claim not sent
+  yet, because it is still waiting for a connection, has taken nothing: its waiter is cancelled like
+  any other, and the response goes to recovery.
+- **Database outages.** When a response cannot be published because the database is unreachable or
+  failing over, the ingress retries for a few seconds and then leaves the message to the transport,
+  which delivers it again or dead-letters it by its own policy. The waiter is not failed with the
+  database's error. An error that retrying cannot fix, such as an envelope the database refuses, is
+  still sent to the waiter as the response's failure. A direct `SetResponse` caller gets the driver's
+  own exception either way.
 - **Ambient transactions.** The channel's statements never join an ambient `System.Transactions`
   transaction (`TransactionScope`): the shared data source's `Enlist` setting is left alone, and
   each channel connection is opened with the ambient transaction suppressed. Every channel
@@ -357,8 +453,12 @@ Recommended Npgsql connection-string settings:
   that commits later. So a response published inside a scope is stored and delivered at once and is
   **not** undone if the scope rolls back; publish it after the commit when it must depend on the
   outcome. The channel's background loops never run in the context of the request that created the
-  first waiter (its `Activity`, log scope or transaction). The transport is unaffected: its publish
-  follows the data source's `Enlist` setting as before.
+  first waiter (its `Activity`, log scope or transaction). The transport's publish does follow the
+  data source's `Enlist` setting, so a job published inside a scope commits with it. The two pieces
+  of work that ride on a publish stay out of the caller's transaction: the dead-letter prune (a
+  failed one would abort that transaction), which starts in the background once the transaction has
+  ended, and the startup DDL (rolled back with the caller, it would take the table away from a store
+  that believes it exists).
 - **Dead-letter retention.** Set the transport's `DeadLetterRetention` if operators do not inspect
   dead-letter rows indefinitely. The prune runs after a publish at most once a minute per process,
   in batches of 1,000 drained for up to 2 s, and never fails the publish it follows. The channel's

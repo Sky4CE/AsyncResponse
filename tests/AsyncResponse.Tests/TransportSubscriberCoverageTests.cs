@@ -36,26 +36,40 @@ public sealed class TransportSubscriberCoverageTests
     }
 
     [Fact]
-    public async Task GooglePubSubSubscriberService_ExitsNormallyWhenClientTaskCompletes()
+    public async Task GooglePubSubSubscriberService_AClientThatEndsWithoutAnError_IsReplaced_ButNotOnceTheStopHasBegun()
     {
-        var client = new FakeSubscriberClient();
-        var ingress = new Mock<IAsyncResponseIngress>();
+        // Red-on-old: the attempt returned, which the supervisor takes for a subscriber that is done,
+        // so no second client was built, and nothing was logged, while the host kept running.
+        using var stop = new CancellationTokenSource();
+        var clientsBuilt = 0;
+        var logger = new CollectingLogger();
         var subscriber = new GooglePubSubWorkerSubscriber(
             Options.Create(new GooglePubSubAsyncResponseOptions
             {
                 ProjectId = "project-a",
-                WorkerSubscriptionId = "workers"
+                WorkerSubscriptionId = "workers",
+                SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(1),
+                SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(5)
             }),
-            ingress.Object,
-            NullLogger<GooglePubSubWorkerSubscriber>.Instance,
-            (_, _, _) => Task.FromResult<IGooglePubSubSubscriberClient>(client));
+            Mock.Of<IAsyncResponseIngress>(),
+            logger.For<GooglePubSubWorkerSubscriber>(),
+            (_, _, _) =>
+            {
+                // Every client's run task completes by itself; the second one's after the stop began.
+                if (Interlocked.Increment(ref clientsBuilt) == 2)
+                    stop.Cancel();
 
-        var startTask = subscriber.StartAsync(CancellationToken.None);
+                var client = new FakeSubscriberClient();
+                _ = client.StopAsync(new SubscriberClient.ShutdownOptions(), CancellationToken.None);
+                return Task.FromResult<IGooglePubSubSubscriberClient>(client);
+            });
 
-        // Spontaneously complete the client task
-        await client.StopAsync(new SubscriberClient.ShutdownOptions(), CancellationToken.None);
+        await subscriber.StartAsync(stop.Token);
+        await subscriber.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(30));
 
-        await startTask; // should exit normally
+        Assert.Equal(2, Volatile.Read(ref clientsBuilt));
+        var retry = Assert.Single(logger.Entries, entry => entry.Message.Contains("retrying in", StringComparison.Ordinal));
+        Assert.Contains("ended without an error", Assert.IsType<InvalidOperationException>(retry.Exception).Message, StringComparison.Ordinal);
     }
 
     [Fact]

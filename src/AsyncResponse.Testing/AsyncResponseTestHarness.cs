@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace AsyncResponse.Testing;
 
@@ -34,7 +35,9 @@ public sealed class AsyncResponseTestHarnessOptions
 
     /// <summary>
     /// Bound on how long harness idle-waits spin in <em>real</em> time before failing the test —
-    /// the safety net that turns a hang into a diagnosable failure. Default: 10 seconds.
+    /// the safety net that turns a hang into a diagnosable failure. Default: 10 seconds. Must be
+    /// positive, or <see cref="Timeout.InfiniteTimeSpan"/> for no bound at all (stepping through a
+    /// test in a debugger): a wait that cannot end then hangs.
     /// </summary>
     public TimeSpan RealTimeGuard { get; set; } = TimeSpan.FromSeconds(10);
 
@@ -91,7 +94,15 @@ public sealed class AsyncResponseTestHarnessOptions
 /// store, the flow ledgers, and scheduled (delayed) worker jobs survive — the durable state a
 /// broker- and store-backed deployment would retain. Responses published after the restart route
 /// through the real lost-subscriber recovery machinery. Waiter tasks obtained before the restart
-/// never complete (their process is gone — do not await them across a restart).
+/// are cancelled (their process is gone — do not await them across a restart).
+/// </para>
+/// <para>
+/// Hosted services are validated, started, and stopped in the Generic Host's order, but there is no
+/// host around them: no <c>IHostApplicationLifetime</c> (nothing signals <c>ApplicationStopping</c>),
+/// no <c>HostOptions</c> (services start one at a time, and a stop is bounded by
+/// <see cref="AsyncResponseTestHarnessOptions.RealTimeGuard"/>), and no configuration or environment
+/// beyond what the test registers. A background service whose <c>ExecuteAsync</c> fails stops a real
+/// host; here the timeout message of every harness wait names it, and <see cref="DisposeAsync"/> throws.
 /// </para>
 /// <para>For flow-focused tests, <see cref="FlowTestHarness"/> wraps this with step-level tooling.</para>
 /// </summary>
@@ -101,9 +112,12 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
     private readonly InMemoryRecoveryStateStore _recoveryStore;
     private readonly InMemoryFlowStateStore _flowStore;
     private readonly IDurableFlowExecutionObserver[] _observers;
-    private readonly QuiesceProbe _quiesce = new();
+    private readonly QuiesceProbe _quiesce;
     private ServiceProvider _provider = null!;
     private IHostedService[] _started = [];
+
+    /// <summary>Background services of the incarnations stopped so far that had failed by then (see <see cref="FaultedBackgroundServices"/>).</summary>
+    private (Type Service, Exception Error)[] _backgroundFaults = [];
     private bool _disposed;
 
     private AsyncResponseTestHarness(AsyncResponseTestHarnessOptions options)
@@ -111,7 +125,17 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
         _options = options;
         _observers = [.. options.FlowObservers];
         Clock = new VirtualTimeProvider(options.StartTime ?? VirtualTimeProvider.DefaultStartTime);
+        _quiesce = new QuiesceProbe(Clock);
         _recoveryStore = new InMemoryRecoveryStateStore(Clock);
+        if (options.RealTimeGuard != Timeout.InfiniteTimeSpan
+            && (options.RealTimeGuard <= TimeSpan.Zero || options.RealTimeGuard > AsyncResponseChannelOptions.MaxTimerBackedTimeout))
+        {
+            throw new InvalidOperationException(
+                $"{nameof(AsyncResponseTestHarnessOptions)}.{nameof(AsyncResponseTestHarnessOptions.RealTimeGuard)} must be positive and at most " +
+                $"{AsyncResponseChannelOptions.MaxTimerBackedTimeout.TotalDays:0.#} days (the .NET timer ceiling), or {nameof(Timeout)}.{nameof(Timeout.InfiniteTimeSpan)} " +
+                $"for no bound (got {options.RealTimeGuard}).");
+        }
+
         if (options.MaxStateBytes is <= 0)
             throw new InvalidOperationException($"{nameof(AsyncResponseTestHarnessOptions)}.{nameof(AsyncResponseTestHarnessOptions.MaxStateBytes)} must be positive when configured (got {options.MaxStateBytes}).");
         _flowStore = new InMemoryFlowStateStore(Clock) { MaxStateBytes = options.MaxStateBytes };
@@ -224,16 +248,16 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
             return;
         }
 
-        var guard = TimeProvider.System.GetUtcNow() + _options.RealTimeGuard;
+        var started = TimeProvider.System.GetTimestamp();
         while (!operation.IsCompleted)
         {
-            if (TimeProvider.System.GetUtcNow() > guard)
+            if (RealTimeGuardLapsed(started))
             {
                 throw new TimeoutException(
                     $"The publish to correlation id '{correlationId}' was still running after {_options.RealTimeGuard} of real time. " +
                     "The in-memory channel runs a lost subscriber's recovery callbacks inside the publish: check for a callback blocked on " +
                     "something the test controls, one waiting on a virtual timer further away than a retry backoff (advance the clock " +
-                    "yourself), or one waiting on the SYSTEM clock instead of the injected TimeProvider.");
+                    "yourself), or one waiting on the SYSTEM clock instead of the injected TimeProvider." + Diagnose());
             }
 
             if (Clock.NextTimerDueAtFor(owner) is { } due && due - Clock.GetUtcNow() <= PublishDriveHorizon)
@@ -263,7 +287,8 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
     /// Advances virtual time by <paramref name="delta"/>, stepping timer-by-timer and letting the
     /// worker pipeline settle between steps, so work a fired timer enqueues (a durable-timer
     /// wake-up that re-arms the next chunk, a retry backoff that re-executes) is honored within
-    /// this same advance.
+    /// this same advance. A job that is running code gets up to half a second of real time per step to
+    /// reach its next wait; then the clock moves under it, which the harness's timeout messages report.
     /// </summary>
     public Task AdvanceAsync(TimeSpan delta)
     {
@@ -306,14 +331,14 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
     /// </summary>
     public async Task WaitForWorkerIdleAsync()
     {
-        var guard = TimeProvider.System.GetUtcNow() + _options.RealTimeGuard;
+        var started = TimeProvider.System.GetTimestamp();
         while (Transport.OutstandingJobs != 0)
         {
-            if (TimeProvider.System.GetUtcNow() > guard)
+            if (RealTimeGuardLapsed(started))
             {
                 throw new TimeoutException(
                     $"The in-memory worker transport still has {Transport.OutstandingJobs} outstanding job(s) after {_options.RealTimeGuard} of real time. " +
-                    "A job may be parked on virtual time (advance the clock) or genuinely stuck.");
+                    "A job may be parked on virtual time (advance the clock) or genuinely stuck." + Diagnose());
             }
 
             await Task.Delay(TimeSpan.FromMilliseconds(1)).ConfigureAwait(false);
@@ -489,13 +514,41 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
     internal TimeSpan RealTimeGuard => _options.RealTimeGuard;
 
     /// <summary>
-    /// Settles that spent their whole real-time grace with a job still counted busy (test
-    /// inspection): a wait the settle should recognise as one on the virtual clock shows up here
-    /// deterministically, where a wall-clock bound on the advance would be a flake.
+    /// Whether a wait that began at <paramref name="started"/> has outlasted the real-time guard;
+    /// never with an infinite one. Measured on the system's monotonic clock, which a wall-clock
+    /// correction on the machine neither shortens nor extends.
+    /// </summary>
+    private bool RealTimeGuardLapsed(long started)
+        => _options.RealTimeGuard != Timeout.InfiniteTimeSpan
+            && TimeProvider.System.GetElapsedTime(started) > _options.RealTimeGuard;
+
+    /// <summary>
+    /// Settles that spent their whole real-time grace with a job still counted busy (named by the
+    /// harness's timeout messages, and inspected by tests): a wait the settle should recognise as
+    /// one on the virtual clock shows up here deterministically, where a wall-clock bound on the
+    /// advance would be a flake.
     /// </summary>
     internal int SettleBudgetLapses => Volatile.Read(ref _settleBudgetLapses);
 
     private int _settleBudgetLapses;
+
+    /// <summary>
+    /// What else may explain a harness wait that timed out, for the end of its message: neither the
+    /// clock having moved under running code nor a dead background service shows in the wait itself.
+    /// Empty when there is nothing to report.
+    /// </summary>
+    internal string Diagnose()
+    {
+        var lapses = SettleBudgetLapses;
+        var diagnosis = lapses == 0
+            ? ""
+            : $" The harness gave up {lapses} time(s) waiting for a job to come to rest ({SettleGrace.TotalMilliseconds:0} ms of real time each) " +
+              "before it moved the virtual clock: if the job was still running code, a timer or deadline it set afterwards is later than the test expects.";
+        foreach (var fault in _backgroundFaults.Concat(FaultedBackgroundServices()))
+            diagnosis += " " + Describe(fault);
+
+        return diagnosis;
+    }
 
     private void BuildProvider()
     {
@@ -511,9 +564,12 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
         // this incarnation: an execution the restart abandoned keeps its executor (and so the view
         // it resolved), and its late events — a zombie's failed attempt — must not rewrite what
         // the new incarnation recorded for the same flow.
-        services.AddSingleton(_quiesce.ForCurrentGeneration());
         foreach (var observer in _observers)
             services.AddSingleton(observer is FlowProbe probe ? probe.ForCurrentIncarnation() : observer);
+
+        // The watchdog's random jitter keeps replicas from scanning in step. Here there is one process,
+        // and a test should meet the same timers in every run. A jitter the test sets itself stays.
+        services.PostConfigure<AsyncResponseOptions>(static options => options.Watchdog.IntervalJitter ??= TimeSpan.Zero);
 
         _options.ConfigureServices?.Invoke(services);
 
@@ -532,6 +588,10 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
             });
 
         _options.ConfigureAsyncResponse?.Invoke(builder);
+
+        // Behind every other observer, a test's own included: a step counts as parked once this view
+        // hears of it, so an observer notified after it would run in a job that already reads as idle.
+        services.AddSingleton(_quiesce.ForCurrentGeneration());
 
         // Both checks run after EVERY user hook — ConfigureAsyncResponse included, whose builder
         // exposes the same service collection: run before it, a clock or a logging registration
@@ -563,18 +623,6 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
         services.TryAddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
 
         _provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
-
-        // The probe needs the engine clock and this incarnation's timer settings to tell an
-        // in-process timer park (holds a worker slot) from a suspension (the job ends), and to
-        // know when a park's hop ends — see QuiesceProbe.OnStepWaitingAsync.
-        var flowOptions = _provider.GetRequiredService<DurableFlowOptions>();
-        _quiesce.Arm(Clock, flowOptions.TimerInProcessThreshold, flowOptions.MaxInProcessParkDuration);
-
-        // The flow probe makes the same in-process/suspended distinction: only an in-process
-        // park dies with its incarnation, so only its Waiting event is hidden from a barrier
-        // after a restart.
-        foreach (var observer in _observers)
-            (observer as FlowProbe)?.Arm(Clock, flowOptions.TimerInProcessThreshold);
     }
 
     /// <summary>
@@ -603,15 +651,25 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
 
     private async Task StartHostedServicesAsync()
     {
+        // The Generic Host's order: every service is constructed, the options registered with
+        // ValidateOnStart are judged, and only then does anything start — between the callbacks of
+        // the services that asked for them.
         var hosted = _provider.GetServices<IHostedService>().ToArray();
+        _provider.GetService<IStartupValidator>()?.Validate();
         var started = new List<IHostedService>(hosted.Length);
         try
         {
+            foreach (var service in hosted.OfType<IHostedLifecycleService>())
+                await service.StartingAsync(CancellationToken.None).ConfigureAwait(false);
+
             foreach (var service in hosted)
             {
                 await service.StartAsync(CancellationToken.None).ConfigureAwait(false);
                 started.Add(service);
             }
+
+            foreach (var service in hosted.OfType<IHostedLifecycleService>())
+                await service.StartedAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {
@@ -627,6 +685,10 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
         // is the disposed one of the incarnation before it.
         if (_started.Length == 0)
             return;
+
+        // Before anything is asked to stop: a background service that ends cancelled after that has
+        // merely stopped. Kept for the disposal — a restart replaces the service, not the failure.
+        _backgroundFaults = [.. _backgroundFaults, .. FaultedBackgroundServices()];
 
         // Bounded by the real-time guard: a graceful stop can legitimately hang when a drained job
         // is parked on virtual time; the restart then proceeds like a hard crash and the lease
@@ -645,11 +707,29 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
         List<Exception>? failures = null;
         try
         {
+            await StopEachAsync(static (service, token) => (service as IHostedLifecycleService)?.StoppingAsync(token)).ConfigureAwait(false);
+            await StopEachAsync(static (service, token) => service.StopAsync(token)).ConfigureAwait(false);
+            await StopEachAsync(static (service, token) => (service as IHostedLifecycleService)?.StoppedAsync(token)).ConfigureAwait(false);
+        }
+        finally
+        {
+            await stopWatching.CancelAsync().ConfigureAwait(false);
+            await watcher.ConfigureAwait(false);
+        }
+
+        _started = [];
+        if (failures is [var single])
+            ExceptionDispatchInfo.Throw(single);
+        if (failures is not null)
+            throw new AggregateException("More than one hosted service failed to stop.", failures);
+
+        async Task StopEachAsync(Func<IHostedService, CancellationToken, Task?> stop)
+        {
             foreach (var service in Enumerable.Reverse(_started))
             {
                 try
                 {
-                    await service.StopAsync(cutoff.Token).ConfigureAwait(false);
+                    await (stop(service, cutoff.Token) ?? Task.CompletedTask).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -663,18 +743,25 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
                 }
             }
         }
-        finally
-        {
-            await stopWatching.CancelAsync().ConfigureAwait(false);
-            await watcher.ConfigureAwait(false);
-        }
-
-        _started = [];
-        if (failures is [var single])
-            ExceptionDispatchInfo.Throw(single);
-        if (failures is not null)
-            throw new AggregateException("More than one hosted service failed to stop.", failures);
     }
+
+    /// <summary>
+    /// The current incarnation's background services whose <c>ExecuteAsync</c> has ended in an
+    /// exception — a cancellation nobody requested included, as for a real host. Such a host watches
+    /// that task and stops; unread here, the failure would pass every test.
+    /// </summary>
+    private IEnumerable<(Type Service, Exception Error)> FaultedBackgroundServices()
+    {
+        foreach (var service in _started)
+        {
+            if (service is BackgroundService { ExecuteTask: { IsCompleted: true, IsCompletedSuccessfully: false } execution })
+                yield return (service.GetType(), execution.Exception?.GetBaseException() ?? new TaskCanceledException(execution));
+        }
+    }
+
+    private static string Describe((Type Service, Exception Error) fault)
+        => $"Background service '{fault.Service}' has ended with {fault.Error.GetType().Name}, which by default stops a real host: " +
+            $"{AsyncResponseDiagnostics.SafeDescription(fault.Error, "no message")}";
 
     /// <summary>
     /// Cancels <paramref name="cutoff"/> as soon as every execution still running is waiting on
@@ -693,17 +780,16 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
     {
         var transport = Transport;
         var executor = FlowExecutorInternal;
+        var parkedLooks = 0;
         try
         {
             while (!stopWatching.IsCancellationRequested)
             {
-                // Queued jobs never started and run no user code, but while a worker is free they
-                // still make progress on their own; once every worker is held they wait on the
-                // same clock (or reply) as whatever holds it.
-                var executing = transport.ExecutingJobs;
-                var queuedCanRun = transport.OutstandingJobs > executing && executing < transport.Options.WorkerCount;
+                // Twice in a row, like the settle: an execution whose reply has only just arrived still
+                // reads as parked. Cut short on that, the stop left it running, and the restart refused.
                 var waiting = _quiesce.ParkedCount + transport.DrainBackingOffJobs + (executor?.LeaseContentionWaits ?? 0);
-                if (waiting > 0 && !queuedCanRun && UserCodeRunning(transport, executor) <= 0)
+                parkedLooks = waiting > 0 && !QueuedCanRun(transport) && UserCodeRunning(transport, executor) <= 0 ? parkedLooks + 1 : 0;
+                if (parkedLooks == 2)
                 {
                     await cutoff.CancelAsync().ConfigureAwait(false);
                     return;
@@ -724,6 +810,17 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
     private static readonly TimeSpan ParkedStopPollInterval = TimeSpan.FromMilliseconds(5);
 
     /// <summary>
+    /// Whether a job still queued can get a worker. Queued jobs never started and run no user code,
+    /// but while a worker is free they still make progress on their own; once every worker is held
+    /// they wait on the same clock (or reply) as whatever holds it.
+    /// </summary>
+    private static bool QueuedCanRun(InMemoryWorkerTransport transport)
+    {
+        var executing = transport.ExecutingJobs;
+        return transport.OutstandingJobs > executing && executing < transport.Options.WorkerCount;
+    }
+
+    /// <summary>
     /// Executions of <paramref name="transport"/>'s incarnation still running user code: jobs a
     /// worker has taken (queued ones never started) plus inline direct runs, minus the ones
     /// waiting on the virtual clock or a reply — engine-owned parks, crashed attempts asleep in a
@@ -737,7 +834,11 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
         => transport.ExecutingJobs - transport.DrainBackingOffJobs - (executor?.LeaseContentionWaits ?? 0)
             + _quiesce.DirectRunsInFlight - _quiesce.ParkedCount;
 
-    /// <inheritdoc/>
+    /// <summary>Stops the engine and disposes the current incarnation's services.</summary>
+    /// <exception cref="InvalidOperationException">
+    /// A background service of this or an earlier incarnation ended in an exception while the harness
+    /// was running it — by default that stops a real host. Thrown once everything is torn down.
+    /// </exception>
     public async ValueTask DisposeAsync()
     {
         if (_disposed)
@@ -753,6 +854,9 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
             // Also when a service failed to stop: the rest of the incarnation still goes away.
             await _provider.DisposeAsync().ConfigureAwait(false);
         }
+
+        if (_backgroundFaults is [var first, ..])
+            throw new InvalidOperationException(string.Join(" ", _backgroundFaults.Select(Describe)), first.Error);
     }
 
     /// <summary>
@@ -765,79 +869,82 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
     internal void OnDirectRunFinished(int token) => _quiesce.OnDirectRunFinished(token);
 
     /// <summary>
-    /// Give worker jobs that are still RUNNING code a real chance to reach their next stable
-    /// state before the clock moves. Advancing while a job is mid-code would let a later
-    /// <c>DelayAsync</c> or deadline be computed from the already-advanced clock and park beyond
-    /// the advance target — the load-dependent flake this settle exists to prevent. Three
-    /// signals, cheapest first:
-    /// <list type="bullet">
-    /// <item>Every outstanding job is parked on an event-visible engine wait (an awaited reply,
-    /// an in-process flow timer), asleep in a retry backoff, or polling for another execution's
-    /// lease — all counted only once their virtual timer exists, so advancing the clock is exactly
-    /// how they progress — and settling costs nothing.</item>
-    /// <item>A virtual timer was armed while settling — the busy job just began a virtual-time
-    /// wait (a retry backoff, a lease-acquisition poll, a timer chunk), so advancing the clock is
-    /// exactly how it progresses. The engine's hang guards (the execution lease's renew and
-    /// deadline loops, its bounded disposal joins) never count: they are armed by a job still
-    /// running code.</item>
-    /// <item>A bounded real-time grace for what cannot be attributed (a job blocked on some other
-    /// virtual timer it armed before this settle began looks identical to one stuck in user code).
-    /// The budget is generous relative to scheduling noise; a fake that sleeps on the SYSTEM clock
-    /// longer than this is the documented harness anti-pattern (use the injected TimeProvider).</item>
-    /// </list>
+    /// Gives worker jobs that are still RUNNING code a real chance to reach their next wait before
+    /// the clock moves. Moved under such a job, the clock anchors the timers and deadlines it sets
+    /// next beyond the advance target, and fires the timeouts it armed around work still in progress.
+    /// <para>
+    /// Settled means that nothing is running (<see cref="AnythingRunning"/>), seen twice in a row a
+    /// millisecond apart: a job between two of its waits — its reply has arrived, its next step has
+    /// not begun — can look idle for a moment.
+    /// </para>
+    /// <para>
+    /// A virtual timer a job arms is deliberately no sign that it now waits. It is as often a timeout
+    /// around work the job is about to do: an awaited step, or any wait made through the builder, arms
+    /// its response timeout first and runs the trigger after. So a wait the harness has no count of —
+    /// user code waiting on the injected clock, a worker job awaiting a response through the builder —
+    /// looks like running code and costs the whole <see cref="SettleGrace"/> at every step of the clock.
+    /// A fake that sleeps on the SYSTEM clock longer than the grace is the documented harness
+    /// anti-pattern (use the injected TimeProvider): the clock then moves while it sleeps.
+    /// </para>
     /// </summary>
     private async Task SettleAsync()
     {
-        // Let just-released continuations (a fired timer's write, worker dispatch) reach the
-        // transport counters before reading them.
+        var transport = Transport;
+        var executor = FlowExecutorInternal;
+
+        // Three rounds whatever the counters say: just-released continuations (a fired timer's write,
+        // worker dispatch) have to reach them first.
+        var idleLooks = 0;
         for (var round = 0; round < 3; round++)
         {
             await Task.Yield();
             await Task.Delay(TimeSpan.FromMilliseconds(1)).ConfigureAwait(false);
+            idleLooks = AnythingRunning(transport, executor) ? 0 : idleLooks + 1;
         }
 
-        // A job asleep in a retry backoff, or a delivery polling for another execution's lease,
-        // is waiting on the virtual clock as surely as a park: counted as busy, every settle over
-        // one spun its whole real-time budget (a crash-injected advance cost half a second each).
-        var transport = Transport;
-        var executor = FlowExecutorInternal;
-        var budget = TimeProvider.System.GetUtcNow() + TimeSpan.FromMilliseconds(500);
-        while (transport.OutstandingJobs - transport.BackingOffJobs - (executor?.LeaseContentionWaits ?? 0) + _quiesce.DirectRunsInFlight > _quiesce.ParkedCount)
+        var started = TimeProvider.System.GetTimestamp();
+        while (idleLooks < 2)
         {
-            if (TimeProvider.System.GetUtcNow() >= budget)
+            if (TimeProvider.System.GetElapsedTime(started) >= SettleGrace)
             {
                 // The grace ran out with a job still counted busy (see SettleBudgetLapses).
                 Interlocked.Increment(ref _settleBudgetLapses);
                 return;
             }
 
-            // A new earliest due time counts only when a timer was actually ARMED: disposing the
-            // earliest timer (a finished wait, a cancelled delay) moves NextTimerDueAt too, and
-            // ended the settle while the job that disposed it was still running code — the clock
-            // then advanced under it. (Any arm alone is not enough either: a job arms timers that
-            // are no wait of its own.) The engine's hang guards are left out of both readings
-            // (VirtualTimeProvider.WaitArmSequence): a job that just took a worker arms its
-            // 20-second lease-renew delay long before it reaches a wait of its own, and on an idle
-            // harness that arm WAS the new earliest timer — the clock jumped 20 s under the job's
-            // first step, and a park's 30-second renewal join, read the same way, was fired before
-            // the renewal could stop, refusing the park as a hung store.
-            var armed = Clock.WaitArmSequence;
-            var next = Clock.NextWaitDueAt;
             await Task.Delay(TimeSpan.FromMilliseconds(1)).ConfigureAwait(false);
-            if (armed != Clock.WaitArmSequence && next != Clock.NextWaitDueAt)
-                return; // A virtual wait just began — the advance loop re-evaluates immediately.
+            idleLooks = AnythingRunning(transport, executor) ? 0 : idleLooks + 1;
         }
     }
 
     /// <summary>
-    /// Tracks flow executions parked on an engine-owned wait: between a step's Waiting event and
-    /// its Completed event the execution holds a worker slot but is idle by design, waiting on
-    /// virtual time or a test-published reply. Only waits that actually park in process count —
-    /// child-flow steps always suspend (the job ends), and a timer whose remainder exceeds the
-    /// in-process threshold suspends too on this delayed-capable transport, so its Waiting is not
-    /// counted (a stale entry would outlive the worker slot until the wake-up replay and mask a
-    /// genuinely busy job in SettleAsync's guard). Cleared on restart: the old incarnation's
-    /// parked executions die with it.
+    /// Real time a settle gives a job that is still running code: generous relative to scheduling
+    /// noise, and to what a fake with a little real latency takes.
+    /// </summary>
+    private static readonly TimeSpan SettleGrace = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>
+    /// Whether any execution is running code, or a queued job can still get a worker. Not running is
+    /// what waits on something only the test can end, each counted by the engine itself once the wait
+    /// exists: an engine-owned park (an awaited reply, an in-process flow timer), a retry backoff, a
+    /// poll for another execution's lease.
+    /// </summary>
+    private bool AnythingRunning(InMemoryWorkerTransport transport, DurableFlowExecutor? executor)
+        => QueuedCanRun(transport)
+            || transport.ExecutingJobs - transport.BackingOffJobs - (executor?.LeaseContentionWaits ?? 0)
+                + _quiesce.DirectRunsInFlight > _quiesce.ParkedCount;
+
+    /// <summary>
+    /// Tracks flow executions parked on an engine-owned wait: they hold a worker slot but are idle by
+    /// design, waiting on virtual time or a test-published reply. An awaited step counts from its
+    /// Waiting event until the engine reports the wait over
+    /// (<see cref="IInProcessTimerParkObserver.OnAwaitedStepWaitEnded"/>) — not until its Completed
+    /// event: an answered step still saves its checkpoint, and a failure flow code catches raises no
+    /// event at all, so the entry masked a genuinely busy job in SettleAsync's guard for the rest of
+    /// the run. A timer counts only on the engine's own word that it waits in process
+    /// (<see cref="IInProcessTimerParkObserver.OnTimerParkedInProcess"/>), given once its virtual timer
+    /// exists; one that suspends, like every child-flow step, ends its job instead. Cleared on
+    /// restart: the old incarnation's parked executions die with it.
     /// <para>
     /// One probe spans every incarnation, but each incarnation observes through its own view
     /// (<see cref="ForCurrentGeneration"/>) stamped with the generation it was built in, and a
@@ -846,7 +953,7 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
     /// its flow — are ignored instead of wiping the new incarnation's park of the same flow.
     /// </para>
     /// </summary>
-    private sealed class QuiesceProbe
+    private sealed class QuiesceProbe(TimeProvider _clock)
     {
         /// <summary>
         /// Parked steps, each with the instant its in-process wait ENDS: <c>null</c> for an awaited
@@ -854,21 +961,17 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
         /// </summary>
         private readonly Dictionary<(string FlowId, string Step), DateTime?> _parked = [];
 
-        /// <summary>The clock at each timer step's latest Starting event — the instant the engine decides at.</summary>
-        private readonly Dictionary<(string FlowId, string Step), DateTime> _timerStarted = [];
-
         private readonly object _gate = new();
-        private TimeProvider _clock = TimeProvider.System;
-        private TimeSpan _timerInProcessThreshold;
-        private TimeSpan? _maxInProcessParkDuration;
         private int _directRunsInFlight;
         private int _generation;
 
         /// <summary>
-        /// Steps parked right now. A timer entry stops counting once the clock reaches its hop's
-        /// end: the wait has fired and the job is running code again — completing the step, or
-        /// handing the timer over to a fresh delivery, which ends the job without any observer
-        /// event (a suspension notifies nothing), so the entry cannot be removed there.
+        /// Runs parked right now — runs, not steps: an <c>Until</c> predicate may wait in a step of its
+        /// own while the awaited step around it is parked, and both hold the one worker slot. A timer
+        /// entry stops counting once the clock reaches its hop's end: the wait has fired and the job is
+        /// running code again — completing the step, or handing the timer over to a fresh delivery,
+        /// which ends the job without any observer event (a suspension notifies nothing), so the entry
+        /// cannot be removed there.
         /// </summary>
         public int ParkedCount
         {
@@ -876,14 +979,20 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
             {
                 var now = _clock.GetUtcNow().UtcDateTime;
                 lock (_gate)
-                    return _parked.Values.Count(waitEnd => waitEnd is not { } end || end > now);
+                {
+                    return _parked
+                        .Where(entry => entry.Value is not { } end || end > now)
+                        .Select(static entry => entry.Key.FlowId)
+                        .Distinct(StringComparer.Ordinal)
+                        .Count();
+                }
             }
         }
 
         /// <summary>
         /// Executor attempts running inline (<c>FlowRunHandle.ExecuteDirectAsync</c>), which hold
-        /// no worker slot: SettleAsync counts them beside <c>Transport.OutstandingJobs</c>, since
-        /// a step they park would otherwise make ParkedCount exceed the outstanding jobs and let
+        /// no worker slot: SettleAsync counts them beside <c>Transport.ExecutingJobs</c>, since
+        /// a step they park would otherwise make ParkedCount exceed the executing jobs and let
         /// the clock advance under a direct run still executing user code.
         /// </summary>
         public int DirectRunsInFlight
@@ -916,20 +1025,11 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
             }
         }
 
-        /// <summary>Binds the engine clock and the in-process timer settings of the current incarnation.</summary>
-        public void Arm(TimeProvider clock, TimeSpan timerInProcessThreshold, TimeSpan? maxInProcessParkDuration)
-        {
-            _clock = clock;
-            _timerInProcessThreshold = timerInProcessThreshold;
-            _maxInProcessParkDuration = maxInProcessParkDuration;
-        }
-
         public void Reset()
         {
             lock (_gate)
             {
                 _parked.Clear();
-                _timerStarted.Clear();
                 _generation++;
                 _directRunsInFlight = 0;
             }
@@ -942,68 +1042,23 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
                 return new GenerationView(this, _generation);
         }
 
-        private void OnStepStarting(DurableFlowStepEvent step, int generation)
+        /// <summary>
+        /// An awaited step parks in process, holding its worker slot. Nothing is counted for the other
+        /// kinds: the engine decides whether a timer parks or suspends only after this event, and says
+        /// so itself (<see cref="OnTimerParkedInProcess"/>); a child-flow step always suspends.
+        /// </summary>
+        private void OnStepWaiting(DurableFlowStepEvent step, int generation)
         {
-            if (step.Kind != DurableFlowStepKind.Timer)
+            if (step.Kind != DurableFlowStepKind.Awaited)
                 return;
 
-            var now = _clock.GetUtcNow().UtcDateTime;
             lock (_gate)
             {
                 if (generation == _generation)
-                    _timerStarted[(step.FlowId, step.StepName)] = now;
+                    _parked[(step.FlowId, step.StepName)] = null;
             }
         }
 
-        private void OnStepWaiting(DurableFlowStepEvent step, int generation)
-        {
-            // Awaited steps always park in process holding their worker slot. Timer steps only
-            // park when the remainder is at or below the in-process threshold — a longer wait
-            // suspends (the engine mirrors this decision in DelayCoreAsync against the same
-            // clock), ending the worker job this entry would otherwise be offsetting — and then
-            // only for one hop: at most MaxInProcessParkDuration (the harness transport advertises
-            // no in-flight ceiling, so that option is the whole in-process budget), after which
-            // the engine hands the rest over to a fresh delivery.
-            var now = _clock.GetUtcNow().UtcDateTime;
-            lock (_gate)
-            {
-                if (generation != _generation)
-                    return;
-
-                var key = (step.FlowId, step.StepName);
-                switch (step.Kind)
-                {
-                    case DurableFlowStepKind.Awaited:
-                        _parked[key] = null;
-                        break;
-
-                    case DurableFlowStepKind.Timer when step.WakeAtUtc is { } wakeAtUtc:
-                        // The remainder the engine decided on: measured right after the step's
-                        // Starting event, before a first pass saves its breadcrumb and notifies
-                        // Waiting. Measured here instead, a clock advanced during that save made a
-                        // suspended timer look in process — a phantom park until its due time,
-                        // which let the settle advance the clock under another busy job (the
-                        // flow probe's round-43 fix, FlowProbe.ParksInProcess).
-                        var decidedAt = _timerStarted.TryGetValue(key, out var started) ? started : now;
-                        var remaining = wakeAtUtc - decidedAt;
-                        if (remaining > _timerInProcessThreshold)
-                            break;
-
-                        // The engine's wait, from the remainder it decided on, starts no earlier
-                        // than this event.
-                        var wait = _maxInProcessParkDuration is { } budget && budget < remaining ? budget : remaining;
-                        _parked[key] = now + wait;
-                        break;
-                }
-            }
-        }
-
-        /// <summary>
-        /// The engine's own word that a timer waits in process: OnStepWaiting predicts suspension
-        /// for a remainder above the threshold, which a skew-forced wake-up does not do (it waits
-        /// the remainder out rather than re-suspend and lose its skew proof). Left uncounted, that
-        /// job read as running user code and every settle spent its whole real-time grace on it.
-        /// </summary>
         private void OnTimerParkedInProcess(string flowId, string stepName, DateTime waitEndsAtUtc, int generation)
         {
             lock (_gate)
@@ -1014,34 +1069,45 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
         }
 
         private void OnStepCompleted(DurableFlowStepEvent step, int generation)
+            => RemoveStep(step.FlowId, step.StepName, generation);
+
+        /// <summary>The step's wait is over: its execution is running code again.</summary>
+        private void RemoveStep(string flowId, string stepName, int generation)
         {
             lock (_gate)
             {
-                if (generation != _generation)
-                    return;
-
-                _parked.Remove((step.FlowId, step.StepName));
-                _timerStarted.Remove((step.FlowId, step.StepName));
+                if (generation == _generation)
+                    _parked.Remove((flowId, stepName));
             }
         }
 
         /// <summary>
-        /// A run finished, or an attempt failed: the failed attempt released its worker slot with
-        /// its waits unresolved (a waiter timeout, a published failure the flow does not treat as
-        /// terminal), and the redelivery re-parks whatever still applies. Left in place, the stale
-        /// entry offset a genuinely busy job in SettleAsync's guard for the rest of the incarnation.
+        /// None of the run's waits is left: it finished, or an attempt failed, releasing its worker slot
+        /// with its waits unresolved (the redelivery re-parks whatever still applies). Left in place, the
+        /// stale entry offset a genuinely busy job in SettleAsync's guard.
         /// </summary>
-        private void RemoveRun(string flowId, int generation)
+        private void RemoveRun(string flowId, int generation) => Remove(flowId, generation, timersOnly: false);
+
+        /// <summary>
+        /// A step is starting, and steps run one at a time: a timer still listed is one the flow cancelled
+        /// and went on from, whose end nothing reports. An awaited step's end IS reported
+        /// (<see cref="IInProcessTimerParkObserver.OnAwaitedStepWaitEnded"/>), so its entry stays: the step
+        /// starting may be one its <c>Until</c> predicate runs while it goes on waiting.
+        /// </summary>
+        private void OnStepStarting(string flowId, int generation) => Remove(flowId, generation, timersOnly: true);
+
+        private void Remove(string flowId, int generation, bool timersOnly)
         {
             lock (_gate)
             {
                 if (generation != _generation)
                     return;
 
-                foreach (var entry in _parked.Keys.Where(entry => string.Equals(entry.FlowId, flowId, StringComparison.Ordinal)).ToArray())
-                    _parked.Remove(entry);
-                foreach (var entry in _timerStarted.Keys.Where(entry => string.Equals(entry.FlowId, flowId, StringComparison.Ordinal)).ToArray())
-                    _timerStarted.Remove(entry);
+                foreach (var (step, waitEnd) in _parked.ToArray())
+                {
+                    if (string.Equals(step.FlowId, flowId, StringComparison.Ordinal) && (!timersOnly || waitEnd is not null))
+                        _parked.Remove(step);
+                }
             }
         }
 
@@ -1051,9 +1117,12 @@ public sealed class AsyncResponseTestHarness : IAsyncDisposable
             public void OnTimerParkedInProcess(string flowId, string stepName, DateTime waitEndsAtUtc)
                 => probe.OnTimerParkedInProcess(flowId, stepName, waitEndsAtUtc, generation);
 
+            public void OnAwaitedStepWaitEnded(string flowId, string stepName)
+                => probe.RemoveStep(flowId, stepName, generation);
+
             public ValueTask OnStepStartingAsync(DurableFlowStepEvent step)
             {
-                probe.OnStepStarting(step, generation);
+                probe.OnStepStarting(step.FlowId, generation);
                 return default;
             }
 

@@ -4,7 +4,7 @@ namespace AsyncResponse.Channels.PostgreSQL;
 /// Options for the PostgreSQL-backed async-response channel.
 /// <para>
 /// Active waiters are woken with PostgreSQL <c>LISTEN/NOTIFY</c>. Response envelopes are stored in a
-/// table and notifications carry only the message id, avoiding PostgreSQL's small NOTIFY payload
+/// table and notifications carry only the correlation id, avoiding PostgreSQL's small NOTIFY payload
 /// limit. Durable <see cref="RecoveryState"/> entries live in a separate table so late responses can
 /// resume or fail flows after the original waiter process dies.
 /// </para>
@@ -24,8 +24,8 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
     public string RecoveryStateTable { get; set; } = "asyncresponse_recovery_state";
 
     /// <summary>
-    /// Table storing response envelopes until they expire. Notifications carry message ids; waiters
-    /// load the envelope from this table.
+    /// Table storing response envelopes until they expire. Notifications carry correlation ids;
+    /// waiters load the envelopes from this table.
     /// </summary>
     public string MessageTable { get; set; } = "asyncresponse_channel_messages";
 
@@ -87,8 +87,9 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
     public TimeSpan? FullSweepInterval { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Number of pending response messages loaded per subscribed correlation id per listener pass.
-    /// Default: 64.
+    /// Rows one query reads when the channel looks for a correlation id's responses. A dispatch
+    /// pass reads up to 16 such pages of new rows and one page of retained history for each
+    /// subscribed correlation id; what is left waits for the id's next pass. Default: 64.
     /// </summary>
     public int PendingMessageBatchSize { get; set; } = 64;
 

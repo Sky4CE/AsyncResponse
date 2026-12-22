@@ -46,6 +46,38 @@ owns the full story — this page is the map, not the territory.
   (10 s by default), so give the response transport a redelivery budget that outlasts the outage.
   Do not lower the channel's write concern.
 
+### NATS: publishing a response fails with `RecoveryStateUnconfirmedException`
+
+- **Symptom:** the inner exception says that subscriber liveness `could not be probed`, that the
+  connection `dropped or stopped answering`, or that the publish `found no responders twice`; the
+  transport redelivers the response.
+- **Cause:** the channel could not tell whether a waiter is still there. For 90 seconds after this
+  process's connection reconnects, the waiters may still be reconnecting too, so "no responders"
+  proves nothing. A publish whose own connection failed before it was acknowledged may never have
+  reached the server.
+- **Fix:** nothing, if it stops by itself: the redelivered response settles once the answer is clear,
+  and nothing is dispatched or lost in the meantime. If responses end up dead-lettered, give the
+  response transport a redelivery budget that outlasts 90 seconds (see
+  [recovery-state durability](recovery.md#recovery-state-durability)). If it keeps happening, find
+  what drops the connection: NATS.Net logs it once `NatsOpts.LoggerFactory` is set.
+
+### Redis: publishing a response fails with `RecoveryStateUnconfirmedException`
+
+- **Symptom:** the inner exception says that subscriber liveness `could not be probed`, or that the
+  delivery `found no subscribers twice`; the transport redelivers the response.
+- **Cause:** the channel could not tell whether a waiter is still there. For 90 seconds after this
+  process loses a Redis node that waiters may be subscribed on, and for 90 seconds after a primary is
+  back, the waiters' clients may still be on their way back to their subscriptions, so a subscriber
+  count of zero proves nothing. A primary that does not answer `PUBSUB NUMSUB` has the same effect for
+  as long as that lasts.
+- **Fix:** nothing, if it stops by itself: the redelivered response settles once the answer is clear,
+  and nothing is dispatched or lost in the meantime. If responses end up dead-lettered, give the
+  response transport a redelivery budget that outlasts 90 seconds (see
+  [recovery-state durability](recovery.md#recovery-state-durability)), and bring the waiters back
+  sooner with `sharedSubscriptionConnection=true` (see
+  [channel options](configuration.md#channel-options)). If it keeps happening, find what drops the
+  connection: StackExchange.Redis logs it once `ConfigurationOptions.LoggerFactory` is set.
+
 ### Redis or NATS: creating a waiter fails with `already has N live recovery registration(s)`
 
 - **Symptom:** a recoverable waiter fails at creation with an `InvalidOperationException` naming
@@ -108,6 +140,17 @@ owns the full story — this page is the map, not the territory.
   prefer a standard worker queue: on FIFO every uncorrelated job shares one serial message group.
   See [transport options](configuration.md#transport-options).
 
+### Google Pub/Sub: `The Pub/Sub client for … ended while N handler(s) are still running`
+
+- **Symptom:** that Warning, then the subscriber starts again and some messages run a second time.
+- **Cause:** the streaming pull ended with an error the SDK does not retry — a missing permission, a
+  deleted subscription, refused credentials. The SDK names it only once the last running handler has
+  returned, so it follows in a later Warning (`… had ended with this error`). The client that ended
+  can no longer acknowledge the messages of those handlers, so Pub/Sub redelivers them.
+- **Fix:** repair what the later Warning names. The subscriber keeps rebuilding its client on its own
+  backoff, so no restart is needed. See
+  [Google Pub/Sub](transport-semantics.md#google-pubsub).
+
 ### Kafka: rebalances or duplicate runs while long handlers execute
 
 - **Symptom:** `Application maximum poll interval (…ms) exceeded` from librdkafka, rebalances, and
@@ -127,20 +170,27 @@ owns the full story — this page is the map, not the territory.
   [transport options](configuration.md#transport-options) and
   [transport semantics](transport-semantics.md#kafka).
 
-### Kafka: `Abandoning detached Kafka handler …` after a broker failure
+### Kafka: `Abandoning detached Kafka handler …`, then the same message is handled again
 
 - **Symptom:** a warning naming a message whose handler was still running when the poll loop
-  failed, then the subscriber reconnects and the same message is handled again — for a durable
-  flow, a second execution that acknowledges as a duplicate (the lease is held); for a plain
-  worker job, a second run.
-- **Cause:** the consume failed (a dropped connection, a burial that failed for good) and the
+  failed, then the subscriber reconnects and the same message is handled again. A plain worker job
+  runs a second time. A durable flow does not: the redelivery finds the lease held by its own job,
+  logs `wake-up is a redelivery of the job its live lease holder is still executing`, and counts
+  `asyncresponse.flow.own_job_redeliveries`. It is never acknowledged as a duplicate — it waits for
+  the lease and, if the wait runs out, fails with `DurableFlowLeaseContendedException` for the
+  transport to retry.
+- **Cause:** the Kafka client reported an error from a poll — a missing topic, an authorization
+  failure, committed offsets it could not fetch, an exceeded `max.poll.interval.ms` — and the
   fault teardown waited `WorkerSubscriber.FaultDrainTimeout` (default 5 s) for the detached
   handlers; this one did not settle in time, so its offset was left unstored and the rebuilt
   consumer re-consumed it. The handler's eventual outcome is logged when it settles
-  (`Abandoned Kafka handler for …`). The bound keeps one long step from parking the reconnect.
-- **Fix:** nothing, if the handler is idempotent — this is the transport's at-least-once
-  contract. Raise `FaultDrainTimeout` when handlers reliably settle within a known window and
-  you would rather delay the reconnect than redeliver; make plain worker jobs idempotent
+  (`Abandoned Kafka handler for …`). The bound keeps one long step from parking the rebuild. A
+  dropped broker connection is not the cause: the client reconnects by itself and the handlers
+  run on.
+- **Fix:** fix the error named by the `Kafka subscriber failed for topic …` warning that follows.
+  The second run itself needs nothing, if the handler is idempotent — this is the transport's
+  at-least-once contract. Raise `FaultDrainTimeout` when handlers reliably settle within a known
+  window and you would rather delay the rebuild than redeliver; make plain worker jobs idempotent
   regardless. See [transport semantics](transport-semantics.md#kafka).
 
 ### `WorkerJobTooLargeException` from `EnqueueWorkerAsync` or `StartAsync`
@@ -174,20 +224,22 @@ owns the full story — this page is the map, not the territory.
   admitted as capacity frees. Durable flows restart the awaiting step on this fault automatically;
   plain waiters should treat the step as indeterminate and restart it rather than re-attach.
 
-### Kafka: the subscriber restarts repeatedly, each time naming a message it "could not dead-letter"
+### Kafka: one partition stops advancing and `Failed to dead-letter Kafka message …` repeats
 
-- **Symptom:** `Kafka subscriber failed for topic … retrying in …` on a backoff cadence, each
-  preceded by `Failed to dead-letter Kafka message …@{offset}`; that subscriber's partitions stop
-  advancing.
+- **Symptom:** `Failed to dead-letter Kafka message …@{offset}; trying again in …` at Error, over
+  and over for the same message. Its partition stops advancing; the subscriber's other partitions
+  keep going. Under early ACK only a message that cannot be parsed does this: it shows as
+  `Failed to dead-letter unprocessable Kafka message …` followed by `Kafka subscriber failed for
+  topic … retrying in …`, and the whole subscriber restarts until that message is buried.
 - **Cause:** a message exhausted `MaxDeliveryAttempts` (or could not be parsed) and its produce to
-  the dead-letter topic keeps failing — the topic does not exist with auto-create off, its
-  partition is leaderless, the payload exceeds the broker's message cap. The library faults the
-  subscriber on purpose: leaving the offset unstored and consuming on would let the next
-  settlement commit past the message, losing it with no record (see
-  [transport semantics](transport-semantics.md#kafka)).
-- **Fix:** fix the dead-letter topic (create it, size `message.max.bytes`, restore its leader).
-  The next restart buries the message and the partition moves. Do not raise `MaxDeliveryAttempts`
-  to "get past" it — the handler is re-run per restart regardless.
+  the dead-letter topic keeps failing — the topic does not exist with auto-create off, its ACL is
+  missing, its partition is leaderless, the copy exceeds the broker's message cap. The library holds
+  the partition on purpose: consuming on would let the next settlement commit past the message,
+  losing it with no record (see [transport semantics](transport-semantics.md#kafka)).
+- **Fix:** fix the dead-letter topic (create it, grant the ACL, size `message.max.bytes`, restore its
+  leader); the log line names the remedy. The next attempt buries the message and the partition
+  moves on, without a restart. The handler is not run again meanwhile, so raising
+  `MaxDeliveryAttempts` does not help.
 
 ### RabbitMQ: startup warns about `MaxDeliveryAttempts`, or a poison message loops forever
 
@@ -221,11 +273,11 @@ owns the full story — this page is the map, not the territory.
   is fixed — watch for `Failed to park capped RabbitMQ delivery`. Otherwise keep
   `MaxDeliveryAttempts` at 2 or below and silence the warning. See
   [transport options](configuration.md#transport-options).
-- **Quorum queues (RabbitMQ 4.x):** the broker applies its own `delivery-limit` — 20 by default —
-  whatever `MaxDeliveryAttempts` says, and past it dead-letters the message, or **drops** it when
-  no dead-letter exchange is set. `MaxDeliveryAttempts = 0` is therefore not "forever" on a quorum
-  queue (the vhost's default queue type may make the worker queue one): configure a dead-letter
-  exchange, or raise/disable `delivery-limit` by policy.
+- **Quorum queues (RabbitMQ 4.x; the vhost's default queue type may make the worker queue one):**
+  on RabbitMQ 4.0-4.2 the broker's own `delivery-limit` — 20 by default — also bounds these
+  requeues, whatever `MaxDeliveryAttempts` says: past it the broker dead-letters the message, or
+  **drops** it when no dead-letter exchange is set. From 4.3 a `basic.nack` requeue no longer counts
+  toward that limit, so `MaxDeliveryAttempts = 0` really is unlimited there: set a positive cap.
 - **Replaying a parked or dead-lettered message:** the copy keeps the original headers, `x-death`
   included, so a message republished into the worker queue as-is resolves its attempt from that
   count. The check before the handler is strict (`attempt > cap`): a copy whose count puts it
@@ -276,7 +328,7 @@ owns the full story — this page is the map, not the territory.
 ### A flow job fails with `DurableFlowLeaseContendedException`
 
 - **Symptom:** a worker job for a flow retries (and may dead-letter) with *"could not acquire the
-  execution lease and cannot prove the run is executing elsewhere"*.
+  execution lease and cannot be acknowledged as a duplicate"*.
 - **Cause:** the wake-up found the execution lease held and waited, and either saw neither the
   lease come free nor proof of a live holder (the lease being renewed or taken over), or proved a
   live holder that is executing *this same job*. The engine never acknowledges a wake-up in either

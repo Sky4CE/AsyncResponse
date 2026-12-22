@@ -19,16 +19,18 @@ namespace AsyncResponse.Transports;
 //   DbBackgroundFailureContext  -> the provider's OnBackgroundFailure context type
 //
 // Because the aliases resolve to concrete sealed types at compile time, delivery calls stay
-// direct — no interface dispatch on the per-message path. The only provider-specific inputs are
-// three display strings supplied by the derived constructor: the provider name rendered into log
-// messages, the queue-item noun ("row"/"document"), and the lowercase telemetry tag. Rendered log
-// output and activity tags are byte-identical to the pre-extraction per-provider sources.
+// direct — no interface dispatch on the per-message path. The derived dispatcher supplies only what
+// differs between providers: three display strings — the provider name rendered into log messages,
+// the queue-item noun ("row"/"document"), and the lowercase telemetry tag — and the driver's
+// transient-fault classifier, which decides whether a failed settlement is retried
+// (IsTransientSettlementFault).
 
 /// <summary>
 /// Applies acknowledgement, redelivery, and dead-letter policy to database transport deliveries:
 /// ack-after-handler with fenced lease renewal, opt-in early ACK behind a bounded in-process
 /// queue with drain-on-dispose, attempt-capped dead-lettering, and the consumer receive span.
-/// Derived dispatchers supply only the provider display name, queue-item noun, and telemetry tag.
+/// Derived dispatchers supply the provider display name, queue-item noun, telemetry tag, and the
+/// driver's transient-fault classifier.
 /// </summary>
 internal abstract class DbMessageDispatcherBase : IAsyncDisposable
 {
@@ -737,14 +739,11 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             // fresh work beyond the HostShutdownTimeout the options size, and every entry still
             // queued at process exit vanished with no record (its queue row was deleted by the
             // early ACK, so nothing redelivers it). Route the rest through the same
-            // dead-letter/OnBackgroundFailure path instead of losing them silently.
+            // dead-letter/OnBackgroundFailure path instead of losing them silently. DisposeAsync
+            // routes too, for when no worker comes free in time; each entry is read exactly once.
             if (cancellationToken.IsCancellationRequested)
             {
-                await RouteUnstartedAsync(
-                        delivery,
-                        new OperationCanceledException("The ACK-after-enqueue drain budget lapsed before this already-ACKed message was handled."),
-                        "the drain budget had lapsed")
-                    .ConfigureAwait(false);
+                await RouteUnstartedAsync(delivery, DrainLapsed(), DrainLapsedReason).ConfigureAwait(false);
                 continue;
             }
 
@@ -836,7 +835,31 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     /// </summary>
     private async Task RouteUnstartedAsync(DbTransportDelivery delivery, OperationCanceledException notStarted, string why)
     {
-        var buried = await DeadLetterSwallowingFailureAsync(delivery, notStarted, deleteOriginal: false).ConfigureAwait(false);
+        await BuryUnstartedAsync(delivery, notStarted, why, CancellationToken.None).ConfigureAwait(false);
+        await InvokeBackgroundFailureAsync(delivery, notStarted).ConfigureAwait(false);
+    }
+
+    /// <summary>The failure an entry the drain budget left unstarted is dead-lettered and reported with.</summary>
+    private static OperationCanceledException DrainLapsed()
+        => new("The ACK-after-enqueue drain budget lapsed before this already-ACKed message was handled.");
+
+    private const string DrainLapsedReason = "the drain budget had lapsed";
+
+    /// <summary>The failure an entry the faulted workers left queued is dead-lettered and reported with.</summary>
+    private static OperationCanceledException NoWorkerLeft()
+        => new("No background worker was left to handle this already-ACKed message before the dispatcher stopped.");
+
+    private const string NoWorkerLeftReason = "no background worker was left to start it";
+
+    /// <summary>
+    /// The burial half of <see cref="RouteUnstartedAsync"/>: writes the dead-letter copy, bounded by
+    /// <paramref name="cancellationToken"/>, and logs which record exists. Returns whether a copy was
+    /// written — <c>false</c> with <c>DeadLetterEnabled = false</c>, where the store reports success
+    /// without writing one. Never throws.
+    /// </summary>
+    private async Task<bool> BuryUnstartedAsync(DbTransportDelivery delivery, OperationCanceledException notStarted, string why, CancellationToken cancellationToken)
+    {
+        var buried = await DeadLetterSwallowingFailureAsync(delivery, notStarted, deleteOriginal: false, cancellationToken).ConfigureAwait(false);
         SafeLog.Try((Self: this, Delivery: delivery, Buried: buried, Why: why), static s =>
         {
             if (!s.Self._options.DeadLetterEnabled)
@@ -871,7 +894,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             }
         });
 
-        await InvokeBackgroundFailureAsync(delivery, notStarted).ConfigureAwait(false);
+        return buried && _options.DeadLetterEnabled;
     }
 
     private async Task HandleFailureAsync(DbTransportDelivery delivery, Exception exception)
@@ -944,12 +967,17 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     // DeadLetterEnabled = false branch runs its ack OUTSIDE their guarded region, so a transient
     // DB failure there escaped as a throw — out of HandleAsync, tearing the subscriber down (and,
     // from the drain loop, killing the background worker). A burial that throws is a burial that
-    // failed: report false and let the caller's NAK / lease-lapse path apply.
-    private async Task<bool> DeadLetterSwallowingFailureAsync(DbTransportDelivery delivery, Exception exception, bool deleteOriginal)
+    // failed: report false and let the caller's NAK / lease-lapse path apply. Only the stop-time
+    // reserve passes a token (see DisposeAsync); every other burial runs to its end.
+    private async Task<bool> DeadLetterSwallowingFailureAsync(
+        DbTransportDelivery delivery,
+        Exception exception,
+        bool deleteOriginal,
+        CancellationToken cancellationToken = default)
     {
         try
         {
-            return await delivery.DeadLetterAsync(exception, deleteOriginal, CancellationToken.None).ConfigureAwait(false);
+            return await delivery.DeadLetterAsync(exception, deleteOriginal, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -988,20 +1016,26 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
     }
 
-    private async Task InvokeBackgroundFailureAsync(DbTransportDelivery delivery, Exception exception)
+    /// <summary>
+    /// Reports an already-ACKed job to <c>OnBackgroundFailure</c>. <c>true</c> when the callback ran
+    /// to its end; <c>false</c> when none is configured or it threw (logged). Never throws.
+    /// </summary>
+    private async Task<bool> InvokeBackgroundFailureAsync(DbTransportDelivery delivery, Exception exception)
     {
         if (_subscriberOptions.OnBackgroundFailure is null)
-            return;
+            return false;
 
         try
         {
             delivery.Headers.TryGetValue(_options.CorrelationIdHeader, out var correlationId);
             var context = new DbBackgroundFailureContext(delivery.Queue, _role.ToString(), delivery.Attempt, correlationId, exception);
             await _subscriberOptions.OnBackgroundFailure(context).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex)
         {
             SafeLog.Try((Self: this, Error: ex), static s => s.Self._logger.LogError(s.Error, "{Provider} OnBackgroundFailure callback threw for {Role}.", s.Self._providerName, s.Self._role));
+            return false;
         }
     }
 
@@ -1015,18 +1049,16 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
 
         // BackgroundDrainTimeout is the whole spend the shutdown-budget validator sums for this
         // dispatcher, so it is split rather than exceeded: most of it lets queued and running
-        // handlers finish, and the rest is RESERVED for the post-lapse routing the worker loop
-        // performs once cancelled (dead-letter + OnBackgroundFailure for every entry still
-        // queued). That routing used to be fire-and-forget with no budget at all: DisposeAsync
-        // returned, the subscriber and then the host finished stopping, and the already-ACKed
-        // entries the workers were only starting to bury vanished with no record — the very
-        // loss docs/transport-semantics.md promises this path prevents.
+        // handlers finish, and the rest is RESERVED for routing (dead-letter + OnBackgroundFailure)
+        // whatever is still queued once it lapses.
         var routingReserve = TimeSpan.FromTicks(_subscriberOptions.BackgroundDrainTimeout.Ticks / 4);
         var drainBudget = _subscriberOptions.BackgroundDrainTimeout - routingReserve;
+        var workers = Task.WhenAll(_backgroundWorkers!);
         try
         {
-            await Task.WhenAll(_backgroundWorkers!).WaitAsync(drainBudget).ConfigureAwait(false);
+            await workers.WaitAsync(drainBudget).ConfigureAwait(false);
             _backgroundCts!.Dispose();
+            return;
         }
         catch (TimeoutException)
         {
@@ -1055,55 +1087,6 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                         s.Budget);
                 }
             });
-
-            var reserveStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            try
-            {
-                await Task.WhenAll(_backgroundWorkers!).WaitAsync(routingReserve).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                SafeLog.Try((Self: this, Reserve: routingReserve), static s =>
-                {
-                    if (s.Self._options.DeadLetterEnabled)
-                    {
-                        s.Self._logger.LogError(
-                            "{Provider} background workers for {Role} did not finish dead-lettering the undrained entries within the reserved {Reserve}; entries still queued at process exit are lost (their rows were deleted by the early ACK).",
-                            s.Self._providerName,
-                            s.Self._role,
-                            s.Reserve);
-                    }
-                    else
-                    {
-                        s.Self._logger.LogError(
-                            "{Provider} background workers for {Role} did not finish reporting the undrained entries within the reserved {Reserve}; entries still queued at process exit are lost (their rows were deleted by the early ACK, and DeadLetterEnabled is false).",
-                            s.Self._providerName,
-                            s.Self._role,
-                            s.Reserve);
-                    }
-                });
-
-                // The workers are still running and observe _backgroundCts.Token inside ReadAllAsync, so disposing
-                // it now would throw ObjectDisposedException inside them. Dispose once they actually finish, off
-                // the shutdown path, so the source is not leaked either.
-                _ = Task.WhenAll(_backgroundWorkers!).ContinueWith(
-                    _ => _backgroundCts.Dispose(),
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-                return;
-            }
-            catch (Exception ex)
-            {
-                SafeLog.Try((Self: this, Error: ex), static s => s.Self._logger.LogDebug(s.Error, "{Provider} background worker drain for {Role} ended with an error.", s.Self._providerName, s.Self._role));
-
-                // Every worker has finished, at least one by faulting: route what it left queued
-                // with whatever is left of the reserve.
-                await RouteStrandedAsync(routingReserve - System.Diagnostics.Stopwatch.GetElapsedTime(reserveStart)).ConfigureAwait(false);
-            }
-
-            // WhenAll completed one way or the other, so every worker has finished.
-            _backgroundCts.Dispose();
         }
         catch (Exception ex)
         {
@@ -1114,22 +1097,175 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             SafeLog.Try((Self: this, Error: ex), static s => s.Self._logger.LogDebug(s.Error, "{Provider} background worker drain for {Role} ended with an error.", s.Self._providerName, s.Self._role));
             _backgroundCts!.Dispose();
             await RouteStrandedAsync(routingReserve).ConfigureAwait(false);
+            return;
+        }
+
+        // What is still queued is routed HERE, not left to the worker loop. An entry still queued
+        // when the drain lapses means every worker is inside a handler (an idle one would have taken
+        // it), and the handler takes no token: the loop's own routing runs only once some handler
+        // happens to return, by then usually after this method has returned and the process is gone.
+        // The early ACK deleted those rows, so nothing redelivers them. A worker that does come free
+        // routes entries too; each one is read exactly once.
+        //
+        // EVERY copy is written before ANY report is made: the report awaits the user's
+        // OnBackgroundFailure, and between two burials one slow callback (an alert stuck on HTTP)
+        // would spend the reserve the remaining copies need.
+        using var reserve = new CancellationTokenSource(routingReserve);
+        var unrecorded = await RouteQueuedAsync(reserve.Token).ConfigureAwait(false);
+        try
+        {
+            // What remains of the reserve lets a handler that honors the cancellation account for its
+            // own job, and a freed worker for the entry it took.
+            await workers.WaitAsync(reserve.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (reserve.IsCancellationRequested)
+        {
+            // Some worker is still inside its handler.
+        }
+        catch (Exception ex)
+        {
+            SafeLog.Try((Self: this, Error: ex), static s => s.Self._logger.LogDebug(s.Error, "{Provider} background worker drain for {Role} ended with an error.", s.Self._providerName, s.Self._role));
+        }
+
+        LogUnrecorded(unrecorded + _backgroundQueue.Reader.Count, routingReserve);
+
+        // Workers still running hold the source's token, so it is disposed only once they have all
+        // finished: at once when they have, otherwise off the shutdown path.
+        _ = workers.ContinueWith(
+            _ => _backgroundCts.Dispose(),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Routes the entries still queued once the drain budget has lapsed, within
+    /// <paramref name="reserve"/>: every dead-letter copy first, then every OnBackgroundFailure
+    /// report. Returns how many of them end with no record at all — no copy, and no report that
+    /// completed. An entry the reserve left unread stays queued, for a worker that still comes free.
+    /// </summary>
+    private async Task<int> RouteQueuedAsync(CancellationToken reserve)
+    {
+        // With every worker finished by now (one of them by faulting, or the queue would be empty)
+        // the entries were stranded rather than outrun by the budget, and their record says so.
+        var (notStarted, why) = Array.TrueForAll(_backgroundWorkers!, static worker => worker.IsCompleted)
+            ? (NoWorkerLeft(), NoWorkerLeftReason)
+            : (DrainLapsed(), DrainLapsedReason);
+
+        var routed = new List<(DbTransportDelivery Delivery, bool HasCopy)>();
+        while (!reserve.IsCancellationRequested && _backgroundQueue!.Reader.TryRead(out var delivery))
+        {
+            var hasCopy = await WithinReserveAsync(BuryUnstartedAsync(delivery, notStarted, why, reserve), reserve).ConfigureAwait(false);
+            routed.Add((delivery, hasCopy));
+        }
+
+        return await ReportInTurnAsync(routed, notStarted, reserve).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Reports <paramref name="entries"/> to OnBackgroundFailure, in order, and off the stop path (see
+    /// <see cref="StopTimeReports"/>): the callback is user code, and one that holds its thread would
+    /// hold the stop with it. Each report is awaited before the next one is made for as long as
+    /// <paramref name="reserve"/> lasts; the rest are still made in turn after that, only no longer
+    /// awaited, since a report may be a job's only record. Returns how many entries have no record when
+    /// the stop goes on: no dead-letter copy, and no report that completed.
+    /// </summary>
+    private async Task<int> ReportInTurnAsync(
+        List<(DbTransportDelivery Delivery, bool HasCopy)> entries,
+        OperationCanceledException notStarted,
+        CancellationToken reserve)
+    {
+        var unrecorded = entries.Count(static entry => !entry.HasCopy);
+        if (entries.Count == 0 || _subscriberOptions.OnBackgroundFailure is null)
+            return unrecorded;
+
+        await StopTimeReports.RunAsync(
+            async () =>
+            {
+                foreach (var (delivery, hasCopy) in entries)
+                {
+                    var reported = await WithinReserveAsync(InvokeBackgroundFailureAsync(delivery, notStarted), reserve).ConfigureAwait(false);
+                    if (reported && !hasCopy)
+                        Interlocked.Decrement(ref unrecorded);
+                }
+            },
+            reserve).ConfigureAwait(false);
+
+        // A callback that still holds the loop's thread leaves it running.
+        return Volatile.Read(ref unrecorded);
+    }
+
+    /// <summary>
+    /// Waits for <paramref name="work"/> — a burial or a report, neither of which ever faults — only
+    /// until <paramref name="reserve"/> runs out, then answers <c>false</c> and lets it run on. The
+    /// token alone is not a bound: a callback takes none, and a driver may hold a cancelled command
+    /// until the server answers the cancel. It bounds the task only, not what runs before there is
+    /// one: user code that may block belongs in <see cref="ReportInTurnAsync"/>.
+    /// </summary>
+    private static async Task<bool> WithinReserveAsync(Task<bool> work, CancellationToken reserve)
+    {
+        try
+        {
+            return await work.WaitAsync(reserve).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (reserve.IsCancellationRequested)
+        {
+            return false;
         }
     }
 
     /// <summary>
-    /// Routes (dead-letter, then OnBackgroundFailure) every entry still queued once all background
-    /// workers have finished with at least one of them faulted, bounded by <paramref name="budget"/>
-    /// like the rest of the drain.
+    /// The one Error for the already-ACKed entries a stop leaves with no record: still queued when
+    /// the reserve ran out, or read with neither a dead-letter copy nor a completed report.
+    /// </summary>
+    private void LogUnrecorded(int count, TimeSpan routingReserve)
+    {
+        if (count == 0)
+            return;
+
+        SafeLog.Try((Self: this, Count: count, Reserve: routingReserve), static s =>
+        {
+            if (s.Self._options.DeadLetterEnabled)
+            {
+                s.Self._logger.LogError(
+                    "{Provider} dispatcher for {Role} did not finish dead-lettering the undrained entries within the reserved {Reserve}: {Count} already-ACKed message(s) have neither a dead-letter copy nor a completed OnBackgroundFailure report and are lost at process exit (their rows were deleted by the early ACK).",
+                    s.Self._providerName,
+                    s.Self._role,
+                    s.Reserve,
+                    s.Count);
+            }
+            else
+            {
+                s.Self._logger.LogError(
+                    "{Provider} dispatcher for {Role} did not finish reporting the undrained entries within the reserved {Reserve}: {Count} already-ACKed message(s) have no completed OnBackgroundFailure report and are lost at process exit (their rows were deleted by the early ACK, and DeadLetterEnabled is false).",
+                    s.Self._providerName,
+                    s.Self._role,
+                    s.Reserve,
+                    s.Count);
+            }
+        });
+    }
+
+    /// <summary>
+    /// Routes (dead-letter, then OnBackgroundFailure) every entry still queued when all background
+    /// workers had finished before the drain budget lapsed, at least one of them by faulting;
+    /// bounded by <paramref name="budget"/> like the rest of the drain. What the budget does not cover
+    /// runs on while the host goes on stopping.
     /// </summary>
     private async Task RouteStrandedAsync(TimeSpan budget)
     {
+        var notStarted = NoWorkerLeft();
+        using var reserve = new CancellationTokenSource(budget);
+        var burials = BuryStrandedAsync(notStarted);
+        var reports = ReportStrandedAsync(burials, notStarted, reserve.Token);
         try
         {
-            await RouteEveryStrandedEntryAsync().WaitAsync(budget > TimeSpan.Zero ? budget : TimeSpan.Zero).ConfigureAwait(false);
+            await burials.WaitAsync(budget).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
+            // Its own timer may not have fired yet, and nobody waits for the reports made from here on.
+            await reserve.CancelAsync().ConfigureAwait(false);
             SafeLog.Try((Self: this, Error: ex, Budget: budget), static s =>
             {
                 if (s.Self._options.DeadLetterEnabled)
@@ -1151,20 +1287,30 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                         s.Budget);
                 }
             });
+            return;
         }
+
+        LogUnrecorded(await reports.ConfigureAwait(false), budget);
     }
 
-    private async Task RouteEveryStrandedEntryAsync()
+    private async Task<List<(DbTransportDelivery Delivery, bool HasCopy)>> BuryStrandedAsync(OperationCanceledException notStarted)
     {
+        var stranded = new List<(DbTransportDelivery Delivery, bool HasCopy)>();
         while (_backgroundQueue!.Reader.TryRead(out var delivery))
         {
-            await RouteUnstartedAsync(
-                    delivery,
-                    new OperationCanceledException("No background worker was left to handle this already-ACKed message before the dispatcher stopped."),
-                    "no background worker was left to start it")
-                .ConfigureAwait(false);
+            var hasCopy = await BuryUnstartedAsync(delivery, notStarted, NoWorkerLeftReason, CancellationToken.None).ConfigureAwait(false);
+            stranded.Add((delivery, hasCopy));
         }
+
+        return stranded;
     }
+
+    // Every copy before any report, for the same reason as in DisposeAsync.
+    private async Task<int> ReportStrandedAsync(
+        Task<List<(DbTransportDelivery Delivery, bool HasCopy)>> burials,
+        OperationCanceledException notStarted,
+        CancellationToken reserve)
+        => await ReportInTurnAsync(await burials.ConfigureAwait(false), notStarted, reserve).ConfigureAwait(false);
 }
 
 /// <summary>
@@ -1196,6 +1342,14 @@ internal static class DbCorrelationIdExtractor
 /// batch per window, a hard ceiling a poison storm outgrew), only PostgreSQL was guarded (the other
 /// two reported a COMMITTED publish as failed when the prune threw, and the caller's retry ran the
 /// job twice). Each store now supplies only its one-batch delete.
+/// <para>
+/// A publish inside the caller's transaction neither runs the prune nor waits for it: the prune starts
+/// once that transaction has ended. As a part of the transaction, a failed delete would do harm that
+/// swallowing it does not undo (see <see cref="DbAmbientTransaction"/>). And on a session of its own
+/// it could wait for the locks the transaction holds until the caller ends it, while the caller waits
+/// for the publish: on SQL Server the publish's own insert is enough, as it locks the next key of the
+/// index, which may be that of a dead letter the prune deletes.
+/// </para>
 /// </summary>
 internal static class DbDeadLetterPrune
 {
@@ -1203,31 +1357,189 @@ internal static class DbDeadLetterPrune
     public static readonly TimeSpan Throttle = TimeSpan.FromMinutes(1);
 
     /// <summary>
-    /// Runs the prune when <paramref name="retention"/> is set and the throttle window has elapsed;
-    /// never throws (see <see cref="AsyncResponse.Internal.OpportunisticPrune.DrainQuietlyAsync"/>).
+    /// Runs the prune when <paramref name="retention"/> is set and the throttle window has elapsed, or
+    /// leaves it to the end of <paramref name="ambient"/> and returns at once; never throws (see
+    /// <see cref="AsyncResponse.Internal.OpportunisticPrune.DrainQuietlyAsync"/>).
     /// </summary>
     /// <param name="lastStamp">The store's throttle stamp (monotonic; 0 = never pruned).</param>
     /// <param name="retention">The configured <c>DeadLetterRetention</c>; <c>null</c> keeps dead letters forever.</param>
     /// <param name="pruneBatch">Deletes one bounded batch of over-retention dead letters and returns the count.</param>
     /// <param name="logger">The store's logger, when DI supplied one.</param>
     /// <param name="providerName">Provider display name for the log subject.</param>
-    /// <param name="cancellationToken">The publisher's token.</param>
+    /// <param name="ambient">The publisher's transaction, read before the publish's first <c>await</c>.</param>
+    /// <param name="storeLifetime">The store's token, for a prune that outlives the publish.</param>
+    /// <param name="cancellationToken">The publisher's token, for a prune the publish waits for.</param>
     public static Task RunIfDueAsync(
         ref long lastStamp,
         TimeSpan? retention,
         Func<TimeSpan, CancellationToken, Task<int>> pruneBatch,
         ILogger? logger,
         string providerName,
+        DbAmbientTransaction ambient,
+        CancellationToken storeLifetime,
         CancellationToken cancellationToken)
     {
         if (retention is not { } keep || !AsyncResponse.Internal.OpportunisticPrune.ShouldRun(ref lastStamp, Throttle))
             return Task.CompletedTask;
 
-        return AsyncResponse.Internal.OpportunisticPrune.DrainQuietlyAsync(
-            token => pruneBatch(keep, token),
+        return RunAsync(keep, pruneBatch, logger, providerName, ambient, storeLifetime, cancellationToken);
+    }
+
+    // Apart from the throttle check above, so that a publish that does not prune allocates no closure.
+    private static Task RunAsync(
+        TimeSpan retention,
+        Func<TimeSpan, CancellationToken, Task<int>> pruneBatch,
+        ILogger? logger,
+        string providerName,
+        DbAmbientTransaction ambient,
+        CancellationToken storeLifetime,
+        CancellationToken cancellationToken)
+    {
+        if (!ambient.Exists)
+            return DrainAsync(cancellationToken);
+
+        ambient.RunOnceEnded(DrainAsync, storeLifetime);
+        return Task.CompletedTask;
+
+        Task DrainAsync(CancellationToken drainToken) => AsyncResponse.Internal.OpportunisticPrune.DrainQuietlyAsync(
+            token => pruneBatch(retention, token),
             logger,
             $"{providerName} transport dead-letter prune",
-            cancellationToken);
+            drainToken);
+    }
+}
+
+/// <summary>
+/// The caller's ambient <see cref="System.Transactions.Transaction"/>, and how store work stays out of
+/// it.
+/// <para>
+/// Npgsql and SqlClient enlist a connection in the ambient transaction when it OPENS. A publish wants
+/// exactly that — the job then commits with the caller's own writes (docs/postgresql.md,
+/// docs/sqlserver.md) — but two pieces of work ride on a publish without being part of it. The
+/// dead-letter prune swallows its failures, and inside the caller's transaction a swallowed failure
+/// is not harmless: PostgreSQL has aborted the transaction by then, answers the later COMMIT with a
+/// rollback, and Npgsql reports neither, so the job and the caller's writes vanish without an
+/// exception. The startup DDL belongs to the store, not to whichever caller needed it first: rolled
+/// back with that caller, it takes the table away from a store that already latched it as created
+/// (and Npgsql refuses to begin the DDL's own transaction on an enlisted connection at all).
+/// </para>
+/// </summary>
+internal readonly struct DbAmbientTransaction
+{
+    // Null with Exists set: there is one, but it cannot be reached (see Current).
+    private readonly System.Transactions.Transaction? _transaction;
+
+    private DbAmbientTransaction(bool exists, System.Transactions.Transaction? transaction)
+    {
+        Exists = exists;
+        _transaction = transaction;
+    }
+
+    /// <summary>Whether the caller has one.</summary>
+    public bool Exists { get; }
+
+    /// <summary>
+    /// The transaction ambient right now. Read it before the first <c>await</c>: a
+    /// <see cref="System.Transactions.TransactionScope"/> without async flow is current on the thread
+    /// that created it only, and a connection whose opening starts there does join it.
+    /// </summary>
+    public static DbAmbientTransaction Current
+    {
+        get
+        {
+            try
+            {
+                var transaction = System.Transactions.Transaction.Current;
+                return new DbAmbientTransaction(transaction is not null, transaction);
+            }
+            catch (InvalidOperationException)
+            {
+                // The caller's scope is complete but not disposed yet, a state in which reading Current
+                // throws. It is still the caller's scope.
+                return new DbAmbientTransaction(exists: true, transaction: null);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="work"/> with no ambient transaction, for all of its asynchronous flow;
+    /// calls it directly when there is none to hide.
+    /// </summary>
+    public static Task RunSuppressedAsync(Func<Task> work)
+        => Current.Exists ? RunInSuppressedScopeAsync(work) : work();
+
+    private static async Task RunInSuppressedScopeAsync(Func<Task> work)
+    {
+        using var scope = new System.Transactions.TransactionScope(
+            System.Transactions.TransactionScopeOption.Suppress,
+            System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
+        await work().ConfigureAwait(false);
+        scope.Complete();
+    }
+
+    /// <summary>
+    /// Has <paramref name="work"/> start once this transaction has ended, whatever its outcome; at
+    /// once when that has happened already, or when it cannot be told. Returns without waiting, and
+    /// never throws.
+    /// <para>
+    /// The work runs on a pool thread, never on the one that ends the transaction: that one is still
+    /// inside the caller's commit when the event is raised. It gets none of the caller's execution
+    /// context either, and so no ambient transaction.
+    /// </para>
+    /// </summary>
+    /// <param name="work">Must not throw, and its task must not fault: nobody awaits it.</param>
+    /// <param name="lifetime">Handed to the work, which is not started any more once this has fired.</param>
+    public void RunOnceEnded(Func<CancellationToken, Task> work, CancellationToken lifetime)
+    {
+        if (_transaction is { } transaction)
+        {
+            try
+            {
+                // For a transaction that has ended already, this calls the handler before it returns.
+                transaction.TransactionCompleted += (_, _) => Start(work, lifetime);
+                return;
+            }
+            catch (Exception)
+            {
+                // The caller has disposed it, or it is in no state to take a handler.
+            }
+        }
+
+        Start(work, lifetime);
+
+        static void Start(Func<CancellationToken, Task> work, CancellationToken lifetime)
+        {
+            if (!lifetime.IsCancellationRequested)
+                ThreadPool.UnsafeQueueUserWorkItem(static start => _ = start.Work(start.Lifetime), (Work: work, Lifetime: lifetime), preferLocal: false);
+        }
+    }
+}
+
+/// <summary>
+/// The failure text of a dead-letter copy (its <c>AR-DeadLetter-Reason</c> header and its reason
+/// column), made safe to store whatever the handler threw. The copy can be the job's only record —
+/// after an early ACK its row is already gone — and an exception's <c>Message</c> is user code and
+/// user data. Taken as it is, an override that throws or answers <c>null</c>, half a surrogate pair
+/// where a string was cut through an emoji (the PostgreSQL and MongoDB clients encode strictly and
+/// refuse it), or a quoted payload that takes the copy past the server's document limit would each
+/// make the burial fail.
+/// </summary>
+internal static class DbDeadLetterReason
+{
+    /// <summary>Longest reason kept, in UTF-16 code units (Kafka and Redis dispatcher parity).</summary>
+    internal const int MaxLength = 4096;
+
+    /// <summary>The text for <paramref name="exception"/>: its message, or its type name when that cannot be read.</summary>
+    public static string For(Exception exception)
+    {
+        var text = PortableText.TruncateWellFormed(
+            AsyncResponseDiagnostics.SafeDescription(exception, exception.GetType().Name),
+            MaxLength);
+
+        // The replacing encoder writes U+FFFD for each unpaired surrogate and keeps everything else.
+        return PortableText.IndexOfIllFormedUtf16(text) < 0
+            ? text
+            : System.Text.Encoding.UTF8.GetString(System.Text.Encoding.UTF8.GetBytes(text));
     }
 }
 

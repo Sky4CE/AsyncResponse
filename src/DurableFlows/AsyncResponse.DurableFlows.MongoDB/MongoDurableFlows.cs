@@ -669,9 +669,9 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IDisposable
     /// <summary>
     /// Server clock for the one write that cannot compute it in place: plain inserts evaluate no
     /// pipeline, so <c>$$NOW</c> is out of reach. <c>hello</c> is answered by every supported
-    /// server (the 4.2+ floor the <c>$$NOW</c> filters already require) and carries the node's
-    /// <c>localTime</c>; reading it from the primary keeps the authority the same node whose
-    /// <c>$$NOW</c> the filters evaluate against.
+    /// server (MongoDB 4.4.2 or newer: the driver refuses servers before 4.4, and 4.4.0 and 4.4.1
+    /// do not know the command) and carries the node's <c>localTime</c>; reading it from the
+    /// primary keeps the authority the same node whose <c>$$NOW</c> the filters evaluate against.
     /// </summary>
     private async Task<DateTime> ReadServerNowAsync(CancellationToken cancellationToken)
     {

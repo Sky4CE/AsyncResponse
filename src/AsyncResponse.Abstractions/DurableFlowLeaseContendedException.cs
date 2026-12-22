@@ -1,8 +1,9 @@
 namespace AsyncResponse;
 
 /// <summary>
-/// Thrown when a durable-flow wake-up could not acquire the execution lease and found no proof
-/// that the run is executing on a live worker.
+/// Thrown when a durable-flow wake-up could not acquire the execution lease and cannot be
+/// acknowledged as a duplicate either: it found no proof that the run is executing on a live worker,
+/// or it proved a live worker that is executing <em>this same job</em>.
 /// <para>
 /// A held lease is not proof of a live holder: the holder may have died inside its unexpired
 /// lease window, and the message being handled is then very likely the run's only remaining
@@ -14,6 +15,12 @@ namespace AsyncResponse;
 /// runs as <see cref="FlowRunStatus.Running"/> forever.
 /// </para>
 /// <para>
+/// In the second case a broker in-flight ceiling lapsed under a running handler and the broker
+/// handed the same job out again. The holder is alive, but this delivery is the only copy of the
+/// wake-up the broker still has: acknowledged, nothing would be redelivered if the holder's process
+/// ended.
+/// </para>
+/// <para>
 /// Throwing keeps the wake-up with the worker transport, whose retry policy redelivers it and
 /// whose dead-letter queue is the alarm if the contention never resolves.
 /// </para>
@@ -23,8 +30,8 @@ public sealed class DurableFlowLeaseContendedException : InvalidOperationExcepti
     /// <summary>Creates the exception for <paramref name="flowId"/>.</summary>
     public DurableFlowLeaseContendedException(string flowId, string reason)
         : base(
-            $"Durable flow '{flowId}' wake-up could not acquire the execution lease and cannot prove the run is executing elsewhere ({reason}). " +
-            "The wake-up is not acknowledged; the worker transport redelivers it.")
+            $"Durable flow '{flowId}' wake-up could not acquire the execution lease and cannot be acknowledged as a duplicate ({reason}). " +
+            "The worker transport keeps it and redelivers it.")
     {
         FlowId = flowId;
         Reason = reason;

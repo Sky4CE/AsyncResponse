@@ -7,9 +7,9 @@ namespace AsyncResponse.Channels.SqlServer;
 
 /// <summary>One stored response envelope row/document as the channel store returns it.</summary>
 /// <remarks>
-/// <c>EnvelopeJson</c> is the stored envelope, or <c>null</c> for a row the dispatch sweep loaded header-only (an
-/// already-acknowledged row — see <see cref="SqlServerChannelSql.LoadMessagesAsync"/>); the
-/// sweep hydrates the few such rows it still has to deliver through
+/// <c>EnvelopeJson</c> is the stored envelope, or <c>null</c> for a row the dispatch sweep loaded header-only (one
+/// already acknowledged or claimed for recovery — see <see cref="SqlServerChannelSql.LoadMessagesAsync"/>); the
+/// sweep hydrates the few such rows it still has to offer through
 /// <see cref="SqlServerChannelSql.LoadMessagesByIdAsync"/> before handing them to a waiter.
 /// </remarks>
 internal readonly record struct SqlServerChannelMessage(
@@ -257,7 +257,8 @@ internal sealed class SqlServerChannelSql
                     new("registration_id", "uniqueidentifier", Nullable: false),
                     new("state_json", "nvarchar(max)", Nullable: false),
                     new("expires_at", "datetime2(7)", Nullable: false),
-                    new("registered_at", "datetime2(7)", Nullable: false, DefaultExpression: "(sysutcdatetime())")
+                    // No default required: the one statement that writes this table names the column.
+                    new("registered_at", "datetime2(7)", Nullable: false)
                 ],
                 PrimaryKey: ["correlation_id", "registration_id"]),
                 new(_options.MessageTable, SqlServerObjectKind.Table,
@@ -302,6 +303,7 @@ internal sealed class SqlServerChannelSql
             await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
             bool hasColumn;
             bool hasSequence;
+            var absentTables = new List<string>();
             // The probe's command and reader are scoped so they are disposed before the relation
             // verification below reuses this connection — no MARS, one active command at a time.
             await using (var command = connection.CreateCommand())
@@ -310,13 +312,34 @@ internal sealed class SqlServerChannelSql
                     $"""
                     SELECT
                       CASE WHEN COL_LENGTH(N'{MessageTable}', N'acked_seq') IS NOT NULL THEN 1 ELSE 0 END,
-                      CASE WHEN EXISTS (SELECT 1 FROM sys.sequences WHERE name = N'{AckSequenceName}' AND schema_id = SCHEMA_ID(N'{_options.SchemaName}')) THEN 1 ELSE 0 END;
+                      CASE WHEN EXISTS (SELECT 1 FROM sys.sequences WHERE name = N'{AckSequenceName}' AND schema_id = SCHEMA_ID(N'{_options.SchemaName}')) THEN 1 ELSE 0 END,
+                      CASE WHEN OBJECT_ID(N'{RecoveryTable}') IS NOT NULL THEN 1 ELSE 0 END,
+                      CASE WHEN OBJECT_ID(N'{MessageTable}') IS NOT NULL THEN 1 ELSE 0 END,
+                      CASE WHEN OBJECT_ID(N'{SubscriberTable}') IS NOT NULL THEN 1 ELSE 0 END;
                     """;
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
                 await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
                 hasColumn = reader.GetInt32(0) == 1;
                 hasSequence = reader.GetInt32(1) == 1;
+                if (reader.GetInt32(2) == 0)
+                    absentTables.Add(RecoveryTable);
+                if (reader.GetInt32(3) == 0)
+                    absentTables.Add(MessageTable);
+                if (reader.GetInt32(4) == 0)
+                    absentTables.Add(SubscriberTable);
             }
+            // Before the upgrade message below: the schema was not created yet (or only in part),
+            // and that message's ALTER TABLE cannot run on a table that does not exist. SQL Server
+            // hides an object from a login without any permission on it, so the two look the same.
+            if (absentTables.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "The SQL Server channel schema is managed manually (AutoCreateSchema = false), but these channel tables do not exist, " +
+                    $"or this login has no permission on them: {string.Join(", ", absentTables)}. Create the channel's tables, sequence " +
+                    "and indexes with the script in docs/sqlserver.md, section 'Creating the channel tables yourself', or grant the " +
+                    "login the rights in section 'Rights of the runtime login'. The next channel operation checks again.");
+            }
+
             if (!hasColumn || !hasSequence)
             {
                 throw new InvalidOperationException(
@@ -400,7 +423,9 @@ internal sealed class SqlServerChannelSql
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        command.CommandText = $"DELETE FROM {RecoveryTable} WHERE correlation_id = @correlation_id AND registration_id = @registration_id;";
+        // SET NOCOUNT OFF: the row count is this method's answer, and under a server-wide
+        // 'user options' default of NOCOUNT the driver reports -1, which read as "not deleted".
+        command.CommandText = $"SET NOCOUNT OFF; DELETE FROM {RecoveryTable} WHERE correlation_id = @correlation_id AND registration_id = @registration_id;";
         command.Parameters.AddWithValue("@correlation_id", correlationId);
         command.Parameters.AddWithValue("@registration_id", registrationId);
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
@@ -517,15 +542,16 @@ internal sealed class SqlServerChannelSql
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        // The envelope travels only for rows nobody has acknowledged yet. Acknowledged rows are
-        // the consumed history the sweep re-reads on every tick (they stay in the result set so a
-        // fan-out waiter in ANOTHER process still receives them): shipping their bodies with each
-        // sweep made a long-lived progress subscription's cost grow with its whole retained
-        // history. The shared sweep fetches the envelope by id for the rare acknowledged row a
-        // live subscription has not seen.
+        // The envelope travels only for rows that are still open: neither acknowledged nor claimed
+        // for recovery. Acknowledged rows are the consumed history the sweep re-reads on every tick
+        // (they stay in the result set so a fan-out waiter in ANOTHER process still receives them):
+        // shipping their bodies with each sweep made a long-lived progress subscription's cost grow
+        // with its whole retained history. A recovery-claimed row never gets an acked_at, so it
+        // stays in that re-read for good, although no waiter can be given it any more. The shared
+        // sweep fetches the envelope by id for the rare such row a live subscription has not seen.
         command.CommandText =
             $"""
-            SELECT id, correlation_id, CASE WHEN acked_at IS NULL THEN envelope_json END, created_at, acked_at, acked_seq
+            SELECT id, correlation_id, CASE WHEN acked_at IS NULL AND recovery_claimed = 0 THEN envelope_json END, created_at, acked_at, acked_seq
             FROM {MessageTable}
             WHERE correlation_id = @correlation_id
               AND created_at >= @since
@@ -553,8 +579,8 @@ internal sealed class SqlServerChannelSql
     /// <summary>
     /// The full rows (envelope included) for <paramref name="ids"/> under
     /// <paramref name="correlationId"/>, in sweep order — how the dispatch sweep hydrates the
-    /// header-only acknowledged rows it still has to deliver. A row pruned between the sweep's
-    /// page and this read is simply absent.
+    /// header-only rows (acknowledged or claimed for recovery) it still has to offer to a waiter.
+    /// A row pruned between the sweep's page and this read is simply absent.
     /// </summary>
     public async Task<IReadOnlyList<SqlServerChannelMessage>> LoadMessagesByIdAsync(
         string correlationId,
@@ -639,8 +665,13 @@ internal sealed class SqlServerChannelSql
     /// when recovery owns the message, so a slow-but-live waiter does not deliver a response the
     /// recovery callback already handled. Multiple processes may each win this claim, preserving
     /// cross-process fan-out, because it gates only on <c>recovery_claimed</c>, not on <c>acked_at</c>.
+    /// <para>
+    /// <paramref name="onSending"/> runs right before the claim's command is sent, and
+    /// <paramref name="cancellationToken"/> stops the claim only until then. A claim that fails
+    /// earlier left the message as it was; one that fails later may have been applied.
+    /// </para>
     /// </summary>
-    public async Task<bool> TryClaimForDeliveryAsync(Guid messageId, CancellationToken cancellationToken)
+    public async Task<bool> TryClaimForDeliveryAsync(Guid messageId, CancellationToken cancellationToken, Action? onSending = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -663,7 +694,8 @@ internal sealed class SqlServerChannelSql
             WHERE id = @id AND recovery_claimed = 0 AND expires_at > SYSUTCDATETIME();
             """;
         command.Parameters.AddWithValue("@id", messageId);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        onSending?.Invoke();
+        var result = await command.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(false);
         return result is not null and not DBNull;
     }
 

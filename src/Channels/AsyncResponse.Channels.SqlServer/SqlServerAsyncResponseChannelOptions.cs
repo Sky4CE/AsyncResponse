@@ -91,8 +91,9 @@ public sealed class SqlServerAsyncResponseChannelOptions : DurableAsyncResponseC
     public TimeSpan? FullSweepInterval { get; set; }
 
     /// <summary>
-    /// Number of pending response messages loaded per subscribed correlation id per sweep pass.
-    /// Default: 64.
+    /// Rows one query reads when the channel looks for a correlation id's responses. A dispatch
+    /// pass reads up to 16 such pages of new rows and one page of retained history for each
+    /// subscribed correlation id; what is left waits for the id's next pass. Default: 64.
     /// </summary>
     public int PendingMessageBatchSize { get; set; } = 64;
 
@@ -101,7 +102,10 @@ public sealed class SqlServerAsyncResponseChannelOptions : DurableAsyncResponseC
     /// Normal scans keep their forward cursor; reconciliation catches late commits behind it,
     /// including rows already acknowledged by another process. One history page is read per
     /// dispatch pass so a long history cannot monopolize delivery to other correlations.
-    /// Default: 5 seconds; large histories take additional poll intervals to reconcile.
+    /// Default: 5 seconds; large histories take additional poll intervals to reconcile. The channel
+    /// uses at most half of <see cref="DeliveryConfirmationTimeout"/> (while that is longer than one
+    /// <see cref="ActivePollInterval"/>): with no push wake, a response that commits late is found by
+    /// this pass alone, and a later one comes after its publisher has given up on live delivery.
     /// </summary>
     public TimeSpan HistoryReconciliationInterval { get; set; } = TimeSpan.FromSeconds(5);
 

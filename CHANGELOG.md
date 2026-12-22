@@ -11,34 +11,236 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
 
 ## [Unreleased]
 
+### Added
+
+- **Durable timers inside flows** — `IDurableFlowContext.DelayAsync(name, delay)` and
+  `DelayUntilAsync(name, instant)`: checkpointed sleeps whose due time anchors at first
+  execution, so crashes/redeploys resume the remainder. On transports with native delayed
+  delivery a sleeping run *suspends* (the child-flow mechanism) and is woken by a delayed
+  worker job — no worker, execution lease, or memory held while sleeping; the ledger TTL is
+  extended to cover the sleep. Sub-`TimerInProcessThreshold` (new `DurableFlowOptions` knob,
+  default 10 s) remainders — and all timers on non-delayed transports — wait in process under
+  the lease, the same footprint as an awaited step. See
+  [docs/timers-and-scheduling.md](docs/timers-and-scheduling.md).
+- **Delayed worker jobs** — `EnqueueWorkerAsync(..., TimeSpan delay)` overloads on the fluent
+  builder, backed by the new optional `IDelayedWorkerTransport` capability. Native
+  implementations: in-memory (TimeProvider timer wheel), Azure Service Bus (scheduled
+  messages), SQS (`DelaySeconds`; 15-minute hops, standard queues only), PostgreSQL /
+  SQL Server / MongoDB (`available_at` on the queue with database-clock arithmetic).
+  `WorkerJobEnvelope` gains additive `NotBeforeUtc` (due-time stamp) and `LastRedelayRemaining`
+  (re-publish progress baseline) properties; the shared worker-job executor re-publishes early
+  deliveries for the remainder, chunking longer-than-cap delays uniformly, and executes instead
+  of re-publishing when consecutive hops stop shrinking the remainder (persistent clock skew
+  between the stamping and delivery-gating clocks would otherwise loop forever with fresh
+  message ids that never dead-letter). Non-capable transports reject delayed enqueue with
+  guidance at the call site; a transport whose configuration cannot honor the capability
+  advertises `MaxPublishDelay` = zero and counts as non-capable (an SQS FIFO worker queue), so
+  flow timers fall back in process rather than suspending toward a publish that would throw.
+- **Cron-scheduled flows** — `WithScheduledFlow<TFlow, TInput>(name, cron, inputFactory,
+  options)` starts a flow per occurrence with a deterministic run id
+  (`sched:{name}:{occurrenceUtc}`), deduplicated across replicas by the flow store's atomic
+  create — no leader election. Public `CronSchedule` parser (five-field Vixie semantics:
+  lists/ranges/steps/names, the dom/dow rule with Vixie's star flags — OR only when both day
+  fields are explicitly restricted, AND when either is star-shaped like `*/2` — and optional
+  `TimeZoneInfo` with honest DST behavior), validated at registration (duplicate schedule
+  names too). Occurrences missed while
+  no replica ran are skipped by policy.
+- **`AsyncResponse.Testing` package** — deterministic testing kit
+  ([docs/testing.md](docs/testing.md)): `VirtualTimeProvider` (stepwise, due-order virtual
+  clock), `AsyncResponseTestHarness` (full in-memory engine + hosted services on virtual time,
+  `AdvanceAsync`, `SimulateRestartAsync` preserving recovery registrations / ledgers / scheduled
+  jobs — with a `whileDown` hook for outage simulation), `FlowTestHarness` (script replies to
+  awaited steps, observe timers/steps, `StepExecutions` exactly-once assertions,
+  `CrashBeforeStep`/`CrashAfterStep` one-shot `SimulatedCrashException` injection) — all with
+  zero instrumentation in the flow classes under test.
+- **`IDurableFlowExecutionObserver`** — public execution-observation seam (step
+  starting/waiting/completed, run attempt failed, run finished) invoked on the executor path; the
+  Testing harness is built on it and it doubles as a lightweight production telemetry hook.
+  Observer exceptions fail the current execution attempt like a step failure (that contract is
+  the crash-injection mechanism) — except in `OnRunAttemptFailedAsync`, which fires while the
+  attempt's own exception is already propagating and therefore swallows observer throws. A throw
+  from `OnStepWaitingAsync` (the trigger has already sent) fails the attempt but keeps the step's
+  correlation-id breadcrumb, so the redelivered execution re-attaches to the in-flight wait
+  rather than restarting the step fresh and re-sending.
+- **Engine-wide `TimeProvider` seam** — `AddAsyncResponse()` registers `TimeProvider.System`
+  (TryAdd; a host or the test harness can pre-register its own), and every time-driven Core
+  component resolves it: waiter timeouts, execution leases and their renewal, the recovery
+  watchdog, in-memory retry backoff, timers, and schedules.
+
 ### Changed
 
-- **Testing package: a skew-forced in-process timer wait counts as parked.** A wake-up released
-  early by clock skew waits out a remainder above `TimerInProcessThreshold` in process (so it keeps
-  its skew proof), but the harness predicted every such remainder would suspend and counted the
-  job as still running user code, so each step of an `AdvanceAsync` over it spent the settle's
-  whole 500 ms real-time grace. The engine now reports that park to the harness through an
-  internal hook; the regression test that covers it went from ~46 s to ~2 s.
-- **Round-62 review (2026-10-01): the in-process park is reported for every timer that waits in
-  process.** The hook fired only when the remainder after the first-pass checkpoint was still above
-  `TimerInProcessThreshold`, while the harness predicted suspend-or-park from the remainder before
-  that save; a timer whose save took it under the threshold parked with neither signal, and settle
-  again spent its real-time grace on it. The engine now reports every in-process wait.
-- **Round-63 review (2026-10-07): a throwing logging provider no longer skips the lease-less
-  checkpoint of a claimed response.** When the fenced save of an already-claimed step response
-  failed, the rescue logged through the unguarded logger before falling back to the lease-less
-  checkpoint; a provider that threw there dropped the claimed response with the breadcrumb still
-  pointing at a consumed id, and the checkpoint's own warning and error logs could replace the
-  lost-lease signal that hands the flow to its takeover. These log calls are now guarded like the
-  engine's other failure paths.
-- **Round-64 review (2026-10-07): a throwing logging provider no longer fails a committed
-  checkpoint.** The ledger-size warning and the step-completed debug line both ran after the
-  durable save, so a provider that threw there failed a step whose result was already persisted
-  (and the warning band never advanced, so every later save repeated it); the store-outage log in
-  the ancestor-retention extension could replace the store's own exception that the caller
-  classifies; and an awaited step's re-attach debug line and its in-flight-ceiling warning, both
-  logged after its wait was checkpointed (and, for the warning, after the request was sent),
-  faulted the step. All of these are now guarded.
+- **Round-68 review (2026-12-22, whole repository, together with a refresh of every dependency): an
+  awaited step no longer waits out its timeout for an answer another process already recovered, an
+  outage no longer costs a live waiter its recovery registration, and more than a hundred fixes in all.**
+  - *Dependencies — the packages' minimum versions are raised.* Microsoft.Extensions.* and
+    Microsoft.Data.Sqlite 10.0.16, EF Core 8.0.34 (net8.0) / 10.0.16 (net10.0), StackExchange.Redis
+    3.6.0, NATS.Net 3.4.1, RabbitMQ.Client 7.3.1, Confluent.Kafka 2.16.0, Npgsql 10.0.4,
+    Microsoft.Data.SqlClient 7.1.2, MongoDB.Driver 3.14.2, MySqlConnector 3.0.0, Oracle 23.26.401,
+    Microsoft.Azure.Cosmos 3.65.0, AWSSDK.SQS 4.0.100.26, AWSSDK.DynamoDBv2 4.0.110.3 and
+    Google.Cloud.PubSub.V1 3.40.0. The Azure Service Bus and Oracle packages also pin patched
+    `System.Text.Json` / `Microsoft.Bcl.Cryptography` for net8.0. Three client changes reach
+    applications: MySqlConnector 3.0 is a major release; RabbitMQ.Client 7.3 checks the host name of
+    an `amqps://` connection string against the broker's certificate, so a certificate that does not
+    list the alias or IP address in use is now refused; and NATS.Net 3.4 always uses TLS for a
+    `tls://` or `wss://` URL — one such URL in a list requires it of every server, `ws://` is refused
+    when TLS is required, and custom sockets must declare TLS support.
+  - *Behaviour changes to check when upgrading.* With early ACK on **both** subscribers, Azure Service
+    Bus, SQS and Google Pub/Sub now sum both stop paths against `HostShutdownTimeout`, as the other
+    transports already did (their defaults need 50 seconds). `StepAsync<TResult>` and `SetValueAsync`
+    store public fields too: a value tuple used to be stored as `{}`, so a re-run of the flow (for a
+    flow value, already the next `GetValue`) went on with default values. A type that keeps something
+    large or secret in a public field now writes it to the store, and a tuple with an item that JSON can
+    write but not read back, such as an interface, now fails the re-run at its step and throws from
+    `GetValue`. A lazy sequence comes back from its JSON on the first run as well, instead of being
+    evaluated twice; inside a tuple or a record it still is, so call `ToList()` on it there.
+    The Redis and NATS channels throw `RecoveryStateUnconfirmedException` (still an
+    `InvalidOperationException`) while they cannot tell whether a waiter is live. SQS
+    `PublishRetryBaseDelay` defaults to 500 ms (was 50 ms): a configuration that lowers only
+    `PublishRetryMaxDelay` below that must set the base too. The metric
+    `asyncresponse.channel.sweep.duration` uses the tag `channel`, like every other channel metric:
+    adjust dashboards.
+  - *Durable flows.* An awaited step looks at its own ledger while it waits (after one minute, then at
+    doubling gaps of up to fifteen) and continues with a response another process recovered; the same
+    look frees the worker slot of a run failed or suspended elsewhere. Overlapping ledger writes of one
+    execution — progress reports or `SetValueAsync` from parallel work, or during a re-attach — take
+    turns: they could fail the delivery, or leave a ledger that never loaded again. A host suspended for
+    longer than its lease (sleep, a paused VM), or an observer that outlasts it, is no longer followed
+    by the next step's side effect. An awaited step keeps its recovery registration when an execution
+    ends without the answer — a lost lease, also when an `until` predicate finds out because its
+    progress report is refused, or a failure outside the wait — so a response that lands before the
+    re-attach is recovered. A progress report held back is stored before the next local step's body. A
+    failure message is cut at 8,192 characters in the ledger, so one larger than the store's limit no
+    longer leaves the run `Running`. `OnRunAttemptFailedAsync` reports `Running` when the store refused
+    to record a finished run. A flow with a missing dependency fails with the container's message. A
+    step result that JSON cannot read back is reported with a warning on the first run, not only by the
+    failing re-run, and so is a result or a flow value stored without its public fields because JSON
+    cannot write one of them (a delegate, a `NaN`). An awaited step of a child no longer rewrites every
+    ancestor's ledger. A scheduled flow no longer skips an occurrence that fell due during a slow start,
+    and a clock set back no longer silences schedules or progress reports.
+  - *Recovery and messaging.* A response whose channel stays out of reach for the ingress's whole retry
+    ladder (a lost connection, a client timeout, a database failing over) goes back to the transport; it
+    used to fail its waiter when that failure got through just as the channel came back. A late
+    successful response no longer fails its flow because the restarted process has not loaded the
+    payload type's assembly yet; an unresolvable payload type is logged as an error. A payload published
+    as `IAsyncResponsePayload` keeps its data, and the type discriminator its base type declares, instead
+    of arriving as `{}`. A worker job of a newer schema is redelivered instead of acknowledged and lost.
+    `SetException` reaches the waiter on every channel even when the exception's `Message` or
+    `StackTrace` cannot be read. The in-memory channel keeps a registration for the whole wait and shows
+    `Until` the wait's correlation id again. A context propagator's failed cleanup no longer fails a
+    finished job.
+  - *Redis channel.* The failover grace now also covers an outage the client did not report, and any
+    node waiters may have been subscribed on: a replica that carried one, an old primary that is a
+    replica by now or no longer listed. Such a node also keeps a zero subscriber count unknown while it
+    does not answer the liveness probe. A waiter on another node than the one a publish goes to (a
+    replica, after the primary's pub/sub connection was gone for longer than a reconnect takes, or a
+    cluster slot owner demoted in place) no longer makes every progress publish fail: the second publish
+    goes straight to that node.
+  - *NATS channel.* A reconnect is noticed from the answer itself, not only from the client's event. A
+    response is no longer reported as delivered when the publisher's own connection dropped or died
+    before the acknowledgement, or when the server's "no responders" came back too late to be heard.
+    Creating a waiter whose connection is lost meanwhile fails as soon as the client reports it, not up
+    to a minute later, and no longer as a cancellation. A step no longer mistakes a response delivered
+    during its dispose for none.
+  - *Database channels.* A response being claimed while the host stops is delivered instead of lost, and
+    a waiter whose claim had been sent but fails at that moment ends with
+    `AsyncResponseIndeterminateDeliveryException` instead of a cancellation. A hung heartbeat or read on
+    a dead connection no longer routes live waiters to recovery. Bursts for different correlation ids
+    are dispatched up to eight at a time, and a waiter that leaves no longer makes the channel re-read
+    an id's whole history. Responses claimed for recovery no longer resend their envelope on every
+    sweep. A refused waiter leaves no registration behind. **SQL Server** works with a login that has
+    only data rights, finds late-committing responses within the confirmation budget
+    (`HistoryReconciliationInterval` is capped at half of `DeliveryConfirmationTimeout`), reports
+    cancellation as `OperationCanceledException`, and survives a server-wide `NOCOUNT`. **PostgreSQL**
+    stamps a response when its row is written, so a large one no longer sorts behind newer ones.
+    **MongoDB** components on different clusters may share names again (driver 3.14.1+ made startup fail
+    with a false collision), and a host-registered `Guid` serializer or a throwing logger no longer
+    breaks it. With `AutoCreateSchema = false` absent tables are named, and both guides carry the full
+    script.
+  - *Database transports.* A publish inside a `TransactionScope` is no longer rolled back silently by a
+    failed dead-letter prune, nor joined by the startup DDL; the prune starts once the transaction has
+    ended. A SQL Server subscriber's claims no longer fail with error 650 after a `TransactionScope`, or
+    any SERIALIZABLE transaction over the same connection string, left its isolation level on a pooled
+    connection. Early-ACK jobs still queued at a stop are dead-lettered and reported even if every worker
+    is busy; the dead-letter copy is retried through transient faults, and an unreadable exception
+    message no longer prevents it. PostgreSQL and MongoDB push wakes reconnect quickly and pick up jobs
+    published while they were down. MongoDB retries a paused connection pool and removes an unreadable
+    document without scanning.
+  - *RabbitMQ.* Handlers run outside the client's dispatch loop, one at a time as before: jobs waiting
+    behind a running handler no longer run twice when the broker cancels the consumer for
+    `consumer_timeout` (quorum queues on RabbitMQ 4.3+; a delivery held for about
+    `BrokerConsumerTimeout` tells it from a deleted queue, whose waiting jobs still run here), and a
+    stop keeps to its budget (it could overrun by more than twenty seconds), also when it lands while a
+    connection or channel is still being built against a broker that does not answer. A lost consumer's
+    replacement waits at most `BackgroundDrainTimeout`. Disposing the publisher no longer waits for
+    reconnecting publishers.
+  - *Kafka.* Publishing recovers on a new producer after a fatal client error instead of failing until
+    the process restarts. A message that cannot be dead-lettered holds only its own partition; the
+    subscriber no longer restarts, so long jobs elsewhere are not run again. A stop commits every handler
+    that finished, also behind one still running, and a stopping host leaves the group once nothing it
+    could still commit is running. When several replicas stop together, a finished job is committed as
+    long as its partition is with its replica, or comes back while that replica is still in the group; a
+    job whose partition has gone to another replica for good runs again (at-least-once). Jobs without a
+    correlation id spread over the partitions.
+  - *Azure Service Bus, SQS and Google Pub/Sub.* Pub/Sub replaces a client after an error the SDK does
+    not retry, even while handlers run, and one that ends without an error; its response subscriber
+    leaves an early-ACK worker its stop path. A Service Bus message's lock is renewed until its complete
+    or dead-letter has gone through, so a slow one no longer lets a finished job run again; closing a
+    receiver no longer holds a stop for the SDK's sixty seconds, and a failure whose `Message` throws is
+    dead-lettered. SQS retries refused and reset connections and KMS throttling, and warns once when a
+    heartbeat outlives its receipt.
+  - *Every early-ACK transport.* An `OnBackgroundFailure` callback that works synchronously, or blocks,
+    no longer holds a stop past the reserve kept for the reports; the reports it kept from being made
+    are counted in the log.
+  - *Flow stores.* A MySQL server that accepts connections but never answers no longer holds the host
+    start past five seconds; `No Backslash Escapes=true` no longer refuses ledgers that fit; a ledger over
+    `max_allowed_packet` is refused in that variable's name. Cosmos DB requests that find no primary
+    during a failover (503/21015) are repeated for about fifteen seconds. The DynamoDB client the package
+    creates retries at least ten times again (AWSSDK.Core 4.0.103 had cut the default to three).
+  - *Startup and hosting.* A `StateExpiry` at or below the channel's default wait timeout is a startup
+    warning now, not a refusal: an awaited step keeps its ledger for the whole wait whatever its timeout,
+    and only a wait made through `IAsyncResponseBuilder` inside a step can outlast it. A host without a
+    response channel, or with a scheduled flow but no flow store, fails with the setup guidance even when
+    a hosted service needs the missing part, instead of a container error about an internal type. A
+    recovery scan that fails with an exception whose `Message` cannot be read no longer stops the host;
+    the health check reports it as Degraded.
+  - *Testing package.* `AdvanceAsync` no longer moves the virtual clock under running code: a trigger, or
+    one run working while another one parked, could see it jump, so steps timed out, requests were sent
+    twice and timers started 20–30 seconds late. A step whose failure the flow catches, or one still
+    saving its answer, no longer counts as parked, `ReplyAsync` no longer returns the correlation id of a
+    wait the flow has given up, and a simulated restart no longer cuts that save off. Starting a flow
+    under the id of an expired or deleted run no longer answers with the old run's result. The harness
+    validates `ValidateOnStart` options, calls `IHostedLifecycleService`, runs the watchdog without
+    random jitter, and reports a background service that failed: in its timeout messages, and by throwing
+    when it is disposed. `RealTimeGuard` accepts `Timeout.InfiniteTimeSpan`.
+  - *Tests and CI.* The load-test gate fails a scenario that completed no request. The watchdog tests no
+    longer wait out a random start delay of up to 30 seconds. CI artifacts expire after 14 days (on the
+    90-day default they filled the storage quota, and every job failed at its upload). `coverlet`,
+    ReportGenerator and the pinned GitHub Actions are current, and Dependabot no longer proposes the
+    majors `Directory.Packages.props` holds back on purpose.
+- **Round-67 review (2026-10-08, second pass over the round-66 fixes): a stale reconnect no longer
+  ends the Redis failover grace, and RabbitMQ's park-at-cap path closes two gaps.**
+  - *Redis channel.* A `ConnectionRestored` for an earlier blip that is handled after a newer
+    failure of the same node no longer marks that node connected, so the failover grace the newer
+    failure started still covers the liveness probe.
+  - *RabbitMQ.* Parking a delivery at the attempt cap skips a recovered channel object whose
+    delivery token was cancelled (the round-65 "channel gone" check had not reached that path), and
+    a handler exception whose `Message` getter throws no longer fails the dead-letter properties —
+    on the park path or on the early-ACK burial, where it lost the only copy of an ACKed job.
+- **Round-66 review (2026-10-08, fixpoint re-review of the round-65 changes): a renamed child flow
+  no longer fails its parent, and three more fixes.**
+  - *Durable flows.* A parent woken after its child finished no longer fails terminally when the
+    child class was renamed or its input edited since the child was created; the settled child
+    outcome is returned (the breadcrumb already proves the child is this step's).
+  - *RabbitMQ.* An ack-after-handler subscriber's stop-time in-flight wait now reserves the other,
+    early-ACK subscriber's whole stop path (cancel, `BackgroundDrainTimeout`, close) out of
+    `HostShutdownTimeout`, so a mixed worker/response pair no longer cuts the early-ACK
+    subscriber's drain short.
+  - *Database channels.* A dispatch pass that resets for a registration change also consumes a
+    pending local-dispatch-failure rewind, so the next pass no longer resets a second time and
+    re-admits rows that are still queued.
+  - *NATS channel.* A throwing logging provider no longer replaces the retryable "found no
+    responders twice" liveness-contradiction exception or skips its span tag, nor the "could not be
+    probed" outcome of a subscriber probe that faulted.
 - **Round-65 review (2026-10-07, whole-repository seven-perspective review of `6d7e1ae`): the Redis
   worker stream no longer evicts unprocessed jobs, and 32 further findings are fixed.**
   - *Redis transport — behaviour change.* `StreamMaxLength` is now a capacity enforced by refusal,
@@ -121,30 +323,32 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     concluded `success`. CI runs the package-dependency pin check. The retry classifier treats
     SQLite "database is locked" as a flake only in the EF Core storm tests. Integration-test,
     sample AppHost and docker-compose images are pinned by multi-arch digest.
-- **Round-66 review (2026-10-08, fixpoint re-review of the round-65 changes): a renamed child flow
-  no longer fails its parent, and three more fixes.**
-  - *Durable flows.* A parent woken after its child finished no longer fails terminally when the
-    child class was renamed or its input edited since the child was created; the settled child
-    outcome is returned (the breadcrumb already proves the child is this step's).
-  - *RabbitMQ.* An ack-after-handler subscriber's stop-time in-flight wait now reserves the other,
-    early-ACK subscriber's whole stop path (cancel, `BackgroundDrainTimeout`, close) out of
-    `HostShutdownTimeout`, so a mixed worker/response pair no longer cuts the early-ACK
-    subscriber's drain short.
-  - *Database channels.* A dispatch pass that resets for a registration change also consumes a
-    pending local-dispatch-failure rewind, so the next pass no longer resets a second time and
-    re-admits rows that are still queued.
-  - *NATS channel.* A throwing logging provider no longer replaces the retryable "found no
-    responders twice" liveness-contradiction exception or skips its span tag, nor the "could not be
-    probed" outcome of a subscriber probe that faulted.
-- **Round-67 review (2026-10-08, second pass over the round-66 fixes): a stale reconnect no longer
-  ends the Redis failover grace, and RabbitMQ's park-at-cap path closes two gaps.**
-  - *Redis channel.* A `ConnectionRestored` for an earlier blip that is handled after a newer
-    failure of the same node no longer marks that node connected, so the failover grace the newer
-    failure started still covers the liveness probe.
-  - *RabbitMQ.* Parking a delivery at the attempt cap skips a recovered channel object whose
-    delivery token was cancelled (the round-65 "channel gone" check had not reached that path), and
-    a handler exception whose `Message` getter throws no longer fails the dead-letter properties —
-    on the park path or on the early-ACK burial, where it lost the only copy of an ACKed job.
+- **Round-64 review (2026-10-07): a throwing logging provider no longer fails a committed
+  checkpoint.** The ledger-size warning and the step-completed debug line both ran after the
+  durable save, so a provider that threw there failed a step whose result was already persisted
+  (and the warning band never advanced, so every later save repeated it); the store-outage log in
+  the ancestor-retention extension could replace the store's own exception that the caller
+  classifies; and an awaited step's re-attach debug line and its in-flight-ceiling warning, both
+  logged after its wait was checkpointed (and, for the warning, after the request was sent),
+  faulted the step. All of these are now guarded.
+- **Round-63 review (2026-10-07): a throwing logging provider no longer skips the lease-less
+  checkpoint of a claimed response.** When the fenced save of an already-claimed step response
+  failed, the rescue logged through the unguarded logger before falling back to the lease-less
+  checkpoint; a provider that threw there dropped the claimed response with the breadcrumb still
+  pointing at a consumed id, and the checkpoint's own warning and error logs could replace the
+  lost-lease signal that hands the flow to its takeover. These log calls are now guarded like the
+  engine's other failure paths.
+- **Round-62 review (2026-10-01): the in-process park is reported for every timer that waits in
+  process.** The hook fired only when the remainder after the first-pass checkpoint was still above
+  `TimerInProcessThreshold`, while the harness predicted suspend-or-park from the remainder before
+  that save; a timer whose save took it under the threshold parked with neither signal, and settle
+  again spent its real-time grace on it. The engine now reports every in-process wait.
+- **Testing package: a skew-forced in-process timer wait counts as parked.** A wake-up released
+  early by clock skew waits out a remainder above `TimerInProcessThreshold` in process (so it keeps
+  its skew proof), but the harness predicted every such remainder would suspend and counted the
+  job as still running user code, so each step of an `AdvanceAsync` over it spent the settle's
+  whole 500 ms real-time grace. The engine now reports that park to the harness through an
+  internal hook; the regression test that covers it went from ~46 s to ~2 s.
 - **Round-61 review (2026-09-30, re-review of every file changed since `1fc2b20`): a Cosmos DB ledger
   no longer disappears up to a second before it expires, and three documentation gaps are closed.**
   - *Durable flows — Cosmos DB.* Cosmos counts a document's TTL from `_ts`, which it truncates to
@@ -388,7 +592,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     no save, delete or scan rewrites or deletes them. Legacy shapes (a Redis bare array, a NATS
     envelope without per-registration expiries) read as before, and well-formed records whose
     stamps have lapsed are still absence.
-
 - **Round-50 review (2026-09-28, external review of `8e7420f`): NATS recovery reads come from
   the bucket's leader, a DynamoDB ledger is warned about before its cap refuses it, and a
   telemetry listener's stopped callback can no longer fail work that already happened.**
@@ -432,7 +635,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     worker execution, recovery dispatch, the channels' publish spans, flow execution and the
     watchdog scan — now ends through the same guarded stop as the waiter's span, which swallows the
     callback's exception and restores the ambient span the operation started under.
-
 - **Round-49 review (2026-09-28, external review of `b483b65`): a parent no longer settles on a
   stale child outcome, a response is not acknowledged while any of its recovery registrations is
   unreadable, and a recovery fan-out on Redis or NATS removes what it consumed in one write.**
@@ -478,7 +680,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     at-least-once; they must already be idempotent). A lookup the store refuses as unreadable
     still yields to a live subscriber that appeared in the snapshot race. The database and in-memory stores, and application-owned stores, keep
     one delete per registration.
-
 - **Round-48 review (2026-09-27, external review of `ba8e8e7`): the Cosmos DB flow store refuses
   an account it cannot keep its contract on, a recovered response is no longer consumed against a
   previous run's ledger, telemetry that throws no longer changes an outcome, and checkpoint sizes
@@ -530,7 +731,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     is now measurable: every store records `asyncresponse.flow_state.checkpoint.size` (histogram,
     bytes, tagged by provider) for each ledger it serializes for a write. `docs/durable-flows.md`
     carries the measured table.
-
 - **Round-47 review (2026-09-26, fixpoint-light round 2 of `8ab4d04`): Redis message dispatch settles
   despite a throwing logger, a timeout that loses the drain race no longer reports a timeout, and the
   in-memory channel and RabbitMQ lapse burials match their twins.**
@@ -544,7 +744,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     round-46 Redis fixes).
   - *RabbitMQ transport.* A never-started delivery buried by the drain lapse now carries the same
     `drain_budget_lapsed_after_commit` reason on its dead-letter copy as a mid-handler lapse.
-
 - **Round-46 review (2026-09-26, fixpoint-light round 1 of `4ee3ad8`): a throwing logger or metrics
   listener can no longer leave a Redis waiter unsettled, caller cancellation is no longer logged as a
   publish failure, a DB-channel waiter created during disposal no longer leaves its subscription behind, a RabbitMQ handler cut
@@ -566,7 +765,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
   - *Durable flows.* The in-process timer now measures the remaining wait after its checkpoint save
     rather than before it, so a slow save no longer lengthens the sleep (and a save that outlasts a
     near-due remainder completes the timer instead of handing `Task.Delay` a negative span).
-
 - **Round-45 review (2026-09-26, external review of `7142832`): a stale MongoDB read can no longer
   consume a recovered response, Redis recovery writes that Redis rejects no longer report success,
   unreadable recovery registrations degrade the health check, and the NATS recovery scan reads in
@@ -617,7 +815,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     the recovery-registration delete (during a NATS outage, up to `DisposalDrainTimeout`) issued a
     second delete beside the first: the disposal drain is not latched, and only the cleanup core
     reused an in-flight attempt. Every path now joins the one delete in flight.
-
 - **Round-44 review (2026-09-26, whole repository): worker intake stops at host stop, a MongoDB
   replication timeout no longer duplicates or strands a response, a rebalance can no longer park
   Kafka partitions for good, and a throwing logging provider no longer changes an outcome.**
@@ -825,7 +1022,10 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     it. Not recorded when round 21 added them: Kafka fails startup when `WorkerTopic` and
     `ResponseTopic` resolve to the same topic or a dead-letter topic resolves to a live one, and
     NATS when worker, response or dead-letter subjects or streams collide, including after name
-    sanitizing (`a.b` versus `a_b`).
+    sanitizing (`a.b` versus `a_b`), or when an explicit subject contains whitespace or a `*`/`>`
+    wildcard. The Oracle flow store verifies its table at first use and refuses one that is not a
+    table with the expected columns and `flow_id` key, that has an extra `NOT NULL` column without a
+    default, or that is reached through a session with linguistic (non-binary) comparison.
   - *A park lets go of its run.* Lease renewal stops (an in-flight renewal is joined) before the
     wake-up is published, and the lease is released right after, so a child that finishes at once,
     or a timer hand-over, is no longer acknowledged as a "duplicate" of a holder still unwinding its
@@ -1041,8 +1241,9 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     outlast 90 s during a failover — and the cluster scan excuses endpoints the node table proves
     own no slot (a single-node cluster whose own line has no address is complete). A recovery-routed
     publish no longer retires a shared executor a live waiter still uses. Docs: the transport
-    requires Redis 6.2+, `StreamMaxLength` trimming evicts unprocessed and pending jobs, response
-    producers must trim their own stream, and the channel's `KeyPrefix` should not be hash-tagged.
+    requires Redis 6.2+, `StreamMaxLength` trimming evicts unprocessed and pending jobs (no longer:
+    since round 65 a full stream refuses the publish instead), response producers must trim their
+    own stream, and the channel's `KeyPrefix` should not be hash-tagged.
   - *NATS.* A host-stop hand-back is left unsettled for redelivery instead of being NAKed or, at the
     cap, dead-lettered and terminated; after it the fetch loop starts nothing more until the
     subscriber stops, and a message waiting for room in a full early-ACK queue at that moment is
@@ -1256,7 +1457,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     lifetime, a start job older than the ledger lifetime is dropped instead of re-running a
     finished run, and the test harness no longer spends its full real-time guard stopping a run
     that is merely parked.
-
 - Recovery preserves broker redelivery for transient callback failures even when no callback
   succeeded. A checkpointed response whose resume publish fails keeps its recovery registration.
 - All durable stores preflight initial state before start publication. The shared public
@@ -1268,7 +1468,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
   historical pages (`HistoryReconciliationInterval`, default 5 seconds), preserving fan-out while
   avoiding a complete history read on each normal poll. Regression coverage includes cursor
   reset, claim failure, late acknowledged commits, and the existing default ledger-step budget.
-
 - Redis worker publication records deduplication only after a successful append; a lost error
   reply cannot acknowledge missing work. The Redis Streams transport now requires Lua execution
   (`EVAL`/`EVALSHA`) in broker ACLs. Successful retries still append only once.
@@ -1278,8 +1477,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
 - Durable flows enforce `MaxRetainedSteps = 256` before starting a new step. Existing steps still
   replay; larger workloads must use bounded child flows or explicitly raise/disable the limit.
   Added fault, concurrency, serializer-parity, and checkpoint-cost regressions and guidance.
-
-
 - **Round-41 review (2026-09-21, whole repository): values the process does not control get a bound.**
   - *A contended flow wake-up no longer follows a persisted lease expiry without limit.* Round 40
     moved the contended wake-up's deadline to the lease's persisted expiry plus one lease window —
@@ -1342,7 +1539,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     of the completion semantics; they run one.
   - Regression tests: 15 red-on-old proofs against `dc1a2569` in a worktree (the scheduler probe
     ran 39 s there against a 5 s budget), plus new-API and parity pins — 46 new test cases in all.
-
 - **Round-40 review (2026-09-19): incomplete evidence is not completion — lease proof, sweep deadlines, and scan coverage.**
   - *A contended flow wake-up is acknowledged on evidence from the store, never on the waiting
     host's own lease window.* The executor polled a held lease for ITS `ExecutionLeaseDuration +
@@ -1421,7 +1617,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     against every built-in store's real backend, and a real-Redis scan over 300 registrations.
     `MongoDbChannelCoverageTests.CollectDispatchScopeAsync_CoversAllBranches` lost its 20-attempt
     retry loop: it papered over the racy poll delay this round removed.
-
 - **Round-39 review (2026-09-14): settlement over the whole failure set, storage-side history costs, and honest test claims.**
   - *A transient sibling failure keeps the message for redelivery whatever precedes it.* The
     lost-subscriber dispatcher settled a shared-correlation fan-out on the FIRST failure it saw:
@@ -1490,7 +1685,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     the three providers' direct integration tests, the MySQL pool-of-one duplicate create, the
     stalled-heartbeat NATS batch, and the harness refusing a lingering execution — plus new-API
     pins.
-
 - **Round-38 review (2026-09-11): recovery invariants enforced consistently across persistence and settlement.**
   - *A parked child can no longer lose its parent to a concurrent checkpoint.* Round 36 made a
     descendant's long park extend every ancestor's ledger, but a lost revision race was treated
@@ -1783,7 +1977,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
     second per scenario: at 5/s its 60 scenarios offered 300 req/s to a fleet that completes about
     210, so even passing runs averaged ~31 s per request against the client's ~35 s ceiling and
     the gate was decided by runner speed. Both gate thresholds are unchanged.
-
 - **Round-34 review (2026-09-08): recovery correctness, retention, and settlement.**
   - *Lease-less checkpoint fencing.* The "won response after the lease lapsed" checkpoint is now
     fenced to the attempt that won it, exactly like a recovered payload: it applies only while the
@@ -2015,7 +2208,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
   `Uri`, `byte[]`) for worker-call arguments, and a metadata failure raised mid-serialization by
   an unregistered runtime type (an enum argument, typically) now carries the actionable
   register-your-type guidance instead of a bare serializer error.
-
 - **The in-memory worker transport now wire round-trips every published job**, matching every
   broker-backed transport: each publish serializes the job envelope to its wire JSON, and the
   worker receives an instance materialized back from those bytes rather than the caller's live
@@ -2082,65 +2274,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
   `RabbitMqAsyncResponseOptions.SubscriberRetryBaseDelay` / `SubscriberRetryMaxDelay` (250 ms /
   5 s), `AsyncResponseWatchdogOptions.ProbeConcurrency` (8), `KafkaSubscriberOptions.MaxPollInterval`
   (5 minutes), and the additive `FlowStepState.AwaitDeadlineUtc` wire property.
-
-### Added
-
-- **Durable timers inside flows** — `IDurableFlowContext.DelayAsync(name, delay)` and
-  `DelayUntilAsync(name, instant)`: checkpointed sleeps whose due time anchors at first
-  execution, so crashes/redeploys resume the remainder. On transports with native delayed
-  delivery a sleeping run *suspends* (the child-flow mechanism) and is woken by a delayed
-  worker job — no worker, execution lease, or memory held while sleeping; the ledger TTL is
-  extended to cover the sleep. Sub-`TimerInProcessThreshold` (new `DurableFlowOptions` knob,
-  default 10 s) remainders — and all timers on non-delayed transports — wait in process under
-  the lease, the same footprint as an awaited step. See
-  [docs/timers-and-scheduling.md](docs/timers-and-scheduling.md).
-- **Delayed worker jobs** — `EnqueueWorkerAsync(..., TimeSpan delay)` overloads on the fluent
-  builder, backed by the new optional `IDelayedWorkerTransport` capability. Native
-  implementations: in-memory (TimeProvider timer wheel), Azure Service Bus (scheduled
-  messages), SQS (`DelaySeconds`; 15-minute hops, standard queues only), PostgreSQL /
-  SQL Server / MongoDB (`available_at` on the queue with database-clock arithmetic).
-  `WorkerJobEnvelope` gains additive `NotBeforeUtc` (due-time stamp) and `LastRedelayRemaining`
-  (re-publish progress baseline) properties; the shared worker-job executor re-publishes early
-  deliveries for the remainder, chunking longer-than-cap delays uniformly, and executes instead
-  of re-publishing when consecutive hops stop shrinking the remainder (persistent clock skew
-  between the stamping and delivery-gating clocks would otherwise loop forever with fresh
-  message ids that never dead-letter). Non-capable transports reject delayed enqueue with
-  guidance at the call site; a transport whose configuration cannot honor the capability
-  advertises `MaxPublishDelay` = zero and counts as non-capable (an SQS FIFO worker queue), so
-  flow timers fall back in process rather than suspending toward a publish that would throw.
-- **Cron-scheduled flows** — `WithScheduledFlow<TFlow, TInput>(name, cron, inputFactory,
-  options)` starts a flow per occurrence with a deterministic run id
-  (`sched:{name}:{occurrenceUtc}`), deduplicated across replicas by the flow store's atomic
-  create — no leader election. Public `CronSchedule` parser (five-field Vixie semantics:
-  lists/ranges/steps/names, the dom/dow rule with Vixie's star flags — OR only when both day
-  fields are explicitly restricted, AND when either is star-shaped like `*/2` — and optional
-  `TimeZoneInfo` with honest DST behavior), validated at registration (duplicate schedule
-  names too). Occurrences missed while
-  no replica ran are skipped by policy.
-- **`AsyncResponse.Testing` package** — deterministic testing kit
-  ([docs/testing.md](docs/testing.md)): `VirtualTimeProvider` (stepwise, due-order virtual
-  clock), `AsyncResponseTestHarness` (full in-memory engine + hosted services on virtual time,
-  `AdvanceAsync`, `SimulateRestartAsync` preserving recovery registrations / ledgers / scheduled
-  jobs — with a `whileDown` hook for outage simulation), `FlowTestHarness` (script replies to
-  awaited steps, observe timers/steps, `StepExecutions` exactly-once assertions,
-  `CrashBeforeStep`/`CrashAfterStep` one-shot `SimulatedCrashException` injection) — all with
-  zero instrumentation in the flow classes under test.
-- **`IDurableFlowExecutionObserver`** — public execution-observation seam (step
-  starting/waiting/completed, run attempt failed, run finished) invoked on the executor path; the
-  Testing harness is built on it and it doubles as a lightweight production telemetry hook.
-  Observer exceptions fail the current execution attempt like a step failure (that contract is
-  the crash-injection mechanism) — except in `OnRunAttemptFailedAsync`, which fires while the
-  attempt's own exception is already propagating and therefore swallows observer throws. A throw
-  from `OnStepWaitingAsync` (the trigger has already sent) fails the attempt but keeps the step's
-  correlation-id breadcrumb, so the redelivered execution re-attaches to the in-flight wait
-  rather than restarting the step fresh and re-sending.
-- **Engine-wide `TimeProvider` seam** — `AddAsyncResponse()` registers `TimeProvider.System`
-  (TryAdd; a host or the test harness can pre-register its own), and every time-driven Core
-  component resolves it: waiter timeouts, execution leases and their renewal, the recovery
-  watchdog, in-memory retry backoff, timers, and schedules.
-
-### Changed
-
 - **The in-memory channel now implements the full recoverable contract**
   (`IRecoverableAsyncResponseSubscriber` + `IRecoverableAsyncResponseBuilder`, with the same
   `OnRecovery()`-override guard as the durable channels). Durable flows on the in-memory channel
@@ -2158,7 +2291,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
   `FlowStateSchema`/`RecoveryStateSchema`/`WorkerJobEnvelopeSchema` stay at version 1.
 - The flow executor's host-lifetime hookup is now actually wired through DI (the lease-poll
   abandon-on-shutdown path previously never saw `IHostApplicationLifetime`).
-
 - **Provider cross-product test coverage.** Channels, transports, and durable-flow stores are
   selected independently, so the suite now enumerates the whole product rather than testing each
   provider alone: **6 channels × 11 transports × 10 stores = 660 combinations**, three scenarios
@@ -2189,7 +2321,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
   steal (the crash-recovery path: a worker that dies never releases its lease), renewal and release
   by a non-owner, the full unknown-flow-id surface, a ~64 KiB state round trip, and rejection of a
   state written by a newer schema version.
-
 - `RecoveryAction` and `IAsyncResponsePayload.OnRecovery()` — the tri-state lost-subscriber
   classification that **replaces** the binary `ShouldResumeOnRecovery()`: `Resume`, `Fail`, or
   `KeepWaiting` (default `Fail` — nothing resumes by omission). `KeepWaiting` is the recovery-side
@@ -2205,7 +2336,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
   checkpoint states. The durable-channel fail-fast guard is
   `AsyncResponsePayloadReflection.OverridesOnRecovery`. The lost-subscriber route tag/metric gains
   a `keep_waiting` value.
-
 - Startup validation vetoes early ACK (`AckAfterEnqueue`) on the worker subscriber: durable-flow
   wake-ups ride the worker queue and rely on broker redelivery for crash recovery, so a crash
   after an early ACK stranded the run as `Running` with no lease, no queued job, and no discovery
@@ -2265,9 +2395,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
 - `MaxStateBytes` flow-store option — an explicit cap on persisted flow-state size, replacing
   silent provider-specific limits.
 - Weekly scheduled CodeQL run alongside the existing per-push analysis.
-
-### Changed
-
 - `DurableFlowOptions.StateExpiry` default raised from 7 to 14 days — deliberately double the
   7-day default step-timeout chain (`DefaultStepTimeout` → channel `DefaultTimeout` →
   `RecoveryStateExpiry`), so a step that silently waits out the full default timeout faults and
@@ -2872,7 +2999,6 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
   contract). Pinned by concrete and polymorphic mixed-fan-out conformance facts on all six
   channel derivations. (Same-type deliveries initially kept the live-instance fast path; a later
   entry above makes same-type fan-out wire-true as well.)
-
 - Disposing a waiter before any terminal signal now cancels its public `ResponseTask` on the
   Redis, NATS, PostgreSQL, SQL Server, and MongoDB channels, matching the in-memory reference —
   it used to stay pending forever (the disposal also destroyed the timeout, so nothing could ever

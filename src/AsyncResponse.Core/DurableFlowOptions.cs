@@ -81,9 +81,11 @@ public class DurableFlowOptions
     public TimeSpan MaxLeaseContentionWait { get; set; } = TimeSpan.FromHours(1);
 
     /// <summary>
-    /// Minimum interval between persistence writes made only by <c>ReportProgressAsync</c>.
-    /// Reports inside the interval update the in-memory flow state and are coalesced into the next
-    /// checkpoint or flow outcome. Set to zero to persist every report. Default: 1 second.
+    /// How long after the ledger was last written — by a checkpoint or by an earlier report —
+    /// <c>ReportProgressAsync</c> does not write it again for a message alone. A report inside the
+    /// interval is held back, and a newer one replaces it: the run's next checkpoint stores it, and a
+    /// local step stores it before its body starts. Set to zero to persist every report.
+    /// Default: 1 second.
     /// </summary>
     public TimeSpan ProgressPersistenceInterval { get; set; } = TimeSpan.FromSeconds(1);
 

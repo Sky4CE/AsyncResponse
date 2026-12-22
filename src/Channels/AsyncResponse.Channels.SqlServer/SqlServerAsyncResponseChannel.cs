@@ -59,10 +59,26 @@ internal sealed class SqlServerAsyncResponseChannel : DbAsyncResponseChannelBase
     protected override TimeSpan CurrentPollInterval()
         => _subscriptions.IsEmpty ? _options.IdlePollInterval : _options.ActivePollInterval;
 
+    /// <summary>
+    /// The configured interval, but at most half of <c>DeliveryConfirmationTimeout</c>. A response
+    /// whose insert commits after the sweep has read later rows can lie further behind the sweep's
+    /// cursor than its lookback reaches, and with no push wake only reconciliation finds it. The
+    /// default interval equals the publisher's confirmation budget (5 s): on its own it lets
+    /// reconciliation come after the publisher has claimed the response for lost-subscriber recovery
+    /// under its live waiter. No cap where half the budget is within one poll: no sweep could keep it.
+    /// </summary>
+    protected override TimeSpan CurrentReconciliationInterval()
+    {
+        var half = _options.DeliveryConfirmationTimeout / 2;
+        return half > _options.ActivePollInterval && half < _options.HistoryReconciliationInterval
+            ? half
+            : _options.HistoryReconciliationInterval;
+    }
+
     // No StartWakeListener override: SQL Server has no push notification, so the adaptive dispatch
     // sweep above IS the cross-process wake mechanism and the base keeps no listener task.
 
     /// <inheritdoc />
-    protected override IAsyncResponseWaiter<T> CreateWaiter<T>(Task<T> responseTask, Func<ValueTask> cleanupAsync)
-        => new SqlServerAsyncResponseWaiter<T>(responseTask, cleanupAsync);
+    protected override IAsyncResponseWaiter<T> CreateWaiter<T>(Task<T> responseTask, Func<bool, ValueTask> disposeAsync)
+        => new SqlServerAsyncResponseWaiter<T>(responseTask, disposeAsync);
 }

@@ -123,10 +123,11 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         if (subscriberOptions.BatchSize <= 0)
             throw new InvalidOperationException($"{optionPath}.{nameof(RedisSubscriberOptions.BatchSize)} must be positive.");
         // EmptyPollDelay arms the idle Task.Delay (timer ceiling). PendingMessageMinIdleTime is
-        // the server-side XAUTOCLAIM min-idle in milliseconds, but it ALSO arms the in-process
-        // idle-reset heartbeat's Task.Delay at one third of its value, so its real sink is the
-        // timer ceiling too — under the persistence bound a legal 200-day value passed validation
-        // and then killed every batch with ArgumentOutOfRangeException from the heartbeat's delay.
+        // the server-side minimum idle time of XPENDING and XCLAIM in milliseconds, but it ALSO
+        // arms the in-process idle-reset heartbeat's Task.Delay at one third of its value, so its
+        // real sink is the timer ceiling too — under the persistence bound a legal 200-day value
+        // passed validation and then killed every batch with ArgumentOutOfRangeException from the
+        // heartbeat's delay.
         // PendingClaimInterval is only compared with elapsed monotonic time and keeps the
         // persistence bound.
         AsyncResponseChannelOptions.EnsureTimerBacked(subscriberOptions.EmptyPollDelay, optionPath, nameof(RedisSubscriberOptions.EmptyPollDelay));
@@ -911,9 +912,37 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
         }
 
         // Each callback is awaited only within what is left of the reserve; one that outlives it
-        // runs on unawaited (NotifyBackgroundFailureWithinAsync logs that, and a late fault).
-        foreach (var (delivery, lapsed) in routed)
-            await NotifyBackgroundFailureWithinAsync(delivery, lapsed, reserve.Token).ConfigureAwait(false);
+        // runs on unawaited (NotifyBackgroundFailureWithinAsync logs that, and a late fault). Off the
+        // stop path (StopTimeReports): a callback that holds its thread would hold the stop with it.
+        var reserveToken = reserve.Token;
+        if (routed.Count > 0)
+        {
+            var invoked = 0;
+            await StopTimeReports.RunAsync(
+                async () =>
+                {
+                    foreach (var (delivery, lapsed) in routed)
+                    {
+                        Interlocked.Increment(ref invoked);
+                        await NotifyBackgroundFailureWithinAsync(delivery, lapsed, reserveToken).ConfigureAwait(false);
+                    }
+                },
+                reserveToken).ConfigureAwait(false);
+
+            // The reports behind a callback that still holds the thread. They are not cancelled: one
+            // that starts before the process exits may yet be the only record of its job.
+            var left = routed.Count - Volatile.Read(ref invoked);
+            if (left > 0)
+            {
+                SafeLog.Try(
+                    (Logger, left, _stream, routingReserve),
+                    static s => s.Logger.LogWarning(
+                        "OnBackgroundFailure was not invoked for {Count} lapsed already-ACKed Redis message(s) on {Stream} before the stop went on: a callback held its thread past the {Reserve} reserved after the drain budget lapsed. They are reported only if it returns before the process exits; their dead-letter outcome is logged per message above.",
+                        s.left,
+                        s._stream,
+                        s.routingReserve));
+            }
+        }
 
         try
         {

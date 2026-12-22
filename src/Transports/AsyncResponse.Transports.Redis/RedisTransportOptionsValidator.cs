@@ -55,8 +55,8 @@ internal static class RedisTransportOptionsValidator
                 $"(it resolves to '{deadLetterStream}') so dead-lettered messages park instead of re-entering live consumption.");
         }
 
-        // The worker publish dedup marker must share the worker stream's cluster slot (a
-        // MULTI/EXEC couples them). The schema reuses the stream's own hash tag when it carries a
+        // The worker publish dedup marker must share the worker stream's cluster slot (one Lua
+        // script writes both). The schema reuses the stream's own hash tag when it carries a
         // well-formed one; a name whose braces do NOT form one has no marker key that can land in
         // its slot, so reject it here instead of failing every publish with CROSSSLOT.
         var workerStream = schema.WorkerStream.ToString();

@@ -1,5 +1,7 @@
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using System.Globalization;
+using System.Text;
 
 namespace AsyncResponse.Transports.RabbitMQ;
 
@@ -16,7 +18,7 @@ internal sealed class RabbitMqConnectionFactoryAdapter(
     {
         var factory = CreateFactory(options);
         var connection = await factory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
-        return new RabbitMqConnectionAdapter(connection);
+        return new RabbitMqConnectionAdapter(connection, options.BrokerConsumerTimeout);
     }
 
     private static ConnectionFactory CreateFactory(RabbitMqAsyncResponseOptions options)
@@ -48,20 +50,22 @@ internal sealed class RabbitMqConnectionFactoryAdapter(
 
 internal interface IRabbitMqConnection : IAsyncDisposable
 {
-    /// <summary>False once the connection is closed for good; with automatic recovery enabled the client object stays open while it reconnects.</summary>
+    /// <summary>False while the connection is down — with automatic recovery enabled, also for as long as the client is still reconnecting it.</summary>
     bool IsOpen { get; }
     Task<IRabbitMqChannel> CreateChannelAsync(bool publisherConfirmations = false, CancellationToken cancellationToken = default);
     Task CloseAsync(TimeSpan timeout, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Aborts the connection: no graceful handshake is required, and the client tears the socket
-    /// down once its own abort floor (5 s in RabbitMQ.Client 7.x) lapses. The fallback once a
-    /// graceful close outlived its budget (<see cref="RabbitMqBoundedClose"/>).
+    /// Aborts the connection: the broker need not answer, and the client closes the socket itself,
+    /// normally at once and otherwise when its own 5 s bound lapses. It adds nothing to a graceful
+    /// connection close that has already begun: that one closes the socket at the end of its own
+    /// timeout. The fallback once a graceful close outlived its budget
+    /// (<see cref="RabbitMqBoundedClose"/>).
     /// </summary>
     Task AbortAsync();
 }
 
-internal sealed class RabbitMqConnectionAdapter(IConnection inner) : IRabbitMqConnection
+internal sealed class RabbitMqConnectionAdapter(IConnection inner, TimeSpan? brokerConsumerTimeout = null) : IRabbitMqConnection
 {
     public bool IsOpen => inner.IsOpen;
 
@@ -75,7 +79,25 @@ internal sealed class RabbitMqConnectionAdapter(IConnection inner) : IRabbitMqCo
             ? new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true)
             : null;
         var channel = await inner.CreateChannelAsync(options, cancellationToken).ConfigureAwait(false);
-        return new RabbitMqChannelAdapter(channel);
+        return new RabbitMqChannelAdapter(channel, MayCancelForConsumerTimeout(inner.ServerProperties) ? brokerConsumerTimeout : null);
+    }
+
+    /// <summary>
+    /// Whether this broker may cancel a consumer for <c>consumer_timeout</c>. RabbitMQ does from 4.3 on;
+    /// before that it closes the channel, and a cancel can only mean that the queue is gone. A broker
+    /// that does not say what it is, or is not RabbitMQ, may.
+    /// </summary>
+    internal static bool MayCancelForConsumerTimeout(IDictionary<string, object?>? serverProperties)
+    {
+        return Text("product") != "RabbitMQ"
+            || Text("version")?.Split('.') is not [var major, var minor, ..]
+            || !int.TryParse(major, NumberStyles.None, CultureInfo.InvariantCulture, out var majorNumber)
+            || !int.TryParse(minor, NumberStyles.None, CultureInfo.InvariantCulture, out var minorNumber)
+            || (majorNumber, minorNumber).CompareTo((4, 3)) >= 0;
+
+        // An AMQP long string: the client hands it over as it came.
+        string? Text(string name)
+            => serverProperties?.TryGetValue(name, out var value) == true && value is byte[] bytes ? Encoding.UTF8.GetString(bytes) : null;
     }
 
     /// <summary>Runs the CloseAsync operation.</summary>
@@ -91,19 +113,23 @@ internal sealed class RabbitMqConnectionAdapter(IConnection inner) : IRabbitMqCo
 }
 
 /// <summary>
-/// Bounds the stop-path closes app-side. RabbitMQ.Client (7.x) ignores a close's cancellation token
-/// while the channel or connection is still open: <c>IChannel.CloseAsync</c> waits for close-ok up to
-/// its <c>ContinuationTimeout</c> (20 s by default), and <c>IConnection.CloseAsync</c> raises its
-/// timeout to at least 30 s. Against a broker that stopped answering (or a black-holed network) one
-/// stop therefore took ~50 s against the single <see cref="RabbitMqAsyncResponseOptions.ShutdownTimeout"/>
-/// the startup budget counts for it.
+/// Bounds app-side what RabbitMQ.Client bounds only loosely against a broker that stopped answering
+/// (or a black-holed network). A cancellation token no longer ends a request once it is sent, and a
+/// channel close ignores it for as long as the channel is open: the consumer cancel, the channel
+/// close, the dispose of an open channel and every request that builds one each wait up to
+/// <c>ContinuationTimeout</c> (20 s by default), and each step of the connection's handshake up to
+/// 10 s. A connection close keeps to the timeout it is given, but starts it only once the client's
+/// recovery loop has stopped. The startup budget counts one
+/// <see cref="RabbitMqAsyncResponseOptions.ShutdownTimeout"/> for the cancel and one for both closes,
+/// and nothing for a build a stop interrupts.
 /// </summary>
 internal static class RabbitMqBoundedClose
 {
     /// <summary>
-    /// Awaits <paramref name="close"/> for at most <paramref name="budget"/>; <c>false</c> when the
-    /// budget lapsed first. The abandoned close keeps running and its eventual fault is observed. A
-    /// close that fails within the budget throws, as before.
+    /// Awaits <paramref name="close"/> (a close, or the consumer cancel or dispose around it) for at
+    /// most <paramref name="budget"/>; <c>false</c> when the budget lapsed first. The abandoned close
+    /// keeps running and its eventual fault is observed. A close that fails within the budget throws,
+    /// as before.
     /// </summary>
     public static async Task<bool> WithinAsync(Task close, TimeSpan budget)
     {
@@ -128,12 +154,72 @@ internal static class RabbitMqBoundedClose
     }
 
     /// <summary>
-    /// The fallback once a close lapsed: aborts <paramref name="connection"/> without waiting for it
-    /// (the abort itself waits up to the client's 5 s floor before it closes the socket, so awaiting it
-    /// would overrun the budget it exists to keep) and, with <paramref name="disposeAfter"/>, disposes
-    /// it once the abort ends — for an owner with no later dispose of its own. Never throws.
+    /// Awaits <paramref name="step"/>, a request that builds a connection or channel, but no longer
+    /// than until <paramref name="cancellationToken"/> fires. The abandoned step keeps running and its
+    /// eventual fault is observed.
     /// </summary>
-    public static void AbortInBackground(IRabbitMqConnection connection, bool disposeAfter = false)
+    public static async Task UntilCancelledAsync(Task step, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await step.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            Observe(step);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The same for a step that creates the connection or channel. Should the abandoned step still
+    /// succeed, nobody else holds what it created, so it is disposed here, in the background and
+    /// within <paramref name="disposeBudget"/>.
+    /// </summary>
+    public static async Task<T> UntilCancelledAsync<T>(Task<T> step, TimeSpan disposeBudget, CancellationToken cancellationToken)
+        where T : IAsyncDisposable
+    {
+        try
+        {
+            return await step.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            Observe(DisposeOnceCreatedAsync(step, disposeBudget));
+            throw;
+        }
+    }
+
+    private static async Task DisposeOnceCreatedAsync<T>(Task<T> step, TimeSpan budget)
+        where T : IAsyncDisposable
+    {
+        var created = await step.ConfigureAwait(false);
+        await DisposeWithinAsync(created, budget).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Disposes <paramref name="resource"/>, waiting for at most <paramref name="budget"/>; past it the
+    /// dispose is abandoned like a lapsed close. Never throws: whatever ended the owner's work is what
+    /// it reports, not a failure to clean up after it.
+    /// </summary>
+    public static async Task DisposeWithinAsync(IAsyncDisposable resource, TimeSpan budget)
+    {
+        try
+        {
+            await WithinAsync(resource.DisposeAsync().AsTask(), budget).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Best effort: the broker side of a dead channel or connection is already gone.
+        }
+    }
+
+    /// <summary>
+    /// The fallback once a close lapsed: aborts <paramref name="connection"/> and disposes it once the
+    /// abort ends, without waiting for either (an abort may take 5 s of its own before it closes the
+    /// socket, so awaiting it could overrun the budget it exists to keep). Never throws.
+    /// </summary>
+    public static void AbortInBackground(IRabbitMqConnection connection)
     {
         Task abort;
         try
@@ -146,7 +232,7 @@ internal static class RabbitMqBoundedClose
             abort = Task.FromException(ex);
         }
 
-        Observe(disposeAfter ? AbortThenDisposeAsync(abort, connection) : abort);
+        Observe(AbortThenDisposeAsync(abort, connection));
     }
 
     private static async Task AbortThenDisposeAsync(Task abort, IRabbitMqConnection connection)
@@ -178,6 +264,8 @@ internal interface IRabbitMqChannel : IAsyncDisposable
     Task QueueBindAsync(string queue, string exchange, string routingKey, CancellationToken cancellationToken = default);
     Task BasicQosAsync(ushort prefetchCount, CancellationToken cancellationToken = default);
     ValueTask BasicPublishAsync(string exchange, string routingKey, BasicProperties properties, ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default);
+
+    /// <summary>Starts consuming. <paramref name="handler"/> runs for one delivery at a time, in arrival order (<see cref="RabbitMqDeliveryPump"/>).</summary>
     Task<RabbitMqConsumer> BasicConsumeAsync(string queue, Func<RabbitMqDelivery, Task> handler, CancellationToken cancellationToken = default);
     Task BasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default);
     ValueTask BasicAckAsync(ulong deliveryTag, CancellationToken cancellationToken = default);
@@ -185,8 +273,16 @@ internal interface IRabbitMqChannel : IAsyncDisposable
     Task CloseAsync(CancellationToken cancellationToken = default);
 }
 
-internal sealed class RabbitMqChannelAdapter(IChannel inner) : IRabbitMqChannel
+/// <summary>
+/// The client's channel. <paramref name="brokerConsumerTimeout"/> is
+/// <see cref="RabbitMqAsyncResponseOptions.BrokerConsumerTimeout"/>, by which <see cref="BasicConsumeAsync"/>
+/// tells why the broker cancelled a consumer; <c>null</c> when it cannot have been for that.
+/// </summary>
+internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerConsumerTimeout = null) : IRabbitMqChannel
 {
+    /// <summary>This process asked for the consumer cancel, so the end of the consumer revokes nothing.</summary>
+    private volatile bool _cancelRequested;
+
     public bool IsOpen => inner.IsOpen;
 
     /// <summary>Runs the ExchangeDeclareAsync operation.</summary>
@@ -212,53 +308,114 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner) : IRabbitMqChannel
     /// <summary>Runs the BasicConsumeAsync operation.</summary>
     public async Task<RabbitMqConsumer> BasicConsumeAsync(string queue, Func<RabbitMqDelivery, Task> handler, CancellationToken cancellationToken = default)
     {
+        var pump = new RabbitMqDeliveryPump(handler);
         var consumer = new AsyncEventingBasicConsumer(inner);
         consumer.ReceivedAsync += (_, args) =>
         {
-            var delivery = new RabbitMqDelivery(
+            pump.Enqueue(new RabbitMqDelivery(
                 args.ConsumerTag,
                 args.DeliveryTag,
                 args.Redelivered,
                 args.Exchange,
                 args.RoutingKey,
                 args.BasicProperties,
-                args.Body,
-                args.CancellationToken);
-            return handler(delivery);
+                // A copy: the client takes the body's memory back when this callback returns, which
+                // is before the handler has read it.
+                args.Body.ToArray(),
+                pump.Revoked));
+            return Task.CompletedTask;
         };
 
         // Deliveries can stop without any exception reaching the subscriber: a broker-side
-        // basic.cancel (queue deleted) only raises UnregisteredAsync and a channel-level protocol
-        // close only raises ChannelShutdownAsync. Fold both into one termination task the subscriber
-        // can await. A client-initiated BasicCancelAsync completes it too (cancel-ok also raises
-        // UnregisteredAsync); the subscriber filters that out with its stopping token.
+        // basic.cancel only raises UnregisteredAsync and a channel-level protocol close only raises
+        // ChannelShutdownAsync. Fold both into one termination task the subscriber can await. When the
+        // broker has taken the deliveries back, those received but not started are revoked: it hands
+        // them to another consumer. A client-initiated BasicCancelAsync completes the task too
+        // (cancel-ok also raises UnregisteredAsync; the subscriber filters that out with its stopping
+        // token) but revokes nothing: the running handler's delivery is still this consumer's to settle.
         var terminated = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         consumer.UnregisteredAsync += (_, _) =>
         {
-            terminated.TrySetResult("the broker canceled the consumer (basic.cancel, typically a deleted queue)");
+            if (_cancelRequested)
+            {
+                pump.Complete();
+                terminated.TrySetResult("this process canceled the consumer");
+            }
+            else if (!inner.IsOpen)
+            {
+                // No cancel: a channel that shuts down unregisters its consumers too, and this event
+                // may come before the channel's own.
+                pump.Revoke();
+                terminated.TrySetResult(DescribeShutdown(inner.CloseReason));
+            }
+            else if (HeldPastConsumerTimeout(pump.HeldFor))
+            {
+                pump.Revoke();
+                terminated.TrySetResult("the broker canceled the consumer (basic.cancel) for holding a delivery past consumer_timeout");
+            }
+            else
+            {
+                // The queue was deleted, or its node went down. The broker redelivers nothing from a
+                // deleted queue: what was received exists only here, and dropped here it is lost. All
+                // of it runs and settles on this channel first, and only then may the subscriber give
+                // the channel up and consume again.
+                pump.Complete();
+                _ = pump.Completion.ContinueWith(
+                    static (_, ended) => ((TaskCompletionSource<string>)ended!).TrySetResult("the broker canceled the consumer (basic.cancel): its queue was deleted, or the queue's node went down"),
+                    terminated,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+
             return Task.CompletedTask;
         };
         inner.ChannelShutdownAsync += (_, args) =>
         {
-            terminated.TrySetResult($"the channel shut down ({args.ReplyCode} {args.ReplyText})");
+            pump.Revoke();
+            terminated.TrySetResult(DescribeShutdown(args));
             return Task.CompletedTask;
         };
 
-        var consumerTag = await inner.BasicConsumeAsync(
-            queue,
-            autoAck: false,
-            consumerTag: string.Empty,
-            noLocal: false,
-            exclusive: false,
-            arguments: null,
-            consumer,
-            cancellationToken).ConfigureAwait(false);
-        return new RabbitMqConsumer(consumerTag, terminated.Task);
+        static string DescribeShutdown(ShutdownEventArgs? reason)
+            => reason is null ? "the channel shut down" : $"the channel shut down ({reason.ReplyCode} {reason.ReplyText})";
+
+        try
+        {
+            var consumerTag = await inner.BasicConsumeAsync(
+                queue,
+                autoAck: false,
+                consumerTag: string.Empty,
+                noLocal: false,
+                exclusive: false,
+                arguments: null,
+                consumer,
+                cancellationToken).ConfigureAwait(false);
+            return new RabbitMqConsumer(consumerTag, terminated.Task) { HandlersDone = pump.Completion };
+        }
+        catch
+        {
+            // No consumer, so nothing else ends the pump.
+            pump.Revoke();
+            throw;
+        }
     }
+
+    /// <summary>
+    /// Whether a broker's cancel means <c>consumer_timeout</c> (quorum queues on RabbitMQ 4.3 and later):
+    /// basic.cancel gives no reason, but a consumer cannot have timed out before it held a delivery for
+    /// that long. A little less counts too, because the broker's clock starts with the send and
+    /// <paramref name="held"/> with the arrival.
+    /// </summary>
+    private bool HeldPastConsumerTimeout(TimeSpan held)
+        => brokerConsumerTimeout is { } timeout && held >= 0.9 * timeout;
 
     /// <summary>Runs the BasicCancelAsync operation.</summary>
     public Task BasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default)
-        => inner.BasicCancelAsync(consumerTag, cancellationToken: cancellationToken);
+    {
+        _cancelRequested = true;
+        return inner.BasicCancelAsync(consumerTag, cancellationToken: cancellationToken);
+    }
 
     /// <summary>Runs the BasicAckAsync operation.</summary>
     public ValueTask BasicAckAsync(ulong deliveryTag, CancellationToken cancellationToken = default)
@@ -279,10 +436,24 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner) : IRabbitMqChannel
 /// <summary>
 /// An active consumer subscription. <see cref="Terminated"/> completes (with a reason) when the
 /// broker cancels the consumer or the channel shuts down — cases that stop deliveries forever
-/// without failing any pending call.
+/// without failing any pending call. After a cancel because the queue is gone it waits until all
+/// deliveries received have been handled: the broker has no other copy of them.
 /// </summary>
-internal sealed record RabbitMqConsumer(string ConsumerTag, Task<string> Terminated);
+internal sealed record RabbitMqConsumer(string ConsumerTag, Task<string> Terminated)
+{
+    /// <summary>
+    /// Completes once the consumer is over and none of its handlers runs any more; never faults.
+    /// Later than <see cref="Terminated"/> by whatever the handler still running needs.
+    /// </summary>
+    public Task HandlersDone { get; init; } = Task.CompletedTask;
+}
 
+/// <summary>
+/// One delivery. <see cref="RabbitMqDelivery.Body"/> is the delivery's own memory, safe to keep after
+/// its handler returned. <see cref="RabbitMqDelivery.CancellationToken"/> is cancelled once the broker
+/// has taken the consumer's unacknowledged deliveries back: its channel died, or the consumer was
+/// cancelled for holding one past the broker's <c>consumer_timeout</c>.
+/// </summary>
 internal sealed record RabbitMqDelivery(
     string ConsumerTag,
     ulong DeliveryTag,

@@ -121,12 +121,34 @@ internal static class AzureServiceBusOptionsValidator
                 // Service Bus spends the background drain plus one ShutdownTimeout at shutdown —
                 // shared by the hand-back of a batch's unstarted messages and the receiver close
                 // after it (there is no renewal task in early ACK); both must fit the host budget.
+                // The worker and response subscribers are two hosted services that the host stops
+                // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK both stop
+                // paths are summed (Kafka/RabbitMQ parity): each validated alone let the second
+                // subscriber's drain be cut off with already-completed messages still queued, which
+                // Service Bus cannot redeliver. An ack-after-handler sibling is not added: with it,
+                // one early-ACK role at the documented defaults would already fail startup.
+                var shutdownPath = $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.ShutdownTimeout)}";
+                var (other, otherPath) = role is AzureServiceBusSubscriberRole.Worker
+                    ? (transportOptions.ResponseSubscriber, $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.ResponseSubscriber)}")
+                    : (transportOptions.WorkerSubscriber, $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.WorkerSubscriber)}");
+                List<(string, TimeSpan)> components =
+                [
+                    ($"{optionPath}.{nameof(AzureServiceBusSubscriberOptions.BackgroundDrainTimeout)}", subscriberOptions.BackgroundDrainTimeout),
+                    (shutdownPath, transportOptions.ShutdownTimeout),
+                ];
+                if (other is { AckMode: AzureServiceBusAckMode.AckAfterEnqueue } && !ReferenceEquals(other, subscriberOptions))
+                {
+                    // Checked first, so the sum below only ever adds timer-backed values.
+                    AsyncResponseChannelOptions.EnsureTimerBacked(other.BackgroundDrainTimeout, otherPath, nameof(AzureServiceBusSubscriberOptions.BackgroundDrainTimeout));
+                    components.Add(($"{otherPath}.{nameof(AzureServiceBusSubscriberOptions.BackgroundDrainTimeout)}", other.BackgroundDrainTimeout));
+                    components.Add(($"{shutdownPath} (other subscriber's hand-back and receiver close)", transportOptions.ShutdownTimeout));
+                }
+
                 ShutdownBudgetValidator.Validate(
                     "Azure Service Bus",
                     $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.HostShutdownTimeout)}",
                     transportOptions.HostShutdownTimeout,
-                    ($"{optionPath}.{nameof(AzureServiceBusSubscriberOptions.BackgroundDrainTimeout)}", subscriberOptions.BackgroundDrainTimeout),
-                    ($"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.ShutdownTimeout)}", transportOptions.ShutdownTimeout));
+                    [.. components]);
 
                 return;
 

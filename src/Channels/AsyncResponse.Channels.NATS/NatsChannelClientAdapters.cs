@@ -18,15 +18,24 @@ internal enum NatsDeliveryOutcome
     Replied,
 
     /// <summary>
-    /// Interest existed but no ack arrived within the timeout. A publish treats it as delivered
-    /// (usually a live subscriber whose ack was slow — but also a subscriber whose host died without
-    /// closing its connection, see <see cref="NatsAsyncResponseChannelOptions.DeliveryConfirmationTimeout"/>);
-    /// a probe reports it as unprobeable.
+    /// No ack arrived within the timeout. A publish reports this only once the server is known to
+    /// have processed the message and still to have a subscriber for it, and treats it as delivered
+    /// (usually a live subscriber whose ack was slow — but also one whose host died without closing
+    /// its connection, see
+    /// <see cref="NatsAsyncResponseChannelOptions.DeliveryConfirmationTimeout"/>); a probe reports
+    /// it as unprobeable.
     /// </summary>
     NoReply,
 
     /// <summary>NATS reported no responders: nobody is subscribed, so the lost-subscriber fallback must run.</summary>
-    NoResponders
+    NoResponders,
+
+    /// <summary>
+    /// No ack arrived, and this process's own connection dropped or stopped answering while the
+    /// publish waited for one: the message may never have reached the server, so it has to be
+    /// published again. Never reported for a probe.
+    /// </summary>
+    Unconfirmed
 }
 
 /// <summary>A response message received by a waiter, decoupled from the NATS client types for testability.</summary>
@@ -67,9 +76,10 @@ internal interface INatsResponseChannelClient
     Task FlushAsync(CancellationToken cancellationToken);
 
     /// <summary>
-    /// Invokes <paramref name="onReconnected"/> — from the client's event loop — each time the
-    /// connection is re-established after a disconnection (never for the first connection), until
-    /// the returned registration is disposed. Carries a never-fires default (<c>null</c>) so
+    /// Invokes <paramref name="onReconnected"/> — from the client's event loop, or from the request
+    /// whose answer was the first sign of it — each time the connection is re-established after a
+    /// disconnection (never for the first connection), until the returned registration is
+    /// disposed. Must not block. Carries a never-fires default (<c>null</c>) so
     /// out-of-package fakes keep compiling; the channel treats <c>null</c> as "no reconnects to report".
     /// </summary>
     IDisposable? WatchReconnects(Action onReconnected) => null;
@@ -105,8 +115,23 @@ internal interface INatsRawRequester
     /// <summary>Publishes an empty acknowledgement to <paramref name="replyTo"/>.</summary>
     ValueTask PublishReplyAsync(string replyTo, CancellationToken cancellationToken);
 
-    /// <summary>Round-trips to the server (a ping) so prior subscriptions are guaranteed processed.</summary>
+    /// <summary>
+    /// Round-trips to the server (a ping) so everything sent before it is guaranteed processed.
+    /// Only <paramref name="cancellationToken"/> cancels it; a connection lost before the answer is
+    /// a <see cref="NatsException"/>.
+    /// </summary>
     Task FlushAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// How the server described the connection in use, or the last one while the client is
+    /// reconnecting: its id and client id together name that one connection
+    /// (<see cref="NatsRawRequester.IsSameConnection"/>). <c>null</c> before the first connection,
+    /// or when the server names none. Default: <c>null</c>.
+    /// </summary>
+    INatsServerInfo? CurrentConnection => null;
+
+    /// <summary>How many times a replacement connection has been noticed. Default: <c>0</c>, never.</summary>
+    int Reconnects => 0;
 
     /// <summary>See <see cref="INatsResponseChannelClient.WatchReconnects"/>. Never-fires default.</summary>
     IDisposable? WatchReconnects(Action onReconnected) => null;
@@ -114,8 +139,8 @@ internal interface INatsRawRequester
 
 /// <summary>
 /// Production <see cref="INatsRawRequester"/> over a NATS <see cref="INatsConnection"/>. Disposing
-/// it unhooks its MessageDropped handler from the application-owned connection, which can outlive
-/// the container (and be shared by several).
+/// it unhooks its event handlers from the application-owned connection, which can outlive the
+/// container (and be shared by several).
 /// </summary>
 internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
 {
@@ -125,14 +150,30 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
     // handler per waiter: a multicast event copies its whole invocation list on every add/remove.
     private readonly ConcurrentDictionary<object, Action<int>> _dropWatchers = new(ReferenceEqualityComparer.Instance);
 
-    // Reconnect watchers, and whether a disconnection was seen since the last open: NATS.Net
-    // raises ConnectionOpened for the first connection and for every reconnect alike.
+    // Reconnect watchers, and the last connection on record. A new connection is noticed by
+    // whichever comes first: the client's ConnectionOpened event, or an answer on it (any answer, so
+    // that a first connection that was used at all is on record when it is replaced). The event
+    // alone can come too late to judge an answer by: NATS.Net runs every connection event through
+    // one loop that awaits each handler in turn, so an application handler that awaits anything
+    // holds this one back, possibly until the next connection is up. It is raised for the first
+    // connection too, hence the flag.
     private readonly ConcurrentDictionary<object, Action> _reconnectWatchers = new(ReferenceEqualityComparer.Instance);
+    private readonly object _connectionGate = new();
+    private INatsServerInfo? _knownConnection;
+    private int _reconnects;
     private int _disconnectedSinceOpen;
+
+    // Whether the watchers were told of the connection on record. They are not told of the first one,
+    // yet it can be a replacement: nothing was answered on the one before, and that one's event came
+    // late. The replacement's own event tells them then.
+    private bool _knownConnectionReported;
 
     public NatsRawRequester(INatsConnection connection)
     {
         _connection = connection;
+        // Known already when the application has used its connection before: the next one is a
+        // reconnect, also when that connection is down right now and its event is long past.
+        _knownConnection = CurrentConnection;
         _connection.MessageDropped += OnMessageDroppedAsync;
         _connection.ConnectionDisconnected += OnConnectionDisconnectedAsync;
         _connection.ConnectionOpened += OnConnectionOpenedAsync;
@@ -140,16 +181,31 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
 
     /// <summary>Runs the RequestAsync operation.</summary>
     public async Task RequestAsync(string subject, string? payload, NatsHeaders? headers, TimeSpan timeout, CancellationToken cancellationToken)
-        => _ = await _connection.RequestAsync<string?, string>(
-            subject,
-            payload,
-            headers: headers,
-            // Pinned per call: the channel's lost-subscriber routing and liveness probe both rest on
-            // a no-responders 503 THROWING. Left unset, that follows the app-supplied connection's
-            // RequestReplyMode, and under Direct the sentinel arrives as an ordinary (discarded)
-            // reply — a dead subject then looks answered and the response is dropped.
-            replyOpts: new NatsSubOpts { Timeout = timeout, ThrowIfNoResponders = true },
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+    {
+        try
+        {
+            _ = await _connection.RequestAsync<string?, string>(
+                subject,
+                payload,
+                headers: headers,
+                // Pinned per call: the channel's lost-subscriber routing and liveness probe both rest on
+                // a no-responders 503 THROWING. Left unset, that follows the app-supplied connection's
+                // RequestReplyMode, and once the application sets Direct explicitly the sentinel arrives
+                // as an ordinary (discarded) reply — a dead subject then looks answered and the response
+                // is dropped.
+                replyOpts: new NatsSubOpts { Timeout = timeout, ThrowIfNoResponders = true },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (NatsNoRespondersException)
+        {
+            // Before the caller judges the answer: on a connection that only just replaced another
+            // one it is no proof that nobody is left.
+            NoteConnection(reopened: false);
+            throw;
+        }
+
+        NoteConnection(reopened: false);
+    }
 
     /// <summary>Runs the SubscribeAsync operation.</summary>
     public async Task<INatsSub<string>> SubscribeAsync(string subject, CancellationToken cancellationToken)
@@ -161,7 +217,84 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
 
     /// <summary>Runs the FlushAsync operation.</summary>
     public async Task FlushAsync(CancellationToken cancellationToken)
-        => await _connection.PingAsync(cancellationToken).ConfigureAwait(false);
+    {
+        try
+        {
+            await _connection.PingAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The client cancels a pending PING when its connection drops. Nobody asked for that,
+            // and a caller that takes a cancellation for its own ("the client went away") hides a
+            // broker outage behind it.
+            throw new NatsException("The NATS connection was lost before the server answered a PING.", ex);
+        }
+
+        NoteConnection(reopened: false);
+    }
+
+    // The client replaces ServerInfo before it reports a new connection open, so whoever holds an
+    // answer from that connection reads that connection's name. nats-server numbers clients from 1.
+    /// <inheritdoc />
+    public INatsServerInfo? CurrentConnection
+        => _connection.ServerInfo is { ClientId: not 0 } info ? info : null;
+
+    /// <summary>
+    /// Whether both descriptions name one connection. Compared by ids, not by reference: the server
+    /// re-sends its description on a live connection whenever the cluster changes.
+    /// </summary>
+    internal static bool IsSameConnection(INatsServerInfo? left, INatsServerInfo? right)
+        => left is not null
+            && right is not null
+            && left.ClientId == right.ClientId
+            && string.Equals(left.Id, right.Id, StringComparison.Ordinal);
+
+    /// <inheritdoc />
+    public int Reconnects => Volatile.Read(ref _reconnects);
+
+    /// <summary>
+    /// Puts the connection in use on record and, once per connection, tells the reconnect watchers
+    /// if it replaced an earlier one: the one on record before, or one that
+    /// <paramref name="reopened"/> — what the client's events say — tells of. The events decide
+    /// alone when the server does not name its connections.
+    /// </summary>
+    private void NoteConnection(bool reopened)
+    {
+        if (!reopened && (CurrentConnection is not { } seen || IsSameConnection(Volatile.Read(ref _knownConnection), seen)))
+            return;
+
+        lock (_connectionGate)
+        {
+            var current = CurrentConnection;
+            if (current is not null && IsSameConnection(_knownConnection, current) && (_knownConnectionReported || !reopened))
+                return; // the other source was first
+
+            // Nobody else is reconnecting while this is the first connection.
+            var replaced = reopened || _knownConnection is not null;
+            if (replaced)
+            {
+                Volatile.Write(ref _reconnects, _reconnects + 1);
+                foreach (var onReconnected in _reconnectWatchers.Values)
+                {
+                    try
+                    {
+                        onReconnected();
+                    }
+                    catch
+                    {
+                        // Never let a watcher's reaction fail a request or the connection's shared event loop.
+                    }
+                }
+            }
+
+            // Last: an answer that finds its connection known must find the watchers told.
+            if (current is not null)
+            {
+                _knownConnectionReported = replaced;
+                Volatile.Write(ref _knownConnection, current);
+            }
+        }
+    }
 
     /// <inheritdoc />
     public IDisposable WatchDrops(INatsSub<string> subscription, Action<int> onDropped)
@@ -206,21 +339,7 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
 
     private ValueTask OnConnectionOpenedAsync(object? sender, NatsEventArgs args)
     {
-        if (Interlocked.Exchange(ref _disconnectedSinceOpen, 0) == 0)
-            return ValueTask.CompletedTask; // the first connection: nobody else is reconnecting
-
-        foreach (var onReconnected in _reconnectWatchers.Values)
-        {
-            try
-            {
-                onReconnected();
-            }
-            catch
-            {
-                // Never let a watcher's reaction fail the connection's shared event loop.
-            }
-        }
-
+        NoteConnection(reopened: Interlocked.Exchange(ref _disconnectedSinceOpen, 0) != 0);
         return ValueTask.CompletedTask;
     }
 
@@ -255,14 +374,23 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw) : INatsR
     /// </summary>
     public void Dispose() => (_raw as IDisposable)?.Dispose();
 
+    /// <summary>
+    /// Longest extra wait for an unacknowledged publish, its ping and its presence probe together
+    /// (<see cref="JudgeUnacknowledgedAsync"/>). Each takes one round trip; the whole of it goes to a
+    /// dead connection, or to a subscriber too busy to answer. Not derived from the publish's own
+    /// timeout, which may be set shorter than a round trip.
+    /// </summary>
+    internal TimeSpan ConnectionCheckTimeout { get; init; } = TimeSpan.FromSeconds(2);
+
     /// <summary>Runs the RequestAsync operation.</summary>
     public async Task<NatsDeliveryOutcome> RequestAsync(string subject, string? payload, bool probe, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        NatsHeaders? headers = probe ? new NatsHeaders { [NatsChannelHeaders.Probe] = "1" } : null;
+        var sentOn = _raw.CurrentConnection;
+        var reconnects = _raw.Reconnects;
 
         try
         {
-            await _raw.RequestAsync(subject, payload, headers, timeout, cancellationToken).ConfigureAwait(false);
+            await _raw.RequestAsync(subject, payload, probe ? ProbeHeaders() : null, timeout, cancellationToken).ConfigureAwait(false);
             return NatsDeliveryOutcome.Replied;
         }
         catch (NatsNoRespondersException)
@@ -273,12 +401,12 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw) : INatsR
         }
         catch (NatsNoReplyException)
         {
-            // Interest existed but no ack arrived within the timeout. A publish treats it as
-            // delivered (normally a live subscriber whose ack was slow; the same answer comes from a
-            // subscription whose host died without closing its connection, which the server keeps
-            // until its ping timeout). A probe reports it as unprobeable. The channel interprets
-            // this per call site.
-            return NatsDeliveryOutcome.NoReply;
+            // Nothing came back within the timeout. That leaves a probe with "unknown"; for a publish
+            // it takes a closer look, because the client reports the same for a message that no
+            // subscriber ever saw.
+            return probe
+                ? NatsDeliveryOutcome.NoReply
+                : await JudgeUnacknowledgedAsync(subject, sentOn, reconnects, cancellationToken).ConfigureAwait(false);
         }
         catch (NatsPayloadTooLargeException ex)
         {
@@ -291,6 +419,72 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw) : INatsR
                 $"The response for subject '{subject}' exceeds the NATS server's max_payload and cannot be delivered over the NATS channel: {ex.Message}",
                 ex);
         }
+    }
+
+    private static NatsHeaders ProbeHeaders() => new() { [NatsChannelHeaders.Probe] = "1" };
+
+    /// <summary>
+    /// What became of a publish that nobody acknowledged in time. The silence itself says little: the
+    /// client neither resends what a lost connection took with it nor fails the request waiting for
+    /// it, a connection that died without a word looks open until the client's own keep-alive
+    /// notices, minutes later, and a "no responders" that arrives after the timeout is not heard. So
+    /// two questions, within <see cref="ConnectionCheckTimeout"/> together:
+    /// <list type="number">
+    /// <item><description>Did the server get the message? The connection it went out on must still be
+    /// the current one, and must answer a PING: the server handles what one connection sends in
+    /// order, so its PONG comes after it processed the message.</description></item>
+    /// <item><description>Did the message have a subscriber? A presence probe asks for the "no
+    /// responders" that may have gone unheard. One that is met with silence again is a subscriber
+    /// too busy to answer, or one whose host died without closing its connection, whose subscription
+    /// the server keeps until its ping timeout; both count as delivered.</description></item>
+    /// </list>
+    /// </summary>
+    private async Task<NatsDeliveryOutcome> JudgeUnacknowledgedAsync(string subject, INatsServerInfo? sentOn, int reconnects, CancellationToken cancellationToken)
+    {
+        // sentOn is null for the publish that opened the client's first connection, and always when
+        // the server names none. The connection that is up now must then be the one to answer, and no
+        // reconnect may have been noticed since the publish; a replacement that nobody noticed, of a
+        // first connection that nothing was answered on, goes undetected.
+        var connection = sentOn ?? _raw.CurrentConnection;
+        if (WasReplaced())
+            return NatsDeliveryOutcome.Unconfirmed;
+
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bound.CancelAfter(ConnectionCheckTimeout);
+        try
+        {
+            await _raw.FlushAsync(bound.Token).ConfigureAwait(false);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return NatsDeliveryOutcome.Unconfirmed;
+        }
+
+        if (WasReplaced())
+            return NatsDeliveryOutcome.Unconfirmed; // the PONG is a replacement connection's
+
+        try
+        {
+            await _raw.RequestAsync(subject, payload: null, ProbeHeaders(), ConnectionCheckTimeout, bound.Token).ConfigureAwait(false);
+            return NatsDeliveryOutcome.NoReply;
+        }
+        catch (NatsNoRespondersException)
+        {
+            return NatsDeliveryOutcome.NoResponders;
+        }
+        catch (NatsNoReplyException)
+        {
+            return NatsDeliveryOutcome.NoReply;
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The bound lapsed in silence, or the connection failed after all and leaves the question open.
+            return bound.IsCancellationRequested ? NatsDeliveryOutcome.NoReply : NatsDeliveryOutcome.Unconfirmed;
+        }
+
+        bool WasReplaced()
+            => (sentOn is null && _raw.Reconnects != reconnects)
+                || (connection is not null && !NatsRawRequester.IsSameConnection(connection, _raw.CurrentConnection));
     }
 
     /// <summary>Runs the SubscribeAsync operation.</summary>

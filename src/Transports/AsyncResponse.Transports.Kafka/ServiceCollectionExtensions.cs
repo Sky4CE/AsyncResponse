@@ -1,6 +1,7 @@
 using AsyncResponse;
 using AsyncResponse.Transports.Kafka;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace Microsoft.Extensions.DependencyInjection;
@@ -37,7 +38,8 @@ public static class KafkaAsyncResponseTransportServiceCollectionExtensions
         services.Configure(configure);
 
         services.TryAddSingleton<IKafkaProducerClient>(provider => new KafkaProducerClientAdapter(
-            provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value));
+            provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value,
+            provider.GetService<ILogger<KafkaProducerClientAdapter>>()));
         services.TryAddSingleton<IKafkaConsumerClientFactory>(provider => new KafkaConsumerClientFactory(
             provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value));
         services.TryAddSingleton<IKafkaAdminClient>(provider => new KafkaAdminClientAdapter(

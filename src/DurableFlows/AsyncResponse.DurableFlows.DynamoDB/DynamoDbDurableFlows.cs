@@ -14,7 +14,8 @@ namespace Microsoft.Extensions.DependencyInjection
     {
         /// <summary>
         /// Stores durable-flow state in DynamoDB. Hosts may register an <see cref="IAmazonDynamoDB"/>
-        /// client; otherwise the default AWS credential/region chain is used.
+        /// client, which is used exactly as configured; otherwise the default AWS credential/region
+        /// chain is used, with at least ten retries per request.
         /// </summary>
         public static AsyncResponseRegistrationBuilder WithDynamoDbDurableFlows(
             this AsyncResponseRegistrationBuilder builder,
@@ -32,7 +33,7 @@ namespace Microsoft.Extensions.DependencyInjection
                 var shared = provider.GetService<IAmazonDynamoDB>();
                 return shared is not null
                     ? new DynamoDbFlowStateStore(shared, options)
-                    : new DynamoDbFlowStateStore(new AmazonDynamoDBClient(), options, ownsClient: true);
+                    : new DynamoDbFlowStateStore(new AmazonDynamoDBClient(DynamoDbFlowStateStore.CreateClientConfig()), options, ownsClient: true);
             });
             return builder.WithDurableFlows<DynamoDbFlowStateStore, DynamoDbDurableFlowOptions>(configure);
         }
@@ -133,6 +134,31 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IDisposable
         _options.Validate();
         _ownsClient = ownsClient;
     }
+
+    /// <summary>
+    /// The configuration of the client this package creates when the host registered none: the
+    /// SDK's defaults, with at least <see cref="MinErrorRetry"/> retries per request.
+    /// <para>
+    /// The SDK's own default for DynamoDB is three retries within 0.2 s, so a second of 5xx
+    /// answers or refused connections fails a checkpoint — which abandons the execution, and the
+    /// redelivery runs the finished step's body again. Ten retries, the count the SDK itself used
+    /// before AWSSDK.Core 4.0.103, back off for 13 s on average and 26 s at most. The SDK's retry
+    /// quota still ends them early when many calls fail at once: it holds about 35 retries for
+    /// all clients of one endpoint in the process, until successful calls refill it.
+    /// </para>
+    /// <para>
+    /// A floor, not a fixed value: the property starts from <c>AWS_MAX_ATTEMPTS</c> or
+    /// <c>max_attempts</c> in the shared AWS configuration, so an operator can raise the count.
+    /// </para>
+    /// </summary>
+    internal static AmazonDynamoDBConfig CreateClientConfig()
+    {
+        var config = new AmazonDynamoDBConfig();
+        config.MaxErrorRetry = Math.Max(config.MaxErrorRetry, MinErrorRetry);
+        return config;
+    }
+
+    private const int MinErrorRetry = 10;
 
     public async Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
     {

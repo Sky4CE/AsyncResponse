@@ -2238,7 +2238,7 @@ public sealed class PostgreSqlDirectIntegrationTests(DataBatchFixture fixture) :
             await store.EnsureCreatedAsync();
 
             // Evidence the subscriber's first (empty) claim has run, instead of a fixed sleep: its
-            // ExecuteAsync is queued to the thread pool (Hosting 10.0.10+), so on a loaded runner a
+            // ExecuteAsync is queued to the thread pool (Hosting 10.0.0+), so on a loaded runner a
             // late first claim picked up the row inserted below — no wake involved — and failed the
             // test as if a response-queue NOTIFY had woken it. A statement-level trigger fires once
             // per UPDATE statement even when the claim updates nothing.
@@ -2260,11 +2260,12 @@ public sealed class PostgreSqlDirectIntegrationTests(DataBatchFixture fixture) :
             await subscriber.StartAsync(CancellationToken.None);
             try
             {
-                // Wait (hang guard only) for the first empty claim to have committed and for the
-                // LISTEN session to exist — the subscriber then sits in its 5-minute idle wait.
+                // Wait (hang guard only) for both empty claims to have committed — the subscriber's
+                // first one, and the one it makes when its LISTEN is up — and for the LISTEN session
+                // to exist: the subscriber then sits in its 5-minute idle wait.
                 using (var ready = new CancellationTokenSource(TimeSpan.FromSeconds(60)))
                 {
-                    while (await CountAsync(dataSource, $"""SELECT n FROM "{schema}".claim_statements;""") == 0
+                    while (await CountAsync(dataSource, $"""SELECT n FROM "{schema}".claim_statements;""") < 2
                            || await CountAsync(dataSource, $"""SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query LIKE 'LISTEN "{options.NotificationChannel}"%';""") == 0)
                     {
                         await Task.Delay(50, ready.Token);

@@ -18,7 +18,8 @@ public sealed record PipelineInput(
     long TenantId,
     bool TicketOnly = false,
     bool HasAttributeChanges = false,
-    bool LineageEnabled = false);
+    bool LineageEnabled = false,
+    int LineageTimeoutMs = 15_000);
 
 /// <summary>A second awaited-step payload type (Airflow-DAG-shaped), distinct from OperationResult.</summary>
 public sealed class DagRunResult : IAsyncResponsePayload
@@ -172,7 +173,7 @@ public sealed class PipelineFlow(PipelineProbe _probe, IPipelineNotifier _notifi
                     "run-lineage",
                     trigger: cid => _probe.RecordTriggerAsync("run-lineage", cid),
                     until: r => r.State != DagRunState.Queued && r.State != DagRunState.Running,
-                    timeout: TimeSpan.FromMilliseconds(250));
+                    timeout: TimeSpan.FromMilliseconds(input.LineageTimeoutMs));
             }
             catch (Exception ex)
             {
@@ -338,7 +339,7 @@ public class DurableFlowScenarioTests
         var executor = provider.GetRequiredService<IDurableFlowExecutor>();
         var notifier = provider.GetRequiredService<CapturingPipelineNotifier>();
 
-        var flowId = await flows.StartAsync<PipelineFlow, PipelineInput>(new PipelineInput(7, LineageEnabled: true));
+        var flowId = await flows.StartAsync<PipelineFlow, PipelineInput>(new PipelineInput(7, LineageEnabled: true, LineageTimeoutMs: 250));
         await executor.ExecuteAsync(flowId).WaitAsync(TimeSpan.FromSeconds(15));
 
         var state = await flows.GetStateAsync(flowId);

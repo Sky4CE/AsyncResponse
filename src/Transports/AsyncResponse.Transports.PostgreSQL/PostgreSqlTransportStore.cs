@@ -109,7 +109,9 @@ internal sealed class PostgreSqlTransportStore : IDisposable
                 // Again under the gate: a caller that queued behind the attempt that just failed —
                 // and latched the retry-after window — fails here instead of starting the next one.
                 _ddl.ThrowIfBackingOff();
-                attempt = _ensureAttempt = RunEnsureAttemptAsync();
+                // The attempt is the store's, so it must not join the ambient transaction of the
+                // caller that happened to need it first (see DbAmbientTransaction).
+                attempt = _ensureAttempt = DbAmbientTransaction.RunSuppressedAsync(RunEnsureAttemptAsync);
                 // Every caller may have stopped waiting by the time it fails.
                 _ = attempt.ContinueWith(
                     static failed => _ = failed.Exception,
@@ -505,20 +507,25 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         CancellationToken cancellationToken,
         TimeSpan? delay = null)
     {
+        // Read here, before the first await (see DbAmbientTransaction.Current).
+        var ambient = DbAmbientTransaction.Current;
         await InsertAsync(id, queue, payload, headers, deadLetterReason: null, notify: WakesSubscribers(delay), cancellationToken, delay).ConfigureAwait(false);
 
         // The row is committed: nothing after this line may fail the publish. A prune that threw
         // (a lock timeout, a dropped connection, the caller's token firing mid-DELETE) reported a
         // FAILED publish for a job that is already claimable, and the caller's retry inserts it
         // again once a subscriber has consumed and deleted the first copy — one job, run twice.
-        // The prune is opportunistic housekeeping and swallows its own failures (see
-        // DbDeadLetterPrune); the next throttle window retries it.
+        // The prune is opportunistic housekeeping and swallows its own failures; the next throttle
+        // window retries it. Inside the caller's transaction, where the row is not committed yet, it
+        // is not awaited: it starts once that transaction has ended (see DbDeadLetterPrune).
         await DbDeadLetterPrune.RunIfDueAsync(
             ref _lastDeadLetterPruneStamp,
             _options.DeadLetterRetention,
             PruneDeadLetterBatchAsync,
             _logger,
             "PostgreSQL",
+            ambient,
+            _lifetimeToken,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -685,10 +692,11 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     {
         await using var connection = await _dataSource.OpenConnectionAsync(CancellationToken.None).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        // No NOTIFY: the released row only becomes claimable once its delay has passed
-        // (RedeliveryDelay is validated positive), so a wake sent now made every idle subscriber
-        // of every queue, in every process, poll for a row none of them could claim yet — on each
-        // handler failure. The row is picked up by the first poll tick after it falls due.
+        // No NOTIFY: after a handler failure the released row only becomes claimable once
+        // RedeliveryDelay (validated positive) has passed, so a wake sent now made every idle
+        // subscriber of every queue, in every process, poll for a row none of them could claim yet.
+        // The first poll tick after the row falls due picks it up. A stopping host releases with no
+        // delay (WorkerIntakeGate): that row is claimable at once, and a peer finds it by polling too.
         command.CommandText =
             $"""
             UPDATE {MessageTable}
@@ -720,9 +728,10 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             return true;
         }
 
+        var reason = DbDeadLetterReason.For(exception);
         var deadHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
         {
-            ["AR-DeadLetter-Reason"] = Sanitize(exception.Message),
+            ["AR-DeadLetter-Reason"] = Sanitize(reason),
             ["AR-DeadLetter-Source-Queue"] = sourceQueue
         };
 
@@ -730,8 +739,20 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         {
             if (!deleteOriginal)
             {
-                await InsertAsync(Guid.NewGuid(), _options.DeadLetterQueue, payload, deadHeaders, exception.Message, notify: false, cancellationToken).ConfigureAwait(false);
-                return true;
+                // The early ACK already deleted the row, so this copy is the job's only record and
+                // nothing comes back to write it later: a transient fault is retried like a publish.
+                // One id for every attempt, so a retry after a lost reply cannot write a second copy.
+                var copyId = Guid.NewGuid();
+                return await PostgreSqlTransportRetry.ExecuteAsync(
+                    async token =>
+                    {
+                        await InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, notify: false, token).ConfigureAwait(false);
+                        return true;
+                    },
+                    _options.PublishMaxAttempts,
+                    _options.PublishRetryBaseDelay,
+                    _options.PublishRetryMaxDelay,
+                    cancellationToken).ConfigureAwait(false);
             }
 
             // The DLQ insert and the original-row delete must commit atomically: split across two
@@ -760,7 +781,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             command.Parameters.AddWithValue("queue", _options.DeadLetterQueue);
             command.Parameters.Add("payload_json", NpgsqlDbType.Text).Value = payload;
             command.Parameters.Add("headers_json", NpgsqlDbType.Text).Value = AsyncResponseJson.Serialize(deadHeaders);
-            command.Parameters.AddWithValue("dead_letter_reason", DeadLetterReason(exception.Message));
+            command.Parameters.AddWithValue("dead_letter_reason", DeadLetterReason(reason));
             command.Parameters.AddWithValue("source_id", id);
             command.Parameters.AddWithValue("lock_id", lockId);
             var inserted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -798,9 +819,10 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     /// for each wake. Every logical queue of every process shares the one channel and a publish
     /// NOTIFYs the queue it inserted into, so a listener that names its <paramref name="queue"/>
     /// is woken only for that queue; without it (<c>null</c>) every publish to any queue wakes it
-    /// into a claim that finds nothing.
+    /// into a claim that finds nothing. <paramref name="onListening"/> runs once the LISTEN is
+    /// established: a NOTIFY sent before that point never arrives.
     /// </summary>
-    public async Task ExecuteListenAsync(Func<Task> onNotification, CancellationToken cancellationToken, string? queue = null)
+    public async Task ExecuteListenAsync(Func<Task> onNotification, CancellationToken cancellationToken, string? queue = null, Action? onListening = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         // Not `await using`: the release below owns disposal, and may finish it after this returns.
@@ -820,6 +842,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             }
 
             listening = true;
+            onListening?.Invoke();
 
             while (!cancellationToken.IsCancellationRequested)
                 await connection.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -863,14 +886,20 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>The bounded dead-letter prune statement (durable-flow-store <c>ctid … LIMIT</c> shape).</summary>
+    /// <summary>
+    /// The bounded dead-letter prune statement (durable-flow-store <c>ctid … LIMIT</c> shape). It
+    /// skips rows another session has locked, so that a publish waiting for its prune is not held up
+    /// until the command timeout by somebody else's open transaction (a dead letter being replayed,
+    /// say).
+    /// </summary>
     internal static string DeadLetterPruneSql(string messageTable)
         => $"""
            DELETE FROM {messageTable}
            WHERE ctid IN (
                SELECT ctid FROM {messageTable}
                WHERE queue = @queue AND created_at < now() - @retention
-               LIMIT {OpportunisticPrune.BatchSize});
+               LIMIT {OpportunisticPrune.BatchSize}
+               FOR UPDATE SKIP LOCKED);
            """;
 
     // Lenient by contract (see DbTransportHeaders): this runs after the claim already committed
@@ -882,10 +911,11 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     private static string Sanitize(string value) => value.Replace('\r', ' ').Replace('\n', ' ');
 
     /// <summary>
-    /// The raw exception message bound into the <c>text</c> column <c>dead_letter_reason</c>, with
-    /// any U+0000 replaced by U+FFFD: PostgreSQL <c>text</c> rejects a NUL character outright
-    /// (SQLSTATE 22021) whatever the JSON columns' type, so a failure whose message carried one could
-    /// never be dead-lettered — and after an early ACK the job was lost with only an Error log.
+    /// The failure text (see <see cref="DbDeadLetterReason"/>) bound into the <c>text</c> column
+    /// <c>dead_letter_reason</c>, with any U+0000 replaced by U+FFFD: PostgreSQL <c>text</c> rejects a
+    /// NUL character outright (SQLSTATE 22021) whatever the JSON columns' type, so a failure whose
+    /// message carried one could never be dead-lettered — and after an early ACK the job was lost
+    /// with only an Error log.
     /// </summary>
     internal static string DeadLetterReason(string message) => message.Replace('\0', '\uFFFD');
 

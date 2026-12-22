@@ -21,6 +21,7 @@ public sealed partial class DbChannelSharedCoverageTests
         private readonly SqlServer? _sqlServer;
         private readonly object _gate = new();
         private readonly List<string> _operations = [];
+        private readonly List<string> _storedEnvelopes = [];
 
         public ScriptedRelationalStore(Provider provider)
         {
@@ -29,11 +30,13 @@ public sealed partial class DbChannelSharedCoverageTests
             {
                 _postgres = new PgServer();
                 _postgres.Respond = statement => RespondPostgresAsync(statement);
+                _postgres.Admit = () => Admit();
             }
             else if (provider == Provider.SqlServer)
             {
                 _sqlServer = new SqlServer();
                 _sqlServer.Respond = statement => RespondSqlServerAsync(statement);
+                _sqlServer.Admit = () => Admit();
             }
             else
             {
@@ -74,6 +77,9 @@ public sealed partial class DbChannelSharedCoverageTests
         /// <summary>Subscriber writes: the upsert, the heartbeat round and the delete. Default: succeed.</summary>
         public Func<string, Task> SubscriberWrite { get; set; } = _ => Task.CompletedTask;
 
+        /// <summary>Asked for every new connection; <c>false</c> refuses it. Default: every one is let in.</summary>
+        public Func<Task<bool>> Admit { get; set; } = () => Task.FromResult(true);
+
         /// <summary>Operations run so far, by name (<c>load</c>, <c>claim</c>, <c>insert</c>, <c>heartbeat</c>, <c>delete-subscriber</c>, ...).</summary>
         public IReadOnlyList<string> Operations
         {
@@ -82,10 +88,19 @@ public sealed partial class DbChannelSharedCoverageTests
 
         public int Ran(string operation) => Operations.Count(recorded => recorded == operation);
 
+        /// <summary>The envelopes stored so far, in order: those of every insert answered with a <c>created_at</c>.</summary>
+        public IReadOnlyList<string> StoredEnvelopes
+        {
+            get { lock (_gate) return _storedEnvelopes.ToArray(); }
+        }
+
         public string ConnectionString => _postgres?.ConnectionString() ?? _sqlServer!.ConnectionString();
 
-        /// <summary>A harness whose channel runs on this store (its schema check skipped).</summary>
-        public Harness CreateHarness(TimeSpan pollInterval, TimeSpan? fullSweepInterval = null, int? pendingMessageBatchSize = null, TimeProvider? timeProvider = null)
+        /// <summary>
+        /// A harness whose channel runs on this store (its schema check skipped);
+        /// <paramref name="connectionOptions"/> are appended to the connection string.
+        /// </summary>
+        public Harness CreateHarness(TimeSpan pollInterval, TimeSpan? fullSweepInterval = null, int? pendingMessageBatchSize = null, TimeProvider? timeProvider = null, string connectionOptions = "")
         {
             var harness = DbChannelSharedCoverageTests.Harness.Create(
                 Provider,
@@ -94,8 +109,8 @@ public sealed partial class DbChannelSharedCoverageTests
                 fullSweepInterval,
                 pendingMessageBatchSize: pendingMessageBatchSize,
                 timeProvider: timeProvider,
-                postgreSqlConnectionString: Provider == Provider.PostgreSql ? ConnectionString : null,
-                sqlServerConnectionString: Provider == Provider.SqlServer ? ConnectionString : null);
+                postgreSqlConnectionString: Provider == Provider.PostgreSql ? ConnectionString + connectionOptions : null,
+                sqlServerConnectionString: Provider == Provider.SqlServer ? ConnectionString + connectionOptions : null);
             harness.MarkStoreCreated();
             return harness;
         }
@@ -124,6 +139,15 @@ public sealed partial class DbChannelSharedCoverageTests
         {
             lock (_gate)
                 _operations.Add(operation);
+        }
+
+        private void RecordStored(DateTimeOffset? createdAt, string envelope)
+        {
+            if (createdAt is null)
+                return;
+
+            lock (_gate)
+                _storedEnvelopes.Add(envelope);
         }
 
         private IEnumerable<Row> Ordered(IEnumerable<Row> rows)
@@ -193,7 +217,7 @@ public sealed partial class DbChannelSharedCoverageTests
                 return PgServer.Reply.Rows([("now", PgServer.TimestampTz), ("nextval", PgServer.Int8)], [at, seq]);
             }
 
-            if (statement.Contains("CASE WHEN acked_at IS NULL THEN envelope_json::text END"))
+            if (statement.Contains("CASE WHEN acked_at IS NULL AND NOT recovery_claimed THEN envelope_json::text END"))
             {
                 Record("load");
                 var withCursor = statement.Parameters.Count == 5;
@@ -216,6 +240,7 @@ public sealed partial class DbChannelSharedCoverageTests
             {
                 Record("insert");
                 var createdAt = await Insert(statement.Uuid(0), statement.Text(1)!).ConfigureAwait(false);
+                RecordStored(createdAt, statement.Text(2)!);
                 return PgServer.Reply.Rows([("created_at", PgServer.TimestampTz), ("pg_notify", PgServer.Text)], [createdAt, null]);
             }
 
@@ -339,7 +364,7 @@ public sealed partial class DbChannelSharedCoverageTests
                 return SqlServer.Reply.Rows([("now", SqlServer.Type.DateTime2), ("seq", SqlServer.Type.BigInt)], [at, seq]);
             }
 
-            if (statement.Contains("CASE WHEN acked_at IS NULL THEN envelope_json END"))
+            if (statement.Contains("CASE WHEN acked_at IS NULL AND recovery_claimed = 0 THEN envelope_json END"))
             {
                 Record("load");
                 var request = new LoadRequest(
@@ -362,6 +387,7 @@ public sealed partial class DbChannelSharedCoverageTests
             {
                 Record("insert");
                 var createdAt = await Insert((Guid)statement["id"]!, (string)statement["correlation_id"]!).ConfigureAwait(false);
+                RecordStored(createdAt, (string)statement["envelope_json"]!);
                 return createdAt is { } stamped
                     ? SqlServer.Reply.Rows([("created_at", SqlServer.Type.DateTime2)], [stamped])
                     : SqlServer.Reply.Rows([("created_at", SqlServer.Type.DateTime2)]);

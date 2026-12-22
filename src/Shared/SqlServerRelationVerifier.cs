@@ -46,7 +46,8 @@ internal static class SqlServerRelationVerifier
     /// <c>DefaultExpression</c> is the exact <c>sys.default_constraints.definition</c> rendering,
     /// given for the columns the store never names on insert and therefore DEPENDS on:
     /// <c>(sysutcdatetime())</c>, <c>((0))</c>, <c>(N'{}')</c>. <c>null</c> means the store always
-    /// supplies the value itself.
+    /// supplies the value itself. The text is compared only when the login may read it (see
+    /// <see cref="ActualColumn.DefaultHidden"/>).
     /// </para>
     /// </remarks>
     internal readonly record struct ExpectedColumn(
@@ -362,7 +363,8 @@ internal static class SqlServerRelationVerifier
                    CASE WHEN c.default_object_id <> 0 OR c.is_identity = 1 OR c.is_computed = 1
                              OR t.name = N'timestamp' OR ISNULL(COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType'), 0) <> 0
                         THEN 1 ELSE 0 END,
-                   ISNULL(dc.definition, N'')
+                   ISNULL(dc.definition, N''),
+                   CASE WHEN c.default_object_id <> 0 AND dc.definition IS NULL THEN 1 ELSE 0 END
             FROM sys.columns c
             JOIN sys.objects o ON o.object_id = c.object_id
             JOIN sys.schemas s ON s.schema_id = o.schema_id
@@ -388,7 +390,10 @@ internal static class SqlServerRelationVerifier
                     Nullable: reader.GetBoolean(5),
                     Collation: reader.GetString(6),
                     Writable: reader.GetInt32(7) == 1,
-                    Default: reader.GetString(8));
+                    Default: reader.GetString(8))
+                {
+                    DefaultHidden = reader.GetInt32(9) == 1
+                };
             }
         }
 
@@ -439,7 +444,11 @@ internal static class SqlServerRelationVerifier
                 // and must compute what the store expects: a missing one fails every insert with
                 // error 515, and a different one silently changes behavior — a shifted created_at
                 // moves every watermark comparison, a future available_at strands the job forever.
+                // A default this login may not read is there, so only its text goes unchecked:
+                // reported as missing, it stopped every operation of a runtime login that has just
+                // the data permissions the store needs.
                 if (column.DefaultExpression is { } expectedDefault
+                    && !found.DefaultHidden
                     && !string.Equals(found.Default, expectedDefault, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidOperationException(
@@ -767,7 +776,17 @@ internal static class SqlServerRelationVerifier
     private const string CollisionGuidance =
         "Give this component its own object names (or its own schema) so two AsyncResponse components cannot share one name.";
 
-    internal readonly record struct ActualColumn(string Type, bool Nullable, string Collation, bool Writable, string Default);
+    internal readonly record struct ActualColumn(string Type, bool Nullable, string Collation, bool Writable, string Default)
+    {
+        /// <summary>
+        /// The column has a default whose text this login may not read:
+        /// <c>sys.default_constraints.definition</c> is NULL without VIEW DEFINITION (or ALTER,
+        /// CONTROL, TAKE OWNERSHIP) on the table, while <c>sys.columns.default_object_id</c>, visible
+        /// with any permission on it, still says that a default exists. <see cref="Default"/> is
+        /// empty then, as it is for a column without a default.
+        /// </summary>
+        public bool DefaultHidden { get; init; }
+    }
 
     /// <summary>Case-insensitive (table, column) tuple comparer — catalog name matching is
     /// case-insensitive under the common catalog collations, so the keys must be too.</summary>

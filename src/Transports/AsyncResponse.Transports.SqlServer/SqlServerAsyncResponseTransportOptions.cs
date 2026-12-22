@@ -78,7 +78,10 @@ public sealed class SqlServerAsyncResponseTransportOptions
         "DagJsonParameters.CorrelationId"
     ];
 
-    /// <summary>Maximum attempts for SQL Server publish commands. Set to 1 to disable publish retries.</summary>
+    /// <summary>
+    /// Maximum attempts for SQL Server publish commands, and for writing the dead-letter copy of a job
+    /// already ACKed at enqueue. Set to 1 to disable these retries.
+    /// </summary>
     public int PublishMaxAttempts { get; set; } = 3;
 
     /// <summary>Initial delay before retrying a failed publish command.</summary>

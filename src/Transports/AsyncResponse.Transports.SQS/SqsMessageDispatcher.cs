@@ -527,8 +527,9 @@ internal sealed class QueuedSqsMessageDispatcher : SqsMessageDispatcher
     /// <summary>
     /// Surfaces every entry still queued after the drain budget lapsed through
     /// <c>OnBackgroundFailure</c>, within <paramref name="reserve"/>, and logs the loss at Error
-    /// with its count. Runs inline on the stop path, so a callback that is slow asynchronously is
-    /// cut off at the reserve; entries left then are counted as lost.
+    /// with its count. The callback runs on the thread pool, not on the stop path: one that works
+    /// synchronously, or blocks for good, is cut off at the reserve like one that is slow
+    /// asynchronously. Entries left then are counted as lost.
     /// </summary>
     private async Task SurfaceUndrainedAsync(TimeSpan reserve)
     {
@@ -544,7 +545,7 @@ internal sealed class QueuedSqsMessageDispatcher : SqsMessageDispatcher
             surfaced++;
             try
             {
-                await SurfaceLapsedAsync(delivery).AsTask().WaitAsync(remaining).ConfigureAwait(false);
+                await Task.Run(() => SurfaceLapsedAsync(delivery).AsTask()).WaitAsync(remaining).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {

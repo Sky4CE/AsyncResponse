@@ -25,9 +25,9 @@ internal static class NatsTransportOptionsValidator
                 $"{nameof(NatsAsyncResponseTransportOptions)}.{name} '{value}' must not contain whitespace or the NATS wildcards '*'/'>'.");
 
         // Dots namespace a subject, but a leading, trailing or doubled '.' yields an EMPTY token
-        // — a subject nats-server rejects with a non-fatal -ERR that NATS.Net never surfaces, so
-        // the failure showed up as silent NoResponders at runtime rather than here (channel-options
-        // parity).
+        // — a subject nats-server rejects with a non-fatal -ERR the failing call never sees
+        // (NATS.Net only logs it and raises the connection's ServerError event), so the failure
+        // showed up as silent NoResponders at runtime rather than here (channel-options parity).
         if (value.StartsWith('.') || value.EndsWith('.') || value.Contains("..", StringComparison.Ordinal))
             throw new InvalidOperationException(
                 $"{nameof(NatsAsyncResponseTransportOptions)}.{name} '{value}' must not begin or end with '.' or contain '..' (an empty NATS subject token).");

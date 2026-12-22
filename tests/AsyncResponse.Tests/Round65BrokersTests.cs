@@ -547,17 +547,19 @@ public class Round65BrokersTests
     }
 
     /// <summary>
-    /// The Pub/Sub SDK's stop (Google.Cloud.PubSub.V1 3.x <c>SubscriberClientImpl</c>): StopAsync
-    /// cancels the handlers' token and returns the main task, which completes only after every
-    /// handler the client started has returned.
+    /// How a Pub/Sub SDK client ends (Google.Cloud.PubSub.V1 3.x <c>SubscriberClientImpl</c>): a
+    /// stop, or a pull error it does not retry (<see cref="Fault"/>), cancels the handlers' token at
+    /// once, but the main task — the one StartAsync returned and StopAsync returns too — completes
+    /// only after every handler the client started has returned.
     /// </summary>
-    private sealed class SdkLikeSubscriberClient : IGooglePubSubSubscriberClient
+    internal sealed class SdkLikeSubscriberClient : IGooglePubSubSubscriberClient
     {
         private readonly TaskCompletionSource _main = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<Func<PubsubMessage, CancellationToken, Task<SubscriberClient.Reply>>> _handler = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly CancellationTokenSource _handlerCancellation = new();
         private readonly List<Task> _running = [];
         private int _stopCalls;
+        private int _ended;
 
         public int StopCalls => Volatile.Read(ref _stopCalls);
         public bool HandlerTokenCancelled => _handlerCancellation.IsCancellationRequested;
@@ -579,12 +581,26 @@ public class Round65BrokersTests
         public Task StopAsync(SubscriberClient.ShutdownOptions options, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _stopCalls);
+            End(fault: null);
+            return _main.Task;
+        }
+
+        /// <summary>Ends the client with a pull error the SDK does not retry, e.g. a revoked permission or a deleted subscription.</summary>
+        public void Fault(Exception fault) => End(fault);
+
+        private void End(Exception? fault)
+        {
+            // The first end decides the outcome: a stop after a fault only waits for the main task.
+            if (Interlocked.Exchange(ref _ended, 1) != 0)
+                return;
+
             _handlerCancellation.Cancel();
             Task[] running;
             lock (_running)
                 running = [.. _running];
-            _ = Task.WhenAll(running).ContinueWith(_ => _main.TrySetResult(), TaskScheduler.Default);
-            return _main.Task.ContinueWith(static _ => { }, TaskScheduler.Default);
+            _ = Task.WhenAll(running).ContinueWith(
+                _ => fault is null ? _main.TrySetResult() : _main.TrySetException(fault),
+                TaskScheduler.Default);
         }
     }
 

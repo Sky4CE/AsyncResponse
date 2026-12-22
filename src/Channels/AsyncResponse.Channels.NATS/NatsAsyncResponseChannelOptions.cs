@@ -67,7 +67,12 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
     /// four minutes), and a response published to it in that window is lost — the owning flow
     /// finds out only when its own wait times out. The definitive "nobody is listening" signal is
     /// NATS no-responders, which returns immediately, is independent of this timeout, and does
-    /// route to recovery. Keep it short. Default: 5 seconds.
+    /// route to recovery. Before an unacknowledged publish counts as delivered, the channel takes up
+    /// to two more seconds to ping the server and to ask once more whether anybody is subscribed. If
+    /// nobody is, the publish is handled like no-responders. If this process's own connection was
+    /// replaced meanwhile or does not answer, the message may never have reached the server: the
+    /// publish throws <see cref="RecoveryStateUnconfirmedException"/>, to be retried. Keep it short.
+    /// Default: 5 seconds.
     /// </summary>
     public TimeSpan DeliveryConfirmationTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -158,9 +163,10 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
 
         // A dotted prefix is the intended way to namespace ("my.app" -> my.app.response.<id>), but
         // a leading, trailing or doubled '.' yields an EMPTY token — a subject nats-server rejects
-        // on SUB with a non-fatal -ERR that NATS.Net never surfaces. Startup passed, every waiter
-        // registered with no server-side interest, and every SetResponse got NoResponders and
-        // took the lost-subscriber path while the live waiter ran to its timeout.
+        // on SUB with a non-fatal -ERR the subscribe never sees (NATS.Net only logs it and raises
+        // the connection's ServerError event). Startup passed, every waiter registered with no
+        // server-side interest, and every SetResponse got NoResponders and took the lost-subscriber
+        // path while the live waiter ran to its timeout.
         if (SubjectPrefix.StartsWith('.') || SubjectPrefix.EndsWith('.') || SubjectPrefix.Contains("..", StringComparison.Ordinal))
             throw new InvalidOperationException(
                 $"{nameof(NatsAsyncResponseChannelOptions)}.{nameof(SubjectPrefix)} '{SubjectPrefix}' must not begin or end with '.' or contain '..' (an empty NATS subject token).");

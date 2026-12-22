@@ -108,9 +108,9 @@ public sealed class NatsChannelCoverageTests
         _store.Setup(store => store.GetAllAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([NewRecoveryState("corr-contradiction")]);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
             () => PublishAsync(channel, kind, "corr-contradiction"));
-        Assert.Contains("found no responders twice", exception.Message);
+        Assert.Contains("found no responders twice", exception.InnerException!.Message);
 
         // Bounded: one retry, then the failure surfaces with the registration intact instead of
         // looping or silently dropping the payload.
@@ -126,7 +126,7 @@ public sealed class NatsChannelCoverageTests
     public async Task Publish_LivenessContradiction_WithAThrowingLogger_StillSurfacesTheRetryableNonDelivery(PublishKind kind)
     {
         // The contradiction warning was the one unguarded log in the publish paths: a throwing
-        // provider replaced the "retry the publish" InvalidOperationException with its own fault.
+        // provider replaced the "retry the publish" exception with its own fault.
         using var activities = new AsyncResponseActivityCollector();
         var logger = new RecordingThrowingLogger<NatsAsyncResponseChannel> { ThrowOnMessageContaining = "found no subscribers twice" };
         var channel = CreateChannel(_client, logger);
@@ -135,10 +135,10 @@ public sealed class NatsChannelCoverageTests
         _store.Setup(store => store.GetAllAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([NewRecoveryState("corr-contradiction-log")]);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
             () => PublishAsync(channel, kind, "corr-contradiction-log"));
 
-        Assert.Contains("found no responders twice", exception.Message);
+        Assert.Contains("found no responders twice", exception.InnerException!.Message);
         // The tag is set before the (guarded) warning and the throw, so it survives a bad provider.
         Assert.Equal(true, AsyncResponseActivityCollector.Tag(
             activities.All().Single(a => AsyncResponseActivityCollector.Tag(a, "asyncresponse.recovery.liveness_contradiction") is not null),

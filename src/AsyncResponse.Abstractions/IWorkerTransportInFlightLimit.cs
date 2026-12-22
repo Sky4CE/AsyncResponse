@@ -8,10 +8,11 @@ namespace AsyncResponse;
 /// Most transports keep a long-running handler's delivery alive for as long as the handler lives
 /// (a lock/lease heartbeat, an in-progress signal) and have no such ceiling; they do not implement
 /// this interface. Some brokers cap the total: Google Pub/Sub stops extending the ack deadline
-/// after <c>MaxTotalAckExtension</c>, RabbitMQ closes a channel whose delivery stays
-/// unacknowledged past <c>consumer_timeout</c>, and SQS never lets a message stay invisible for
-/// more than 12 hours. Past the ceiling the broker hands the <em>same</em> job to another consumer
-/// while the first handler is still running.
+/// after <c>MaxTotalAckExtension</c>, RabbitMQ takes back a delivery that stays unacknowledged
+/// past <c>consumer_timeout</c> (by closing its channel or, from 4.3 on a quorum queue, by
+/// cancelling its consumer), and SQS never lets a message stay invisible for more than 12 hours.
+/// Past the ceiling the broker hands the <em>same</em> job to another consumer while the first
+/// handler is still running.
 /// </para>
 /// <para>
 /// The durable-flow engine plans in-process waits against this value: a timer that has to wait in

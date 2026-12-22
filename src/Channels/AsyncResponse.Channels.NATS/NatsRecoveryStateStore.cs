@@ -435,7 +435,19 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     /// </summary>
     private async Task<(StoredRecoveryState? Stored, ulong Revision, bool Unreadable)> LoadStoredAsync(string key, CancellationToken cancellationToken)
     {
-        var entry = await _store.GetAsync(key, cancellationToken).ConfigureAwait(false);
+        NatsKvEntry? entry;
+        try
+        {
+            entry = await _store.GetAsync(key, cancellationToken).ConfigureAwait(false);
+        }
+        // Marked for the ingress: a publish that finds nobody listening looks the registrations up
+        // here. Failing the waiter because the lookup failed would look them up once more and, where
+        // that succeeds, run the failure callback for a response the worker produced successfully.
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ChannelOutage.Mark(ex))
+        {
+            throw; // never reached: the filter marks and passes
+        }
+
         if (entry is not { } existing)
             return (null, 0, false);
 

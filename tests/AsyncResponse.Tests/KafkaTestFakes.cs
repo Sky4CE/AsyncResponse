@@ -300,6 +300,8 @@ internal sealed class FakeKafkaConsumerClient : IKafkaConsumerClient
 /// as in librdkafka (verified against a real broker, r1) — survives the partition leaving and
 /// rejoining the assignment. Rebalances are queued by the test and run inside the next Consume, on
 /// the poll thread, through the adapter's own callbacks: exactly where the real client runs them.
+/// The re-fetch from the committed offset is the test's to enqueue, once the assignment has taken
+/// effect: with a real broker it takes a round trip, so other polls come first.
 /// </summary>
 internal sealed class RebalancingKafkaConsumer
 {
@@ -309,7 +311,10 @@ internal sealed class RebalancingKafkaConsumer
     private readonly HashSet<Confluent.Kafka.TopicPartition> _paused = [];
     private readonly List<Confluent.Kafka.ConsumeResult<string?, byte[]>> _messages = [];
     private readonly System.Collections.Concurrent.ConcurrentQueue<Action> _rebalances = new();
+    private readonly List<Confluent.Kafka.TopicPartitionOffset> _storedOffsets = [];
     private int _resumesWhileUnassigned;
+    private int _consumeCalls;
+    private volatile bool _closed;
 
     public RebalancingKafkaConsumer(string topic, params int[] partitions)
     {
@@ -344,11 +349,54 @@ internal sealed class RebalancingKafkaConsumer
                 }
             });
         consumer.Setup(c => c.Consume(Moq.It.IsAny<TimeSpan>())).Returns((TimeSpan maxWait) => Consume(maxWait)!); // null: nothing arrived in time
+        consumer.Setup(c => c.StoreOffset(Moq.It.IsAny<Confluent.Kafka.TopicPartitionOffset>()))
+            .Callback<Confluent.Kafka.TopicPartitionOffset>(stored =>
+            {
+                lock (_gate)
+                {
+                    // librdkafka refuses the store for a partition that is not assigned.
+                    if (!_assignment.Contains(stored.TopicPartition))
+                        throw new Confluent.Kafka.KafkaException(new Confluent.Kafka.Error(Confluent.Kafka.ErrorCode.Local_State));
+
+                    _storedOffsets.Add(stored);
+                }
+            });
+        consumer.Setup(c => c.Close()).Callback(() => _closed = true);
         Adapter = new KafkaConsumerClientAdapter(consumer.Object);
     }
 
     /// <summary>The real adapter over this scripted client — what the subscriber polls.</summary>
     public KafkaConsumerClientAdapter Adapter { get; }
+
+    /// <summary>Whether the consumer has left its group.</summary>
+    public bool Closed => _closed;
+
+    /// <summary>
+    /// The offsets stored, as the group would commit them: the next one to consume, so 11 for a
+    /// settled message @10.
+    /// </summary>
+    public IReadOnlyList<(int Partition, long Offset)> StoredOffsets
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _storedOffsets.Select(stored => (stored.Partition.Value, stored.Offset.Value))];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Waits until every rebalance queued so far has run and the poll loop has since gone through at
+    /// least one whole tick — settled, checked whether to leave, re-asserted its pause — or left.
+    /// </summary>
+    public Task PollLoopCaughtUpAsync(TimeSpan timeout)
+    {
+        // The poll under way may have looked at the queue already: the next one runs them, and the
+        // one after that has a tick behind it.
+        var polls = Volatile.Read(ref _consumeCalls);
+        return KafkaTestData.WaitUntilAsync(() => Closed || Volatile.Read(ref _consumeCalls) >= polls + 3, timeout);
+    }
 
     public int AssignedCount
     {
@@ -440,6 +488,7 @@ internal sealed class RebalancingKafkaConsumer
 
     private Confluent.Kafka.ConsumeResult<string?, byte[]>? Consume(TimeSpan maxWait)
     {
+        Interlocked.Increment(ref _consumeCalls);
         while (_rebalances.TryDequeue(out var rebalance))
             rebalance();
 

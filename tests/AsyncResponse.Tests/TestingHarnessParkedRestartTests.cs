@@ -334,7 +334,7 @@ public sealed class TestingHarnessParkedRestartTests
         Assert.Equal(FlowRunStatus.Succeeded, await run.WaitForFinishedAsync());
     }
 
-    /// <summary>Suspends on a timer just past the default 10 s in-process threshold.</summary>
+    /// <summary>A timer just past the default 10 s in-process threshold: it suspends, unless the clock moves first.</summary>
     public sealed class BarelySuspendedTimerFlow : IDurableFlow<ParkedRestartInput>
     {
         public async Task ExecuteAsync(IDurableFlowContext flow, ParkedRestartInput input)
@@ -360,14 +360,13 @@ public sealed class TestingHarnessParkedRestartTests
     }
 
     [Fact]
-    public async Task AfterARestart_ASuspendedTimersBarrier_IsClassifiedAtTheEnginesDecision_NotWhenTheWaitIsRecorded()
+    public async Task AfterARestart_ATimersBarrier_FollowsTheEnginesDecision_NotTheRemainderAnObserverSaw()
     {
-        // Pass-2 precommit review: the probe classified a timer's Waiting event with the clock read
-        // when it recorded the event. The engine decides on the remainder it computes right after
-        // the step's Starting event, and a first pass saves its breadcrumb before notifying Waiting:
-        // a clock advanced in between (the settle grace lapsing on a loaded runner) made this
-        // suspended timer — 15 s against the 10 s threshold — look like an in-process park (9 s
-        // left), and after the restart the barrier hid the carried-over wait until the guard.
+        // The engine chooses between parking and suspending on the remainder it measures after the
+        // step's observers have run. This timer starts at 15 s against the 10 s threshold, and an
+        // observer takes 6 s of that: the engine parks it in process, and the park dies with the
+        // incarnation. The probe used to predict the choice from the clock at the step's start
+        // (suspended), so after the restart the barrier handed back a wait nothing would ever end.
         var advancer = new AdvanceOnWaiting("short-nap", TimeSpan.FromSeconds(6));
         var harness = await FlowTestHarness.StartAsync(options =>
         {
@@ -383,11 +382,12 @@ public sealed class TestingHarnessParkedRestartTests
 
         await harness.Engine.SimulateRestartAsync();
 
-        Assert.Equal(dueBefore, await run.WaitForTimerStepAsync("short-nap"));
+        var barrier = run.WaitForTimerStepAsync("short-nap");
+        Assert.False(barrier.IsCompleted, "the barrier returned the dead incarnation's in-process park");
 
-        // The wake-up was published with the 15 s remainder the engine decided on, from the
-        // advanced clock: it is due 6 s after the timer.
-        await harness.AdvanceAsync(TimeSpan.FromSeconds(15));
+        await run.ResumeAsync();
+        Assert.Equal(dueBefore, await barrier);
+        await harness.AdvanceAsync(TimeSpan.FromSeconds(9));
         Assert.Equal(FlowRunStatus.Succeeded, await run.WaitForFinishedAsync());
     }
 
@@ -681,28 +681,28 @@ public sealed class TestingHarnessParkedRestartTests
     }
 
     [Fact]
-    public async Task QuiesceProbe_DecidesATimersParkAtItsStartingEvent_NotWhenTheWaitIsRecorded()
+    public async Task QuiesceProbe_CountsATimerOnTheEnginesReport_NotOnItsWaitingEvent()
     {
-        // S4#8 (fixpoint r2), the quiesce probe's twin of the flow probe's round-43 fix: the engine
-        // decides whether a timer parks in process on the remainder it measures right after the
-        // step's Starting event, and a first pass saves its breadcrumb before notifying Waiting. A
-        // clock advanced during that save made this suspended timer — 15 s against the 10 s
-        // threshold — look like a 9 s in-process park: a phantom park until its due time, which let
-        // the settle advance the clock under another busy job.
+        // The engine decides whether a timer parks in process only after the step's Waiting event,
+        // and reports a park itself once its timer exists. Counted from the event instead, a timer
+        // that then suspended was a phantom park until its due time, and one that did park was
+        // counted before anything could end it: either way the settle could move the clock under a
+        // job still running code.
         await using var harness = await AsyncResponseTestHarness.StartAsync();
         var observer = QuiesceObserver(harness);
+        var dueAt = harness.Clock.GetUtcNow().UtcDateTime + TimeSpan.FromSeconds(5);
+        var timer = new DurableFlowStepEvent("flow-t", "short-nap", DurableFlowStepKind.Timer, WakeAtUtc: dueAt);
 
-        var suspended = new DurableFlowStepEvent("flow-t", "short-nap", DurableFlowStepKind.Timer, WakeAtUtc: harness.Clock.GetUtcNow().UtcDateTime + TimeSpan.FromSeconds(15));
-        await observer.OnStepStartingAsync(suspended);
-        harness.Clock.Advance(TimeSpan.FromSeconds(6));
-        await observer.OnStepWaitingAsync(suspended);
+        await observer.OnStepStartingAsync(timer);
+        await observer.OnStepWaitingAsync(timer);
         Assert.Equal(0, ParkedCount(harness));
 
-        // A timer the engine does park in process still counts.
-        var parked = new DurableFlowStepEvent("flow-p", "nap", DurableFlowStepKind.Timer, WakeAtUtc: harness.Clock.GetUtcNow().UtcDateTime + TimeSpan.FromSeconds(5));
-        await observer.OnStepStartingAsync(parked);
-        await observer.OnStepWaitingAsync(parked);
+        Assert.IsAssignableFrom<IInProcessTimerParkObserver>(observer).OnTimerParkedInProcess("flow-t", "short-nap", dueAt);
         Assert.Equal(1, ParkedCount(harness));
+
+        // The wait has fired: the job is running code again.
+        harness.Clock.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, ParkedCount(harness));
     }
 
     public sealed class StartStopRecorder
@@ -820,9 +820,9 @@ public sealed class TestingHarnessParkedRestartTests
         await harness.DisposeAsync();
     }
 
-    /// <summary>The quiesce probe's observer of the harness's CURRENT incarnation: registered first in every incarnation.</summary>
+    /// <summary>The quiesce probe's observer of the harness's CURRENT incarnation: registered last, behind every observer that may still run in the job.</summary>
     private static IDurableFlowExecutionObserver QuiesceObserver(AsyncResponseTestHarness harness)
-        => harness.Services.GetServices<IDurableFlowExecutionObserver>().First();
+        => harness.Services.GetServices<IDurableFlowExecutionObserver>().Last();
 
     private static int ParkedCount(AsyncResponseTestHarness harness)
     {

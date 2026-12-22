@@ -69,8 +69,10 @@ internal sealed class ScheduledFlowRegistration
 /// one wake-up chain per replica (extra executions and ledger writes, never a repeated step).
 /// Occurrences missed while every replica was down are <em>skipped</em> — on restart the
 /// loop resumes from "now", by design (an at-most-once schedule; the run history shows the gap).
-/// A late timer fire (seconds) still starts its own occurrence — only occurrences whose successor
-/// is already due are skipped.
+/// A late timer fire (seconds) still starts its own occurrence, and one that fell due while a slow
+/// start ran is started next — only occurrences whose successor is already due are skipped. A system
+/// clock set back under the loop is noticed at its next turn, within the hour, and the schedule
+/// continues on the new time.
 /// </para>
 /// <para>
 /// <b>A due occurrence whose start could not be published is never abandoned.</b> Skipping
@@ -101,6 +103,12 @@ internal sealed class ScheduledFlowService(
     /// so an OS tz-database update only takes effect after a process restart.
     /// </summary>
     private static readonly TimeSpan MaxSleepChunk = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// How far the wall clock may fall behind the time that really passed before the loop reads it as
+    /// set back. Anything smaller only ends a sleep a moment early, and the loop sleeps the rest.
+    /// </summary>
+    private static readonly TimeSpan ClockSetBackTolerance = TimeSpan.FromMinutes(1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -219,7 +227,11 @@ internal sealed class ScheduledFlowService(
             throw new InvalidOperationException($"Scheduled flow '{registration.Name}' has an invalid cron expression.", ex);
         }
 
-        var next = schedule.GetNextOccurrence(timeProvider.GetUtcNow());
+        // Both clocks as the loop last read them. The monotonic one cannot be set back, so it shows
+        // when the wall clock was.
+        var readUtc = timeProvider.GetUtcNow();
+        var readTimestamp = timeProvider.GetTimestamp();
+        var next = schedule.GetNextOccurrence(readUtc);
 
         // Every log line of this service is guarded (SafeLog): a logging provider that throws —
         // Microsoft.Extensions.Logging rethrows a provider's failure — escaped the loop, faulted
@@ -241,6 +253,31 @@ internal sealed class ScheduledFlowService(
             while (!stoppingToken.IsCancellationRequested)
             {
                 var now = timeProvider.GetUtcNow();
+                var elapsed = timeProvider.GetElapsedTime(readTimestamp);
+                var setBack = readUtc + elapsed - now;
+                (readUtc, readTimestamp) = (now, timeProvider.GetTimestamp());
+                if (setBack > ClockSetBackTolerance)
+                {
+                    // Set back (a host that booted an hour ahead, corrected by NTP): everything the
+                    // loop waits for was computed on the old clock, and the schedule stayed silent
+                    // until the new one caught up. Continue from the last turn as the new clock tells
+                    // it, so what fell due since then is started below. An occurrence that already
+                    // ran keeps its id, and starting it again does not run it twice.
+                    next = schedule.GetNextOccurrence(now - elapsed);
+                    var latestRedrive = now + registration.Options.RedriveInterval;
+                    foreach (var entry in undispatched)
+                    {
+                        if (entry.DueUtc > latestRedrive)
+                            entry.DueUtc = latestRedrive;
+                    }
+
+                    SafeLog.Try(
+                        (Logger: _logger, registration.Name, SetBack: setBack, Next: next),
+                        static s => s.Logger.LogWarning(
+                            "Scheduled flow '{Schedule}': the system clock was set back by {SetBack}; its next occurrence is now {NextOccurrence}.",
+                            s.Name, s.SetBack, s.Next));
+                }
+
                 if (next is { } due && due <= now)
                 {
                     // The loop woke late (a paused VM, a clock jump, a start that blocked on the
@@ -253,10 +290,11 @@ internal sealed class ScheduledFlowService(
                     if (!await StartOccurrenceAsync(registration, occurrence, stoppingToken).ConfigureAwait(false))
                         Enqueue(undispatched, registration, occurrence, timeProvider.GetUtcNow());
 
-                    // Strictly after the fired occurrence, then skip anything already due (missed
-                    // occurrences are dropped by policy, not replayed in a burst).
-                    var resumeFrom = timeProvider.GetUtcNow();
-                    next = schedule.GetNextOccurrence(occurrence > resumeFrom ? occurrence : resumeFrom);
+                    // Strictly after the fired occurrence, not after now: one that fell due while the
+                    // start ran (a broker outage holds a start for minutes) is due at the next turn,
+                    // which starts the latest of them and skips the rest. Counted from now it was
+                    // skipped itself, although no successor of it was due.
+                    next = schedule.GetNextOccurrence(occurrence);
                     continue;
                 }
 

@@ -20,9 +20,10 @@ namespace AsyncResponse;
 /// </list>
 /// <para>
 /// Deterministic callback faults — an unauthorized or unresolvable target, a method that no longer
-/// binds — are never wrapped in this type. In a partially successful fan-out they are logged
-/// and retained for watchdog visibility; when every callback fails deterministically, the
-/// original failure propagates to the ingress's exception-routing policy.
+/// binds — are never wrapped in this type, because a redelivery cannot fix them. A resume callback
+/// that cannot be wired up is settled on its own registration's failure callback. A failure
+/// callback that cannot be wired up is logged and the message acknowledged, with the registration
+/// kept for the watchdog.
 /// </para>
 /// <para>
 /// A direct caller of <c>IAsyncResponsePublisher.SetResponse</c>/<c>SetException</c> (an HTTP

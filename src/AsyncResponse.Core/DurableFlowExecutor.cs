@@ -210,9 +210,29 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                 return;
             }
 
-            state.Status = FlowRunStatus.Succeeded;
-            state.LastMessage = "Flow completed.";
-            await lease.SaveAsync(state, _options.StateExpiry).ConfigureAwait(false);
+            // The outcome is applied when the write has its turn, here and in the catches below: a
+            // progress report flow code left running may still be ahead of it, and would put its own
+            // text over the outcome's.
+            var messageBefore = state.LastMessage;
+            try
+            {
+                await lease.SaveAsync(state, _options.StateExpiry, prepare: () =>
+                {
+                    messageBefore = state.LastMessage;
+                    state.Status = FlowRunStatus.Succeeded;
+                    state.LastMessage = "Flow completed.";
+                    return true;
+                }).ConfigureAwait(false);
+            }
+            catch
+            {
+                // The terminal save was rejected (lease lost, store fault), so the run has not
+                // succeeded: the ledger still reads Running, and so must the attempt-failed event the
+                // catches below raise — an observer counting by status counted a success nobody had.
+                state.Status = FlowRunStatus.Running;
+                state.LastMessage = messageBefore;
+                throw;
+            }
 
             // Nothing after the terminal save stays inside this try: an exception from here on
             // would enter the general catch below and rewrite a Succeeded ledger's message with
@@ -250,19 +270,24 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         catch (DurableFlowFailedException ex)
         {
             // Terminal by declaration: mark failed and swallow so the transport acks the job.
-            state.Status = FlowRunStatus.Failed;
-            state.LastMessage = ex.Message;
+            var failure = FlowLedgerText.Describe(ex);
             try
             {
-                await lease.SaveAsync(state, _options.StateExpiry, cause: ex).ConfigureAwait(false);
+                await lease.SaveAsync(state, _options.StateExpiry, cause: ex, prepare: () =>
+                {
+                    state.Status = FlowRunStatus.Failed;
+                    state.LastMessage = failure;
+                    return true;
+                }).ConfigureAwait(false);
             }
             catch (Exception saveError)
             {
                 // The terminal save was rejected (lease lost, store fault): the attempt ended
                 // without a terminal outcome like every other failed attempt — observers hear it
                 // and the span carries the error before the save's exception propagates. The
-                // ledger still reads Running, and so does the event.
+                // ledger still reads Running, and so does the event, which names the failure.
                 state.Status = FlowRunStatus.Running;
+                state.LastMessage = failure;
                 AsyncResponseDiagnostics.SetError(activity, saveError);
                 await NotifyRunAttemptFailedAsync(state).ConfigureAwait(false);
                 throw;
@@ -284,14 +309,20 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         }
         catch (Exception ex)
         {
-            state.LastMessage = ex.Message;
+            var failure = FlowLedgerText.Describe(ex);
+            state.LastMessage = failure;
             AsyncResponseDiagnostics.SetError(activity, ex);
 
             // Before the save: a rejected checkpoint below must not lose the notification (the
             // attempt ended either way, and any step it parked is no longer parked).
             await NotifyRunAttemptFailedAsync(state).ConfigureAwait(false);
 
-            await lease.SaveAsync(state, _options.StateExpiry, cause: ex).ConfigureAwait(false);
+            await lease.SaveAsync(state, _options.StateExpiry, cause: ex, prepare: () =>
+            {
+                // Again: a report written since then has put its own text there.
+                state.LastMessage = failure;
+                return true;
+            }).ConfigureAwait(false);
 
             // The failure's message can be the write that takes the ledger past a warning band.
             // Judged like the context's own saves — against the band seeded from the ledger as
@@ -583,7 +614,9 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             if (_timeProvider.GetUtcNow().UtcDateTime >= deadline)
                 break;
 
-            var poll = Task.Delay(pollDelay, _timeProvider, _hostStopping);
+            // An engine timer (see EngineGuardTimers): the test harness counts this wait through the
+            // counter below.
+            var poll = EngineGuardTimers.Delay(pollDelay, _timeProvider, _hostStopping);
             Interlocked.Increment(ref _leaseContentionWaits);
             try
             {
@@ -1105,7 +1138,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             }
 
             state.Status = FlowRunStatus.Failed;
-            state.LastMessage = exception.Message;
+            state.LastMessage = FlowLedgerText.Describe(exception);
             failedNow = true;
             return true;
         }
@@ -1421,20 +1454,17 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             $"Durable flow type '{flowType.FullName}' does not implement IDurableFlow<{inputType.Name}> " +
             "matching the persisted input type; the flow state was written by an incompatible flow definition.");
 
+    /// <summary>
+    /// Only a missing registration is reported as one. A registered flow the container cannot build —
+    /// a dependency of its own is missing, its constructor throws — surfaces the container's exception:
+    /// that names the cause, and the ledger keeps only the outer message.
+    /// </summary>
     private static object ResolveFlowFromDi(IServiceProvider serviceProvider, Type flowType)
-    {
-        try
-        {
-            return serviceProvider.GetRequiredService(flowType);
-        }
-        catch (InvalidOperationException ex)
-        {
-            throw new InvalidOperationException(
+        => serviceProvider.GetService(flowType)
+            ?? throw new InvalidOperationException(
                 $"Durable flow type '{flowType.FullName}' is not registered in DI. Register it with " +
                 $"WithDurableFlow<{flowType.Name}, TInput>() (or services.AddScoped<{flowType.Name}>()) so the flow can be " +
-                "resolved on execute and resume.", ex);
-        }
-    }
+                "resolved on execute and resume.");
 
     private static Type ResolveType(string? fullName, string kind)
     {
@@ -1450,12 +1480,6 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                 $"via {nameof(AsyncResponseTypeResolution)}.{nameof(AsyncResponseTypeResolution.RegisterAssembly)}.");
     }
 
-    /// <summary>
-    /// Observer hook for terminal transitions. Fires AFTER the terminal save: an observer that
-    /// throws here (crash injection) fails a delivery whose run is already terminal, so the
-    /// redelivered execution re-notifies and acks — the run's outcome is never at stake, and the
-    /// terminal event is delivered at least once.
-    /// </summary>
     /// <summary>
     /// Best-effort attempt-failure notification (see
     /// <see cref="IDurableFlowExecutionObserver.OnRunAttemptFailedAsync"/>): the attempt's own
@@ -1489,6 +1513,12 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         }
     }
 
+    /// <summary>
+    /// Observer hook for terminal transitions. Fires AFTER the terminal save: an observer that
+    /// throws here (crash injection) fails a delivery whose run is already terminal, so the
+    /// redelivered execution re-notifies and acks — the run's outcome is never at stake, and the
+    /// terminal event is delivered at least once.
+    /// </summary>
     private async Task NotifyRunFinishedAsync(FlowState state)
     {
         if (_observers.Length == 0)

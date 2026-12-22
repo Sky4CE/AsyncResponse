@@ -2586,8 +2586,10 @@ public class RabbitMqDispatcherTests
         Assert.Contains("lost unless OnBackgroundFailure records it", error.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task Queued_DrainLapse_BuriesEveryQueuedDelivery_EvenWhenOnBackgroundFailureNeverReturns()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // round 68: a callback that blocks its thread held the stop itself, reserve or not
+    public async Task Queued_DrainLapse_BuriesEveryQueuedDelivery_EvenWhenOnBackgroundFailureNeverReturns(bool blocksItsThread)
     {
         // Regression (fixpoint r2 S6b#5): the dispose reserve awaited the user's OnBackgroundFailure
         // for each lapsed entry, unbounded and BEFORE its dead-letter copy — a callback stuck on a
@@ -2601,7 +2603,12 @@ public class RabbitMqDispatcherTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var subscriber = EnqueueSubscriber(workers: 1, capacity: 8, drain: TimeSpan.FromSeconds(2)); // a 500 ms reserve
-        subscriber.OnBackgroundFailure = _ => new ValueTask(never.Task);
+        subscriber.OnBackgroundFailure = _ =>
+        {
+            if (blocksItsThread)
+                never.Task.Wait();
+            return new ValueTask(never.Task);
+        };
         var dispatcher = RabbitMqMessageDispatcher.Create(
             async (delivery, _) =>
             {
@@ -2625,7 +2632,7 @@ public class RabbitMqDispatcherTests
             await dispatcher.HandleAsync(Delivery("m3", deliveryTag: 3), channel, CancellationToken.None);
 
             // A liveness guard only (it returns within the 2 s budget): the old code never returned.
-            await dispatcher.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(20));
+            await Task.Run(async () => await dispatcher.DisposeAsync()).WaitAsync(TimeSpan.FromSeconds(20));
 
             lock (channel.Publishes)
                 Assert.Equal(["m2", "m3"], channel.Publishes.Select(publish => Encoding.UTF8.GetString(publish.Body.ToArray())).Order().ToArray());

@@ -157,9 +157,8 @@ documented. Promote when all-Redis / all-NATS requests arrive with flow-store re
 ### 4.5 MassTransit migration recipe (docs) 🟠 — bridge 🟡
 
 MassTransit v8 community support ends at the end of 2026 and v9 is commercial. Publish a migration
-recipe in H2 2026 — request/response and saga-shaped patterns mapped onto durable flows, side by
-side. An `IWorkerTransport` bridge over `IPublishEndpoint` / `IConsumer` ships only on concrete
-demand.
+recipe — request/response and saga-shaped patterns mapped onto durable flows, side by side. An
+`IWorkerTransport` bridge over `IPublishEndpoint` / `IConsumer` ships only on concrete demand.
 
 ---
 
@@ -188,7 +187,8 @@ Real triggers, deliberately not built yet:
   transport's caveats while serving an audience the classic-queue RabbitMQ transport already
   covers. 🟡, on concrete asks.
 - **NATS native delayed delivery.** NATS 2.12 per-message schedules could make the NATS transport
-  delay-capable once the .NET client supports them; until then NATS timers use the in-process path.
+  delay-capable. NATS.Net already exposes the stream setting (`AllowMsgSchedules`), but the transport
+  does not use it yet; until then NATS timers use the in-process path.
 
 ---
 

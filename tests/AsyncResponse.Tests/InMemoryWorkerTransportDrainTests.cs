@@ -403,7 +403,7 @@ public sealed class InMemoryWorkerTransportDrainTests
     [Fact]
     public async Task StartThenImmediateStop_UnderThreadPoolPressure_StillDrainsAndRetains()
     {
-        // Regression (Hosting.Abstractions 10.0.10): BackgroundService.StartAsync stopped invoking
+        // Regression (Hosting.Abstractions 10.0.0): BackgroundService.StartAsync stopped invoking
         // ExecuteAsync inline — it queues it to the thread pool and DISCARDS the queued work when
         // the stopping token fires before the pool runs it. The shutdown-drain hook was installed
         // inside ExecuteAsync, so a fast start→stop under pool pressure never installed it:

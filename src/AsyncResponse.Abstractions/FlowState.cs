@@ -67,7 +67,11 @@ public sealed class FlowState
     /// <summary>The run's lifecycle status.</summary>
     public FlowRunStatus Status { get; set; }
 
-    /// <summary>The most recent progress or outcome message (operator-facing).</summary>
+    /// <summary>
+    /// The most recent progress or outcome message (operator-facing). A failure's message longer
+    /// than 8,192 characters is stored cut, ending in a truncation marker: recording a failure must
+    /// not fail on the size of its text. The logs keep the whole of it.
+    /// </summary>
     public string? LastMessage { get; set; }
 
     /// <summary>UTC timestamp the run was created.</summary>
@@ -100,13 +104,15 @@ public sealed class FlowState
 
     /// <summary>
     /// Retention floor: the earliest UTC instant this ledger may be allowed to expire, stamped when
-    /// this run — or a descendant flow waiting on this chain — parks for a window longer than the
-    /// ordinary idle <c>StateExpiry</c>. Every ledger write of a non-terminal run honors it: the
-    /// TTL a checkpoint stamps is raised to reach this instant, so a concurrent checkpoint that
-    /// knows nothing about the park (an ancestor's replay, an executor's per-attempt save) cannot
-    /// shrink the retention back under a wait that is still in progress. Additive wire property:
-    /// absent on ledgers written before it existed and on runs that never parked beyond their own
-    /// expiry. Ignored once the run is terminal.
+    /// this run — or a descendant flow waiting on this chain — starts to wait on a timer or an awaited
+    /// response, however short: the end of the wait plus the ordinary idle <c>StateExpiry</c>. On an
+    /// ancestor it is set a tenth of <c>StateExpiry</c> further out, so a child's next waits find it
+    /// covered instead of rewriting the ancestor's ledger each time. Every ledger write of a
+    /// non-terminal run honors it: the TTL a checkpoint stamps is raised to reach this instant, so a
+    /// concurrent checkpoint that knows nothing about the wait (an ancestor's replay, an executor's
+    /// per-attempt save) cannot shrink the retention back under one that is still in progress.
+    /// Additive wire property: absent on ledgers written before it existed and on runs that never
+    /// waited. Ignored once the run is terminal.
     /// </summary>
     public DateTime? RetainUntilUtc { get; set; }
 
@@ -161,7 +167,7 @@ public sealed class FlowStepState
     /// </summary>
     public bool Faulted { get; set; }
 
-    /// <summary>The step's most recent message (progress or failure).</summary>
+    /// <summary>The step's most recent message (progress or failure); a long failure message is cut like <see cref="FlowState.LastMessage"/>.</summary>
     public string? Message { get; set; }
 
     /// <summary>Child flow run id when this checkpoint is waiting for a child flow.</summary>

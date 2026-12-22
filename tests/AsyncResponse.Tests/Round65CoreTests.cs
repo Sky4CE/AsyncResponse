@@ -525,6 +525,9 @@ public sealed class Round65CoreTests
                     Enabled = true,
                     StartupDelay = TimeSpan.Zero,
                     Interval = TimeSpan.FromMinutes(5),
+                    // The default jitter, 10% of the interval, is added to the startup delay too: the
+                    // first scan came up to 30 real seconds in, right at the deadline below.
+                    IntervalJitter = TimeSpan.Zero,
                     StaleAfter = TimeSpan.FromMinutes(1)
                 }
             }),

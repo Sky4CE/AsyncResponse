@@ -144,8 +144,9 @@ internal sealed class SqsQueueProvisioningService(
     /// connections yet (LocalStack still booting), SQS's eventual consistency right after a
     /// create or a recent delete, a client-side SDK failure that is no service answer at all
     /// (credentials or the instance-metadata endpoint not ready yet at pod start), and the SDK's
-    /// own client-side timeout, which surfaces as a <see cref="TaskCanceledException"/> with the
-    /// caller's token untouched (the caller's filter excludes our own cancellation). A
+    /// own client-side timeout, a <see cref="TimeoutException"/> around the
+    /// <see cref="OperationCanceledException"/> matched here, with the caller's token untouched
+    /// (the caller's filter excludes our own cancellation). A
     /// deterministic rejection — AccessDenied, InvalidAttributeValue, an invalid queue name — used
     /// to burn all 40 attempts (minutes of backoff) inside host startup before failing it anyway.
     /// </summary>

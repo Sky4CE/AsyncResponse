@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- One payload type in an assembly of its own, for Round68ColdStartTests: what lost-subscriber
+       recovery does in a process that has not loaded the payload type's assembly yet. Deliberately
+       not named AsyncResponse.*: the coverage scripts take that prefix for a product assembly. -->
+
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\AsyncResponse.Abstractions\AsyncResponse.Abstractions.csproj" />
+  </ItemGroup>
+
+</Project>

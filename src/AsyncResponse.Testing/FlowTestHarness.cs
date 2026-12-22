@@ -37,6 +37,7 @@ public sealed class FlowTestHarness : IAsyncDisposable
             configure?.Invoke(options);
             options.FlowObservers.Add(probe);
         }).ConfigureAwait(false);
+        probe.Diagnosis = engine.Diagnose;
         return new FlowTestHarness(engine, probe);
     }
 
@@ -51,15 +52,44 @@ public sealed class FlowTestHarness : IAsyncDisposable
 
     /// <summary>
     /// Starts a flow through the production pipeline (ledger create + worker-queue wake-up) and
-    /// returns its handle.
+    /// returns its handle. An id whose earlier run is gone from the store — expired after
+    /// <see cref="DurableFlowOptions.StateExpiry"/>, or deleted — starts a new run, so everything the
+    /// harness recorded under the id is forgotten first and the handle answers for the new run only.
     /// </summary>
     public async Task<FlowRunHandle> StartFlowAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicMethods | DynamicallyAccessedMemberTypes.Interfaces)] TFlow, TInput>(
         TInput input,
         string? flowId = null)
         where TFlow : class, IDurableFlow<TInput>
     {
+        if (flowId is not null)
+            await ForgetEarlierRunAsync(flowId).ConfigureAwait(false);
+
         var id = await Engine.Flows.StartAsync<TFlow, TInput>(input, flowId).ConfigureAwait(false);
         return Attach(id);
+    }
+
+    /// <summary>
+    /// Drops what the probe recorded under <paramref name="flowId"/> when that run's ledger is gone:
+    /// the recorded finish of the old run answered <see cref="FlowRunHandle.WaitForFinishedAsync"/>
+    /// for the new one, before it had even started.
+    /// </summary>
+    private async Task ForgetEarlierRunAsync(string flowId)
+    {
+        if (!_probe.HasRecorded(flowId))
+            return;
+
+        try
+        {
+            if (await Engine.Flows.GetStateAsync(flowId).ConfigureAwait(false) is not null)
+                return;
+        }
+        catch (Exception)
+        {
+            // Unreadable is not gone, and the start that follows reports a failing store itself.
+            return;
+        }
+
+        _probe.Forget(flowId);
     }
 
     /// <summary>Attaches a handle to an existing run (e.g. one started by a cron schedule).</summary>
@@ -136,11 +166,14 @@ public sealed class FlowRunHandle
     public Task ResumeAsync()
         => _harness.Engine.Flows.ResumeAsync(FlowId);
 
-    /// <summary>How many times <paramref name="stepName"/> actually started executing (memoized skips excluded).</summary>
+    /// <summary>
+    /// How many times <paramref name="stepName"/> actually started executing (memoized skips excluded),
+    /// across every incarnation of the engine: a simulated restart does not reset the count.
+    /// </summary>
     public int StepExecutions(string stepName)
         => _harness.Probe.CountEvents(FlowId, stepName, FlowProbe.EventKind.Starting);
 
-    /// <summary>Every recorded step event for this run, in order.</summary>
+    /// <summary>Every recorded step event for this run, in order, across simulated restarts.</summary>
     public IReadOnlyList<FlowProbeEvent> Events
         => _harness.Probe.EventsFor(FlowId);
 
@@ -148,7 +181,8 @@ public sealed class FlowRunHandle
     /// Waits (bounded by the harness real-time guard) until <paramref name="stepName"/> is parked
     /// awaiting its response, and returns the correlation id to answer. The park is held in
     /// process, so after <see cref="AsyncResponseTestHarness.SimulateRestartAsync"/> only the NEW
-    /// incarnation's park satisfies it (resume the run first) — never the dead incarnation's.
+    /// incarnation's park satisfies it (resume the run first) — never the dead incarnation's. Nor does
+    /// a wait whose failure the flow caught and went on from: only the step's next park does.
     /// </summary>
     public async Task<string> WaitForAwaitingStepAsync(string stepName)
     {
@@ -282,10 +316,6 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
     /// </summary>
     private int _incarnation;
 
-    /// <summary>The engine clock and in-process timer threshold (see <see cref="ParksInProcess"/>); set under <c>_gate</c>.</summary>
-    private TimeProvider _clock = TimeProvider.System;
-    private TimeSpan _timerInProcessThreshold;
-
     /// <summary>
     /// Per run, where its latest failed execution attempt ended: the incarnation it ran in and the
     /// length of the run's event list at that moment. An awaited step's Waiting recorded before
@@ -296,16 +326,45 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
     /// </summary>
     private readonly Dictionary<string, (int Incarnation, int EventCount)> _attemptEnded = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Per run, the positions of its awaited Waiting events whose wait has ended while the step has not
+    /// completed: a checkpoint still being saved, or a failure on its way to flow code. The step's
+    /// Completed event takes the entry out; another step starting means that flow code caught the
+    /// failure and went on, and the event is marked <see cref="Recorded.LeftBehind"/>. Under <c>_gate</c>.
+    /// </summary>
+    private readonly Dictionary<string, List<int>> _endedWaits = new(StringComparer.Ordinal);
+
+    /// <summary>The harness's own explanation for a wait that times out, appended to the message (see <see cref="AsyncResponseTestHarness.Diagnose"/>).</summary>
+    internal Func<string>? Diagnosis { get; set; }
+
+    /// <summary>Whether anything is recorded under <paramref name="flowId"/>.</summary>
+    internal bool HasRecorded(string flowId) => _events.ContainsKey(flowId) || _finished.ContainsKey(flowId);
+
+    /// <summary>Forgets the run recorded under <paramref name="flowId"/>: its id is about to name a new one.</summary>
+    internal void Forget(string flowId)
+    {
+        lock (_gate)
+        {
+            _events.TryRemove(flowId, out _);
+            _finished.TryRemove(flowId, out _);
+            _attemptEnded.Remove(flowId);
+            _endedWaits.Remove(flowId);
+        }
+    }
+
     /// <summary>Starts a new incarnation (<see cref="AsyncResponseTestHarness.SimulateRestartAsync"/>).</summary>
     internal void BeginIncarnation()
     {
         lock (_gate)
+        {
             _incarnation++;
+            _endedWaits.Clear();
+        }
     }
 
     /// <summary>
-    /// The observer the incarnation being built registers: this probe, with failed attempts
-    /// stamped by the incarnation they ran in. An execution a simulated restart abandoned keeps
+    /// The observer the incarnation being built registers: this probe, with failed attempts and ended
+    /// waits stamped by the incarnation they ran in. An execution a simulated restart abandoned keeps
     /// its executor, and its attempt then fails AFTER the restart (its waiter was abandoned).
     /// Counted as a failure of the live run, it would mark the wait that survived the restart
     /// dead, and a reply meant for that wait would park for a park that never comes.
@@ -314,16 +373,6 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
     {
         lock (_gate)
             return new IncarnationView(this, _incarnation);
-    }
-
-    /// <summary>Binds the engine clock and the current incarnation's in-process timer threshold.</summary>
-    internal void Arm(TimeProvider clock, TimeSpan timerInProcessThreshold)
-    {
-        lock (_gate)
-        {
-            _clock = clock;
-            _timerInProcessThreshold = timerInProcessThreshold;
-        }
     }
 
     internal void ArmCrash(string stepName, bool beforeStep, string? flowId = null)
@@ -372,7 +421,7 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
         return default;
     }
 
-    /// <summary>Marks where <paramref name="flowId"/>'s latest failed attempt ended (see <see cref="_attemptEnded"/>).</summary>
+    /// <summary>Marks in <see cref="_attemptEnded"/> how far <paramref name="flowId"/>'s event list had come when its attempt ended.</summary>
     private void RecordAttemptEnded(string flowId, int incarnation)
     {
         var list = _events.GetOrAdd(flowId, static _ => []);
@@ -382,6 +431,54 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
             // the waits of the live run.
             if (incarnation == _incarnation)
                 _attemptEnded[flowId] = (incarnation, list.Count);
+        }
+    }
+
+    /// <summary>
+    /// Marks an awaited step's latest Waiting event as over (<see cref="Recorded.WaitEnded"/>). Per event,
+    /// not per run: an Until predicate may await another step, whose wait ends while the outer one goes on.
+    /// </summary>
+    private void RecordWaitEnded(string flowId, string stepName, int incarnation)
+    {
+        if (!_events.TryGetValue(flowId, out var list))
+            return;
+
+        lock (_gate)
+        {
+            if (incarnation != _incarnation)
+                return; // As above: a stale incarnation's.
+
+            var index = list.FindLastIndex(recorded =>
+                recorded.Event is { Kind: EventKind.Waiting, Step.Kind: DurableFlowStepKind.Awaited }
+                && recorded.Event.Step.StepName == stepName);
+            // An execution that never got as far as Waiting ends no recorded wait.
+            if (index < 0 || list[index].Incarnation != incarnation || list[index].WaitEnded)
+                return;
+
+            list[index] = list[index] with { WaitEnded = true };
+            if (!_endedWaits.TryGetValue(flowId, out var ended))
+                _endedWaits[flowId] = ended = [];
+            ended.Add(index);
+        }
+    }
+
+    /// <summary>
+    /// Settles the run's <see cref="_endedWaits"/> against an event just recorded. Caller holds <c>_gate</c>.
+    /// </summary>
+    private void SettleEndedWaits(string flowId, List<Recorded> list, FlowProbeEvent recorded)
+    {
+        if (!_endedWaits.TryGetValue(flowId, out var ended))
+            return;
+
+        if (recorded.Kind == EventKind.Completed)
+        {
+            ended.RemoveAll(index => list[index].Event.Step.StepName == recorded.Step.StepName);
+        }
+        else if (recorded.Kind == EventKind.Starting)
+        {
+            foreach (var index in ended)
+                list[index] = list[index] with { LeftBehind = true };
+            ended.Clear();
         }
     }
 
@@ -439,8 +536,10 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
         Waiter[] due;
         lock (_gate)
         {
-            var nowUtc = _clock.GetUtcNow().UtcDateTime;
-            list.Add(new Recorded(recorded, _incarnation, kind == EventKind.Waiting && ParksInProcess(list, step, nowUtc), nowUtc));
+            // An awaited step always parks in process; a timer that does is marked once the engine
+            // reports it (RecordInProcessPark).
+            list.Add(new Recorded(recorded, _incarnation, InProcessPark: kind == EventKind.Waiting && step.Kind == DurableFlowStepKind.Awaited));
+            SettleEndedWaits(step.FlowId, list, recorded);
             due = [.. _waiters.Where(w => w.FlowId == step.FlowId && w.Predicate(recorded))];
             foreach (var waiter in due)
                 _waiters.Remove(waiter);
@@ -451,41 +550,25 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
     }
 
     /// <summary>
-    /// Whether a step's Waiting event is a park held IN PROCESS, which dies with its incarnation:
-    /// an awaited step, or a timer whose remainder is at or below the in-process threshold (the
-    /// engine decides the same way, against the same clock). A longer timer — and a child-flow
-    /// step — suspends instead: the job ends and the wake-up is a scheduled job a restart carries
-    /// over. Caller holds <c>_gate</c>.
-    /// <para>
-    /// A timer's remainder is measured from the clock at the step's Starting event: the engine
-    /// computes the remainder it decides on right after that notification, and a first pass then
-    /// saves its breadcrumb before notifying Waiting — a clock advanced during that save made a
-    /// suspended timer look in process here, and a restart then hid its carried-over wait.
-    /// </para>
+    /// Marks a timer step's latest Waiting event as a park held IN PROCESS, which dies with its
+    /// incarnation. A timer that suspends instead ends its job, and its wake-up is a scheduled job a
+    /// restart carries over. The engine chooses only after that event, so this takes its own report:
+    /// predicted from the remainder at the event, the choice came out wrong when the clock moved in
+    /// between, and for a skewed wake-up that waits out a remainder above the threshold — and a restart
+    /// then hid a wait that had survived it, or offered one that had not.
     /// </summary>
-    private bool ParksInProcess(List<Recorded> list, DurableFlowStepEvent step, DateTime nowUtc)
+    private void RecordInProcessPark(string flowId, string stepName, int incarnation)
     {
-        switch (step.Kind)
-        {
-            case DurableFlowStepKind.Awaited:
-                return true;
-            case DurableFlowStepKind.Timer when step.WakeAtUtc is { } wakeAtUtc:
-                var decidedAtUtc = nowUtc;
-                for (var index = list.Count - 1; index >= 0; index--)
-                {
-                    var started = list[index];
-                    if (started.Event.Kind == EventKind.Starting
-                        && started.Event.Step.Kind == DurableFlowStepKind.Timer
-                        && string.Equals(started.Event.Step.StepName, step.StepName, StringComparison.Ordinal))
-                    {
-                        decidedAtUtc = started.ClockUtc;
-                        break;
-                    }
-                }
+        if (!_events.TryGetValue(flowId, out var list))
+            return;
 
-                return wakeAtUtc - decidedAtUtc <= _timerInProcessThreshold;
-            default:
-                return false;
+        lock (_gate)
+        {
+            var index = list.FindLastIndex(recorded =>
+                recorded.Event is { Kind: EventKind.Waiting, Step.Kind: DurableFlowStepKind.Timer }
+                && recorded.Event.Step.StepName == stepName);
+            if (index >= 0 && list[index].Incarnation == incarnation)
+                list[index] = list[index] with { InProcessPark = true };
         }
     }
 
@@ -528,9 +611,10 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
         // of each step is considered live at all: a faulted attempt leaves no Completed event
         // behind, and returning its abandoned correlation id (an older Waiting of a step the
         // run has since restarted with a fresh id) would park the caller's reply forever. Nor is
-        // a Waiting the run's latest failed attempt released, before any retry has parked again:
-        // the reply went to a correlation id whose waiter and registration the fault deleted,
-        // and was silently dropped (see IsDeadAwaitedPark).
+        // a Waiting the run's latest failed attempt released, before any retry has parked again,
+        // or one whose wait has ended while its attempt went on: the reply went to a correlation
+        // id whose waiter and registration are gone, and was silently dropped (see
+        // IsDeadAwaitedPark and Recorded.WaitEnded).
         //
         // Across a simulated restart: once the run has recorded anything in the new incarnation,
         // only that incarnation counts (its wait may carry a fresh id). Before that — nothing has
@@ -559,7 +643,7 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
                 && candidate.Step.Kind == DurableFlowStepKind.Awaited
                 && candidate.Step.CorrelationId is { } correlationId)
             {
-                if (IsDeadAwaitedPark(flowId, list, index))
+                if (IsDeadAwaitedPark(flowId, list, index) || (list[index].WaitEnded && list[index].Incarnation == incarnation))
                     continue;
 
                 var newestForStep = (seenWaitingSteps ??= new HashSet<string>(StringComparer.Ordinal)).Add(candidate.Step.StepName);
@@ -638,11 +722,15 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
                 // Only the park: a checkpoint or a suspended timer recorded before the restart is
                 // still true, and the replay records neither again. Nor is an awaited park the
                 // run's latest failed attempt released: the retry parks again, possibly under a
-                // fresh correlation id.
+                // fresh correlation id. Nor one whose failure flow code caught and went on from.
                 for (var index = list.Count - 1; index >= 0; index--)
                 {
-                    if ((list[index].InProcessPark && list[index].Incarnation != _incarnation) || IsDeadAwaitedPark(flowId, list, index))
+                    if ((list[index].InProcessPark && list[index].Incarnation != _incarnation)
+                        || IsDeadAwaitedPark(flowId, list, index)
+                        || list[index].LeftBehind)
+                    {
                         continue;
+                    }
 
                     if (predicate(list[index].Event))
                         return list[index].Event;
@@ -702,7 +790,7 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
         }
     }
 
-    private static async Task<T> AwaitBoundedAsync<T>(Task<T> task, TimeSpan realTimeGuard, string description)
+    private async Task<T> AwaitBoundedAsync<T>(Task<T> task, TimeSpan realTimeGuard, string description)
     {
         // The guard runs on REAL time deliberately: it bounds a hung test regardless of what the
         // virtual clock is doing (which may be exactly what is broken).
@@ -716,20 +804,40 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
                 $"Timed out after {realTimeGuard} (real time) waiting for {description}. " +
                 "If the flow is sleeping on a timer or a retry backoff, advance the virtual clock first. " +
                 "A run whose last execution failed and exhausted the transport's retry budget also never " +
-                "finishes — it stays Running with its wake-up dropped; check the logs for 'dropping it'.");
+                "finishes — it stays Running with its wake-up dropped; check the logs for 'dropping it'." + Diagnosis?.Invoke());
         }
     }
 
-    private readonly record struct Recorded(FlowProbeEvent Event, int Incarnation, bool InProcessPark, DateTime ClockUtc);
+    /// <summary>One recorded event.</summary>
+    /// <param name="Event">What the engine reported.</param>
+    /// <param name="Incarnation">The incarnation it was recorded in.</param>
+    /// <param name="InProcessPark">A Waiting whose wait dies with that incarnation (see <see cref="RecordInProcessPark"/>).</param>
+    /// <param name="WaitEnded">
+    /// An awaited step's Waiting whose wait is over: a reply to its correlation id reaches nobody from
+    /// there on. No event says so — the step's Completed one follows its checkpoint, and a failure flow
+    /// code catches raises none. Read by the reply lookup only: a barrier for a step that has completed
+    /// still answers from history.
+    /// </param>
+    /// <param name="LeftBehind">
+    /// ... and which the flow went on from without completing the step: it caught the failure, then
+    /// started another step, or the same one under a fresh correlation id. A barrier skips it.
+    /// </param>
+    private readonly record struct Recorded(FlowProbeEvent Event, int Incarnation, bool InProcessPark, bool WaitEnded = false, bool LeftBehind = false);
 
     private sealed record Waiter(string FlowId, Func<FlowProbeEvent, bool> Predicate, TaskCompletionSource<FlowProbeEvent> Completion);
 
     private sealed record RunWaiter(string FlowId, TaskCompletionSource<DurableFlowRunEvent> Completion);
 
     /// <summary>One incarnation's view of the probe (see <see cref="ForCurrentIncarnation"/>).</summary>
-    private sealed class IncarnationView(FlowProbe probe, int incarnation) : IDurableFlowExecutionObserver
+    private sealed class IncarnationView(FlowProbe probe, int incarnation) : IDurableFlowExecutionObserver, IInProcessTimerParkObserver
     {
         private IDurableFlowExecutionObserver Probe => probe;
+
+        public void OnTimerParkedInProcess(string flowId, string stepName, DateTime waitEndsAtUtc)
+            => probe.RecordInProcessPark(flowId, stepName, incarnation);
+
+        public void OnAwaitedStepWaitEnded(string flowId, string stepName)
+            => probe.RecordWaitEnded(flowId, stepName, incarnation);
 
         public ValueTask OnStepStartingAsync(DurableFlowStepEvent step) => Probe.OnStepStartingAsync(step);
 

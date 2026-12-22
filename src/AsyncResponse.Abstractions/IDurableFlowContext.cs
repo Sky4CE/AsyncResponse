@@ -37,6 +37,26 @@ public interface IDurableFlowContext
     /// Runs a local step exactly once per flow run and memoizes its JSON-serialized result in the
     /// flow state: re-runs return the stored value without re-executing, so values that must stay
     /// stable across resumes (computed dates, generated ids) belong in a step.
+    /// <para>
+    /// The execution that runs the body gets the body's own object back. A re-run gets what the JSON
+    /// holds: public properties and public fields, so a value tuple comes back whole, but not a member
+    /// the serializer ignores. Do not let the flow depend on such a member; return a type that holds
+    /// everything the flow reads. A lazy sequence (a LINQ query, an iterator) comes back from its JSON
+    /// the first time too, because reading it once more would run its code once more. That holds for a
+    /// sequence that is the result itself; call <c>ToList()</c> on one inside a tuple or a record.
+    /// </para>
+    /// <para>
+    /// A result that JSON cannot read back (an interface or an abstract type, or a client's response
+    /// object that contains one) does not fail the execution that ran the body. A warning is logged, and
+    /// a re-run of the flow fails at this step. When nobody uses the result, return nothing:
+    /// <c>StepAsync("notify", async () => { await ...; })</c>.
+    /// </para>
+    /// <para>
+    /// One public field that JSON cannot write or read back (a delegate, a NaN, an interface) costs the
+    /// result all its public fields. A warning is logged, and a re-run gets the result without them. A
+    /// value tuple has nothing else: it comes back with default values when JSON cannot write an item,
+    /// and fails the re-run when JSON cannot read one back.
+    /// </para>
     /// </summary>
     Task<TResult> StepAsync<TResult>(string name, Func<Task<TResult>> step, CancellationToken cancellationToken = default);
 
@@ -144,15 +164,27 @@ public interface IDurableFlowContext
     /// <summary>
     /// Updates the operator-facing progress message on the flow state
     /// (<see cref="FlowState.LastMessage"/>). Rapid reports may be coalesced according to
-    /// <c>DurableFlowOptions.ProgressPersistenceInterval</c>; the latest value is included in the
-    /// next checkpoint (a run's outcome records its own final message). Safe to call from
-    /// <c>until</c> predicates.
+    /// <c>DurableFlowOptions.ProgressPersistenceInterval</c>: the latest one is stored with the run's
+    /// next checkpoint, and at the latest before the body of the next local step starts. A completed
+    /// step and a finished run record a message of their own.
+    /// <para>
+    /// Safe to call from <c>until</c> predicates and from parallel work inside a step's body:
+    /// overlapping calls write one after the other, and the last message wins.
+    /// </para>
     /// </summary>
     Task ReportProgressAsync(string message, CancellationToken cancellationToken = default);
 
-    /// <summary>Reads a value from the flow's persisted key/value bag, or <c>default</c> when absent.</summary>
+    /// <summary>
+    /// Reads a value from the flow's persisted key/value bag, or <c>default</c> when absent. It is always
+    /// the stored copy, read from its JSON, in the execution that set it as well.
+    /// </summary>
     TValue? GetValue<TValue>(string key);
 
-    /// <summary>Persists a JSON-serializable value in the flow's key/value bag.</summary>
+    /// <summary>
+    /// Persists a JSON-serializable value in the flow's key/value bag: its public properties and public
+    /// fields, so a value tuple comes back whole. One public field that JSON cannot write costs the value
+    /// all of them, and a warning is logged. Safe to call from <c>until</c> predicates and from parallel
+    /// work inside a step's body: overlapping calls write one after the other, and each keeps its value.
+    /// </summary>
     Task SetValueAsync<TValue>(string key, TValue value, CancellationToken cancellationToken = default);
 }

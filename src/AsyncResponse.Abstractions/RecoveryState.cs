@@ -48,7 +48,9 @@ public sealed class RecoveryState
     /// Invoked when an exception envelope — or a payload whose
     /// <see cref="IAsyncResponsePayload.OnRecovery"/> returns
     /// <see cref="RecoveryAction.Fail"/> (or that cannot be classified) — arrives with no live
-    /// subscriber. Typically marks the owning flow as failed (retriable).
+    /// subscriber. Also invoked for a <see cref="RecoveryAction.Resume"/> payload when
+    /// <see cref="ResumeCallback"/> is <c>null</c> or can no longer be wired up. Typically marks
+    /// the owning flow as failed (retriable).
     /// </summary>
     public ReflectionCallDto? FailureCallback { get; set; }
 

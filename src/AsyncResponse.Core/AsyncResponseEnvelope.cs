@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
@@ -106,6 +107,85 @@ internal static class AsyncResponseEnvelopeJson
     /// <summary>Deserializes an envelope with the standard broker-ingress guards (see <see cref="JsonSafety"/>).</summary>
     public static AsyncResponseEnvelope<T>? SafeDeserialize<T>(string json)
         => JsonSafety.SafeDeserialize(json, TypeInfo<T>());
+}
+
+/// <summary>
+/// The type whose contract a published payload is written by: the publisher's DECLARED type, which
+/// is what carries a polymorphic base's discriminator — unless that is
+/// <see cref="IAsyncResponsePayload"/> itself. The marker declares no data, so a payload held in a
+/// variable of that type was written as <c>{}</c> and completed its waiter with an all-default
+/// object. Such a payload is written as whoever declared it would have written it: by the contract
+/// that names its runtime type as a derived one (<c>[JsonDerivedType]</c>), or by the runtime type
+/// where none does. The runtime type alone left the discriminator out, and a waiter for the base
+/// could not read the payload, or got a base object without the derived members.
+/// </summary>
+internal static class PayloadWireType
+{
+    /// <summary>Whether <typeparamref name="TDeclared"/> is the marker interface, which says nothing about a payload's data.</summary>
+    public static bool IsMarker<TDeclared>() => typeof(TDeclared) == typeof(IAsyncResponsePayload);
+
+    /// <summary>The type to serialize <paramref name="payload"/> as.</summary>
+    public static Type Of<TDeclared>(TDeclared? payload)
+        => payload is not null && IsMarker<TDeclared>() ? OfHeldAsMarker(payload.GetType(), AsyncResponseJson.Default) : typeof(TDeclared);
+
+    /// <summary>
+    /// The contract for a payload of <paramref name="runtimeType"/> held as the marker: the marker's own
+    /// where the application gave it a polymorphic one, else the nearest base class, else an interface,
+    /// that names the type; else the type itself. Only payload types are asked — a waiter can be
+    /// declared for nothing else. Nothing is cached: the serializer keeps each contract, and a payload
+    /// published this way is the exception.
+    /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2070",
+        Justification = "An interface the trimmer removed from the payload's type has no JSON contract registered either, so it could not have been the answer.")]
+    internal static Type OfHeldAsMarker(Type runtimeType, JsonSerializerOptions options)
+    {
+        if (NamesAsDerived(typeof(IAsyncResponsePayload), runtimeType, options))
+            return typeof(IAsyncResponsePayload);
+
+        for (var type = runtimeType; type is not null; type = type.BaseType)
+        {
+            if (NamesAsDerived(type, runtimeType, options))
+                return type;
+        }
+
+        foreach (var type in runtimeType.GetInterfaces())
+        {
+            if (NamesAsDerived(type, runtimeType, options))
+                return type;
+        }
+
+        return runtimeType;
+    }
+
+    /// <summary>Whether <paramref name="declared"/>'s contract lists <paramref name="runtimeType"/> as a derived type.</summary>
+    private static bool NamesAsDerived(Type declared, Type runtimeType, JsonSerializerOptions options)
+    {
+        if (!typeof(IAsyncResponsePayload).IsAssignableFrom(declared))
+            return false;
+
+        JsonTypeInfo? contract;
+        try
+        {
+            if (!options.TryGetTypeInfo(declared, out contract))
+                return false;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+        {
+            // A contract the serializer cannot build serves no waiter either.
+            return false;
+        }
+
+        if (contract.PolymorphismOptions is not { } polymorphism)
+            return false;
+
+        foreach (var derived in polymorphism.DerivedTypes)
+        {
+            if (derived.DerivedType == runtimeType)
+                return true;
+        }
+
+        return false;
+    }
 }
 
 /// <summary>
@@ -246,7 +326,7 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
         writer.WriteNumber(SchemaVersionName, value.SchemaVersion);
         writer.WriteBoolean(SuccessName, value.Success);
         writer.WritePropertyName(PayloadName);
-        JsonSerializer.Serialize(writer, (object?)value.Payload, AsyncResponseJson.GetTypeInfo(typeof(T), options));
+        JsonSerializer.Serialize(writer, (object?)value.Payload, AsyncResponseJson.GetTypeInfo(PayloadWireType.Of<T>(value.Payload), options));
         writer.WriteString(ExceptionMessageName, value.ExceptionMessage);
         writer.WriteString(ExceptionStackTraceName, value.ExceptionStackTrace);
         writer.WriteEndObject();

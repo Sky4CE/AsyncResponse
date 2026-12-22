@@ -60,7 +60,8 @@ public sealed class SqlServerTransportStorePruneTests
         var batch = Literals(AsyncBody(typeof(SqlServerTransportStore), "PruneDeadLetterBatchAsync"))
             .Single(literal => literal.Contains("DELETE TOP (", StringComparison.Ordinal));
 
-        Assert.StartsWith("SET NOCOUNT OFF;", batch, StringComparison.Ordinal);
+        // (Right behind the isolation level its READPAST hint needs, a literal of its own.)
+        Assert.StartsWith("SET NOCOUNT OFF;", batch.TrimStart(), StringComparison.Ordinal);
     }
 
     /// <summary>
