@@ -19,6 +19,8 @@
   <ItemGroup>
     <PackageReference Include="Aspire.Hosting.AppHost" />
     <PackageReference Include="Aspire.Hosting.Redis" />
+    <!-- Not used directly: replaces the vulnerable copy Aspire brings (see Directory.Packages.props). -->
+    <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 
   <ItemGroup>

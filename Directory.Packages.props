@@ -123,6 +123,10 @@
     <PackageVersion Include="OpenTelemetry.Instrumentation.Http" Version="1.22.0" />
     <PackageVersion Include="OpenTelemetry.Instrumentation.Runtime" Version="1.22.0" />
     <PackageVersion Include="Swashbuckle.AspNetCore.SwaggerUI" Version="11.0.1" />
+    <!-- Both AppHosts: overrides the 18.1.0 copy that Aspire brings through KubernetesClient, which has a
+         high-severity advisory (NU1903, GHSA-r5w3-c3gf-w53h, fixed in 18.1.2). Once Aspire brings 18.1.2
+         or newer by itself, this line and the two direct references can go. -->
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
   <!-- ==========================================================================================
        Test tooling (tests/**). xUnit.net v3 ships parallel `mtp-v1`/`mtp-v2` build variants; the
