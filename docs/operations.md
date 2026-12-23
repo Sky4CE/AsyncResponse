@@ -42,7 +42,10 @@ end-to-end profiles).
    `Degraded` health status — stale recovery state is your earliest signal of stuck flows.
 9. **Mind channel wakeup semantics.** Redis pub/sub delivery is at-most-once to live subscribers, and
    PostgreSQL `NOTIFY` is only a wakeup signal; the durable response/recovery state is what makes
-   the system safe across gaps. Keep `RecoveryStateExpiry` above your longest flow duration.
+   the system safe across gaps. Keep `RecoveryStateExpiry` above your longest flow duration. Run Redis
+   with `maxmemory-policy noeviction`, or it deletes that state (and the transport's streams) when memory
+   is full, and let no other software subscribe to the response channels by name (see
+   [recovery-state durability](recovery.md#recovery-state-durability)).
 10. **Reuse client singletons.** Reuse your application's existing Redis `IConnectionMultiplexer`,
     NATS connection, or PostgreSQL `NpgsqlDataSource`; don't create a second pool for AsyncResponse.
 11. **Share correlation ids deliberately.** Live delivery and lost-subscriber recovery both fan out
@@ -68,6 +71,11 @@ end-to-end profiles).
 15. **Keep durable-flow hosts time-synchronized.** Execution leases use absolute UTC expiry. Run
     NTP (or the platform equivalent), and keep `ExecutionLeaseDuration` comfortably above expected
     clock skew and renewal jitter so a fast replica cannot take over a healthy owner's lease early.
+16. **On NATS, keep other listeners off the response subjects.** A JetStream stream or an audit
+    subscriber on `{SubjectPrefix}.response.>` passes for a live waiter, and lost responses are no
+    longer recovered. A stream keeps the host from starting, with an error that names it; of a
+    subscriber only a warning per unacknowledged response tells (see
+    [recovery-state durability](recovery.md#recovery-state-durability)).
 
 ## Building and testing
 
@@ -83,12 +91,20 @@ names start with `FlowTestHarness`, `DurableFlowTimer`, `ScheduledFlow`, and `Te
 double as reference examples for testing applications the same way.
 
 Test projects are Microsoft.Testing.Platform applications, so you can also run one directly and
-use MTP options — filtering, a TRX report, and code coverage:
+use MTP options — filtering and a TRX report:
 
 ```bash
 dotnet run --project tests/AsyncResponse.Tests -f net10.0 -- \
     --filter-namespace AsyncResponse.Tests \
-    --report-trx --coverage --results-directory ./TestResults
+    --report-trx --results-directory ./TestResults
+```
+
+For coverage, use the script CI uses, not MTP's `--coverage`: that one counts no branches, and on
+linux-x64 it damages the code it measures, which shows up as `InvalidProgramException` in unrelated
+tests. `--help` lists the options, and the script's header the tool it needs:
+
+```bash
+./scripts/coverage.sh --unit-only      # without it, the integration suite runs too (Docker)
 ```
 
 The integration tests in [`tests/AsyncResponse.IntegrationTests`](../tests/AsyncResponse.IntegrationTests)
@@ -135,11 +151,11 @@ cost more than a larger set of brokers:
 
 | Batch | Collection | Containers | Apps | Tests | What's in it |
 | --- | --- | --- | --- | --- | --- |
-| `data` | `DataCollection` | 8 | 9 | 428 | Everything database-backed: channel conformance, store contracts, the "direct" driver tests, the database channel/transport SUTs, and the SIGKILL crash-recovery suite (`DurableFlowAbruptCrashRecoveryTests`, driving `tests/AsyncResponse.IntegrationTests.CrashWorker`) |
-| `oracle-cosmos` | `OracleCosmosCollection` | 2 | 0 | 17 | Oracle and Cosmos store contracts, isolated — the two largest containers in the suite |
-| `brokers` | `BrokersCollection` | 5 | 10 | 69 | Message brokers proper (Redis, Pub/Sub, RabbitMQ, NATS, Kafka) |
+| `data` | `DataCollection` | 9 | 9 | 598 | Everything database-backed: channel conformance, store contracts, the "direct" driver tests, the database channel/transport SUTs, and the SIGKILL crash-recovery suite (`DurableFlowAbruptCrashRecoveryTests`, driving `tests/AsyncResponse.IntegrationTests.CrashWorker`) |
+| `oracle-cosmos` | `OracleCosmosCollection` | 2 | 0 | 32 | Oracle and Cosmos store contracts, isolated — the two largest containers in the suite |
+| `brokers` | `BrokersCollection` | 5 | 10 | 84 | Message brokers proper (Redis, Pub/Sub, RabbitMQ, NATS, Kafka) |
 | `cloud` | `CloudCollection` | 4 | 4 | 18 | Azure Service Bus + SQS emulators. Service Bus brings its own SQL Server |
-| `matrix-*` | nine collections | 6–10 | 0 | 2,121 | The provider cross product and the transport contract — see [The provider cross product](#the-provider-cross-product) — plus the Pub/Sub emulator's stop-drain test (`matrix-cloud-light`) |
+| `matrix-*` | nine collections | 6–10 | 0 | 2,157 | The provider cross product and the transport contract — see [The provider cross product](#the-provider-cross-product) — plus the Pub/Sub emulator's stop-drain test and the Service Bus emulator's retry-pause tests (`matrix-cloud-light`) |
 
 Peak footprint across a full run is ~3.3 GiB. Among the app-driven and store batches every heavy
 container starts exactly once per run; only the cheap ones (Redis, NATS, Pub/Sub, LocalStack) start
@@ -174,14 +190,17 @@ qualifies only when it matches a known infrastructure signature (a batch or matr
 failed to boot, the runner going away, and SQLite's "database is locked" on a slow runner disk —
 that last one only inside a failed EF Core storm test, the one place its busy timeout is the test's
 rather than the product's; from any other test, such as the SQLite flow store's own, it is a real
-failure) **and**
-carries no evidence that a test failed on its merits or that the build broke (an xunit assertion
-message, `XunitException`, a `CS`/`MSB`/`NU` error code) — a fixture-boot flake next to an assertion
-failure is a real failure and is never retried. Each attempt's console log is kept in the results
-artifact (`itest-console.<batch>.attempt<N>.log`), and every automatic retry leaves a `::warning::`
-naming its evidence, so a green re-run is never indistinguishable from a clean pass. The
-classifier's fixture logs run as a self-test in `build-and-test`
-(`scripts/tests/ci-retryable-failure.test.sh`).
+failure) **and** carries no evidence that a test failed on its merits or that the build broke (an
+xunit assertion message, `XunitException`, a `CS`/`MSB`/`NU` error code) — a fixture-boot flake next
+to an assertion failure is a real failure and is never retried. Nor is a sample app that crashes,
+hangs or answers 500 while its batch boots: the apps are the product, so the fixture names the one
+that failed, and only "address already in use" in that app's own output (another process of the
+runner had the port) makes it a flake. The same goes for a test host that died instead of ending
+with failed tests, unless the runner itself went away and took the host along. Each attempt's
+console log is kept in the results artifact (`itest-console.<batch>.attempt<N>.log`), and every
+automatic retry leaves a `::warning::` naming its evidence, so a green re-run is never
+indistinguishable from a clean pass. The classifier's fixture logs run as a self-test in
+`build-and-test` (`scripts/tests/ci-retryable-failure.test.sh`).
 
 `auto-retry.yml` also restarts a job that never started because no hosted runner picked it up. GitHub
 lists such a job as cancelled, without steps and without a log, so its own note on the job decides
@@ -247,20 +266,42 @@ than per combination — so adding a scenario costs N runs, not 660:
 
 | Suite | Facts | Derivations |
 | --- | --- | --- |
-| `ChannelConformanceSuite` | 34 | 6 channels |
-| `TransportConformanceSuite` | 14 | 11 transports |
+| `ChannelConformanceSuite` | 42 | 6 channels |
+| `TransportConformanceSuite` | 17 | 11 transports |
 | `FlowStoreContract` | one composed contract | 10 stores |
 
 `TransportConformanceSuite` covers dead-lettering, redelivery after a transient failure,
-poison-message bounds, shutdown drain (and a graceful stop that settles the job it drained, so a peer
-never receives it again), large payloads, concurrency, ambient context restoration, and durability
-across a consumer outage.
+poison-message bounds, shutdown drain, large payloads, concurrency, ambient context restoration,
+durability across a consumer outage, and the publisher's `TransactionScope`: a rollback takes the job
+back on the transports that can join the transaction (PostgreSQL, SQL Server, Azure Service Bus) and on
+no other, and no job ever runs inside it.
+
+One of its facts is slow on purpose. A broker delivers a job that was never acknowledged again only
+when its lock or ack deadline has run out, so
+`Contract_EveryFinishedJobIsSettled_SoAPeerNeverReceivesItAgain` finishes jobs in every way there is
+(early ACK, ack after the handler, and a handler that a stop drains), stops their host, and lets a peer
+wait on the same queue for as long as that takes: about 15 seconds where the harness can shorten the
+time, 70 on the Service Bus and Pub/Sub emulators.
+
+`FlowStoreContract` also sets 16 callers on one free lease, one lapsed lease and one revision at the same
+moment, of whom exactly one may win, and a renewal against a takeover right at the expiry, which must not
+both succeed. The unit suite runs the same contract on the in-memory and SQLite stores, without Docker.
+
+Second parties are part of the contracts too. A channel derivation names somebody who listens on the
+server without being a waiter (`AttachSecondListenerAsync`: a Redis pattern subscription, a PostgreSQL
+`LISTEN`, a MongoDB change stream), and lost responses must still be recovered beside it; a provider
+without such a listener, or one that forbids it, skips with that reason.
+
+A test also fails for what its clean-up finds: a hosted service whose stop throws, runs past its 30
+seconds or leaves a failed `ExecuteAsync` behind, or a channel that cannot be disposed. The failure is
+added to the test's own instead of replacing it, and whatever the host logged at Warning or above is
+printed with the test's output.
 
 Transports differ in *where* a guarantee comes from, and `TransportCapabilities` records that rather
 than letting it become a skipped test. Every transport bounds redelivery, but in a different place: a
 `MaxDeliveryAttempts` subscriber knob on eight of them, the in-process retry budget on the in-memory
 queue, the queue's redrive policy on SQS, and the subscription's `DeadLetterPolicy` on Google Pub/Sub.
-Two transports constrain the bound itself: RabbitMQ cannot count past two without an
+Two transports constrain the bound itself: a classic RabbitMQ queue cannot count past two without an
 application-owned TTL-retry cycle, and a Pub/Sub `DeadLetterPolicy` rejects anything under five. The
 payload fact is sized per transport, because ceilings differ by two orders of magnitude — Service Bus
 standard tier rejects messages over 256 KB, SQS over 1 MiB (a queue's `MaximumMessageSize` may be set
@@ -388,10 +429,12 @@ dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --rabbitmq
 Use `--scenario name` (or a comma-separated list) for a cleaner single-scenario baseline; the mixed
 profiles are better at finding interference between flows. Defaults are `--rate 20` (per scenario)
 and `--duration 30`. The run exits non-zero when the overall failure rate exceeds `--max-fail-rate`
-(default 5%) or any single scenario exceeds `--max-scenario-fail-rate` (default 75%). The sample's
-Pub/Sub emit endpoint reuses its publisher client, while the Azure Service Bus and RabbitMQ response
-emits open short-lived broker clients per request to model an external producer. Reports
-(HTML/CSV/Markdown) are written to `nbomber-report/`.
+(default 5%), any single scenario exceeds `--max-scenario-fail-rate` (default 75%), or a scenario
+leaves more than `--max-unfinished-rate` (default 10%) of the requests offered to it unanswered when
+the run ends, which is what a transport that hangs looks like. The sample's Pub/Sub emit endpoint
+reuses its publisher client, while the Azure Service Bus and RabbitMQ response emits open
+short-lived broker clients per request to model an external producer. Reports (HTML/CSV/Markdown)
+are written to `nbomber-report/`.
 
 The [load-test workflow](../.github/workflows/loadtest.yml) runs it on every push to `main` that
 touches code or build files (a `paths:` filter), and on demand, publishing per-scenario throughput and

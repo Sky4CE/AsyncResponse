@@ -177,6 +177,7 @@ internal abstract class AsyncResponseBuilderBase(
         // drop-acknowledged by the consumer's parse gate: the job silently never ran and the
         // producer saw success. Refuse it here, in the caller's stack.
         ReflectionCallDtoGuard.ThrowIfMalformed(work, nameof(work));
+        ValueTupleGuard.ThrowIfAnArgumentIsLost(work, nameof(work));
         cancellationToken.ThrowIfCancellationRequested();
 
         var activity = AsyncResponseDiagnostics.StartActivity(
@@ -596,12 +597,14 @@ internal sealed class RecoverableAsyncResponseBuilder<T> :
     private void SetResumeCallback(ReflectionCallDto callback, bool callerOwned = false)
     {
         ReflectionCallDtoGuard.ThrowIfMalformed(callback, nameof(callback));
+        ValueTupleGuard.ThrowIfAnArgumentIsLost(callback, nameof(callback));
         _resumeCallback = callerOwned ? CopyOf(callback) : callback;
     }
 
     private void SetFailureCallback(ReflectionCallDto callback, bool callerOwned = false)
     {
         ReflectionCallDtoGuard.ThrowIfMalformed(callback, nameof(callback));
+        ValueTupleGuard.ThrowIfAnArgumentIsLost(callback, nameof(callback));
         _failureCallback = callerOwned ? CopyOf(callback) : callback;
     }
 

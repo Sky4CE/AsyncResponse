@@ -758,6 +758,7 @@ public class RedisRecoveryStateStoreTests
                 It.IsAny<When>(),
                 It.IsAny<CommandFlags>()))
             .ReturnsAsync(true);
+        // The id is taken, so the write that needs an absent key does nothing; any other would go through.
         _database
             .Setup(d => d.StringSetAsync(
                 It.IsAny<RedisKey>(),
@@ -765,7 +766,7 @@ public class RedisRecoveryStateStoreTests
                 It.IsAny<Expiration>(),
                 It.IsAny<ValueCondition>(),
                 It.IsAny<CommandFlags>()))
-            .ReturnsAsync(true);
+            .ReturnsAsync((RedisKey _, RedisValue _, Expiration _, ValueCondition when, CommandFlags _) => !when.Equals(ValueCondition.NotExists));
 
         var state = new RecoveryState { RegistrationId = Guid.NewGuid(), CorrelationId = "corr-a" };
         await Assert.ThrowsAsync<InvalidOperationException>(
@@ -773,7 +774,9 @@ public class RedisRecoveryStateStoreTests
 
         // No unconditional write may overwrite registrations committed by competing waiters.
         Assert.Equal(RecoveryStateContention.MaxAttempts, _transactions.Count);
-        Assert.DoesNotContain(_database.Invocations, invocation => invocation.Method.Name == nameof(IDatabase.StringSetAsync));
+        Assert.All(
+            _database.Invocations.Where(static invocation => invocation.Method.Name == nameof(IDatabase.StringSetAsync)),
+            static invocation => Assert.Contains(ValueCondition.NotExists, invocation.Arguments));
     }
 
     [Fact]

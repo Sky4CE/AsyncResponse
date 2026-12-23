@@ -1,8 +1,12 @@
+using AsyncResponse.Channels.MongoDB;
+using AsyncResponse.Channels.NATS;
+using AsyncResponse.Channels.PostgreSQL;
+using AsyncResponse.Channels.SqlServer;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 using System.Collections.Concurrent;
 using Xunit;
+using Xunit.Sdk;
 
 namespace AsyncResponse.Conformance;
 
@@ -56,7 +60,7 @@ public abstract class ChannelConformanceSuite
     /// <summary>
     /// Builds a fully wired provider with the channel under test registered via its public
     /// <c>AddAsyncResponse().With…Channel(…)</c> registration. Implementations start from
-    /// <see cref="NewConformanceServices"/> (which registers the null logger and the recovery spy),
+    /// <see cref="NewConformanceServices"/> (which registers the collecting logger and the recovery spy),
     /// add whatever client singletons the channel requires, and hand any external teardown
     /// (dropping a schema/database, disposing a connection) to the harness. Called once per fact —
     /// every fact runs against a fresh, isolated channel. <paramref name="configureChannel"/> is
@@ -65,6 +69,14 @@ public abstract class ChannelConformanceSuite
     /// </summary>
     protected abstract Task<ChannelConformanceHarness> CreateHarnessAsync(
         Action<AsyncResponseChannelOptions>? configureChannel = null);
+
+    /// <summary>
+    /// Lets somebody listen to the channel's traffic who is not a waiter, the way a monitoring tool or an
+    /// audit consumer on the same server does, until the result is disposed. A derivation whose provider
+    /// has no such listener, or documents that there must be none, skips and says which.
+    /// </summary>
+    protected virtual Task<IAsyncDisposable> AttachSecondListenerAsync(ChannelConformanceHarness harness)
+        => throw SkipException.ForSkip("This derivation names no second listener; see AttachSecondListenerAsync.");
 
     /// <summary>Bound applied when awaiting a response that must arrive.</summary>
     private TimeSpan WaitBudget => Generous * 2;
@@ -163,6 +175,54 @@ public abstract class ChannelConformanceSuite
         Assert.True(ambient.Count >= 2, $"the predicate ran {ambient.Count} time(s)");
         Assert.All(ambient, id => Assert.Equal(correlationId, id));
         Assert.Equal("conformance-caller", AsyncResponseContext.CorrelationId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Contract_ResponseBehindABusyPredicate_CompletesTheWaiter(bool failure)
+    {
+        // An Until predicate may do slow work with a progress message (store it, call somebody), and the
+        // answer does not wait for that. A channel whose publisher waits for a confirmation gives up in
+        // the meantime. It must not take the answer away with it: this waiter is alive, and has no
+        // recovery callback that could get the answer instead.
+        var confirms = false;
+        await using var harness = await CreateHarnessAsync(options => confirms = ConfirmWithinASecond(options));
+        var correlationId = NewCorrelationId("busy");
+        using var predicateEntered = new SemaphoreSlim(0);
+        using var releasePredicate = new SemaphoreSlim(0);
+
+        await using var waiter = await harness.Subscriber.CreateResponseWaiter<ConformanceResult>(
+            correlationId,
+            async payload =>
+            {
+                if (payload.Status == ConformanceStatus.Completed)
+                    return true;
+
+                predicateEntered.Release();
+                Assert.True(await releasePredicate.WaitAsync(WaitBudget * 2), "the busy predicate was never released");
+                return false;
+            },
+            timeout: WaiterTimeout * 2);
+
+        // Neither publish is awaited yet: the in-memory publisher runs the predicate itself.
+        var progress = harness.Publisher.SetResponse(Result(ConformanceStatus.Running, "progress"), correlationId);
+        Assert.True(await predicateEntered.WaitAsync(WaitBudget), "the progress message never reached the Until predicate");
+        var answer = failure
+            ? harness.Publisher.SetException(new InvalidOperationException("answer"), correlationId)
+            : harness.Publisher.SetResponse(Result(ConformanceStatus.Completed, "answer"), correlationId);
+
+        // Busy until the publisher has given up on the confirmation, where the channel has one.
+        await Task.WhenAny(answer, Task.Delay(confirms ? WaitBudget : SettleDelay));
+        releasePredicate.Release();
+
+        var arrived = await Task.WhenAny(waiter.ResponseTask, Task.Delay(WaitBudget)) == waiter.ResponseTask;
+        Assert.True(arrived, "the answer was published while the predicate was busy, and its live waiter never got it");
+        if (failure)
+            Assert.Equal("answer", (await Assert.ThrowsAnyAsync<Exception>(() => waiter.ResponseTask)).Message);
+        else
+            Assert.Equal("answer", (await waiter.ResponseTask).Message);
+        await Task.WhenAll(progress, answer).WaitAsync(WaitBudget);
     }
 
     // ----- c. SetException faults the waiter -----
@@ -477,6 +537,60 @@ public abstract class ChannelConformanceSuite
         var failure = Assert.IsType<InvalidOperationException>(Assert.Single(harness.Spy.Failures));
         Assert.Equal("late exception", failure.Message);
         Assert.Empty(harness.Spy.Resumed);
+    }
+
+    [Fact]
+    public async Task Contract_ASecondListener_DoesNotStopRecovery()
+    {
+        // The waiter is gone, and somebody else still hears the response. A channel that takes whoever
+        // heard it for the waiter reports it as delivered, and then no response is recovered for as long
+        // as that listener is connected. Each way in asks the question for itself.
+        await using var harness = await CreateHarnessAsync();
+        await using var listener = await AttachSecondListenerAsync(harness);
+        var typedId = NewCorrelationId("overheard");
+        var rawId = NewCorrelationId("overheard-raw");
+        var failedId = NewCorrelationId("overheard-exception");
+        await ArmRecoveryCallbacksAsync(harness, typedId);
+        await ArmRecoveryCallbacksAsync(harness, rawId);
+        await ArmRecoveryCallbacksAsync(harness, failedId);
+        Assert.True(
+            await harness.Probe.CountActiveSubscribersAsync(typedId) <= 0,
+            "the probe took the second listener for a live waiter");
+
+        await harness.Publisher.SetResponse(Result(ConformanceStatus.Completed, "typed"), typedId);
+        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"raw"}""", rawId);
+        await harness.Publisher.SetException(new InvalidOperationException("failed"), failedId);
+
+        await EventuallyAsync(
+            () => Task.FromResult(harness.Spy.Resumed.Count == 2 && harness.Spy.Failures.Count == 1),
+            "all three lost responses are recovered although somebody else heard them");
+        Assert.Equal(["typed", "raw"], harness.Spy.Resumed.Cast<ConformanceResult>().Select(result => result.Message));
+        Assert.Equal("failed", harness.Spy.Failures[0].Message);
+    }
+
+    [Fact]
+    public async Task Contract_ASecondListener_DoesNotTurnADeliveredResponseIntoALostOne()
+    {
+        // The other way to get it wrong. A wait is over the moment its response arrives, so a publisher
+        // that looks afterwards who is listening finds the second listener alone and would recover a
+        // response that was delivered. The registration is the one a previous process left behind; the
+        // wait takes its own with it.
+        await using var harness = await CreateHarnessAsync();
+        await using var listener = await AttachSecondListenerAsync(harness);
+
+        for (var round = 0; round < 20; round++)
+        {
+            var correlationId = NewCorrelationId($"heard-{round}");
+            await ArmRecoveryCallbacksAsync(harness, correlationId);
+            await using var waiter = await harness.Subscriber.CreateResponseWaiter<ConformanceResult>(
+                correlationId, timeout: WaiterTimeout);
+            await harness.Publisher.SetResponse(Result(ConformanceStatus.Completed, "live"), correlationId);
+            Assert.Equal("live", (await waiter.ResponseTask.WaitAsync(WaitBudget)).Message);
+        }
+
+        await Task.Delay(SettleDelay);
+        Assert.Empty(harness.Spy.Resumed);
+        Assert.Empty(harness.Spy.Failures);
     }
 
     // ----- f2/g2/h2. Lost-subscriber recovery over the raw ingress (incident 292332 regression) -----
@@ -905,6 +1019,50 @@ public abstract class ChannelConformanceSuite
         Assert.Equal("raw", result.Message);
     }
 
+    [Theory]
+    // What a producer writes for a NaN with printf("%f"). The JSON reader quotes from there on.
+    [InlineData("{\"Score\":nan,\"Account\":\"conformance-secret\"}")]
+    // A plain-text error where JSON was expected.
+    [InlineData("failed to charge conformance-secret")]
+    public async Task Contract_AMalformedResponseBody_IsNeverQuoted(string body)
+    {
+        // The body is another system's and may hold names, account numbers or tokens. What becomes of it
+        // goes to log files, to the waiter's own error handling and into recovery callbacks, so each of
+        // them is told where the body is broken and never what it says.
+        const string secret = "conformance-secret";
+        await using var harness = await CreateHarnessAsync();
+
+        // The way in from a broker: the ingress cannot use the message and fails the wait with it.
+        var liveId = NewCorrelationId("malformed-live");
+        await using var waiter = await harness.Subscriber.CreateResponseWaiter<ConformanceResult>(
+            liveId, timeout: WaiterTimeout);
+        await harness.Ingress.HandleResponseMessageAsync(body, liveId);
+        var failure = await Assert.ThrowsAnyAsync<Exception>(() => waiter.ResponseTask.WaitAsync(WaitBudget));
+        Assert.IsNotType<TimeoutException>(failure);
+
+        // With nobody waiting, the failure callback gets it.
+        var lostId = NewCorrelationId("malformed-lost");
+        await ArmRecoveryCallbacksAsync(harness, lostId);
+        await harness.Ingress.HandleResponseMessageAsync(body, lostId);
+        await EventuallyAsync(
+            () => Task.FromResult(harness.Spy.Failures.Count == 1),
+            "the malformed response routes to the failure callback");
+
+        // A caller of the raw publish itself is refused; only the in-memory channel, which has no wire
+        // form to write, passes the body on and lets the waiter fail.
+        var directId = NewCorrelationId("malformed-direct");
+        await using var directWaiter = await harness.Subscriber.CreateResponseWaiter<ConformanceResult>(
+            directId, timeout: WaiterTimeout);
+        var refusal = await Record.ExceptionAsync(() => harness.RawPublisher.SetRawResponseJson(body, directId))
+            ?? await Assert.ThrowsAnyAsync<Exception>(() => directWaiter.ResponseTask.WaitAsync(WaitBudget));
+
+        string[] told = [Everything(failure), Everything(harness.Spy.Failures[0]), Everything(refusal), .. harness.Log.Entries.Select(entry => entry.Text)];
+        Assert.All(told, text => Assert.DoesNotContain(secret, text, StringComparison.Ordinal));
+
+        static string Everything(Exception exception)
+            => $"{exception} {string.Join(' ', exception.Data.Values.Cast<object?>())}";
+    }
+
     // ----- j. Correlation-id reuse after completion -----
 
     [Fact]
@@ -1188,15 +1346,42 @@ public abstract class ChannelConformanceSuite
     // ----- helpers -----
 
     /// <summary>
-    /// Baseline service collection every harness starts from: a silent logger and the recovery spy
+    /// Baseline service collection every harness starts from: a collecting logger and the recovery spy
     /// the lost-subscriber callbacks resolve from DI by interface full name.
     /// </summary>
     protected static IServiceCollection NewConformanceServices()
     {
         var services = new ServiceCollection();
-        services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
+        services.AddSingleton<ConformanceLog>();
+        services.AddSingleton(typeof(ILogger<>), typeof(ConformanceLogger<>));
         services.AddSingleton<IConformanceRecoverySpy>(new ConformanceRecoverySpy());
         return services;
+    }
+
+    /// <summary>
+    /// Shortens how long a publisher waits for a waiter's confirmation, on the channels where it waits at
+    /// all, and says whether this one does. Each options class declares the knob for itself.
+    /// </summary>
+    private static bool ConfirmWithinASecond(AsyncResponseChannelOptions options)
+    {
+        var second = TimeSpan.FromSeconds(1);
+        switch (options)
+        {
+            case PostgreSqlAsyncResponseChannelOptions postgreSql:
+                postgreSql.DeliveryConfirmationTimeout = second;
+                return true;
+            case SqlServerAsyncResponseChannelOptions sqlServer:
+                sqlServer.DeliveryConfirmationTimeout = second;
+                return true;
+            case MongoDbAsyncResponseChannelOptions mongoDb:
+                mongoDb.DeliveryConfirmationTimeout = second;
+                return true;
+            case NatsAsyncResponseChannelOptions nats:
+                nats.DeliveryConfirmationTimeout = second;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static string NewCorrelationId(string prefix) => $"conformance-{prefix}-{Guid.NewGuid():N}";
@@ -1262,24 +1447,68 @@ public sealed class ChannelConformanceHarness(ServiceProvider provider, Func<Val
 
     public IAsyncResponsePublisher Publisher => Provider.GetRequiredService<IAsyncResponsePublisher>();
     internal IRawAsyncResponsePublisher RawPublisher => Provider.GetRequiredService<IRawAsyncResponsePublisher>();
+    public IAsyncResponseIngress Ingress => Provider.GetRequiredService<IAsyncResponseIngress>();
     public IAsyncResponseSubscriber Subscriber => Provider.GetRequiredService<IAsyncResponseSubscriber>();
     public IActiveSubscriberProbe Probe => Provider.GetRequiredService<IActiveSubscriberProbe>();
     public IRecoveryStateStore RecoveryStateStore => Provider.GetRequiredService<IRecoveryStateStore>();
     public ConformanceRecoverySpy Spy => (ConformanceRecoverySpy)Provider.GetRequiredService<IConformanceRecoverySpy>();
+    public ConformanceLog Log => Provider.GetRequiredService<ConformanceLog>();
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Stops the channel and then removes what the fact created. A failure of either fails the fact, but
+    /// not from here, where it would replace the fact's own failure (see <see cref="CleanupFailures"/>).
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
+        var log = Provider.GetService<ConformanceLog>();
+        var failures = new List<string>();
         try
         {
             await Provider.DisposeAsync();
         }
-        finally
+        catch (Exception ex)
+        {
+            failures.Add($"stopping the channel failed: {ex}");
+        }
+
+        try
         {
             if (teardownAsync is not null)
                 await teardownAsync();
         }
+        catch (Exception ex)
+        {
+            failures.Add($"removing what the fact created failed: {ex}");
+        }
+
+        var problems = log?.Entries.Where(entry => entry.Level >= LogLevel.Warning).Select(entry => entry.Text).ToArray() ?? [];
+        if (problems.Length > 0)
+            TestContext.Current.TestOutputHelper?.WriteLine($"The channel logged:{Environment.NewLine}{string.Join(Environment.NewLine, problems)}");
+
+        foreach (var failure in failures)
+            CleanupFailures.Add(failure);
     }
+}
+
+/// <summary>Everything one harness logged, at every level.</summary>
+public sealed class ConformanceLog
+{
+    private readonly ConcurrentQueue<(LogLevel Level, string Text)> _entries = new();
+
+    public IReadOnlyList<(LogLevel Level, string Text)> Entries => [.. _entries];
+
+    internal void Add(LogLevel level, string text) => _entries.Enqueue((level, text));
+}
+
+/// <summary>Writes to the harness's <see cref="ConformanceLog"/>, with the exception in full, as a log file would have it.</summary>
+public sealed class ConformanceLogger<T>(ConformanceLog log) : ILogger<T>
+{
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        => log.Add(logLevel, $"{logLevel} {typeof(T).Name}: {formatter(state, exception)}{(exception is null ? null : $" -> {exception}")}");
 }
 
 /// <summary>Status model for <see cref="ConformanceResult"/>; values match the raw-JSON fixture literals.</summary>

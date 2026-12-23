@@ -24,6 +24,21 @@ internal sealed class RedisTransportKeySchema(RedisAsyncResponseTransportOptions
         => $"{{{HashTagOf(((string?)WorkerStream)!)}}}:publish:{publishId}";
 
     /// <summary>
+    /// The same marker for an entry of the dead-letter stream, or <c>null</c> for a stream whose name has
+    /// braces that form no hash tag: no marker can share its slot, and unlike the worker stream's, such a
+    /// name is not refused at startup.
+    /// </summary>
+    public RedisKey? DeadLetterDedupKey(string copyId)
+    {
+        var stream = ((string?)DeadLetterStream)!;
+        var tag = HashTagOf(stream);
+        if (ReferenceEquals(tag, stream) && stream.AsSpan().IndexOfAny('{', '}') >= 0)
+            return null;
+
+        return $"{{{tag}}}:publish:{copyId}";
+    }
+
+    /// <summary>
     /// The key text Redis Cluster hashes for <paramref name="key"/>: the substring between the
     /// first <c>{</c> and the first <c>}</c> after it when that is non-empty, otherwise the whole
     /// key. A name whose braces do not form one such tag returns unchanged — see the validator,

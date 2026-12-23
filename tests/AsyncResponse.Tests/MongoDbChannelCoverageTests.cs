@@ -851,12 +851,23 @@ public sealed class MongoDbChannelCoverageTests
         SetupSuccessfulIndexes(fixture.Messages);
         SetupSuccessfulIndexes(fixture.Subscribers);
 
+        // The first caller is inside the index work when the second one asks.
         var task1 = store.EnsureCreatedAsync();
         var task2 = store.EnsureCreatedAsync();
+        Assert.False(task1.IsCompleted);
+        Assert.False(task2.IsCompleted);
 
         tcs.SetResult();
 
         await Task.WhenAll(task1, task2);
+        await store.EnsureCreatedAsync();
+        // The collection's two indexes, each built once: the second caller found the work done.
+        recoveryIndexes.Verify(
+            i => i.CreateOneAsync(
+                It.IsAny<CreateIndexModel<MongoRecoveryStateDocument>>(),
+                It.IsAny<CreateOneIndexOptions>(),
+                It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
     }
 
     [Fact]

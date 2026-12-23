@@ -43,6 +43,10 @@ public static class SqlServerAsyncResponseTransportServiceCollectionExtensions
             var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<SqlServerAsyncResponseTransportOptions>>().Value;
             return new AsyncResponseTransportMarker(SqlServerAsyncResponseTransportOptions.TransportName)
             {
+                HostShutdownTimeout = options.HostShutdownTimeout,
+                WorkerHandlerStopWait = options.WorkerSubscriber.AckMode == SqlServerAckMode.AckAfterEnqueue
+                    ? options.WorkerSubscriber.BackgroundDrainTimeout
+                    : null,
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == SqlServerAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(SqlServerAsyncResponseTransportOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == SqlServerAckMode.AckAfterEnqueue,

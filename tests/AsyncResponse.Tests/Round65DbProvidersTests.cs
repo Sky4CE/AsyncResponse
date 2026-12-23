@@ -1,5 +1,6 @@
 using AsyncResponse.Channels.PostgreSQL;
 using AsyncResponse.Channels.SqlServer;
+using AsyncResponse.Testing;
 using AsyncResponse.Transports.MongoDB;
 using AsyncResponse.Transports.PostgreSQL;
 using AsyncResponse.Transports.SqlServer;
@@ -498,9 +499,9 @@ public sealed class Round65DbProvidersTests
     }
 
     /// <summary>
-    /// L-03 bounds: a fault that stays transient gets a bounded number of attempts and is then
-    /// swallowed and logged exactly as before; a provider-specific transient fault (Npgsql's
-    /// connection break) is classified by the provider's own classifier.
+    /// L-03 bounds: a fault that stays transient is retried for as long as the lease can last, at a
+    /// distance, and is then swallowed and logged exactly as before; a provider-specific transient fault
+    /// (Npgsql's connection break) is classified by the provider's own classifier.
     /// </summary>
     [Theory]
     [InlineData(Provider.SqlServer, false)]
@@ -509,17 +510,27 @@ public sealed class Round65DbProvidersTests
     [InlineData(Provider.PostgreSql, true)]
     public async Task AckAfterHandler_PersistentTransientFault_IsRetriedABoundedNumberOfTimes(Provider provider, bool npgsqlFault)
     {
+        var clock = new VirtualTimeProvider();
         var logger = new CollectingLogger();
         var settle = new Settle
         {
             AckFaults = int.MaxValue,
             Fault = npgsqlFault ? () => new NpgsqlException("connection broken", new IOException("reset")) : null
         };
-        await using var rig = Rig.Build(provider, static _ => Task.CompletedTask, logger, earlyAck: false);
+        await using var rig = Rig.Build(provider, static _ => Task.CompletedTask, logger, earlyAck: false, clock);
 
-        await rig.HandleAsync(settle);
+        var handling = rig.HandleAsync(settle);
+        var hangGuard = Stopwatch.StartNew();
+        while (!handling.IsCompleted)
+        {
+            Assert.True(hangGuard.Elapsed < TimeSpan.FromSeconds(30), "The ACK is still being repeated.");
+            if (clock.NextTimerDueAt is { } due)
+                clock.AdvanceTo(due);
+            await Task.Yield();
+        }
 
-        Assert.Equal(4, settle.Ack);
+        await handling;
+        Assert.InRange(settle.Ack, 25, 70); // 30 s, half a second to a second apart after the first few
         Assert.Equal(0, settle.Nak);
         Assert.Single(logger.Messages, message => message.StartsWith("Failed to ACK", StringComparison.Ordinal));
     }
@@ -565,7 +576,7 @@ public sealed class Round65DbProvidersTests
 
         public ValueTask DisposeAsync() => _dispatcher.DisposeAsync();
 
-        public static Rig Build(Provider provider, Func<CancellationToken, Task> handler, ILogger logger, bool earlyAck)
+        public static Rig Build(Provider provider, Func<CancellationToken, Task> handler, ILogger logger, bool earlyAck, TimeProvider? clock = null)
         {
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             switch (provider)
@@ -576,7 +587,7 @@ public sealed class Round65DbProvidersTests
                     var subscriber = new SqlServerSubscriberOptions();
                     if (earlyAck)
                         subscriber.UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(5));
-                    var dispatcher = new SqlServerMessageDispatcher((_, token) => handler(token), options, subscriber, logger, SqlServerSubscriberRole.Worker);
+                    var dispatcher = new SqlServerMessageDispatcher((_, token) => handler(token), options, subscriber, logger, SqlServerSubscriberRole.Worker, clock);
                     return new Rig(dispatcher, s => dispatcher.HandleAsync(
                         new SqlServerTransportDelivery(Guid.NewGuid(), "worker", "{}", headers, 1, s.AckAsync, s.NakAsync, s.DeadLetterAsync, s.RenewAsync),
                         CancellationToken.None));
@@ -588,7 +599,7 @@ public sealed class Round65DbProvidersTests
                     var subscriber = new PostgreSqlSubscriberOptions();
                     if (earlyAck)
                         subscriber.UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(5));
-                    var dispatcher = new PostgreSqlMessageDispatcher((_, token) => handler(token), options, subscriber, logger, PostgreSqlSubscriberRole.Worker);
+                    var dispatcher = new PostgreSqlMessageDispatcher((_, token) => handler(token), options, subscriber, logger, PostgreSqlSubscriberRole.Worker, clock);
                     return new Rig(dispatcher, s => dispatcher.HandleAsync(
                         new PostgreSqlTransportDelivery(Guid.NewGuid(), "worker", "{}", headers, 1, s.AckAsync, s.NakAsync, s.DeadLetterAsync, s.RenewAsync),
                         CancellationToken.None));
@@ -600,7 +611,7 @@ public sealed class Round65DbProvidersTests
                     var subscriber = new MongoDbSubscriberOptions();
                     if (earlyAck)
                         subscriber.UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(5));
-                    var dispatcher = new MongoDbMessageDispatcher((_, token) => handler(token), options, subscriber, logger, MongoDbSubscriberRole.Worker);
+                    var dispatcher = new MongoDbMessageDispatcher((_, token) => handler(token), options, subscriber, logger, MongoDbSubscriberRole.Worker, clock);
                     return new Rig(dispatcher, s => dispatcher.HandleAsync(
                         new MongoDbTransportDelivery(Guid.NewGuid(), "worker", "{}", headers, 1, s.AckAsync, s.NakAsync, s.DeadLetterAsync, s.RenewAsync),
                         CancellationToken.None));

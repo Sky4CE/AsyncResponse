@@ -78,8 +78,11 @@ public sealed class SqliteDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
 }
 
 /// <summary>SQLite implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class SqliteFlowStateStore : IFlowStateStore
+public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe
 {
+    /// <summary>SQLITE_CANTOPEN.</summary>
+    private const int CannotOpen = 14;
+
     private readonly ILogger<SqliteFlowStateStore>? _logger;
 
     // Time authority: this store deliberately keeps the app clock (DateTime.UtcNow) for expiry
@@ -87,7 +90,7 @@ public sealed class SqliteFlowStateStore : IFlowStateStore
     // is a process on that machine sharing the same clock — the multi-node clock-skew hazard the
     // server-clock stores guard against cannot occur, and SQLite has no server clock to ask.
     private readonly SqliteDurableFlowOptions _options;
-    private readonly SemaphoreSlim _ensureGate = new(1, 1);
+    private readonly FirstUseGate _ensureGate = new();
 
     // SQLite allows exactly one writer at a time, and its cross-connection busy handler is a
     // poll loop, not a queue: under heavy concurrency on a slow machine an unlucky writer can
@@ -287,66 +290,94 @@ public sealed class SqliteFlowStateStore : IFlowStateStore
         return await ExecuteWriteAsync(command, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task EnsureCreatedAsync(CancellationToken cancellationToken)
-    {
-        if (_created)
-            return;
+    /// <summary>
+    /// The table's shape while the host starts (see <see cref="IFlowStateStoreStartupProbe"/>): what the
+    /// first operation would refuse, refused where a deploy sees it. No DDL, and an absent database or
+    /// table is left to the first operation.
+    /// </summary>
+    Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
+        => _created
+            ? Task.CompletedTask
+            : DurableFlowStoreShared.CheckTableAtHostStartAsync(CheckExistingTableAsync, StartupProbeTimeout, "SQLite", _logger, cancellationToken);
 
-        await _ensureGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+    /// <summary>Longest the host start waits for the table check before leaving it to the first operation (settable as a test seam).</summary>
+    internal TimeSpan StartupProbeTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    private async Task CheckExistingTableAsync(CancellationToken cancellationToken)
+    {
+        // Looking must not leave a database behind: the default mode creates a file that is not there.
+        // Outside the pool, so that the look keeps no handle on the file either.
+        var connectionString = new SqliteConnectionStringBuilder(_options.ConnectionString) { Pooling = false };
+        if (connectionString.Mode == SqliteOpenMode.ReadWriteCreate)
+            connectionString.Mode = SqliteOpenMode.ReadWrite;
+
+        SqliteConnection connection;
         try
         {
-            if (_created)
-                return;
-
-            await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            if (_options.AutoCreateSchema)
-            {
-                await using var command = connection.CreateCommand();
-                command.CommandText =
-                    $"""
-                    -- WAL is the right journal mode for this store's use case (concurrent flow
-                    -- executors on one node): readers never block behind a writer, which rollback
-                    -- journal mode does not guarantee — concurrent load/save storms on slow disks
-                    -- surface as SQLITE_BUSY 'database is locked' there. The mode is persistent in
-                    -- the database file, so setting it alongside the schema costs nothing per
-                    -- operation. Manually-provisioned databases (AutoCreateSchema=false) should set
-                    -- it themselves — see docs/durable-flow-state-stores.md.
-                    PRAGMA journal_mode=WAL;
-                    CREATE TABLE IF NOT EXISTS {Table} (
-                        flow_id TEXT NOT NULL PRIMARY KEY,
-                        state_json TEXT NOT NULL,
-                        expires_at_utc TEXT NOT NULL,
-                        updated_at_utc TEXT NOT NULL,
-                        revision INTEGER NOT NULL DEFAULT 0,
-                        lease_id TEXT NULL,
-                        lease_expires_at_utc TEXT NULL
-                    );
-                    CREATE INDEX IF NOT EXISTS {IndexName} ON {Table} (expires_at_utc);
-                    """;
-                await ExecuteWriteAsync(command, cancellationToken).ConfigureAwait(false);
-
-                // Fall THROUGH to verification instead of latching here. CREATE TABLE IF NOT EXISTS
-                // is a no-op against a table an earlier build or a hand-run migration left behind,
-                // so latching on the DDL trusted its shape for the process lifetime — none of the
-                // load-bearing checks below (a single-column NOT NULL primary key, ISO-8601 text
-                // affinity on the expiry and lease columns, no extra NOT NULL column, a BINARY
-                // flow_id collation) ever ran on the DEFAULT path. MySQL, PostgreSQL and SQL Server
-                // all verify after their DDL for exactly this reason.
-                _created = await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            // Operator-provisioned schema: nothing on this path issues DDL (not even the WAL
-            // pragma — see the note above), but the table's shape is still verified before the
-            // store trusts it. Latch only when the table was actually verified (MySQL/Oracle
-            // parity): an absent table must keep re-verifying, or a migration that lands AFTER
-            // the first operation would never have its shape checked for the process lifetime.
-            _created = await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false);
+            connection = await DurableFlowStoreShared.OpenConnectionAsync<SqliteConnection>(connectionString.ConnectionString, cancellationToken).ConfigureAwait(false);
         }
-        finally
+        catch (SqliteException ex) when (ex.SqliteErrorCode == CannotOpen)
         {
-            _ensureGate.Release();
+            // No database yet: the first operation creates it, or says why it cannot.
+            return;
         }
+
+        await using (connection)
+        {
+            if (await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false) && !_options.AutoCreateSchema)
+                _created = true;
+        }
+    }
+
+    private Task EnsureCreatedAsync(CancellationToken cancellationToken)
+        => _created ? Task.CompletedTask : _ensureGate.RunAsync(() => _created, EnsureCreatedCoreAsync, cancellationToken);
+
+    private async Task EnsureCreatedCoreAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if (_options.AutoCreateSchema)
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText =
+                $"""
+                -- WAL is the right journal mode for this store's use case (concurrent flow
+                -- executors on one node): readers never block behind a writer, which rollback
+                -- journal mode does not guarantee — concurrent load/save storms on slow disks
+                -- surface as SQLITE_BUSY 'database is locked' there. The mode is persistent in
+                -- the database file, so setting it alongside the schema costs nothing per
+                -- operation. Manually-provisioned databases (AutoCreateSchema=false) should set
+                -- it themselves — see docs/durable-flow-state-stores.md.
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS {Table} (
+                    flow_id TEXT NOT NULL PRIMARY KEY,
+                    state_json TEXT NOT NULL,
+                    expires_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    lease_id TEXT NULL,
+                    lease_expires_at_utc TEXT NULL
+                );
+                CREATE INDEX IF NOT EXISTS {IndexName} ON {Table} (expires_at_utc);
+                """;
+            await ExecuteWriteAsync(command, cancellationToken).ConfigureAwait(false);
+
+            // Fall THROUGH to verification instead of latching here. CREATE TABLE IF NOT EXISTS
+            // is a no-op against a table an earlier build or a hand-run migration left behind,
+            // so latching on the DDL trusted its shape for the process lifetime — none of the
+            // load-bearing checks below (a single-column NOT NULL primary key, ISO-8601 text
+            // affinity on the expiry and lease columns, no extra NOT NULL column, a BINARY
+            // flow_id collation) ever ran on the DEFAULT path. MySQL, PostgreSQL and SQL Server
+            // all verify after their DDL for exactly this reason.
+            _created = await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // Operator-provisioned schema: nothing on this path issues DDL (not even the WAL
+        // pragma — see the note above), but the table's shape is still verified before the
+        // store trusts it. Latch only when the table was actually verified (MySQL/Oracle
+        // parity): an absent table must keep re-verifying, or a migration that lands AFTER
+        // the first operation would never have its shape checked for the process lifetime.
+        _created = await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

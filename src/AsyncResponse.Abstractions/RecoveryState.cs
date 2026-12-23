@@ -81,9 +81,11 @@ public sealed class RecoveryState
 
 /// <summary>
 /// Wire-schema version stamp for <see cref="RecoveryState"/>. New entries are stamped with
-/// <see cref="Current"/>. The loader rejects (returns <c>null</c> rather than handing on a
-/// half-interpreted entry) any persisted entry whose version is not explicitly supported. An
-/// unrecognized writer must never silently misroute a recovery path. The JSON property is required.
+/// <see cref="Current"/>. A store must not hand on an entry whose version is not explicitly
+/// supported, and must not pass over it either: its lookup throws
+/// <see cref="RecoveryStateUnreadableException"/>, or the response the entry was armed for would be
+/// acknowledged as if nobody had been waiting (see <see cref="IRecoveryStateStore.GetAllAsync"/>).
+/// The JSON property is required.
 /// <para>
 /// Bump <see cref="Current"/> on breaking changes; the only valid new-version policy is "reject".
 /// </para>

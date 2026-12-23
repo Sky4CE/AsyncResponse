@@ -24,9 +24,11 @@ public static class AsyncResponsePayloadReflection
         ArgumentNullException.ThrowIfNull(payloadType);
 
         // Collectible (plugin) payload types are detected per call: a strong Type-keyed cache
-        // entry would pin the plugin's AssemblyLoadContext after unload. The detection is a cheap
-        // reflection probe on a startup/registration path, so the cold cost is immaterial.
-        if (payloadType.Assembly.IsCollectible)
+        // entry would pin the plugin's AssemblyLoadContext after unload. The type is asked, not its
+        // assembly, because an envelope of the host around a plugin's type pins the plugin as well.
+        // The detection is a cheap reflection probe on a startup/registration path, so the cold cost
+        // is immaterial.
+        if (payloadType.IsCollectible)
             return DetectOverride(payloadType);
 
         return OverrideCache.GetOrAdd(payloadType, DetectOverride);

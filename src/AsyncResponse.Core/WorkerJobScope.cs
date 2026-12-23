@@ -23,7 +23,16 @@ internal static class WorkerJobScope
 {
     private static readonly AsyncLocal<WorkerJobEnvelope?> _current = new();
 
-    /// <summary>The job executing on this async flow, or <c>null</c> outside a worker job.</summary>
+    /// <summary>Stands for the job on a flow that must not be taken for it (see <see cref="EnterPartOfJob"/>).</summary>
+    private static readonly WorkerJobEnvelope SomeJob = new()
+    {
+        Call = new ReflectionCallDto { ServiceInterfaceFullName = string.Empty, MethodName = string.Empty, Params = [] }
+    };
+
+    /// <summary>
+    /// The job executing on this async flow, or <c>null</c> outside a worker job. It has no id, no context
+    /// and no target on a flow that is only part of a job (see <see cref="EnterPartOfJob"/>).
+    /// </summary>
     public static WorkerJobEnvelope? Current => _current.Value;
 
     /// <summary>Publishes <paramref name="job"/> as the executing job until the returned scope is disposed.</summary>
@@ -33,6 +42,15 @@ internal static class WorkerJobScope
         _current.Value = job;
         return new Scope(previous);
     }
+
+    /// <summary>
+    /// Publishes that a job is executing around this flow, but not which one, until the returned scope is
+    /// disposed: for a recovery callback that a job has set off. A transport that keeps room for what a
+    /// running job enqueues has to see that there is one. The flow engine must not take the callback for that
+    /// job: by its id it recognises the redelivery of a wake-up that is still being handled, and by its target
+    /// and context how to look the run up.
+    /// </summary>
+    public static IDisposable EnterPartOfJob() => Enter(SomeJob);
 
     private sealed class Scope(WorkerJobEnvelope? _previous) : IDisposable
     {

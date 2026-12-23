@@ -234,6 +234,8 @@ public sealed class Round68DbTransportTests
 
         public void ReleaseHandler() => _handlerReleased.TrySetResult();
 
+        public void FailHandler() => _handlerReleased.TrySetException(new InvalidOperationException("handler failed"));
+
         /// <summary>Delivery 1 occupies the worker; the next <paramref name="count"/> are ACKed and left queued.</summary>
         public async Task QueueBehindABusyWorkerAsync(int count)
         {

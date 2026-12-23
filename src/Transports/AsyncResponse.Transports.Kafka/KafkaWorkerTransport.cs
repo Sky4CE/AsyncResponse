@@ -1,3 +1,4 @@
+using Confluent.Kafka;
 using Microsoft.Extensions.Options;
 using System.Diagnostics;
 using System.Text;
@@ -19,22 +20,30 @@ public sealed class KafkaWorkerTransport : IWorkerTransport
 {
     private readonly KafkaAsyncResponseTransportOptions _options;
     private readonly IKafkaProducerClient _producer;
+    private readonly IKafkaAdminClient? _adminClient;
     private readonly KafkaTransportTopicSchema _topics;
+    private readonly object _creationGate = new();
+    private volatile Task? _topicCreation;
     private int _messageMaxBytes;
 
     /// <summary>Runs the KafkaWorkerTransport operation.</summary>
     public KafkaWorkerTransport(IOptions<KafkaAsyncResponseTransportOptions> options)
-        : this(options, new KafkaProducerClientAdapter(KafkaTransportOptionsValidatorWithValue(options)))
+        : this(
+            options,
+            new KafkaProducerClientAdapter(KafkaTransportOptionsValidatorWithValue(options)),
+            new KafkaAdminClientAdapter(options.Value))
     {
     }
 
     internal KafkaWorkerTransport(
         IOptions<KafkaAsyncResponseTransportOptions> options,
-        IKafkaProducerClient producer)
+        IKafkaProducerClient producer,
+        IKafkaAdminClient? adminClient = null)
     {
         _options = options.Value;
         KafkaTransportOptionsValidator.ValidateCommon(_options);
         _producer = producer;
+        _adminClient = adminClient;
         _topics = new KafkaTransportTopicSchema(_options);
     }
 
@@ -67,26 +76,107 @@ public sealed class KafkaWorkerTransport : IWorkerTransport
             var headers = CreateMessageHeaders(job.CorrelationId, _options);
             var key = string.IsNullOrWhiteSpace(job.CorrelationId) ? null : job.CorrelationId;
             ThrowIfCannotBeBuried(key, payload, headers);
-            var result = await KafkaTransportRetry.ExecuteAsync(
-                token => _producer.PublishAsync(
-                    _topics.WorkerTopic,
-                    key,
-                    payload,
-                    headers,
-                    token),
-                _options.PublishMaxAttempts,
-                _options.PublishRetryBaseDelay,
-                _options.PublishRetryMaxDelay,
-                cancellationToken).ConfigureAwait(false);
+
+            var creation = TopicCreation();
+            KafkaPublishResult result;
+            try
+            {
+                result = await ProduceAsync(retryMissingTopic: creation is null).ConfigureAwait(false);
+            }
+            catch (KafkaException missing) when (creation is not null && KafkaTransportRetry.IsMissingTopic(missing))
+            {
+                await CreateMissingTopicAsync(creation, missing, cancellationToken).ConfigureAwait(false);
+                result = await ProduceAsync(retryMissingTopic: true).ConfigureAwait(false);
+            }
 
             activity?.SetTag("messaging.kafka.destination.partition", result.Partition);
             activity?.SetTag("messaging.kafka.message.offset", result.Offset);
+
+            Task<KafkaPublishResult> ProduceAsync(bool retryMissingTopic)
+                => KafkaTransportRetry.ExecuteAsync(
+                    token => _producer.PublishAsync(
+                        _topics.WorkerTopic,
+                        key,
+                        payload,
+                        headers,
+                        token),
+                    _options.PublishMaxAttempts,
+                    _options.PublishRetryBaseDelay,
+                    _options.PublishRetryMaxDelay,
+                    cancellationToken,
+                    retryMissingTopic);
         }
         catch (Exception ex)
         {
             AsyncResponseDiagnostics.SetError(activity, ex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// The creation of the worker topic, if it is missing; null when that is not this package's job. The
+    /// subscriber creates it too, but in the background, and in a host that publishes while it is starting
+    /// only after that publish has returned. The producer does not let the broker create it instead, with
+    /// the broker's partition count and replication factor.
+    /// <para>
+    /// One call serves every publish of the process, and runs on no caller's token. Publishes do not wait
+    /// for it either: it needs a connection of its own and the controller, which a topic that exists does
+    /// not, and the produce itself waits a while for one that does not. The next call begins only when a
+    /// produce has found the topic missing in spite of <paramref name="after"/>, the one before it.
+    /// </para>
+    /// </summary>
+    private Task? TopicCreation(Task? after = null)
+    {
+        if (!_options.CreateTopics || _adminClient is null)
+            return null;
+
+        if (_topicCreation is { } known && (known != after || !known.IsCompleted))
+            return known;
+
+        lock (_creationGate)
+        {
+            if (_topicCreation is null || (_topicCreation == after && _topicCreation.IsCompleted))
+            {
+                var creation = Task.Run(() => _adminClient.EnsureTopicsAsync(
+                    [_topics.WorkerTopic],
+                    _options.TopicNumPartitions,
+                    _options.TopicReplicationFactor,
+                    CancellationToken.None));
+
+                // Its failure is no reason to refuse a publish: the topic may well exist, and only creating
+                // one is not permitted. A produce that finds it missing asks again and reports the answer.
+                _ = creation.ContinueWith(
+                    static failed => _ = failed.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                _topicCreation = creation;
+            }
+
+            return _topicCreation;
+        }
+    }
+
+    /// <summary>
+    /// A produce has found the worker topic missing: it was deleted, or its first creation found no broker.
+    /// All publishes that this happens to wait for one new creation, each for as long as its own caller does.
+    /// </summary>
+    private async Task CreateMissingTopicAsync(Task before, KafkaException missing, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await TopicCreation(after: before)!.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new KafkaException(
+                new Error(
+                    missing.Error.Code,
+                    $"Kafka topic '{_topics.WorkerTopic}' does not exist, and it could not be created: {AsyncResponseDiagnostics.SafeDescription(failure, failure.GetType().Name)}"),
+                failure);
+        }
+
+        await Task.Delay(KafkaTransportRetry.TopicDiscoveryDelay, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

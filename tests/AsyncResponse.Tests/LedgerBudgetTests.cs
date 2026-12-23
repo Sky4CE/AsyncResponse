@@ -32,6 +32,8 @@ public sealed class LedgerBudgetTests
         var revision = state.Revision++;
         Assert.True(await harness.Engine.Services.GetRequiredService<IFlowStateStore>()
             .TryUpdateAsync(state.FlowId!, state, revision, TimeSpan.FromDays(1)));
+        // The run is recorded as finished a moment before the worker lets go of its lease.
+        await harness.Engine.WaitForWorkerIdleAsync();
         await accepted.ExecuteDirectAsync();
         Assert.Equal(2, calls.Count); // Both existing checkpoints still replay at the cap.
 

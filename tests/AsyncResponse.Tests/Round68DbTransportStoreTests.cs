@@ -666,13 +666,13 @@ public sealed class Round68DbTransportStoreTests
         var copies = new List<Copy>();
         var messages = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         messages
-            .Setup(collection => collection.UpdateOneAsync(
+            .Setup(collection => collection.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .Callback((FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update, UpdateOptions _, CancellationToken _) => copies.Add(MongoCopy(filter, update)))
-            .ReturnsAsync(new UpdateResult.Acknowledged(0, 0, BsonNull.Value));
+            .Callback((FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update, FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument> _, CancellationToken _) => copies.Add(MongoCopy(filter, update)))
+            .ReturnsAsync((BsonDocument)null!);
         var removals = new List<BsonDocument>();
         var raw = new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning().ClaimsInOrder(unreadable, null);
         raw
@@ -769,12 +769,12 @@ public sealed class Round68DbTransportStoreTests
                 {
                     var messages = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
                     messages
-                        .Setup(collection => collection.UpdateOneAsync(
+                        .Setup(collection => collection.FindOneAndUpdateAsync(
                             It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                             It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                            It.IsAny<UpdateOptions>(),
+                            It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                             It.IsAny<CancellationToken>()))
-                        .Returns((FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update, UpdateOptions _, CancellationToken _)
+                        .Returns((FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update, FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument> _, CancellationToken _)
                             => rig.AnswerMongo(filter, update));
                     messages
                         .Setup(collection => collection.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()))
@@ -837,12 +837,12 @@ public sealed class Round68DbTransportStoreTests
             };
         }
 
-        private Task<UpdateResult> AnswerMongo(FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update)
+        private Task<BsonDocument> AnswerMongo(FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update)
             => Record(MongoCopy(filter, update)) switch
             {
-                Outcome.TransientFault => Task.FromException<UpdateResult>(new MongoConnectionException(MongoReplicationTimeouts.Connection, "connection reset")),
-                Outcome.PermanentFault => Task.FromException<UpdateResult>(new MongoException("not allowed")),
-                _ => Task.FromResult<UpdateResult>(new UpdateResult.Acknowledged(0, 0, BsonNull.Value))
+                Outcome.TransientFault => Task.FromException<BsonDocument>(new MongoConnectionException(MongoReplicationTimeouts.Connection, "connection reset")),
+                Outcome.PermanentFault => Task.FromException<BsonDocument>(new MongoException("not allowed")),
+                _ => Task.FromResult<BsonDocument>(null!)
             };
 
         private static string HeaderReason(string headersJson)
@@ -937,7 +937,7 @@ public sealed class Round68DbTransportStoreTests
                         messages,
                         new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning(),
                         deadLetterRetention: Retention);
-                    rig.Use(store, store.PublishAsync, () => Volatile.Read(ref rig._mongoPrunes));
+                    rig.Use(store, (id, queue, payload, headers, token, delay) => store.PublishAsync(id, queue, payload, headers, token, delay), () => Volatile.Read(ref rig._mongoPrunes));
                     return rig;
                 }
             }

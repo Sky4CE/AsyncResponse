@@ -92,10 +92,12 @@ public sealed class SqlServerDirectIntegrationTests(DataBatchFixture fixture) : 
             var channel = new SqlServerChannelSql(Options.Create(options));
             await channel.EnsureCreatedAsync();
 
-            // The channel opens with Enlist=false (round 65: its statements never join an ambient
-            // transaction), and SqlClient keys a pool by the whole connection string — so the
-            // holder must use the same effective string to hold the channel's one connection.
-            await using var holder = new SqlConnection(new SqlConnectionStringBuilder(options.ConnectionString) { Enlist = false }.ConnectionString);
+            // SqlClient keys a pool by the whole connection string, and the channel adds settings of its
+            // own to it (Enlist, the pool's blocking period): only its own string names its pool.
+            var channelString = (string)typeof(SqlServerChannelSql)
+                .GetField("_connectionString", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .GetValue(channel)!;
+            await using var holder = new SqlConnection(channelString);
             await holder.OpenAsync();
 
             var failure = await Assert.ThrowsAsync<TimeoutException>(() => channel.CountActiveSubscribersAsync("corr", CancellationToken.None));

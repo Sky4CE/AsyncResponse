@@ -14,7 +14,7 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
     protected RabbitMqSubscriberService(
         IOptions<RabbitMqAsyncResponseOptions> options,
         ILogger logger)
-        : this(options, logger, new RabbitMqConnectionFactoryAdapter(options.Value))
+        : this(options, logger, new RabbitMqConnectionFactoryAdapter(options.Value, logger))
     {
     }
 
@@ -57,23 +57,54 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
     {
         _ = QueueName; // Resolving the name enforces its Required check at startup too.
         RabbitMqMessageDispatcher.ValidateOptions(Options, SubscriberOptions, SubscriberRole);
+        WarnAboutASharedAddress();
         return base.StartAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// A queue renamed to keep two deployments apart, on the exchange and routing key every deployment has by
+    /// default: the exchange copies each message to both queues. One application may be set up like that on
+    /// purpose, so it is a warning.
+    /// </summary>
+    private void WarnAboutASharedAddress()
+    {
+        var isWorker = SubscriberRole is RabbitMqSubscriberRole.Worker;
+        var (exchange, routingKey, defaultName) = isWorker
+            ? (Options.WorkerExchange, Options.WorkerRoutingKey, RabbitMqAsyncResponseOptions.DefaultWorkerName)
+            : (Options.ResponseExchange, Options.ResponseRoutingKey, RabbitMqAsyncResponseOptions.DefaultResponseName);
+        if (StringComparer.Ordinal.Equals(QueueName, defaultName)
+            || !StringComparer.Ordinal.Equals(exchange, defaultName)
+            || !StringComparer.Ordinal.Equals(routingKey, defaultName))
+        {
+            return;
+        }
+
+        var prefix = isWorker ? "Worker" : "Response";
+        SafeLog.Try(() => Logger.LogWarning(
+            "{QueueOption} is '{Queue}', but {ExchangeOption} and {RoutingKeyOption} still have their default '{DefaultName}'. The exchange copies every message to each queue bound with that key, so if another deployment on this virtual host keeps these two defaults as well, both {Effect}. Give every deployment an exchange, a routing key and a queue of its own. If this is the only deployment here, ignore this.",
+            $"{prefix}Queue",
+            QueueName,
+            $"{prefix}Exchange",
+            $"{prefix}RoutingKey",
+            defaultName,
+            isWorker ? "run every job of either" : "handle every response to either"));
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var queue = QueueName;
 
-        // basic.nack requeue does not increment the x-death header, so the resolved attempt for a plain
-        // requeued delivery never exceeds 2. Warn once at startup instead of silently never enforcing the cap.
+        // A classic queue does not count a requeue, so the resolved attempt for a plain requeued delivery
+        // never exceeds 2 there. Warn once at startup instead of silently never enforcing the cap.
         if (SubscriberOptions.AckMode is RabbitMqAckMode.AckAfterHandlerCompletes
             && SubscriberOptions.MaxDeliveryAttempts > 2)
         {
             SafeLog.Try(() => Logger.LogWarning(
-                "RabbitMQ {OptionName} is {MaxDeliveryAttempts} for queue {Queue} ({Role}), but attempts beyond 2 cannot be counted: "
-                + "basic.nack requeue does not increment x-death, so the cap only takes effect once a TTL-retry dead-letter cycle "
-                + "re-delivers the message through a dead-letter exchange. Until then the effective cap is 2 — a failing message is "
-                + "rejected on its second delivery rather than requeued without limit.",
+                "RabbitMQ {OptionName} is {MaxDeliveryAttempts} for queue {Queue} ({Role}). If that is a classic queue, attempts beyond 2 cannot be counted: "
+                + "RabbitMQ does not count its requeues, so the cap only takes effect once a TTL-retry dead-letter cycle re-delivers the message "
+                + "through a dead-letter exchange. Until then the effective cap is 2 — a failing message is rejected on its second delivery rather "
+                + "than requeued without limit. A quorum queue does count, and there a failing handler gets exactly that many attempts, unless its "
+                + "dead-letter exchange leads back in such a cycle: then set ParkQueue as well, or the cycle adds up to as many again.",
                 nameof(RabbitMqSubscriberOptions.MaxDeliveryAttempts),
                 SubscriberOptions.MaxDeliveryAttempts,
                 queue,
@@ -87,53 +118,58 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
         // or a channel-level protocol close paused consumption for the whole drain budget and then
         // dead-lettered already-ACKed work as "drain budget lapsed" — or lost it, because the
         // dead-letter copy rode the channel that had just died. Each attempt attaches its channel
-        // instead (AttachChannel), so background dead-letter copies ride the live one, and only the
-        // host stop drains.
-        await using var dispatcher = RabbitMqMessageDispatcher.Create(
-            HandleMessageAsync,
-            Options,
-            SubscriberOptions,
-            Logger,
-            queue,
-            SubscriberRole,
-            IntakeLifetime);
-
-        await SubscriberSupervisor.RunAsync(
-            ct => RunSubscriberAsync(dispatcher, queue, ct),
-            stoppingToken,
-            // Covers failed startup and a mid-run consumer/channel termination alike. Jittered
-            // backoff, not NetworkRecoveryInterval (which paces the CLIENT's automatic recovery
-            // of an existing connection): a broker restart drops every consumer on every
-            // replica at once, and a flat shared delay reconnects them all on the same tick.
-            failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
-            // Guarded: a throwing logging provider must not end the restart loop it reports on.
-            (ex, retryDelay) => SafeLog.Try(() => Logger.LogWarning(
-                ex,
-                "RabbitMQ subscriber failed for queue {Queue} ({Role}); retrying in {RetryDelay}.",
+        // instead (AttachChannel), and only the host stop drains.
+        //
+        // The parks and dead-letter copies belong to the service as well, and to no attempt's channel at
+        // all: see RabbitMqPublisher. It does not connect before it is needed.
+        var copies = new RabbitMqPublisher(Options, _connectionFactory, "dead-letter copy", GetType());
+        try
+        {
+            await using var dispatcher = RabbitMqMessageDispatcher.Create(
+                HandleMessageAsync,
+                Options,
+                SubscriberOptions,
+                Logger,
                 queue,
                 SubscriberRole,
-                retryDelay)),
-            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+                IntakeLifetime,
+                copies);
+
+            await SubscriberSupervisor.RunAsync(
+                ct => RunSubscriberAsync(dispatcher, copies, queue, ct),
+                stoppingToken,
+                // Covers failed startup and a mid-run consumer/channel termination alike. Jittered
+                // backoff, not NetworkRecoveryInterval (which paces the CLIENT's automatic recovery
+                // of an existing connection): a broker restart drops every consumer on every
+                // replica at once, and a flat shared delay reconnects them all on the same tick.
+                failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
+                // Guarded: a throwing logging provider must not end the restart loop it reports on.
+                (ex, retryDelay) => SafeLog.Try(() => Logger.LogWarning(
+                    ex,
+                    "RabbitMQ subscriber failed for queue {Queue} ({Role}); retrying in {RetryDelay}.",
+                    queue,
+                    SubscriberRole,
+                    retryDelay)),
+                healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+        }
+        finally
+        {
+            // After the dispatcher, whose drain still writes copies. Done already, unless the stop came
+            // between two attempts.
+            await RabbitMqBoundedClose.DisposeWithinAsync(copies, Options.ShutdownTimeout).ConfigureAwait(false);
+        }
     }
 
-    /// <summary>
-    /// Whether this subscriber's channel ever publishes: the early-ACK dead-letter copy (to
-    /// <see cref="RabbitMqAsyncResponseOptions.DeadLetterExchange"/>, or parked) and the
-    /// ack-after-handler park at the cap (into <see cref="RabbitMqAsyncResponseOptions.ParkQueue"/>
-    /// or <see cref="RabbitMqAsyncResponseOptions.DeadLetterQueue"/> — reachable with no
-    /// dead-letter exchange configured here at all, when a broker policy supplies it).
-    /// </summary>
-    internal static bool PublishesFromSubscriberChannel(RabbitMqAsyncResponseOptions options)
-        => !string.IsNullOrWhiteSpace(options.DeadLetterExchange)
-            || !string.IsNullOrWhiteSpace(options.DeadLetterQueue)
-            || !string.IsNullOrWhiteSpace(options.ParkQueue);
-
-    private async Task RunSubscriberAsync(RabbitMqMessageDispatcher dispatcher, string queue, CancellationToken stoppingToken)
+    private async Task RunSubscriberAsync(RabbitMqMessageDispatcher dispatcher, RabbitMqPublisher copies, string queue, CancellationToken stoppingToken)
     {
         IRabbitMqConnection? connection = null;
         IRabbitMqChannel? channel = null;
         RabbitMqConsumer? consumer = null;
         var closesLapsed = false;
+
+        // At a stop the connection of the copies is closed beside the consumer's, not after it: the startup
+        // budget counts one ShutdownTimeout for all closes together.
+        Task? copiesClosed = null;
         try
         {
             // Every step up to the consume ends with the stop, whether the broker has answered or not:
@@ -143,24 +179,16 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
                 _connectionFactory.CreateConnectionAsync(stoppingToken),
                 Options.ShutdownTimeout,
                 stoppingToken).ConfigureAwait(false);
-            // Publisher confirmations whenever this channel can publish (dead-letter copy or park):
-            // without confirmation tracking an unroutable (mandatory) return raises only an unobserved
-            // basic.return — the publish "succeeded", a successful burial (or park, followed by the
-            // ACK that ends the delivery) was logged for a message the broker discarded. With confirms
-            // the publish throws, and the existing catches log the failure honestly (a failed park is
-            // requeued). Acks/nacks are unaffected by confirm mode, so channels that never publish pay
-            // nothing.
+            // This channel consumes and settles; it publishes nothing.
             channel = await RabbitMqBoundedClose.UntilCancelledAsync(
-                connection.CreateChannelAsync(
-                    publisherConfirmations: PublishesFromSubscriberChannel(Options),
-                    cancellationToken: stoppingToken),
+                connection.CreateChannelAsync(cancellationToken: stoppingToken),
                 Options.ShutdownTimeout,
                 stoppingToken).ConfigureAwait(false);
             await RabbitMqBoundedClose.UntilCancelledAsync(EnsureTopologyAsync(channel, stoppingToken), stoppingToken).ConfigureAwait(false);
             await RabbitMqBoundedClose.UntilCancelledAsync(channel.BasicQosAsync(SubscriberOptions.PrefetchCount, stoppingToken), stoppingToken).ConfigureAwait(false);
 
-            // Bound before the first delivery can arrive, released when this attempt ends: background
-            // work that outlives the attempt publishes through the NEXT attempt's channel.
+            // Bound before the first delivery can arrive, released when this attempt ends: a delivery still
+            // waiting for a free background slot is then given up.
             using var attached = dispatcher.AttachChannel(channel);
 
             SafeLog.Try(() => Logger.LogInformation(
@@ -226,13 +254,12 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
 
             // Host stop only (the termination path above threw): drain BEFORE closing the channel and
             // connection (Kafka parity: "leaving the await-using scope drains ... before the consumer
-            // commits"). ACK-after-enqueue: the background queue, whose dead-letter publishes ride this
-            // consumer channel — closing it first made TryDeadLetterAlreadyAckedAsync find the channel
-            // closed on every graceful shutdown and each already-ACKed failure during the drain lost
-            // its DLX record. ACK-after-handler: the handler still running, so its ACK lands before the
+            // commits"). ACK-after-enqueue: the background queue, whose dead-letter copies need their
+            // connection. ACK-after-handler: the handler still running, so its ACK lands before the
             // close instead of the close requeueing a finished job for a peer to run again.
             // DisposeAsync is idempotent, so the service-level `await using` unwind is a no-op.
             await dispatcher.DisposeAsync().ConfigureAwait(false);
+            copiesClosed = RabbitMqBoundedClose.DisposeWithinAsync(copies, Options.ShutdownTimeout);
 
             // A fresh budget for the closes (ASB/SQS parity: arm the source right before the call it
             // bounds). The drain above can run up to BackgroundDrainTimeout, longer than the 5 s
@@ -264,7 +291,10 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
             // well: a broker that does not answer costs the disposes below two ShutdownTimeouts, and
             // jobs already ACKed are lost if the host's budget runs out before they are drained.
             if (consumer is null && stoppingToken.IsCancellationRequested)
+            {
                 await dispatcher.DisposeAsync().ConfigureAwait(false);
+                copiesClosed = RabbitMqBoundedClose.DisposeWithinAsync(copies, Options.ShutdownTimeout);
+            }
 
             // Bounded: disposing a channel that is still open waits for a close the broker may never
             // answer. Lapsed closes left both to the background abort, which has no budget to keep.
@@ -276,11 +306,14 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
                     await RabbitMqBoundedClose.DisposeWithinAsync(connection, Options.ShutdownTimeout).ConfigureAwait(false);
             }
 
-            // Only once the connection is gone. The broker has taken the running handler's delivery
-            // back (after a deleted queue no handler runs any more: RabbitMqConsumer.Terminated), so
-            // nothing is lost by closing first; waiting first would give the client's automatic
-            // recovery the time to reconnect and register this attempt's consumer again, holding a
-            // prefetch of deliveries for a consumer nobody serves.
+            if (copiesClosed is not null)
+                await copiesClosed.ConfigureAwait(false);
+
+            // Only once the connection is gone. Closing it first loses nothing: the broker has taken the
+            // running handler's delivery back, and after a deleted queue either no handler runs any more
+            // (RabbitMqConsumer.Terminated) or the channel it could settle on is gone already. Waiting
+            // first would give the client's automatic recovery the time to reconnect and register this
+            // attempt's consumer again, holding a prefetch of deliveries for a consumer nobody serves.
             if (consumer is not null)
                 await WaitForRunningHandlerAsync(consumer, queue, stoppingToken).ConfigureAwait(false);
         }
@@ -393,7 +426,7 @@ internal sealed class RabbitMqWorkerSubscriber : RabbitMqSubscriberService
             // the flow engine's hand-over already tried — the hand-back is its fallback when that
             // publish failed, or when the wake-up would only come straight back to this stopping host.
             SafeLog.Try(() => Logger.LogWarning(
-                "The RabbitMQ worker subscriber for {Queue} has {OptionName} = 1, and durable-flow jobs ride this queue: every delivery the broker requeues on its own — a flow handed back at host stop, a delivery prefetched but not yet started when host stop began, one taken back under a running handler (a stop that outlives its in-flight wait, a connection loss, consumer_timeout) — comes back redelivered, resolves to attempt 2 and is rejected before its handler runs (dead-lettered, or dropped without a dead-letter exchange). A durable flow's wake-up can be lost that way on a routine deploy. Set it to 2 or more, or 0 for unlimited.",
+                "The RabbitMQ worker subscriber for {Queue} has {OptionName} = 1, and durable-flow jobs ride this queue: every delivery the broker requeues on its own — a flow handed back at host stop, a delivery prefetched but not yet started when host stop began, one taken back under a running handler (a stop that outlives its in-flight wait, a connection loss, consumer_timeout) — comes back redelivered, resolves to attempt 2 and is rejected before its handler runs (dead-lettered, or dropped without a dead-letter exchange). A durable flow's wake-up can be lost that way on a routine deploy. Set it to 5 or more, or 0 for unlimited.",
                 Options.WorkerQueue,
                 $"{nameof(RabbitMqAsyncResponseOptions.WorkerSubscriber)}.{nameof(RabbitMqSubscriberOptions.MaxDeliveryAttempts)}"));
         }

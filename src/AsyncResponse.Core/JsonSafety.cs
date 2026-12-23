@@ -192,6 +192,28 @@ internal static class JsonSafety
                 $"byte position {Describe(jsonException.BytePositionInLine)}. " +
                 "The reader's own message and path are omitted because they quote the inbound body."));
 
+    /// <summary>
+    /// Copies a JSON value from an inbound body into <paramref name="writer"/>, with the same body-free
+    /// failure contract as the readers: <see cref="Utf8JsonWriter.WriteRawValue(string, bool)"/> parses
+    /// what it copies, and the exception it throws quotes the body.
+    /// </summary>
+    public static void WriteRawValue(Utf8JsonWriter writer, string json)
+    {
+        try
+        {
+            writer.WriteRawValue(json);
+        }
+        catch (JsonException jsonException)
+        {
+            throw ParseFailure(json, jsonException);
+        }
+        catch (ArgumentException)
+        {
+            // Half a surrogate pair: the text has no UTF-8 form, so it cannot be JSON either.
+            throw new InvalidDataException($"The JSON payload ({json.Length} UTF-16 code units) contains text that is not valid Unicode.");
+        }
+    }
+
     private static string Describe(long? position)
         => position?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown";
 

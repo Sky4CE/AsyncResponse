@@ -48,6 +48,10 @@ public static class SqsAsyncResponseServiceCollectionExtensions
             var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<SqsAsyncResponseOptions>>().Value;
             return new AsyncResponseTransportMarker(SqsAsyncResponseOptions.TransportName)
             {
+                HostShutdownTimeout = options.HostShutdownTimeout,
+                WorkerHandlerStopWait = options.WorkerSubscriber.AckMode == SqsAckMode.AckAfterEnqueue
+                    ? options.WorkerSubscriber.BackgroundDrainTimeout
+                    : null,
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == SqsAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(SqsAsyncResponseOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == SqsAckMode.AckAfterEnqueue,

@@ -55,7 +55,9 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
 
     /// <summary>
     /// How long a publisher waits for a live waiter to acknowledge loading a response envelope
-    /// before treating the response as lost-subscriber delivery. Default: 5 seconds.
+    /// before it hands the response to the wait's recovery callback instead. A wait without such a
+    /// callback keeps its response: it stays stored for the waiter until
+    /// <see cref="MessageRetention"/> ends. Default: 5 seconds.
     /// </summary>
     public TimeSpan DeliveryConfirmationTimeout { get; set; } = TimeSpan.FromSeconds(5);
 

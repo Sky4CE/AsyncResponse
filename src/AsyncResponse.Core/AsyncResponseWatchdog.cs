@@ -397,6 +397,14 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<AsyncResponseWatchdog> _logger;
 
+    /// <summary>
+    /// Both clocks at the start of this service, from which the first scan counts. The base class only
+    /// queues <see cref="ExecuteAsync"/> to the thread pool: counted from the loop's own first look there,
+    /// the scan came late by as much as the clock had moved until then, and on a virtual clock that is
+    /// not moved again it never came.
+    /// </summary>
+    private (DateTimeOffset Utc, long Timestamp)? _startedAt;
+
     /// <summary>Creates the background recovery watchdog.</summary>
     public AsyncResponseWatchdog(
         IEnumerable<IRecoveryStateScanner> scanners,
@@ -433,6 +441,16 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
     }
 
     /// <inheritdoc />
+    public override Task StartAsync(CancellationToken cancellationToken)
+    {
+        _startedAt = ReadClocks();
+        return base.StartAsync(cancellationToken);
+    }
+
+    private (DateTimeOffset Utc, long Timestamp) ReadClocks()
+        => (_timeProvider.GetUtcNow(), _timeProvider.GetTimestamp());
+
+    /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!_options.Enabled)
@@ -451,10 +469,12 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
             return;
         }
 
+        var startedAt = _startedAt ?? ReadClocks();
+
         // Only a watchdog that actually scans may take over the process-wide gauge holder: a
         // disabled or scanner-less host (the documented multi-host pattern) would otherwise
         // permanently zero the gauges for the host that does scan.
-        _state.MarkScanning(_timeProvider.GetUtcNow().UtcDateTime, _options.StartupDelay, _options.Interval, _options.ResolvedJitter);
+        _state.MarkScanning(startedAt.Utc.UtcDateTime, _options.StartupDelay, _options.Interval, _options.ResolvedJitter);
         AsyncResponseDiagnostics.EnsureWatchdogGauges(_state);
 
         SafeLog.Try((Logger: _logger, _options.Interval, _options.StaleAfter), static state => state.Logger.LogInformation(
@@ -462,7 +482,9 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
 
         try
         {
-            await Task.Delay(NextWait(_options.StartupDelay), _timeProvider, stoppingToken).ConfigureAwait(false);
+            var untilFirstScan = NextWait(_options.StartupDelay) - _timeProvider.GetElapsedTime(startedAt.Timestamp);
+            if (untilFirstScan > TimeSpan.Zero)
+                await Task.Delay(untilFirstScan, _timeProvider, stoppingToken).ConfigureAwait(false);
 
             while (!stoppingToken.IsCancellationRequested)
             {

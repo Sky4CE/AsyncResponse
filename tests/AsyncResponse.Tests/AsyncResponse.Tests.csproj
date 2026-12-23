@@ -48,6 +48,8 @@
        channels it can reach (in-memory here; the container-backed channels over there). -->
   <ItemGroup>
     <Compile Include="..\Shared\ChannelConformanceSuite.cs" Link="Shared\ChannelConformanceSuite.cs" />
+    <!-- A TCP relay that can drop, refuse or silence connections: outages for tests that use a real client library. -->
+    <Compile Include="..\Shared\FaultProxy.cs" Link="Shared\FaultProxy.cs" />
     <!-- The provider cross product. The unit project derives the cells that need no container
          (in-memory channel/transport, in-memory and SQLite stores), which is also what keeps the
          matrix plumbing itself under test without Docker. -->
@@ -56,6 +58,8 @@
     <Compile Include="..\Shared\MatrixScenarios.cs" Link="Shared\MatrixScenarios.cs" />
     <Compile Include="..\Shared\TransportCapabilities.cs" Link="Shared\TransportCapabilities.cs" />
     <Compile Include="..\Shared\TransportConformanceSuite.cs" Link="Shared\TransportConformanceSuite.cs" />
+    <!-- The flow-store contract of the container batches, run here on the two stores that need no container. -->
+    <Compile Include="..\AsyncResponse.IntegrationTests\FlowStoreContract.cs" Link="Shared\FlowStoreContract.cs" />
   </ItemGroup>
 
   <!-- The cold-start recovery test's payload type, referenced and never used by a running test:

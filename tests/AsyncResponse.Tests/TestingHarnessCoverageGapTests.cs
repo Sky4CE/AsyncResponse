@@ -142,6 +142,9 @@ public sealed class TestingHarnessCoverageGapTests
         var live = new DurableFlowStepEvent("gap-flow", "live", DurableFlowStepKind.Awaited, "cid-live");
         var zombie = new DurableFlowStepEvent("gap-flow", "zombie", DurableFlowStepKind.Awaited, "cid-zombie");
 
+        // A step is parked while the channel holds its waiter.
+        await using var waiter = await harness.Services.GetRequiredService<IAsyncResponseSubscriber>().CreateResponseWaiter<OperationResult>("cid-live");
+
         waiting.Invoke(quiesce, [live, generation]);
         Assert.Equal(1, Parked());
 

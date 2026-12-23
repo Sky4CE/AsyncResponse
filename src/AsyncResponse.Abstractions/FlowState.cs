@@ -98,7 +98,8 @@ public sealed class FlowState
     /// <summary>
     /// Serialized ambient context captured when the run was started (see
     /// <see cref="IAsyncResponseContextPropagator"/>), restored before every (re-)execution —
-    /// which may happen in a different deployment.
+    /// which may happen in a different deployment. <c>null</c> when there was none: the run then executes
+    /// without one, whoever wakes it up.
     /// </summary>
     public Dictionary<string, string>? Context { get; set; }
 

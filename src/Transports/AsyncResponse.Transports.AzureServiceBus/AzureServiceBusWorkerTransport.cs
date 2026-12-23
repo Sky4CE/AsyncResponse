@@ -171,9 +171,13 @@ public sealed class AzureServiceBusWorkerTransport : IWorkerTransport, IDelayedW
         }
     }
 
-    /// <summary>Runs the IsTransient operation.</summary>
+    /// <summary>
+    /// Whether a failed send is worth repeating at the transport level: what the SDK calls transient,
+    /// except a timeout, the SDK's own or the limit of a send. The namespace has then been silent for
+    /// a minute or longer, and every further round would hold the publisher as long again.
+    /// </summary>
     internal static bool IsTransient(Exception exception)
-        => exception is ServiceBusException { IsTransient: true };
+        => exception is ServiceBusException { IsTransient: true, Reason: not ServiceBusFailureReason.ServiceTimeout };
 
     /// <summary>Releases resources held by this instance.</summary>
     public async ValueTask DisposeAsync()

@@ -4,6 +4,20 @@ namespace AsyncResponse;
 /// Persists durable-flow ledgers with the atomic operations required for safe multi-replica
 /// execution. Implementations must provide insert-if-absent creation, revision-checked updates,
 /// and renewable owner-fenced execution leases.
+/// <para>
+/// Members may be called concurrently, on one instance too, and while flow code is running. The lease is
+/// renewed on a timer, for a store that is not a singleton through an instance from a scope of its own; a
+/// ledger look during an awaited step, or a call the engine has stopped waiting for, can overlap the next call
+/// on the execution's own instance. Do not keep a <c>DbContext</c> or an open connection in the store: take
+/// an <c>IDbContextFactory</c>, or open one per call.
+/// </para>
+/// <para>
+/// A store may choose its database by an ambient value that an <see cref="IAsyncResponseContextPropagator"/>
+/// carries, such as the tenant. A run is looked up, and its lease held, under the context its worker job
+/// brought along, which is that of whoever published the job. It is executed, and its checkpoints are written,
+/// under the context captured at its start (<see cref="FlowState.Context"/>). Both must lead to the same
+/// database: start and resume a run under its tenant, and do not change the tenant in flow code.
+/// </para>
 /// </summary>
 public interface IFlowStateStore
 {
@@ -87,6 +101,12 @@ public interface IFlowStateStore
     /// Atomically replaces a ledger when its stored revision matches <paramref name="expectedRevision"/>.
     /// When <paramref name="leaseId"/> is supplied, that same unexpired execution lease must own
     /// the ledger. The supplied state's revision is the new revision to persist.
+    /// <para>
+    /// <c>false</c> means that somebody else's write came first. A store whose client library may send
+    /// the write a second time, after a lost reply, answers <c>true</c> when the stored ledger is
+    /// exactly the one this call sent: the engine takes <c>false</c> for a lost race and gives the
+    /// execution up.
+    /// </para>
     /// </summary>
     Task<bool> TryUpdateAsync(
         string flowId,

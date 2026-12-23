@@ -1284,7 +1284,8 @@ public class KafkaDispatcherTests
             string? key,
             byte[] payload,
             IReadOnlyList<KafkaTransportHeader> headers,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            int? partition = null)
         {
             await Task.Delay(Timeout.Infinite, cancellationToken);
             throw new InvalidOperationException("unreachable");
@@ -1884,13 +1885,20 @@ public class KafkaDispatcherTests
         var consumer = new FakeKafkaConsumerClient();
         var logger = new ListLogger();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // A message whose partition is gone before its handler has begun is not started any more.
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var dispatcher = CreateDispatcher(
-            async (_, _) => await release.Task,
+            async (_, _) =>
+            {
+                started.TrySetResult();
+                await release.Task;
+            },
             new KafkaSubscriberOptions { DetachHandlerAfter = TimeSpan.Zero },
             consumer: consumer,
             logger: logger);
 
         dispatcher.Accept(KafkaTestData.Delivery(Topic, offset: 500, partition: 3), CancellationToken.None);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
         consumer.Revoke(3);
 
         var disposal = dispatcher.DisposeAsync();

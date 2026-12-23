@@ -25,6 +25,13 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     private readonly TimeProvider _timeProvider;
     private readonly int _maxRegistrationsPerCorrelationId;
 
+    /// <summary>
+    /// The longest a publish waits for this store, to look registrations up or to remove the ones
+    /// whose callbacks ran. NATS.Net has no limit of its own while it is reconnecting. Longer than
+    /// the requests one such call can make, each of which the client gives up on by itself.
+    /// </summary>
+    internal static readonly TimeSpan PublishPathLimit = TimeSpan.FromSeconds(30);
+
     /// <summary>Creates a NATS JetStream Key-Value recovery state store.</summary>
     public NatsRecoveryStateStore(
         INatsKvStore store,
@@ -82,15 +89,17 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
             if (entry is not null && stored is null)
                 throw new RecoveryStateUnreadableException(correlationId, 1);
 
+            if (stored is not null && IsExpired(stored))
+                stored = null;
+
             var now = _timeProvider.GetUtcNow();
-            List<(RecoveryState? State, DateTimeOffset ExpiresAtUtc)> entries = stored is not null && !IsExpired(stored)
-                ? EntriesFrom(stored)
-                : [];
+            List<(RecoveryState? State, DateTimeOffset ExpiresAtUtc)> entries = stored is not null ? EntriesFrom(stored) : [];
             // Deliberately NOT pruned by readability: a registration this build cannot INTERPRET
             // (a newer schema version written by a host mid-rolling-upgrade) must be carried
-            // through untouched. Rewriting the shared envelope from the readable subset silently
-            // deleted that sibling — the write path treating "unreadable" as "missing", which is
-            // exactly what GetAllAsync was hardened to refuse.
+            // through untouched, whatever it holds (see UnknownRegistrationMembers). Rewriting the
+            // shared envelope from the readable subset silently deleted that sibling — the write path
+            // treating "unreadable" as "missing", which is exactly what GetAllAsync was hardened to
+            // refuse.
             //
             // Per-registration expiry, though, IS pruned: a sibling keeps its OWN stamp rather
             // than inheriting this save's fresh TTL. Re-stamping the shared envelope kept a dead
@@ -109,7 +118,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
                 throw RecoveryRegistrationLimit.Exceeded(correlationId, entries.Count, nameof(NatsAsyncResponseChannelOptions));
 
             entries.Add((state, now + ttl));
-            var json = SerializeStates(entries);
+            var json = SerializeStates(entries, stored?.UnknownMembers);
 
             var written = entry is { } current
                 ? await _store.TryUpdateAsync(key, json, current.Revision, cancellationToken).ConfigureAwait(false)
@@ -128,6 +137,57 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         ArgumentException.ThrowIfNullOrWhiteSpace(correlationId);
         cancellationToken.ThrowIfCancellationRequested();
 
+        try
+        {
+            return await BoundedCall.RunAsync(
+                token => FindAllAsync(correlationId, token),
+                PublishPathLimit,
+                "Looking up the recovery registrations in NATS",
+                cancellationToken,
+                _timeProvider).ConfigureAwait(false);
+        }
+        // Marked for the ingress, like a failed read (see LoadStoredAsync).
+        catch (TimeoutException ex) when (ChannelOutage.Mark(ex))
+        {
+            throw; // never reached: the filter marks and passes
+        }
+    }
+
+    /// <summary>
+    /// The registrations of <paramref name="correlationId"/>. "None" is the answer that lets the
+    /// transport acknowledge the response, so it has to come from a leader that still leads: one that
+    /// was cut off from its peers and replaced does not know what they have stored since.
+    /// </summary>
+    private async Task<IReadOnlyList<RecoveryState>> FindAllAsync(string correlationId, CancellationToken cancellationToken)
+    {
+        var states = await ReadAllAsync(correlationId, cancellationToken).ConfigureAwait(false);
+        if (states.Count > 0)
+            return states;
+
+        NatsBucketLeader leader;
+        try
+        {
+            leader = await _store.CheckLeaderAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ChannelOutage.Mark(ex))
+        {
+            throw; // never reached: the filter marks and passes
+        }
+
+        return leader switch
+        {
+            NatsBucketLeader.Unreplicated => states,
+            // Read once more: the leader may have changed between the two answers, and the first one
+            // may have been the old leader's.
+            NatsBucketLeader.Confirmed => await ReadAllAsync(correlationId, cancellationToken).ConfigureAwait(false),
+            _ => throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
+                "The NATS recovery bucket has no registration for it, but the server that says so has lost touch with most of the bucket's replicas. " +
+                "They may have elected another leader, with registrations this one does not know."))
+        };
+    }
+
+    private async Task<IReadOnlyList<RecoveryState>> ReadAllAsync(string correlationId, CancellationToken cancellationToken)
+    {
         var key = NatsSubjectSchema.RecoveryKey(correlationId);
         var loaded = await LoadStoredAsync(key, cancellationToken).ConfigureAwait(false);
 
@@ -198,9 +258,9 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         if (removed is not null)
             return removed > 0;
 
-        _logger.LogWarning(
+        SafeLog.Try(() => _logger.LogWarning(
             "Recovery-state delete for correlationId {CorrelationId} registration {RegistrationId} exhausted {Attempts} optimistic attempts; leaving the registration for expiry.",
-            correlationId, registrationId, RecoveryStateContention.MaxAttempts);
+            correlationId, registrationId, RecoveryStateContention.MaxAttempts));
         return false;
     }
 
@@ -219,13 +279,21 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         // One read and one revision-conditioned rewrite for the whole set: deleting the
         // registrations one at a time re-read, re-parsed and re-wrote everything that remained
         // each time.
-        var removed = await RemoveRegistrationsAsync(correlationId, targets.Contains, cancellationToken).ConfigureAwait(false);
+        //
+        // With a limit, unlike a waiter's own delete above: a publish waits for this one. The delete
+        // of a wait that has ended is worth the wait for the reconnect, and nobody is held by it.
+        var removed = await BoundedCall.RunAsync(
+            token => RemoveRegistrationsAsync(correlationId, targets.Contains, token),
+            PublishPathLimit,
+            "Removing consumed recovery registrations in NATS",
+            cancellationToken,
+            _timeProvider).ConfigureAwait(false);
         if (removed is not null)
             return removed.Value;
 
-        _logger.LogWarning(
+        SafeLog.Try(() => _logger.LogWarning(
             "Recovery-state delete for correlationId {CorrelationId} of {RegistrationCount} registration(s) exhausted {Attempts} optimistic attempts; leaving the registrations for expiry.",
-            correlationId, targets.Count, RecoveryStateContention.MaxAttempts);
+            correlationId, targets.Count, RecoveryStateContention.MaxAttempts));
         return 0;
     }
 
@@ -274,7 +342,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
 
             var succeeded = entries.Count == 0
                 ? await _store.TryDeleteAsync(key, existing.Revision, cancellationToken).ConfigureAwait(false)
-                : await _store.TryUpdateAsync(key, SerializeStates(entries), existing.Revision, cancellationToken).ConfigureAwait(false);
+                : await _store.TryUpdateAsync(key, SerializeStates(entries, stored.UnknownMembers), existing.Revision, cancellationToken).ConfigureAwait(false);
             if (succeeded)
                 return removed;
         }
@@ -412,7 +480,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
             {
                 var purged = await _store.PurgeDeleteMarkersAsync(DeleteMarkerRetention, cancellationToken).ConfigureAwait(false);
                 if (purged > 0)
-                    _logger.LogDebug("Purged {Purged} delete marker(s) older than {Retention} from the NATS recovery bucket.", purged, DeleteMarkerRetention);
+                    SafeLog.Try(() => _logger.LogDebug("Purged {Purged} delete marker(s) older than {Retention} from the NATS recovery bucket.", purged, DeleteMarkerRetention));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -420,7 +488,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Purging delete markers from the NATS recovery bucket failed; the next watchdog scan retries.");
+                SafeLog.Try(() => _logger.LogWarning(ex, "Purging delete markers from the NATS recovery bucket failed; the next watchdog scan retries."));
             }
             finally
             {
@@ -468,13 +536,22 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     private static readonly JsonSerializerOptions _envelopeOptions = new()
     {
         TypeInfoResolver = JsonTypeInfoResolver.Combine(NatsChannelJsonContext.Default, AsyncResponseJson.Resolver)
+            .WithAddedModifier(UnknownRegistrationMembers.Keep)
     };
 
     /// <summary>The envelope's metadata off the chained options — the JsonTypeInfo overloads keep this trim/AOT-clean.</summary>
     private static readonly JsonTypeInfo<StoredRecoveryState> _envelopeTypeInfo =
         AsyncResponseJson.GetTypeInfo<StoredRecoveryState>(_envelopeOptions);
 
-    private static string SerializeStates(List<(RecoveryState? State, DateTimeOffset ExpiresAtUtc)> entries)
+    /// <summary>
+    /// The envelope that holds <paramref name="entries"/> and the <paramref name="unknownMembers"/> of the
+    /// one it replaces, except for lists. A list may have one entry per registration, as
+    /// <see cref="StoredRecoveryState.StateExpiries"/> has, and would no longer match them; without it a
+    /// newer version reads the envelope like one from an older host.
+    /// </summary>
+    private static string SerializeStates(
+        List<(RecoveryState? State, DateTimeOffset ExpiresAtUtc)> entries,
+        Dictionary<string, JsonElement>? unknownMembers)
     {
         var states = new List<RecoveryState>(entries.Count);
         var expiries = new List<DateTimeOffset>(entries.Count);
@@ -491,7 +568,8 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         {
             States = states,
             StateExpiries = expiries,
-            ExpiresAtUtc = maxExpiresAtUtc
+            ExpiresAtUtc = maxExpiresAtUtc,
+            UnknownMembers = unknownMembers?.Where(static member => member.Value.ValueKind != JsonValueKind.Array).ToDictionary()
         }, _envelopeTypeInfo);
     }
 
@@ -560,23 +638,25 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     /// <summary>
     /// Readability check that also counts rows this build could not INTERPRET. A row carrying
     /// another correlation id is deliberately NOT counted: it is readable and belongs elsewhere.
+    /// Guarded log lines, here and in <see cref="TryDeserialize"/>: a logging provider's exception in
+    /// place of <see cref="RecoveryStateUnreadableException"/> made the ingress fail the waiter.
     /// </summary>
     private bool IsStateReadable(RecoveryState? state, string key, string correlationId, ref int unreadable)
     {
         if (state is null || state.RegistrationId == Guid.Empty)
         {
-            _logger.LogWarning(
+            SafeLog.Try(() => _logger.LogWarning(
                 "Recovery state at key {RecoveryKey} has no registration id; rejecting it because it cannot be deleted safely.",
-                key);
+                key));
             unreadable++;
             return false;
         }
 
         if (!RecoveryStateSchema.IsReadable(state.SchemaVersion))
         {
-            _logger.LogWarning(
+            SafeLog.Try(() => _logger.LogWarning(
                 "Recovery state at key {RecoveryKey} has unsupported schema version {SchemaVersion} (current: {Current}); rejecting it instead of risking a misinterpreted recovery.",
-                key, state.SchemaVersion, RecoveryStateSchema.Current);
+                key, state.SchemaVersion, RecoveryStateSchema.Current));
             unreadable++;
             return false;
         }
@@ -584,9 +664,9 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         if (string.Equals(state.CorrelationId, correlationId, StringComparison.Ordinal))
             return true;
 
-        _logger.LogWarning(
+        SafeLog.Try(() => _logger.LogWarning(
             "Recovery state at key {RecoveryKey} has correlationId {StoredCorrelationId}, expected {CorrelationId}; rejecting it.",
-            key, state.CorrelationId, correlationId);
+            key, state.CorrelationId, correlationId));
         return false;
     }
 
@@ -603,13 +683,13 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
         {
-            _logger.LogWarning(ex, "Unreadable recovery state at key {RecoveryKey}; skipping.", key);
+            SafeLog.Try(() => _logger.LogWarning(ex, "Unreadable recovery state at key {RecoveryKey}; skipping.", key));
             return null;
         }
 
         if (stored is null)
         {
-            _logger.LogWarning("Recovery state at key {RecoveryKey} holds no envelope; refusing it as unreadable.", key);
+            SafeLog.Try(() => _logger.LogWarning("Recovery state at key {RecoveryKey} holds no envelope; refusing it as unreadable.", key));
             return null;
         }
 
@@ -618,9 +698,9 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         // expired, so nothing deletes or rewrites it (see ExpiryDefect).
         if (ExpiryDefect(stored) is { } defect)
         {
-            _logger.LogWarning(
+            SafeLog.Try(() => _logger.LogWarning(
                 "Recovery state at key {RecoveryKey} {Defect}; refusing it as unreadable rather than treating it as expired.",
-                key, defect);
+                key, defect));
             return null;
         }
 
@@ -639,7 +719,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Best-effort delete of expired recovery state at key {RecoveryKey} failed.", key);
+            SafeLog.Try(() => _logger.LogDebug(ex, "Best-effort delete of expired recovery state at key {RecoveryKey} failed.", key));
         }
     }
 
@@ -663,6 +743,10 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         /// is refused as unreadable (see <see cref="ExpiryDefect"/>). The wire form is unchanged.
         /// </summary>
         public DateTimeOffset? ExpiresAtUtc { get; set; }
+
+        /// <summary>What a newer version has added here (see <see cref="UnknownRegistrationMembers"/>).</summary>
+        [JsonExtensionData]
+        public Dictionary<string, JsonElement>? UnknownMembers { get; set; }
     }
 }
 

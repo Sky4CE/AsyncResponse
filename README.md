@@ -489,10 +489,11 @@ builder.Services.AddAsyncResponse()
     .WithInMemoryDurableFlows();
 ```
 
-The correlation id is the message key, so one flow's jobs stay ordered within a partition.
-Consumer parallelism is bounded by the partition count, and a slow or retrying message delays its
-partition. After the configured attempts, the message moves to the dead-letter topic and its
-offset is committed so the partition can continue.
+The correlation id is the message key, so one flow's jobs stay ordered within a partition, and a
+slow or retrying message delays its partition. The partition count is the most jobs all replicas
+together run at once; a single replica runs jobs shorter than `DetachHandlerAfter` (1 s) one at a
+time, however many partitions it has. After the configured attempts, the message moves to the
+dead-letter topic and its offset is committed so the partition can continue.
 
 ### Everything on PostgreSQL
 
@@ -594,7 +595,7 @@ is reused automatically; otherwise the AWS SDK credential and region chain is us
 
 | Existing infrastructure | Typical registration | Important behavior |
 |---|---|---|
-| Kafka / Redpanda / MSK / Confluent | durable channel + `.WithKafkaTransport(...)` + one flow store | Correlation id is the partition key; partition count bounds consumer parallelism and a retry delays that partition — only that partition: long handlers are detached from the poll thread. |
+| Kafka / Redpanda / MSK / Confluent | durable channel + `.WithKafkaTransport(...)` + one flow store | Correlation id is the partition key. The partition count bounds how many jobs all replicas run at once; one replica runs jobs shorter than `DetachHandlerAfter` (1 s) one at a time. A longer handler is detached from the poll thread, and it and its retries then delay only their own partition. |
 | PostgreSQL | `.WithPostgreSqlChannel()` + `.WithPostgreSqlTransport(...)` + `.WithPostgreSqlDurableFlows(...)` | `LISTEN/NOTIFY` wakes response readers; workers claim queue rows with `FOR UPDATE SKIP LOCKED`. |
 | SQL Server | `.WithSqlServerChannel(...)` + `.WithSqlServerTransport(...)` + `.WithSqlServerDurableFlows(...)` | Adaptive response polling; workers claim rows with `UPDLOCK, ROWLOCK, READPAST`. |
 | AWS | Redis/PostgreSQL channel + `.WithSqsTransport(...)` + `.WithDynamoDbDurableFlows(...)` | Native visibility-timeout redelivery and redrive-policy dead letters; FIFO queues order by correlation id (uncorrelated jobs, durable-flow jobs among them, share one serial group). |
@@ -658,9 +659,9 @@ cancellation, and the watchdog are covered in the [docs](#documentation).
   subscriber API. That is library overhead only; broker, network, serialization, and store latency
   depend on the selected providers and environment.
 - Hot paths are allocation-conscious by design: single-subscriber fast paths, cached
-  `JsonEncodedText` envelope fields with a hand-rolled `Utf8JsonReader` converter, memoized raw-JSON
-  materialization shared across waiters, cached reflection invocation plans, and listener-gated
-  traces and metrics.
+  `JsonEncodedText` envelope fields with a hand-rolled `Utf8JsonReader` converter, cached reflection
+  invocation plans, and listener-gated traces and metrics. Every waiter still reads its own instance
+  from a response, never one shared with another waiter.
 - Per-waiter predicates are serialized without allocating on the uncontended synchronous path.
   Internal work queues are bounded, database wake signals are coalesced, and database-channel
   heartbeats are batched per process rather than scheduled per waiter.
@@ -681,9 +682,10 @@ code pushes to `main`; per-commit trends with regression alerting are published 
 **12,800+ test executions per CI run** — 10,200+ unit and 2,600+ integration cases against real
 servers. The only skips are declared ones: capability-gated conformance facts (the delayed-delivery
 timing contract skips on the five transports without native scheduling — Redis, NATS, Kafka,
-RabbitMQ, and Google Pub/Sub) and two explicit opt-out switches (`ASYNCRESPONSE_SKIP_AOT_GATE` for
-the Native AOT gate, `ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS` for the Oracle/Cosmos shards). The
-unit suite dogfoods the shipped
+RabbitMQ, and Google Pub/Sub — and the second-listener contract on the three channels that have no
+such listener or forbid one: in-memory, SQL Server, and NATS) and two explicit opt-out switches
+(`ASYNCRESPONSE_SKIP_AOT_GATE` for the Native AOT gate, `ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS` for
+the Oracle/Cosmos shards). The unit suite dogfoods the shipped
 [`AsyncResponse.Testing`](docs/testing.md) harness: durable timers, cron schedules,
 production-sized timeouts, crash-at-every-checkpoint matrices, and restart-recovery scenarios all
 run on its virtual clock — multi-day sleeps and seven-day timeouts elapse in milliseconds, so the
@@ -717,17 +719,20 @@ runs instead of 660:
 
 | Contract | Facts | Providers | Cases |
 | --- | ---: | ---: | ---: |
-| Channel conformance | 34 | 6 channels | 222 |
-| Transport conformance | 14 | 11 transports | 154 |
+| Channel conformance | 42 | 6 channels | 282 |
+| Transport conformance | 17 | 11 transports | 187 |
 | Durable-flow store contract | one composed contract | 10 stores | 10 |
 
 The channel contract pins live delivery, `Until` predicates, timeouts, correlation-id isolation and
 reuse, progress streams, mixed-type and polymorphic fan-out, straggler drops, crash-then-recovery
-routing, and disposal semantics. The transport contract pins exactly-once delivery of a successful
-job, ambient-context restoration, redelivery after a transient failure, poison-message bounds,
-early-ACK execution, large payloads, concurrency, durability across a consumer outage, and
-idle-shutdown latency. The store contract pins the atomic revision/lease protocol, TTL expiry, lease
-expiry and steal after a worker dies, large state, and rejection of a newer schema version.
+routing, answers that arrive while a predicate is still busy, recovery beside a second listener,
+malformed bodies that are never quoted, and disposal semantics. The transport contract pins
+exactly-once delivery of a successful job and its settlement in both ACK modes, ambient-context
+restoration, redelivery after a transient failure, poison-message bounds, early-ACK execution, large
+payloads, concurrency, durability across a consumer outage, idle-shutdown latency, and what the
+publisher's own transaction does to a job. The store contract pins the atomic revision/lease protocol
+with one caller and with many at once, TTL expiry, lease expiry and steal after a worker dies, large
+state, and rejection of a newer schema version.
 
 Transports differ in *where* a guarantee comes from — a subscriber knob, a redrive policy, a
 subscription `DeadLetterPolicy` — and in payload ceilings, so the suite sizes and gates each fact per
@@ -746,7 +751,8 @@ a real host boundary as well as through in-process wiring.
 ### Beyond the providers
 
 - A CI job reruns the Redis channel and Redis Streams transport tests against **Valkey** on every
-  invocation and weekly; Dragonfly is validated by running the real channel and transport against a live server.
+  invocation and weekly, the weekly run also against Redis 6.2, the oldest supported version; Dragonfly
+  is validated by running the real channel and transport against a live server.
 - **The same integration suite runs against a Native AOT SUT**: the sample publishes fully
   trimmed and the Aspire harness boots the native binary for the NATS and PostgreSQL pairs (the
   rest run as JIT apps), proving the packages inside a real trimmed app against real brokers, not

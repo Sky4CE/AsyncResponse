@@ -38,6 +38,8 @@ AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.Password.get -> s
 AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.Password.set -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.Port.get -> int
 AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.Port.set -> void
+AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.PublishTimeout.get -> System.TimeSpan
+AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.PublishTimeout.set -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.RabbitMqAsyncResponseOptions() -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.ReplyTargets.get -> System.Collections.Generic.Dictionary<string!, AsyncResponse.Transports.RabbitMQ.RabbitMqReplyTargetOptions!>!
 AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.RequestedHeartbeat.get -> System.TimeSpan
@@ -69,9 +71,12 @@ AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.WorkerRoutingKey.
 AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.WorkerRoutingKey.set -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions.WorkerSubscriber.get -> AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions!
 AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext
+AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext.BasicProperties.get -> RabbitMQ.Client.IReadOnlyBasicProperties!
+AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext.Body.get -> System.ReadOnlyMemory<byte>
 AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext.DeliveryTag.get -> ulong
 AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext.Exception.get -> System.Exception!
 AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext.Exchange.get -> string!
+AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext.Headers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, object?>!
 AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext.Queue.get -> string!
 AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext.RoutingKey.get -> string!
 AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext.SubscriberRole.get -> string!

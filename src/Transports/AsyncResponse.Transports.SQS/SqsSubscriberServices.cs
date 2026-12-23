@@ -32,7 +32,7 @@ internal abstract class SqsSubscriberService : BackgroundService
     protected SqsAsyncResponseOptions Options { get; }
     protected ILogger Logger { get; }
 
-    /// <summary>Measures how long a delivery has been in flight; replaced by tests to reach the 12-hour ceiling.</summary>
+    /// <summary>Clocks the visibility renewal, the 12-hour in-flight ceiling and the stop budget; replaced by tests to drive them virtually.</summary>
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     protected abstract string QueueName { get; }
@@ -123,6 +123,10 @@ internal abstract class SqsSubscriberService : BackgroundService
                 ? 1
                 : Options.MaxMessagesPerReceive;
         var emptyShortPolls = 0;
+
+        // The one ShutdownTimeout the validator counts for the stop: settling the message in hand,
+        // handing the rest of its batch back and joining the renewal share it.
+        var stopBudget = new StopBudget(Options.ShutdownTimeout, Clock);
         while (!stoppingToken.IsCancellationRequested)
         {
             // In early-ACK mode, receiving while the background queue is saturated would burn the
@@ -175,7 +179,7 @@ internal abstract class SqsSubscriberService : BackgroundService
             }
 
             emptyShortPolls = 0;
-            if (await DispatchBatchAsync(dispatcher, deliveries, queue, receiveStarted, stoppingToken).ConfigureAwait(false))
+            if (await DispatchBatchAsync(dispatcher, deliveries, queue, receiveStarted, stopBudget, stoppingToken).ConfigureAwait(false))
             {
                 // The flow engine handed a delivery back: ApplicationStopping has fired and this
                 // subscriber's own stop is next. Every job received from now on would be
@@ -213,10 +217,14 @@ internal abstract class SqsSubscriberService : BackgroundService
         IReadOnlyList<SqsTransportDelivery> deliveries,
         string queue,
         long receiveStarted,
+        StopBudget stopBudget,
         CancellationToken stoppingToken)
     {
         if (deliveries.Count == 0)
             return false;
+
+        // What the hand-back and the renewal join after the batch may take, together: they overlap.
+        TimeSpan BatchEndBudget() => stoppingToken.IsCancellationRequested ? stopBudget.Remaining() : Options.ShutdownTimeout;
 
         var next = 0;
         var handedBack = false;
@@ -239,7 +247,9 @@ internal abstract class SqsSubscriberService : BackgroundService
 
                     try
                     {
-                        handedBack = await dispatcher.HandleAsync(deliveries[next], stoppingToken).ConfigureAwait(false)
+                        handedBack = await dispatcher.HandleAsync(
+                                Track(deliveries[next], next, progress: null, stopBudget, stoppingToken),
+                                stoppingToken).ConfigureAwait(false)
                             is SqsDispatchOutcome.HandedBack;
                     }
                     finally
@@ -257,7 +267,7 @@ internal abstract class SqsSubscriberService : BackgroundService
                 // hand-back, or a handler that exited through the stop's cancellation — a parked
                 // flow's interruption unwinds past the stop check above — cut the batch short
                 // (NATS rule: a message whose handler ran is past `next`).
-                await HandBackUnstartedAsync(deliveries, Math.Max(next, settled), progress: null, queue).ConfigureAwait(false);
+                await HandBackUnstartedAsync(deliveries, Math.Max(next, settled), progress: null, queue, BatchEndBudget()).ConfigureAwait(false);
             }
 
             return handedBack;
@@ -291,50 +301,11 @@ internal abstract class SqsSubscriberService : BackgroundService
                 if (stoppingToken.IsCancellationRequested || IntakeClosed)
                     break;
 
-                var delivery = deliveries[next];
-                var batchIndex = next;
-                // The dispatcher's failure path shortens visibility to RedeliveryDelay while the
-                // heartbeat still counts the message as unsettled (MarkSettled runs only after
-                // HandleAsync returns). Routing the dispatcher's visibility changes through a
-                // suppression mark blocks future renewals; the per-message gate joins any renewal
-                // already in flight before applying the shorter retry delay. The delete only marks
-                // that it was sent: a beat racing it finds the message gone, which is its success,
-                // not a lost visibility to warn about. Renewing goes on until the delete has
-                // returned: the SDK waits 100 s on each try of a hanging one, and a visibility left
-                // to lapse meanwhile lets a peer run the finished job again.
-                var tracked = delivery with
-                {
-                    DeleteAsync = () =>
-                    {
-                        progress.MarkDeleteSent(batchIndex);
-                        return delivery.DeleteAsync();
-                    },
-                    ChangeVisibilityAsync = async (timeout, token) =>
-                    {
-                        progress.SuppressRenewal(batchIndex);
-                        // A renewal may already be in flight. Its reply must settle before the
-                        // retry delay is applied, otherwise it can overwrite that shorter delay.
-                        var gate = progress.VisibilityGate(batchIndex);
-                        // Not the stop token: since the handler in flight at the stop keeps
-                        // running, its failure can land after the stop, and an already-cancelled
-                        // token made the wait throw at once — even with the gate free — so the
-                        // retry delay was silently skipped and the message sat out its full
-                        // visibility. Settlement ignores cancellation; the timeout bounds it.
-                        if (!await gate.WaitAsync(Options.ShutdownTimeout, CancellationToken.None).ConfigureAwait(false))
-                            throw new TimeoutException("SQS visibility renewal did not settle before the retry-delay update budget elapsed.");
-                        try
-                        {
-                            await delivery.ChangeVisibilityAsync(timeout, token).ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            gate.Release();
-                        }
-                    }
-                };
                 try
                 {
-                    handedBack = await dispatcher.HandleAsync(tracked, stoppingToken).ConfigureAwait(false)
+                    handedBack = await dispatcher.HandleAsync(
+                            Track(deliveries[next], next, progress, stopBudget, stoppingToken),
+                            stoppingToken).ConfigureAwait(false)
                         is SqsDispatchOutcome.HandedBack;
                 }
                 finally
@@ -351,7 +322,8 @@ internal abstract class SqsSubscriberService : BackgroundService
             // Hand back whatever never started — a stop, the intake gate, a flow hand-back, or a
             // handler that exited through the stop's cancellation, cut the batch short (NATS rule) — while the
             // suppression marks and per-message gates still order it after any renewal in flight.
-            var handBack = HandBackUnstartedAsync(deliveries, Math.Max(next, progress.SettledCount), progress, queue);
+            var budget = BatchEndBudget();
+            var handBack = HandBackUnstartedAsync(deliveries, Math.Max(next, progress.SettledCount), progress, queue, budget);
             renewalCancellation.Cancel();
             try
             {
@@ -360,21 +332,21 @@ internal abstract class SqsSubscriberService : BackgroundService
                 // once. The bound covers the one case the token cannot end promptly — an SDK call
                 // mid-retry against a degraded endpoint — which would otherwise stall the receive
                 // loop (and, at shutdown, the host's stop budget) for the SDK retry budget.
-                await renewalTask.WaitAsync(Options.ShutdownTimeout).ConfigureAwait(false);
+                await renewalTask.WaitAsync(budget, Clock).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
                 SafeLog.Try(
-                    (Logger, queue, SubscriberRole, Options.ShutdownTimeout),
+                    (Logger, queue, SubscriberRole, budget),
                     static state => state.Logger.LogWarning(
                         "SQS visibility renewal for {Queue} ({Role}) did not stop within the shutdown budget ({ShutdownTimeout}); abandoning the renewal task.",
                         state.queue,
                         state.SubscriberRole,
-                        state.ShutdownTimeout));
+                        state.budget));
             }
 
-            // Started before the join above and bounded by the same ShutdownTimeout, so the two
-            // overlap: the stop path still spends one ShutdownTimeout here, not two.
+            // Started before the join above and bounded like it, so the two overlap: the stop path
+            // still spends one ShutdownTimeout here, not two.
             await handBack.ConfigureAwait(false);
         }
 
@@ -382,43 +354,106 @@ internal abstract class SqsSubscriberService : BackgroundService
     }
 
     /// <summary>
+    /// The delivery as the dispatcher settles it: every settlement is bounded once the subscriber is
+    /// stopping (<see cref="StopBudget.SettleAsync"/>). With renewal on (<paramref name="progress"/>)
+    /// the delete also marks that it was sent: a beat racing it finds the message gone, which is its
+    /// success, not a lost visibility to warn about. Renewing goes on until the delete has returned: the
+    /// SDK waits 100 s on each try of a hanging one, and a visibility left to lapse meanwhile lets a peer
+    /// run the finished job again.
+    /// </summary>
+    private SqsTransportDelivery Track(
+        SqsTransportDelivery delivery,
+        int index,
+        BatchProgress? progress,
+        StopBudget stopBudget,
+        CancellationToken stoppingToken)
+        => delivery with
+        {
+            DeleteAsync = () =>
+            {
+                progress?.MarkDeleteSent(index);
+                return stopBudget.SettleAsync(delivery.DeleteAsync(), "Deleting the message", stoppingToken);
+            },
+            ChangeVisibilityAsync = (visibility, token) => stopBudget.SettleAsync(
+                progress is null
+                    ? delivery.ChangeVisibilityAsync(visibility, token)
+                    : ChangeVisibilityForGoodAsync(delivery, index, progress, visibility, token),
+                "Changing the visibility",
+                stoppingToken)
+        };
+
+    /// <summary>
+    /// A visibility change that must stay the last one of its message. The dispatcher's failure path
+    /// shortens the visibility to <c>RedeliveryDelay</c> while the heartbeat still counts the message as
+    /// unsettled, so the suppression mark blocks future renewals, and the per-message gate waits for one
+    /// already in flight: its reply could otherwise overwrite the shorter delay.
+    /// </summary>
+    private async ValueTask ChangeVisibilityForGoodAsync(
+        SqsTransportDelivery delivery,
+        int index,
+        BatchProgress progress,
+        TimeSpan visibility,
+        CancellationToken cancellationToken)
+    {
+        progress.SuppressRenewal(index);
+        var gate = progress.VisibilityGate(index);
+
+        // Not the stop token: the handler in flight at the stop keeps running, so its failure can land
+        // after the stop, and an already-cancelled token made the wait throw at once — even with the
+        // gate free — so the retry delay was silently skipped and the message sat out its full
+        // visibility. Settlement ignores cancellation; the timeout bounds it.
+        if (!await gate.WaitAsync(Options.ShutdownTimeout, CancellationToken.None).ConfigureAwait(false))
+            throw new TimeoutException("SQS visibility renewal did not settle before the retry-delay update budget elapsed.");
+        try
+        {
+            await delivery.ChangeVisibilityAsync(visibility, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>
     /// Makes the batch messages that were never started visible again at once. Left alone they
     /// stay invisible for the rest of their visibility timeout although nothing is processing
     /// them, stalling that work for as long on every rolling deploy; the receive already counted
-    /// toward the redrive policy either way. Best-effort and bounded by
-    /// <see cref="SqsAsyncResponseOptions.ShutdownTimeout"/>: a message that cannot be handed back
-    /// simply reappears when its visibility timeout lapses.
+    /// toward the redrive policy either way. Best-effort, and waited for no longer than
+    /// <paramref name="budget"/>: a message that cannot be handed back simply reappears when its
+    /// visibility timeout lapses.
     /// </summary>
     private async Task HandBackUnstartedAsync(
         IReadOnlyList<SqsTransportDelivery> deliveries,
         int firstUnstarted,
         BatchProgress? progress,
-        string queue)
+        string queue,
+        TimeSpan budget)
     {
         if (firstUnstarted >= deliveries.Count)
             return;
 
-        var budget = new CancellationTokenSource(Options.ShutdownTimeout);
+        // The calls get a whole ShutdownTimeout even when the stop has less left to wait for them:
+        // they are worth sending, and most land before the process ends.
+        var callLimit = new CancellationTokenSource(Options.ShutdownTimeout, Clock);
         var releases = new Task[deliveries.Count - firstUnstarted];
         for (var index = firstUnstarted; index < deliveries.Count; index++)
             releases[index - firstUnstarted] = ReleaseAsync(index);
 
         try
         {
-            await Task.WhenAll(releases).WaitAsync(Options.ShutdownTimeout).ConfigureAwait(false);
-            budget.Dispose();
+            await Task.WhenAll(releases).WaitAsync(budget, Clock).ConfigureAwait(false);
+            callLimit.Dispose();
         }
         catch (TimeoutException)
         {
-            // An SDK call mid-retry ignored the budget token. The source stays undisposed: the
-            // abandoned calls still hold its token.
+            // The source stays undisposed: the calls left behind still hold its token.
             SafeLog.Try(
-                (Logger, queue, SubscriberRole, Options.ShutdownTimeout),
+                (Logger, queue, SubscriberRole, budget),
                 static state => state.Logger.LogWarning(
                     "Handing unstarted SQS messages back to {Queue} ({Role}) did not finish within the shutdown budget ({ShutdownTimeout}); they reappear when their visibility timeout lapses.",
                     state.queue,
                     state.SubscriberRole,
-                    state.ShutdownTimeout));
+                    state.budget));
         }
 
         async Task ReleaseAsync(int index)
@@ -432,11 +467,11 @@ internal abstract class SqsSubscriberService : BackgroundService
                     // Same ordering rule as the retry delay: a renewal already in flight for this
                     // receipt must settle first, or its reply overwrites the release.
                     progress.SuppressRenewal(index);
-                    await progress.VisibilityGate(index).WaitAsync(budget.Token).ConfigureAwait(false);
+                    await progress.VisibilityGate(index).WaitAsync(callLimit.Token).ConfigureAwait(false);
                     gate = progress.VisibilityGate(index);
                 }
 
-                await delivery.ChangeVisibilityAsync(TimeSpan.Zero, budget.Token).ConfigureAwait(false);
+                await delivery.ChangeVisibilityAsync(TimeSpan.Zero, callLimit.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -481,11 +516,21 @@ internal abstract class SqsSubscriberService : BackgroundService
         long receiveStarted,
         CancellationToken cancellationToken)
     {
+        // When each message's current invisibility began: as its receive returned (receiveStarted can be
+        // a whole long poll older), then with the start of the last renewal that went through.
+        var invisibleSince = new long[deliveries.Count];
+        Array.Fill(invisibleSince, Clock.GetTimestamp());
+
+        // A failed renewal is repeated soon, not a whole interval later: only two or three beats fit
+        // into a visibility timeout.
+        var failures = new int[deliveries.Count];
+        var wait = renewalInterval;
         try
         {
             while (true)
             {
-                await Task.Delay(renewalInterval, Clock, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(wait, Clock, cancellationToken).ConfigureAwait(false);
+                wait = renewalInterval;
 
                 // Renew from the first unsettled message onward: that covers the message currently in
                 // the handler plus everything still waiting its turn. Two settle paths race this
@@ -500,45 +545,43 @@ internal abstract class SqsSubscriberService : BackgroundService
                 for (var i = progress.SettledCount; i < deliveries.Count; i++)
                 {
                     // The batch finished or the subscriber is stopping: exit quietly between
-                    // messages instead of spending up to a full SDK retry budget on each remaining
-                    // renew (ASB-twin parity).
+                    // messages instead of spending another attempt on each remaining renew
+                    // (ASB-twin parity).
                     if (cancellationToken.IsCancellationRequested)
                         return;
 
                     if (i < progress.SettledCount || progress.IsRenewalSuppressed(i))
                         continue;
 
-                    var delivery = deliveries[i];
+                    var index = i; // an attempt that is given up may outlive this iteration
+                    var delivery = deliveries[index];
+                    TimeSpan VisibilityLeft() => visibilityTimeout - Clock.GetElapsedTime(invisibleSince[index]);
                     try
                     {
-                        var gate = progress.VisibilityGate(i);
-                        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                        try
+                        // Bounded: a call on a dead pooled connection otherwise takes the SDK's whole
+                        // request timeout (100 s), longer than the visibility it was to extend, and
+                        // every message behind it in the sweep waits as well.
+                        var attemptStarted = Clock.GetTimestamp();
+                        var ceilingReached = await BoundedCall.RunAsync(
+                            givenUp => ExtendVisibilityAsync(delivery, index, progress, visibilityTimeout, receiveStarted, givenUp, cancellationToken),
+                            HoldRenewalPace.AttemptLimit(renewalInterval, VisibilityLeft()),
+                            "Renewing the visibility",
+                            CancellationToken.None,
+                            Clock).ConfigureAwait(false);
+                        invisibleSince[index] = attemptStarted;
+                        failures[index] = 0;
+                        if (ceilingReached)
                         {
-                            if (i < progress.SettledCount || progress.IsRenewalSuppressed(i))
-                                continue;
-
-                            var extension = ClampRenewalToInFlightCeiling(visibilityTimeout, Clock.GetElapsedTime(receiveStarted));
-                            if (extension is { } clamped)
-                                await delivery.ChangeVisibilityAsync(clamped, cancellationToken).ConfigureAwait(false);
-
-                            if (extension != visibilityTimeout)
-                            {
-                                // The ceiling, not a renewal fault: nothing can extend this
-                                // delivery any further, so say so once and stop asking instead of
-                                // logging a rejected renewal on every remaining beat.
-                                progress.SuppressRenewal(i);
-                                SafeLog.Try(
-                                    (Logger, delivery.MessageId, queue),
-                                    static state => state.Logger.LogWarning(
-                                        "SQS message {MessageId} on {Queue} has reached the 12-hour SQS in-flight ceiling; its visibility cannot be extended further and SQS will redeliver it while its handler is still running.",
-                                        state.MessageId,
-                                        state.queue));
-                            }
-                        }
-                        finally
-                        {
-                            gate.Release();
+                            // The ceiling, not a renewal fault: nothing can extend this
+                            // delivery any further, so say so once and stop asking instead of
+                            // logging a rejected renewal on every remaining beat.
+                            progress.SuppressRenewal(index);
+                            SafeLog.Try(
+                                (Logger, delivery.MessageId, queue),
+                                static state => state.Logger.LogWarning(
+                                    "SQS message {MessageId} on {Queue} has reached the 12-hour SQS in-flight ceiling; its visibility cannot be extended further and SQS will redeliver it while its handler is still running.",
+                                    state.MessageId,
+                                    state.queue));
                         }
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -546,14 +589,16 @@ internal abstract class SqsSubscriberService : BackgroundService
                         // Our token interrupted the in-flight renewal; not a renewal failure.
                         return;
                     }
-                    catch (Exception ex) when (IsSettling(progress, i, cancellationToken))
+                    catch (Exception ex) when (IsSettling(progress, index, cancellationToken))
                     {
                         // The beat raced the message's own end: its delete, the retry delay that now
                         // owns its visibility, or the batch's end. Only a receipt that is gone ends
                         // the renewal while the delete is still on its way; anything else is worth
-                        // another beat.
+                        // another attempt.
                         if (IsReceiptGone(ex))
-                            progress.SuppressRenewal(i);
+                            progress.SuppressRenewal(index);
+                        else
+                            wait = SoonerOf(wait, HoldRenewalPace.RetryDelay(++failures[index], renewalInterval, VisibilityLeft()));
                         SafeLog.Try(
                             (Logger, ex, delivery.MessageId, queue),
                             static state => state.Logger.LogDebug(
@@ -568,7 +613,7 @@ internal abstract class SqsSubscriberService : BackgroundService
                         // message stays unsettled until its handler returns — hours, for an awaited
                         // durable-flow step. Say so once and stop asking (Azure Service Bus parity)
                         // instead of spending a failing call, plus a warning, on every remaining beat.
-                        progress.SuppressRenewal(i);
+                        progress.SuppressRenewal(index);
                         SafeLog.Try(
                             (Logger, ex, delivery.MessageId, queue),
                             static state => state.Logger.LogWarning(
@@ -586,13 +631,18 @@ internal abstract class SqsSubscriberService : BackgroundService
                         // for the whole remaining batch. Messages 3..N then went visible mid-processing
                         // and a peer re-ran them: systematic duplicate execution with no log line.
                         // Same idiom the durable-flow start ladder and the DB channel already use.
+                        // Only the first failure in a row is a warning: an outage repeats it per attempt.
+                        var retryDelay = HoldRenewalPace.RetryDelay(++failures[index], renewalInterval, VisibilityLeft());
+                        wait = SoonerOf(wait, retryDelay);
                         SafeLog.Try(
-                            (Logger, ex, delivery.MessageId, queue),
-                            static state => state.Logger.LogWarning(
+                            (Logger, Level: failures[index] == 1 ? LogLevel.Warning : LogLevel.Debug, ex, delivery.MessageId, queue, retryDelay),
+                            static state => state.Logger.Log(
+                                state.Level,
                                 state.ex,
-                                "Failed to renew visibility of SQS message {MessageId} on {Queue}; it may redeliver while still being processed (at-least-once preserved).",
+                                "Failed to renew visibility of SQS message {MessageId} on {Queue}; trying again in {RetryDelay}. If its visibility lapses first, the message is redelivered while still being processed (at-least-once preserved).",
                                 state.MessageId,
-                                state.queue));
+                                state.queue,
+                                state.retryDelay));
                     }
                 }
             }
@@ -602,6 +652,42 @@ internal abstract class SqsSubscriberService : BackgroundService
             // The batch finished or the subscriber is stopping.
         }
     }
+
+    /// <summary>
+    /// One attempt to extend a message's invisibility; <c>true</c> once SQS allows no further one. The
+    /// call holds the message's gate until it has really ended, also when nobody waits for it any more,
+    /// so a visibility change applied after it is not overwritten by it.
+    /// </summary>
+    private async Task<bool> ExtendVisibilityAsync(
+        SqsTransportDelivery delivery,
+        int index,
+        BatchProgress progress,
+        TimeSpan visibilityTimeout,
+        long receiveStarted,
+        CancellationToken givenUp,
+        CancellationToken batchEnded)
+    {
+        using var ended = CancellationTokenSource.CreateLinkedTokenSource(givenUp, batchEnded);
+        var gate = progress.VisibilityGate(index);
+        await gate.WaitAsync(ended.Token).ConfigureAwait(false);
+        try
+        {
+            if (index < progress.SettledCount || progress.IsRenewalSuppressed(index))
+                return false;
+
+            var extension = ClampRenewalToInFlightCeiling(visibilityTimeout, Clock.GetElapsedTime(receiveStarted));
+            if (extension is { } clamped)
+                await delivery.ChangeVisibilityAsync(clamped, ended.Token).ConfigureAwait(false);
+
+            return extension != visibilityTimeout;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static TimeSpan SoonerOf(TimeSpan first, TimeSpan second) => first < second ? first : second;
 
     /// <summary>
     /// Whether a failed renewal of the message at <paramref name="index"/> merely raced its end: the

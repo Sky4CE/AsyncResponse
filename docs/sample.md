@@ -45,6 +45,10 @@ The sample is **configuration-driven**: `AsyncResponse:Channel` (`InMemory` | `R
 dotnet run --project samples/AsyncResponse.Sample      # in-memory channel + in-memory worker transport
 ```
 
+The recipes below start their servers with well-known passwords, so they publish them on `127.0.0.1`
+only. Whoever can write to a transport can run the services your app has registered
+([security.md](security.md)): keep the address when you change a port.
+
 The lost-subscriber recovery scenarios need a durable channel — point the sample at Redis for them:
 
 ```bash
@@ -66,7 +70,8 @@ A local RabbitMQ broker as the transport (Redis stays the channel):
 
 ```bash
 docker compose up -d                                                  # local Redis
-docker run -d --rm --name asyncresponse-rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3.13-management
+docker run -d --rm --name asyncresponse-rabbitmq \
+  -p 127.0.0.1:5672:5672 -p 127.0.0.1:15672:15672 rabbitmq:3.13-management
 AsyncResponse__Channel=Redis \
 AsyncResponse__Transport=RabbitMQ \
 RabbitMQ__ConnectionString=amqp://guest:guest@localhost:5672/ \
@@ -91,7 +96,7 @@ dotnet run --project samples/AsyncResponse.Sample
 PostgreSQL for both the durable response channel and the worker/ingress transport:
 
 ```bash
-docker run -d --rm --name asyncresponse-postgres -p 5432:5432 \
+docker run -d --rm --name asyncresponse-postgres -p 127.0.0.1:5432:5432 \
   -e POSTGRES_DB=asyncresponse \
   -e POSTGRES_PASSWORD=postgres \
   postgres:16-alpine
@@ -106,7 +111,7 @@ Microsoft SQL Server for both the durable response channel and the worker/ingres
 sample creates the `asyncresponse` database on first start):
 
 ```bash
-docker run -d --rm --name asyncresponse-sqlserver -p 1433:1433 \
+docker run -d --rm --name asyncresponse-sqlserver -p 127.0.0.1:1433:1433 \
   -e ACCEPT_EULA=Y \
   -e MSSQL_SA_PASSWORD='P@ssword12345' \
   mcr.microsoft.com/mssql/server:2022-latest

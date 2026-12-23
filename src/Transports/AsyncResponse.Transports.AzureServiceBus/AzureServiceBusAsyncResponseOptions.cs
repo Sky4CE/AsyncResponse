@@ -72,7 +72,13 @@ public sealed class AzureServiceBusAsyncResponseOptions
     /// <summary>Maximum time a subscriber receive call waits for messages before polling again.</summary>
     public TimeSpan ReceiveWaitTime { get; set; } = TimeSpan.FromSeconds(1);
 
-    /// <summary>Maximum attempts for Service Bus send operations. Set to 1 to disable transport-level retries.</summary>
+    /// <summary>
+    /// Maximum attempts for Service Bus send operations. Set to 1 to disable transport-level retries. A
+    /// send that gets no answer is not repeated. With the client the transport creates from
+    /// <see cref="ConnectionString"/> it is given up after one minute; a <c>ServiceBusClient</c> you
+    /// register waits as long as its own retry options say (four tries of 60 seconds each by default).
+    /// The message may have been accepted all the same.
+    /// </summary>
     public int PublishMaxAttempts { get; set; } = 3;
 
     /// <summary>Initial delay before retrying a failed send operation.</summary>
@@ -88,12 +94,14 @@ public sealed class AzureServiceBusAsyncResponseOptions
     public TimeSpan SubscriberRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Bounds receiver/sender close and the lock-renewal task join while a hosted subscriber
-    /// stops, and the receiver close before a failed subscriber is restarted; without renewal,
-    /// handing a batch's unstarted messages back and the receiver close
-    /// after it share one. These complete in milliseconds when healthy; when they do not, the work
-    /// is abandoned anyway, so keep this short — it counts against the host's shutdown budget.
-    /// Default: <c>5s</c>.
+    /// Bounds the calls a stopping subscriber still waits for. One <c>ShutdownTimeout</c> covers settling
+    /// the message in hand, handing the rest of its batch back and joining the lock renewal; another one
+    /// covers abandoning the messages that wait for their
+    /// <see cref="AzureServiceBusSubscriberOptions.RedeliveryDelay"/> and closing the receiver. Without
+    /// lock renewal all of them share one. It also bounds the receiver close before a failed subscriber
+    /// is restarted, and the sender close. These complete in milliseconds when healthy; a call that does
+    /// not is left running and its message is redelivered if it never lands, so keep this short — it
+    /// counts against the host's shutdown budget. Default: <c>5s</c>.
     /// </summary>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -101,8 +109,8 @@ public sealed class AzureServiceBusAsyncResponseOptions
     /// The hosting shutdown budget each subscriber's stop path must fit, validated at startup: in
     /// <see cref="AzureServiceBusAckMode.AckAfterHandlerCompletes"/>, two
     /// <see cref="ShutdownTimeout"/>s with
-    /// <see cref="AzureServiceBusSubscriberOptions.LockRenewalInterval"/> set (the lock-renewal
-    /// join, then the receiver close) or one without; in
+    /// <see cref="AzureServiceBusSubscriberOptions.LockRenewalInterval"/> set (the last settlement
+    /// with the lock-renewal join, then the receiver close) or one without; in
     /// <see cref="AzureServiceBusAckMode.AckAfterEnqueue"/>,
     /// <see cref="AzureServiceBusSubscriberOptions.BackgroundDrainTimeout"/> plus one
     /// <see cref="ShutdownTimeout"/> — the SUM of both subscribers' when both use that mode, because
@@ -136,9 +144,10 @@ public sealed class AzureServiceBusReplyTargetOptions
 public enum AzureServiceBusAckMode
 {
     /// <summary>
-    /// Complete the message only after the AsyncResponse handler completes successfully. Handler
-    /// failures abandon the message until <see cref="AzureServiceBusSubscriberOptions.MaxDeliveryAttempts"/>
-    /// is reached, then move it to the Service Bus dead-letter subqueue.
+    /// Complete the message only after the AsyncResponse handler completes successfully. A failed
+    /// message is abandoned after <see cref="AzureServiceBusSubscriberOptions.RedeliveryDelay"/> until
+    /// <see cref="AzureServiceBusSubscriberOptions.MaxDeliveryAttempts"/> is reached, then moved to the
+    /// Service Bus dead-letter subqueue.
     /// </summary>
     AckAfterHandlerCompletes = 0,
 
@@ -159,6 +168,8 @@ public sealed class AzureServiceBusBackgroundFailureContext
         long sequenceNumber,
         string messageId,
         string? correlationId,
+        string body,
+        IReadOnlyDictionary<string, object?> applicationProperties,
         Exception exception)
     {
         Queue = queue;
@@ -166,6 +177,8 @@ public sealed class AzureServiceBusBackgroundFailureContext
         SequenceNumber = sequenceNumber;
         MessageId = messageId;
         CorrelationId = correlationId;
+        Body = body;
+        ApplicationProperties = applicationProperties;
         Exception = exception;
     }
 
@@ -183,6 +196,16 @@ public sealed class AzureServiceBusBackgroundFailureContext
 
     /// <summary>The AsyncResponse correlation id, when one was available.</summary>
     public string? CorrelationId { get; }
+
+    /// <summary>
+    /// The message body, as it was received: Service Bus has forgotten the message, so this is the only
+    /// copy left to replay or to dead-letter. It is the application's own data and may be sensitive:
+    /// keep it out of logs.
+    /// </summary>
+    public string Body { get; }
+
+    /// <summary>The application properties the message carried.</summary>
+    public IReadOnlyDictionary<string, object?> ApplicationProperties { get; }
 
     /// <summary>The exception thrown by the background handler.</summary>
     public Exception Exception { get; }
@@ -202,6 +225,24 @@ public sealed class AzureServiceBusSubscriberOptions
     public int MaxDeliveryAttempts { get; set; } = 5;
 
     /// <summary>
+    /// How long a failed message waits before it is delivered again, in
+    /// <see cref="AzureServiceBusAckMode.AckAfterHandlerCompletes"/>. Service Bus has no delayed
+    /// abandon: an abandoned message is available again at once, and without a pause a dependency that
+    /// is down for a second takes a message through all its <see cref="MaxDeliveryAttempts"/>. The
+    /// subscriber therefore keeps the failed message locked for this long, abandons it then, and goes
+    /// on with the next message meanwhile. Default: <c>5s</c>; <c>0</c> abandons at once.
+    /// <para>
+    /// The wait never outlasts the message's lock, so the queue's <c>LockDuration</c> (60 seconds by
+    /// default) is the real maximum; startup rejects 5 minutes or more, which no lock lasts. A stopping
+    /// subscriber abandons its waiting messages at once. Once 250 messages wait, the subscriber
+    /// receives nothing until one of them is due. With <see cref="PrefetchCount"/> set, a waiting message
+    /// keeps its place in the prefetch window, so at most a third of the window (rounded up, and none with
+    /// a window of 1) may wait; any other failed message is abandoned at once.
+    /// </para>
+    /// </summary>
+    public TimeSpan RedeliveryDelay { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
     /// Number of messages the receiver prefetches locally. Default: <c>0</c>.
     /// Service Bus locks a prefetched message from the moment it is buffered, but the lock-renewal
     /// heartbeat covers only messages a receive has returned: a buffered message's lock ticks away
@@ -215,6 +256,8 @@ public sealed class AzureServiceBusSubscriberOptions
     /// <c>LockDuration</c>: the receive loop waits for capacity while the buffer keeps its
     /// messages locked, so keep this at <c>0</c>, or well under what the background workers drain
     /// within one <c>LockDuration</c>. Startup logs a warning when it is positive in either mode.
+    /// Failed messages that wait for their <see cref="RedeliveryDelay"/> keep their places in the window,
+    /// so at most a third of it may wait, and with <c>1</c> no failed message waits at all.
     /// </summary>
     public int PrefetchCount { get; set; }
 
@@ -224,9 +267,10 @@ public sealed class AzureServiceBusSubscriberOptions
     /// subscriber receives one message at a time in that mode). Each beat calls <c>RenewMessageLockAsync</c>
     /// for every received message not settled yet, so a slow handler does not let its lock expire
     /// and cause duplicate processing. The heartbeat is not ended by the host stop: it ends when the
-    /// handler has returned and its message is settled, or as soon as a failed one is being
-    /// abandoned. Renewal failures are logged and processing continues — the message simply
-    /// redelivers, preserving at-least-once semantics; a lock reported lost is not renewed again.
+    /// handler has returned and its message is settled, or as soon as its handler has failed. A renewal
+    /// that fails, or gets no answer within one interval, is logged and repeated after about a second, a
+    /// little later each time, while processing continues — should the lock lapse all the same, the message
+    /// simply redelivers, preserving at-least-once semantics; a lock reported lost is not renewed again.
     /// Set to <c>null</c> to disable renewal. Ignored in
     /// <see cref="AzureServiceBusAckMode.AckAfterEnqueue"/> (messages are already completed).
     /// Keep this comfortably below the queue's <c>LockDuration</c> (Azure's default is 60 seconds,
@@ -245,7 +289,11 @@ public sealed class AzureServiceBusSubscriberOptions
     /// <summary>Maximum time to wait for queued/running background handlers while stopping.</summary>
     public TimeSpan BackgroundDrainTimeout { get; set; } = TimeSpan.FromSeconds(20);
 
-    /// <summary>Optional callback invoked when a background handler fails after the message was already completed.</summary>
+    /// <summary>
+    /// Optional callback invoked when a background handler fails after the message was already
+    /// completed, and for every completed message a stop could not start any more. The context carries
+    /// the message, so use it to publish to a dead-letter path or to replay the job.
+    /// </summary>
     public Func<AzureServiceBusBackgroundFailureContext, ValueTask>? OnBackgroundFailure { get; set; }
 
     /// <summary>Explicitly opts this subscriber into complete-after-enqueue behavior.</summary>

@@ -41,6 +41,10 @@ public static class GooglePubSubAsyncResponseServiceCollectionExtensions
             var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<GooglePubSubAsyncResponseOptions>>().Value;
             return new AsyncResponseTransportMarker("GooglePubSub")
             {
+                HostShutdownTimeout = options.HostShutdownTimeout,
+                WorkerHandlerStopWait = options.WorkerSubscriber.AckMode == GooglePubSubAckMode.AckAfterEnqueue
+                    ? options.WorkerSubscriber.BackgroundDrainTimeout
+                    : GooglePubSubSubscriberService.ResolveInFlightDrainBudget(options, options.WorkerSubscriber, GooglePubSubSubscriberRole.Worker, sinceHostStopBegan: TimeSpan.Zero),
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == GooglePubSubAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == GooglePubSubAckMode.AckAfterEnqueue,

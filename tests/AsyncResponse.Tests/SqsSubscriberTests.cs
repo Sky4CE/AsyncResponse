@@ -347,10 +347,11 @@ public sealed class SqsSubscriberTests
         // keeps running, and cancelling its renewal at that moment let its visibility lapse under
         // it — a competing consumer re-ran the same job on every rolling deploy. It ends when the
         // batch loop does, which is also what bounds StopAsync.
+        // The clock moves to the first beat and then stands still, so the parked renew is not given up.
+        var clock = new VirtualTimeProvider();
         var client = new FakeSqsClient { ReturnAllAvailable = true }; // one receive, whole batch
         var releaseFirstHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sweepBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseSweep = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sweepToken = CancellationToken.None;
         var ingress = new Mock<IAsyncResponseIngress>();
         ingress.Setup(i => i.HandleWorkerMessageAsync("m1-body")).Returns(async () => await releaseFirstHandler.Task);
@@ -368,7 +369,7 @@ public sealed class SqsSubscriberTests
             Options.Create(options),
             client,
             ingress.Object,
-            NullLogger<SqsWorkerSubscriber>.Instance);
+            NullLogger<SqsWorkerSubscriber>.Instance) { Clock = clock };
 
         // One batch of two: m1's handler blocks, and the sweep parks inside m1's renewal while
         // recording the token the seam handed it.
@@ -390,10 +391,12 @@ public sealed class SqsSubscriberTests
                 firstCalls.RecordVisibilityChange(delay);
                 sweepToken = token;
                 sweepBlocked.TrySetResult();
-                await releaseSweep.Task;
+                // Answers, without an error, once its token has tripped.
+                await Task.Delay(Timeout.InfiniteTimeSpan, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }));
         client.Enqueue(Delivery(secondCalls, body: "m2-body", messageId: "m2"));
         await subscriber.StartAsync(CancellationToken.None);
+        await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMilliseconds(50), "no renewal is planned");
         await sweepBlocked.Task.WaitAsync(HangGuard);
 
         // Shutdown fires while the sweep is parked in m1's renew and m1's handler is still live.
@@ -403,9 +406,9 @@ public sealed class SqsSubscriberTests
         // the loop cannot leave it while the handler is blocked.
         Assert.False(sweepToken.IsCancellationRequested);
 
-        // Once the parked renew returns and the handler completes, the sweep exits BETWEEN
-        // messages instead of spending another renewal on m2 — and the batch's end cancels it.
-        releaseSweep.TrySetResult();
+        // Once the handler completes, the batch's end cancels the parked renew, whose token is its
+        // own. It returns, and the sweep exits BETWEEN messages instead of spending another renewal
+        // on m2.
         releaseFirstHandler.TrySetResult();
         await stopping.WaitAsync(TimeSpan.FromSeconds(10));
 
@@ -494,6 +497,7 @@ public sealed class SqsSubscriberTests
         // that await forever — the receive loop never asked for another batch and, at shutdown,
         // held the host budget hostage. The join is now bounded by ShutdownTimeout (ASB parity):
         // the wedged renewal task is abandoned with a warning and the loop keeps receiving.
+        var clock = new VirtualTimeProvider();
         var client = new FakeSqsClient();
         var logger = new CollectingLogger<SqsWorkerSubscriber>();
         var releaseFirstHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -516,7 +520,7 @@ public sealed class SqsSubscriberTests
             Options.Create(options),
             client,
             ingress.Object,
-            logger);
+            logger) { Clock = clock };
 
         // m1's handler blocks while the sweep parks inside m1's renew — which never returns and
         // never observes its token, like an SDK call wedged past cancellation.
@@ -540,12 +544,14 @@ public sealed class SqsSubscriberTests
                 await new TaskCompletionSource().Task;
             }));
         await subscriber.StartAsync(CancellationToken.None);
+        await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMilliseconds(50), "no renewal is planned");
         await sweepBlocked.Task.WaitAsync(HangGuard);
 
         // The batch finishes; the finally must give up on the wedged renewal task within the
         // bound and keep receiving — a follow-up batch's message still gets processed.
         releaseFirstHandler.TrySetResult();
         await firstCalls.Deleted.Task.WaitAsync(HangGuard);
+        await clock.AdvanceToTimerAsync(clock.GetUtcNow() + options.ShutdownTimeout, "the join has no limit"); // the renew's own is due later
         client.Enqueue(Delivery(secondCalls, body: "m2-body", messageId: "m2"));
         await secondCalls.Deleted.Task.WaitAsync(HangGuard);
         await subscriber.StopAsync(CancellationToken.None);
@@ -559,6 +565,8 @@ public sealed class SqsSubscriberTests
     [Fact]
     public async Task WorkerSubscriber_FailedMessageRedeliveryDelay_IsNotOverwrittenByRenewalHeartbeat()
     {
+        // The clock moves to the first beat and then stands still, so the parked renew is not given up.
+        var clock = new VirtualTimeProvider();
         var client = new FakeSqsClient { ReturnAllAvailable = true }; // one receive, whole batch
         var releaseFirstHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sweepBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -581,7 +589,7 @@ public sealed class SqsSubscriberTests
             Options.Create(options),
             client,
             ingress.Object,
-            NullLogger<SqsWorkerSubscriber>.Instance);
+            NullLogger<SqsWorkerSubscriber>.Instance) { Clock = clock };
 
         // One batch of two. The heartbeat's sweep blocks inside m1's renewal while both messages
         // are still unsettled — a sweep pass that started from a stale settled prefix. m1 then
@@ -610,7 +618,7 @@ public sealed class SqsSubscriberTests
             }));
         client.Enqueue(Delivery(secondCalls, body: "m2-body", messageId: "m2"));
         await subscriber.StartAsync(CancellationToken.None);
-
+        await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMilliseconds(50), "no renewal is planned");
         await sweepBlocked.Task.WaitAsync(HangGuard);
         releaseFirstHandler.TrySetResult();
         // The failure path must have applied the redelivery delay before the sweep gets to move on

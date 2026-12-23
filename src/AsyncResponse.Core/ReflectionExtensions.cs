@@ -1,3 +1,6 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
@@ -63,10 +66,12 @@ internal static class ReflectionExtensions
     /// <summary>
     /// Stores a resolved persisted type name in one of the positive caches — the single insert
     /// policy both share. Collectible (plugin) types are never cached: a strong process-wide entry
-    /// would pin the plugin's AssemblyLoadContext after unload. A full cache is CLEARED rather than
-    /// frozen: a cache that merely stopped adding would let an attacker pin every legitimate name
-    /// into the per-call slow path for good (positive entries only leave on a resolver
-    /// unregister), while a clear lets the names in real use re-enter on their next resolve.
+    /// would pin the plugin's AssemblyLoadContext after unload. The type itself is asked, here and in
+    /// front of every other cache of types, not its assembly: a generic type of the host closed over
+    /// a type of the plugin belongs to the host's assembly and pins the plugin all the same. A full
+    /// cache is CLEARED rather than frozen: a cache that merely stopped adding would let an attacker
+    /// pin every legitimate name into the per-call slow path for good (positive entries only leave on
+    /// a resolver unregister), while a clear lets the names in real use re-enter on their next resolve.
     /// Correctness never depends on the cache — a miss rescans. Runs only after a full scan, so
     /// the <see cref="ConcurrentDictionary{TKey, TValue}.Count"/> it reads is off every hot path.
     /// </summary>
@@ -76,7 +81,7 @@ internal static class ReflectionExtensions
         Type resolved,
         int generationBeforeScan)
     {
-        if (resolved.Assembly.IsCollectible)
+        if (resolved.IsCollectible)
             return;
 
         if (cache.Count >= ResolvedTypeCacheCapacity && !cache.ContainsKey(persistedName))
@@ -155,12 +160,14 @@ internal static class ReflectionExtensions
             // Callers that restore propagated context around the invocation (the worker ingress,
             // the lost-subscriber dispatcher) authorize BEFORE they restore it and reach here
             // already cleared; this stays as the backstop for every other path.
-            ThrowIfNotAuthorized(
-                provider.GetService(typeof(IAsyncResponseCallbackAuthorizer)) as IAsyncResponseCallbackAuthorizer,
-                dto.ServiceInterfaceFullName,
-                dto.MethodName);
+            var authorizer = provider.GetService(typeof(IAsyncResponseCallbackAuthorizer)) as IAsyncResponseCallbackAuthorizer;
+            ThrowIfNameNotAuthorized(authorizer, dto.ServiceInterfaceFullName, dto.MethodName);
 
-            // 2) Load the service type by full name
+            // 2) Load the service type by full name — a generic one only when such a service is
+            // registered, because resolving its name builds a type the runtime keeps for good.
+            if (IsUnregisteredGeneric(provider, dto.ServiceInterfaceFullName))
+                throw NotRegistered(dto.ServiceInterfaceFullName);
+
             var serviceType = ResolveServiceType(dto.ServiceInterfaceFullName);
 
             // The name is quoted through DescribeForDiagnostics: it is store-/stream-written text
@@ -169,10 +176,11 @@ internal static class ReflectionExtensions
                 throw new CallbackTargetUnresolvableException(
                     $"Type '{AsyncResponseTypeResolution.DescribeForDiagnostics(dto.ServiceInterfaceFullName)}' not found in loaded assemblies.");
 
+            // The type that is about to be called, under its own name (see ThrowIfNotAuthorized).
+            ThrowIfTypeNotAuthorized(authorizer, serviceType, dto.ServiceInterfaceFullName, dto.MethodName);
+
             // 3) Resolve the service instance
-            var service = provider.GetService(serviceType)
-                       ?? throw new CallbackTargetUnresolvableException(
-                            $"Service '{AsyncResponseTypeResolution.DescribeForDiagnostics(dto.ServiceInterfaceFullName)}' is not registered.");
+            var service = provider.GetService(serviceType) ?? throw NotRegistered(dto.ServiceInterfaceFullName);
 
             // 4) Resolve and cache method metadata + compiled invocation delegate.
             var plan = GetInvocationPlan(serviceType, dto.MethodName, dto.Params.Length);
@@ -191,21 +199,68 @@ internal static class ReflectionExtensions
         }
     }
 
+    private static CallbackTargetUnresolvableException NotRegistered(string serviceInterfaceFullName)
+        => new($"Service '{AsyncResponseTypeResolution.DescribeForDiagnostics(serviceInterfaceFullName)}' is not registered.");
+
+    /// <summary>
+    /// Disposes the DI scope a worker job or recovery callback ran in. What that throws is logged and
+    /// goes no further: the call has ended by then, and its outcome stands. A job that had run was
+    /// otherwise reported as failed and run again on every delivery, and a call that did fail lost its
+    /// own exception to this one.
+    /// </summary>
+    internal static async ValueTask DisposeAfterCallAsync(this AsyncServiceScope scope, ReflectionInvocationDto call, ILogger logger)
+    {
+        try
+        {
+            await scope.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            SafeLog.Try((Logger: logger, Error: ex, Call: call), static state => state.Logger.LogError(
+                state.Error,
+                "Disposing the DI scope of {Target}.{Method} failed. The call has ended and its outcome stands: a job that ran is not repeated. Work a service saves only when it is disposed is lost here; save it in the method instead.",
+                AsyncResponseTypeResolution.DescribeForDiagnostics(state.Call.ServiceInterfaceFullName),
+                DiagnosticText.EscapedExcerpt(state.Call.MethodName, 256)));
+        }
+    }
+
     /// <summary>
     /// Applies the registered callback authorizer to a persisted <c>(service, method)</c> pair.
     /// A <c>null</c> authorizer means none is registered, which allows everything — the opt-in
     /// default (see <c>AsyncResponseCallbackAuthorizationExtensions</c>).
+    /// <para>
+    /// The name is the message's spelling, and resolution accepts several for one type (the assembly
+    /// behind it, another version in a generic argument, whatever a registered resolver answers). A
+    /// rule that names the services it leaves out would miss every other spelling, so a name it
+    /// accepts is resolved and the type's own full name put to it as well.
+    /// </para>
     /// <para>
     /// Exposed separately from <see cref="InvokeAsync"/> so callers can run it at the point the
     /// descriptor is still just untrusted strings, before anything the descriptor's own message
     /// carries has been given effect. The worker envelope and the recovery row both ship a
     /// propagated-context carrier that gets pushed onto ambient state (principal, tenant, logging
     /// scope) for the dispatch; authorizing after that restore let a message choose the very
-    /// context an authorizer would consult to judge it. The check is string-only, so running it
-    /// first also costs nothing and keeps an unauthorized name away from the assembly scan.
+    /// context an authorizer would consult to judge it. The name itself is judged as a string, which
+    /// costs nothing and keeps an unauthorized one away from the assembly scan.
     /// </para>
     /// </summary>
     internal static void ThrowIfNotAuthorized(
+        IAsyncResponseCallbackAuthorizer? authorizer,
+        string serviceInterfaceFullName,
+        string methodName)
+    {
+        if (authorizer is null)
+            return;
+
+        ThrowIfNameNotAuthorized(authorizer, serviceInterfaceFullName, methodName);
+
+        // A generic name builds its type when it is resolved, and nobody has looked yet whether such a
+        // service is registered at all. InvokeAsync does, and asks about the type then.
+        if (!serviceInterfaceFullName.Contains('['))
+            ThrowIfTypeNotAuthorized(authorizer, FindServiceType(serviceInterfaceFullName), serviceInterfaceFullName, methodName);
+    }
+
+    private static void ThrowIfNameNotAuthorized(
         IAsyncResponseCallbackAuthorizer? authorizer,
         string serviceInterfaceFullName,
         string methodName)
@@ -232,12 +287,46 @@ internal static class ReflectionExtensions
         }
 
         if (!authorizer.IsAllowed(serviceInterfaceFullName, methodName))
+            throw NotAuthorized(serviceInterfaceFullName, methodName);
+    }
+
+    /// <summary>
+    /// Puts the type that a name resolved to before the authorizer, by the type's own full name. Not
+    /// when that is the name in the message, and not when the allowlist has this very spelling on it:
+    /// whoever put it there has answered already.
+    /// </summary>
+    private static void ThrowIfTypeNotAuthorized(
+        IAsyncResponseCallbackAuthorizer? authorizer,
+        Type? serviceType,
+        string spelledName,
+        string methodName)
+    {
+        if (authorizer is not null
+            && serviceType?.FullName is { } fullName
+            && !string.Equals(fullName, spelledName, StringComparison.Ordinal)
+            && !(authorizer is AsyncResponseCallbackAllowList.AllowListAuthorizer list && list.Lists(spelledName))
+            && !authorizer.IsAllowed(fullName, methodName))
         {
-            throw new CallbackTargetUnresolvableException(
-                $"Callback target '{AsyncResponseTypeResolution.DescribeForDiagnostics(serviceInterfaceFullName)}.{DiagnosticText.EscapedExcerpt(methodName, 256)}' is not authorized by the registered " +
-                $"{nameof(IAsyncResponseCallbackAuthorizer)}; add it to the allowlist (AuthorizeCallbacks) to permit it.");
+            throw NotAuthorized(fullName, methodName);
         }
     }
+
+    private static CallbackTargetUnresolvableException NotAuthorized(string serviceInterfaceFullName, string methodName)
+        => new(
+            $"Callback target '{AsyncResponseTypeResolution.DescribeForDiagnostics(serviceInterfaceFullName)}.{DiagnosticText.EscapedExcerpt(methodName, 256)}' is not authorized by the registered " +
+            $"{nameof(IAsyncResponseCallbackAuthorizer)}; add it to the allowlist (AuthorizeCallbacks) to permit it.");
+
+    /// <summary>
+    /// Whether the name is a generic type (or an array) that is no service here. Judged once: a name
+    /// that has been resolved has its type already, and one that nothing resolves is known by now, too.
+    /// </summary>
+    private static bool IsUnregisteredGeneric(IServiceProvider provider, string? serviceInterfaceFullName)
+        => serviceInterfaceFullName is not null
+           && serviceInterfaceFullName.Contains('[')
+           && !TryGetResolvedServiceType(serviceInterfaceFullName, out _)
+           && !UnresolvableTypeNames.IsKnownMiss(serviceInterfaceFullName)
+           && provider.GetService(typeof(GenericServiceRegistrations)) is GenericServiceRegistrations registrations
+           && registrations.Excludes(serviceInterfaceFullName);
 
     private static async Task AwaitSlow(ValueTask pending)
         => await pending.ConfigureAwait(false);
@@ -265,19 +354,29 @@ internal static class ReflectionExtensions
     private static InvocationPlan GetInvocationPlan(Type serviceType, string methodName, int parameterCount)
     {
         var planKey = new InvocationPlanKey(serviceType, methodName, parameterCount);
-        return serviceType.Assembly.IsCollectible
+        return serviceType.IsCollectible
             ? CreateInvocationPlan(planKey)
             : InvocationPlans.GetOrAdd(planKey, static key => CreateInvocationPlan(key));
     }
 
     // Internal: the durable-flow executor resolves persisted flow/input type names through the
     // same default-ALC scan + custom-resolver chain as persisted callback targets.
+    internal static Type? ResolveServiceType(string serviceInterfaceFullName)
+    {
+        var resolved = FindServiceType(serviceInterfaceFullName);
+        if (resolved is null)
+            AsyncResponseDiagnostics.RecordTypeResolutionFailure("service");
+
+        return resolved;
+    }
+
+    /// <summary><see cref="ResolveServiceType"/> without the metric, for a caller that asks before the one that reports the outcome.</summary>
     [UnconditionalSuppressMessage("Trimming", "IL2026",
         Justification = "Persisted callback/flow targets are registered through APIs that root them: the expression-based " +
                         "registration APIs annotate TService with DynamicallyAccessedMembers, WithDurableFlow<TFlow, TInput> roots " +
                         "flows, and the DTO-based registration APIs carry RequiresUnreferencedCode. A name that still cannot be " +
                         "resolved fails closed with an actionable error and a type-resolution-failure diagnostic instead of misbehaving.")]
-    internal static Type? ResolveServiceType(string serviceInterfaceFullName, bool referencesLoaded = false)
+    private static Type? FindServiceType(string serviceInterfaceFullName, bool referencesLoaded = false)
     {
         // Before ANY cache is consulted or filled, and before the parser: a name past the limits
         // can take the process down inside Type.GetType (see IsWithinResolutionLimits), and it
@@ -288,30 +387,21 @@ internal static class ReflectionExtensions
         // null name (a malformed descriptor that reached here past the shape gates) is answered
         // the same way instead of as a NullReferenceException.
         if (serviceInterfaceFullName is null || !AsyncResponseTypeResolution.IsWithinResolutionLimits(serviceInterfaceFullName))
-        {
-            AsyncResponseDiagnostics.RecordTypeResolutionFailure("service");
             return null;
-        }
 
         // Must precede any cache consult/populate: a miss cached without the invalidation hook
         // active could outlive a later assembly load that makes the name resolvable.
         UnresolvableTypeNames.EnsureAssemblyLoadInvalidation();
 
-        if (ServiceTypes.TryGetValue(serviceInterfaceFullName, out var cached)
-            && cached.Generation == Volatile.Read(ref _resolvedServiceTypeGeneration))
-        {
-            return cached.Type;
-        }
+        if (TryGetResolvedServiceType(serviceInterfaceFullName, out var cached))
+            return cached;
 
         // Fail fast on a name that already failed a full scan: without this, every delivery naming
         // an unresolvable type (a poisoned recovery row, a renamed class) re-walks every loaded
         // assembly on every attempt. Only a CURRENT-generation entry counts — a stale stamp means
         // the miss may have raced a resolver registration or assembly load, so it rescans.
         if (UnresolvableTypeNames.IsKnownMiss(serviceInterfaceFullName))
-        {
-            AsyncResponseDiagnostics.RecordTypeResolutionFailure("service");
             return null;
-        }
 
         var generationBeforeScan = UnresolvableTypeNames.GenerationBeforeScan();
         var resolvedGenerationBeforeScan = Volatile.Read(ref _resolvedServiceTypeGeneration);
@@ -328,7 +418,7 @@ internal static class ReflectionExtensions
         // One more look once everything the application was compiled against is loaded, exactly as
         // ResolvePayloadType does and for the same reasons.
         if (!referencesLoaded && ReferencedAssemblies.LoadMissing(generationBeforeScan))
-            return ResolveServiceType(serviceInterfaceFullName, referencesLoaded: true);
+            return FindServiceType(serviceInterfaceFullName, referencesLoaded: true);
 
         // Opt-in fallback for callback targets loaded into a non-default AssemblyLoadContext (plugins).
         // A resolver RegisterAssembly installed may load an assembly a generic argument names through
@@ -342,9 +432,15 @@ internal static class ReflectionExtensions
         }
 
         UnresolvableTypeNames.RecordMiss(serviceInterfaceFullName, generationBeforeScan);
-
-        AsyncResponseDiagnostics.RecordTypeResolutionFailure("service");
         return null;
+    }
+
+    private static bool TryGetResolvedServiceType(string serviceInterfaceFullName, [NotNullWhen(true)] out Type? resolved)
+    {
+        var known = ServiceTypes.TryGetValue(serviceInterfaceFullName, out var cached)
+            && cached.Generation == Volatile.Read(ref _resolvedServiceTypeGeneration);
+        resolved = known ? cached.Type : null;
+        return known;
     }
 
     /// <summary>
@@ -418,37 +514,87 @@ internal static class ReflectionExtensions
                 $"Callback method '{method.Name}' on '{key.ServiceType.Name}' has unbound generic parameters, which are not supported.");
         }
 
-        // A void-returning target is awaited as "already complete" (ToValueTaskExpression), which
-        // is exactly right for a synchronous method and exactly wrong for an `async void` one: its
-        // body is still running at the first await when the invoker returns, so the worker job is
-        // acknowledged, the DI scope disposed, and any later exception lost to the thread pool.
-        // A concrete (class-typed) service exposes the implementation here, so it is rejected at
-        // plan time; an interface hides it behind the DI resolution, so the plan carries the
-        // interface method and checks the resolved implementation on invoke.
-        MethodInfo? voidMethod = null;
-        if (method.ReturnType == typeof(void))
+        // Only a Task or a ValueTask is awaited; any other return is taken for "already complete"
+        // (ToValueTaskExpression). That is right for a synchronous method, whatever value it returns,
+        // and wrong for one that returns its work instead of doing it.
+        if (ReturnsItsWork(method.ReturnType))
         {
-            if (!key.ServiceType.IsInterface)
-                ThrowIfAsyncVoid(method, key.ServiceType);
-            voidMethod = method;
+            throw new CallbackTargetUnresolvableException(
+                $"Callback method '{method.Name}' on '{key.ServiceType.Name}' returns '{method.ReturnType.Name}', which the dispatcher neither enumerates nor awaits: " +
+                "the job or callback would count as executed although its work was never done. Return Task or ValueTask instead.");
         }
 
-        return new InvocationPlan(converters, CreateInvoker(method, parameters), voidMethod);
+        // Two shapes only the implementation gives away. The body of an `async void` method is still
+        // running at the first await when the invoker returns, so the worker job is acknowledged, the
+        // DI scope disposed, and any later exception lost to the thread pool. The body of an iterator
+        // has not even started by then. A concrete (class-typed) service exposes the implementation
+        // here, so it is rejected at plan time; an interface hides it behind the DI resolution, so
+        // the plan carries the interface method and checks the resolved implementation on invoke.
+        MethodInfo? methodToVerify = null;
+        if (method.ReturnType == typeof(void) || CanBeAnIterator(method.ReturnType))
+        {
+            if (!key.ServiceType.IsInterface)
+                ThrowIfLeavesItsWork(method, key.ServiceType);
+            methodToVerify = method;
+        }
+
+        return new InvocationPlan(converters, CreateInvoker(method, parameters), methodToVerify);
     }
 
     /// <summary>
-    /// Implementations already verified to be synchronous for a given void interface method, keyed
-    /// by the concrete service type. Collectible (plugin) types are never cached — a Type key would
-    /// pin their AssemblyLoadContext — and are re-checked per call, the plugin-host cold path.
+    /// Whether what a method returns is its work: an async sequence, whose body starts when somebody
+    /// enumerates it, or an awaitable that is neither a <see cref="Task"/> nor a <see cref="ValueTask"/>
+    /// (a client library's call object).
     /// </summary>
-    private static readonly ConcurrentDictionary<(Type Implementation, MethodInfo Method), bool> VerifiedSynchronousVoid = new();
+    [UnconditionalSuppressMessage("Trimming", "IL2070",
+        Justification = "Only looks for what makes the type awaitable or an async sequence. Where the trimmer removed that, nothing in the app " +
+                        "uses the type so, and the check answers as if it were an ordinary return value, as it is treated without the check.")]
+    private static bool ReturnsItsWork(Type returnType)
+    {
+        if (returnType == typeof(void)
+            || returnType == typeof(ValueTask)
+            || typeof(Task).IsAssignableFrom(returnType)
+            || IsConstructedFrom(returnType, typeof(ValueTask<>)))
+        {
+            return false;
+        }
+
+        return IsAsyncSequence(returnType)
+            || returnType.GetInterfaces().Any(IsAsyncSequence)
+            || returnType.GetMethod(nameof(Task.GetAwaiter), BindingFlags.Instance | BindingFlags.Public, Type.EmptyTypes) is not null;
+    }
+
+    private static bool IsAsyncSequence(Type type)
+        => IsConstructedFrom(type, typeof(IAsyncEnumerable<>)) || IsConstructedFrom(type, typeof(IAsyncEnumerator<>));
+
+    private static bool IsConstructedFrom(Type type, Type definition)
+        => type.IsGenericType && type.GetGenericTypeDefinition() == definition;
 
     /// <summary>
-    /// Rejects an <c>async void</c> implementation of a void-returning callback target before it is
+    /// Whether a method with this return type can be written with <c>yield return</c>. It need not be:
+    /// one that fills a list and returns it has done its work, so only the implementation can tell.
+    /// </summary>
+    private static bool CanBeAnIterator(Type returnType)
+        => returnType == typeof(IEnumerable)
+           || returnType == typeof(IEnumerator)
+           || IsConstructedFrom(returnType, typeof(IEnumerable<>))
+           || IsConstructedFrom(returnType, typeof(IEnumerator<>));
+
+    /// <summary>
+    /// Implementations already verified to do their work before they return, for a given interface
+    /// method, keyed by the concrete service type. Collectible (plugin) types are never cached — a
+    /// Type key would pin their AssemblyLoadContext — and are re-checked per call, the plugin-host
+    /// cold path.
+    /// </summary>
+    private static readonly ConcurrentDictionary<(Type Implementation, MethodInfo Method), bool> VerifiedImplementations = new();
+
+    /// <summary>
+    /// Rejects an <c>async void</c> or iterator implementation of a callback target before it is
     /// invoked. The C# compiler marks every <c>async</c> method with
     /// <see cref="AsyncStateMachineAttribute"/>; a <c>void</c> return with that marker is the one
-    /// shape a caller can neither await nor observe faults from. Failing open when the interface
-    /// map is unavailable (a runtime without it) keeps the historical behavior there.
+    /// shape a caller can neither await nor observe faults from. A method written with <c>yield</c>
+    /// carries <see cref="IteratorStateMachineAttribute"/>. Failing open when the interface map is
+    /// unavailable (a runtime without it) keeps the historical behavior there.
     /// </summary>
     [UnconditionalSuppressMessage("Trimming", "IL2072",
         Justification = "GetInterfaceMap is asked for the callback method's own declaring interface, which the registration " +
@@ -459,23 +605,22 @@ internal static class ReflectionExtensions
                         "(DynamicallyAccessedMembers(PublicMethods|Interfaces) on TService, or WithDurableFlow's static route); " +
                         "the interface map needs only the members the invocation itself already requires. If the runtime cannot " +
                         "produce the map the check fails open — the pre-existing behavior — never closed.")]
-    private static void EnsureNotAsyncVoid(object service, MethodInfo voidMethod)
+    private static void EnsureDoesItsWork(object service, MethodInfo method)
     {
         var implementationType = service.GetType();
-        var cacheable = !implementationType.Assembly.IsCollectible;
-        if (cacheable && VerifiedSynchronousVoid.ContainsKey((implementationType, voidMethod)))
+        if (VerifiedImplementations.ContainsKey((implementationType, method)))
             return;
 
         MethodInfo? implementation = null;
         try
         {
-            var declaringType = voidMethod.DeclaringType!;
+            var declaringType = method.DeclaringType!;
             if (declaringType.IsInterface)
             {
                 if (declaringType.IsAssignableFrom(implementationType))
                 {
                     var map = implementationType.GetInterfaceMap(declaringType);
-                    var index = Array.IndexOf(map.InterfaceMethods, voidMethod);
+                    var index = Array.IndexOf(map.InterfaceMethods, method);
                     if (index >= 0)
                         implementation = map.TargetMethods[index];
                 }
@@ -485,10 +630,10 @@ internal static class ReflectionExtensions
                 // Class-typed service: the plan already rejected the declared method; a derived
                 // registration may override it, so look the override up on the resolved type.
                 implementation = implementationType.GetMethod(
-                    voidMethod.Name,
+                    method.Name,
                     BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
                     binder: null,
-                    voidMethod.GetParameters().Select(p => p.ParameterType).ToArray(),
+                    method.GetParameters().Select(p => p.ParameterType).ToArray(),
                     modifiers: null);
             }
         }
@@ -499,14 +644,22 @@ internal static class ReflectionExtensions
         }
 
         if (implementation is not null)
-            ThrowIfAsyncVoid(implementation, implementationType);
+            ThrowIfLeavesItsWork(implementation, implementationType);
 
-        if (cacheable)
-            VerifiedSynchronousVoid.TryAdd((implementationType, voidMethod), true);
+        if (!implementationType.IsCollectible && !method.IsCollectible)
+            VerifiedImplementations.TryAdd((implementationType, method), true);
     }
 
-    private static void ThrowIfAsyncVoid(MethodInfo implementation, Type implementationType)
+    private static void ThrowIfLeavesItsWork(MethodInfo implementation, Type implementationType)
     {
+        if (implementation.IsDefined(typeof(IteratorStateMachineAttribute), inherit: false))
+        {
+            throw new CallbackTargetUnresolvableException(
+                $"'{implementationType.FullName}.{implementation.Name}' is an iterator method (yield return). Its body runs only while somebody enumerates the result, and " +
+                "the dispatcher does not: the worker job or recovery callback would count as executed without having run. Do the work in the method " +
+                "and return Task, ValueTask, void or a finished collection instead.");
+        }
+
         if (implementation.ReturnType != typeof(void) || !implementation.IsDefined(typeof(AsyncStateMachineAttribute), inherit: false))
             return;
 
@@ -648,7 +801,7 @@ internal static class ReflectionExtensions
         // resolve conversions for collectible types, and only on recovery/callback traffic.
         ArgumentNullException.ThrowIfNull(targetType);
 
-        if (targetType.Assembly.IsCollectible)
+        if (targetType.IsCollectible)
             return new ConversionPlan(targetType);
 
         return ConversionPlans.GetOrAdd(targetType, static type => new ConversionPlan(type));
@@ -695,7 +848,7 @@ internal static class ReflectionExtensions
 
     private readonly record struct InvocationPlanKey(Type ServiceType, string MethodName, int ParameterCount);
 
-    private sealed class InvocationPlan(ConversionPlan[] converters, AsyncMethodInvoker invoker, MethodInfo? voidMethod)
+    private sealed class InvocationPlan(ConversionPlan[] converters, AsyncMethodInvoker invoker, MethodInfo? methodToVerify)
     {
         /// <summary>
         /// Converts each argument to its parameter's type. A conversion failure is a WIRING fault,
@@ -742,10 +895,10 @@ internal static class ReflectionExtensions
         /// <summary>Invokes the reflected operation.</summary>
         public ValueTask Invoke(object service, object?[] args)
         {
-            // Only void-returning plans pay for the implementation check; Task/ValueTask targets
-            // are awaited for real and need none.
-            if (voidMethod is not null)
-                EnsureNotAsyncVoid(service, voidMethod);
+            // Only plans whose return says nothing about the implementation pay for the check;
+            // Task/ValueTask targets are awaited for real and need none.
+            if (methodToVerify is not null)
+                EnsureDoesItsWork(service, methodToVerify);
 
             return invoker(service, args);
         }

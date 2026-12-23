@@ -14,12 +14,13 @@ public sealed class AsyncResponseCallbackAllowList
 
     /// <summary>
     /// Whether the built-in <see cref="IDurableFlowExecutor"/> is allowed as a callback target.
-    /// Defaults to <c>true</c>: durable flows persist its methods as their resume/recover/fail
-    /// targets, and rejecting them would break flow recovery. Note the security trade-off — an
-    /// attacker with write access to the recovery store or worker transport can then invoke
-    /// flow-executor methods (bounded to flow ids, terminal failure, and checkpointing a payload
-    /// into a flow's ledger; see docs/security.md). Hosts that do not use durable flows, or that
-    /// accept re-registering the executor themselves, can set this to <c>false</c>.
+    /// Defaults to <c>true</c>: durable flows persist its methods as their start/resume/recover/fail
+    /// targets, and rejecting them would break flow starts and recovery. Note the security trade-off —
+    /// an attacker with write access to the recovery store or worker transport can then invoke
+    /// flow-executor methods (bounded to waking and failing flows by id, checkpointing a payload into a
+    /// flow's ledger, and starting a new run of a flow with a chosen input; see docs/security.md).
+    /// Hosts that do not use durable flows, or that accept re-registering the executor themselves, can
+    /// set this to <c>false</c>.
     /// </summary>
     public bool AllowDurableFlowExecutor { get; set; } = true;
 
@@ -43,7 +44,15 @@ public sealed class AsyncResponseCallbackAllowList
         return this;
     }
 
-    /// <summary>Allows callbacks matching a custom predicate over the <c>(serviceFullName, methodName)</c> pair.</summary>
+    /// <summary>
+    /// Allows callbacks matching a custom predicate over the <c>(serviceFullName, methodName)</c> pair.
+    /// <para>
+    /// A message may spell the service another way than its full name: with the assembly behind it, or
+    /// by an old name that one of your resolvers answers. The predicate is then asked twice, about the
+    /// name in the message and about the full name of the type it resolves to, and has to accept both.
+    /// So a service it leaves out is left out however it is spelled.
+    /// </para>
+    /// </summary>
     public AsyncResponseCallbackAllowList Allow(Func<string, string, bool> predicate)
     {
         ArgumentNullException.ThrowIfNull(predicate);
@@ -75,19 +84,24 @@ public sealed class AsyncResponseCallbackAllowList
         return new AllowListAuthorizer(allowed, _predicates);
     }
 
-    private sealed class AllowListAuthorizer(HashSet<string> allowedTypes, List<Func<string, string, bool>> predicates)
+    internal sealed class AllowListAuthorizer(HashSet<string> allowedTypes, List<Func<string, string, bool>> predicates)
         : IAsyncResponseCallbackAuthorizer
     {
+        /// <summary>
+        /// Whether this very name was allowed, as a type or by its name. That settles it: only what a
+        /// predicate accepts is asked about again under the resolved type's own name.
+        /// </summary>
+        internal bool Lists(string serviceInterfaceFullName)
+            // Verbatim first, then normalized like the allowlist (Build); a name outside the
+            // persisted type-name limits is left untouched and must match verbatim.
+            => allowedTypes.Contains(serviceInterfaceFullName)
+                || allowedTypes.Contains(TypeNameIdentity.Normalize(serviceInterfaceFullName)!);
+
         /// <summary>Runs the IsAllowed operation.</summary>
         public bool IsAllowed(string serviceInterfaceFullName, string methodName)
         {
-            // Verbatim first, then normalized like the allowlist (Build); a name outside the
-            // persisted type-name limits is left untouched and must match verbatim.
-            if (allowedTypes.Contains(serviceInterfaceFullName)
-                || allowedTypes.Contains(TypeNameIdentity.Normalize(serviceInterfaceFullName)!))
-            {
+            if (Lists(serviceInterfaceFullName))
                 return true;
-            }
 
             foreach (var predicate in predicates)
             {

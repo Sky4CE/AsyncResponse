@@ -79,19 +79,20 @@ public sealed class AzureServiceBusCoverageGapTests
         var options = WorkerOptions();
         options.ShutdownTimeout = TimeSpan.FromSeconds(60);
         options.HostShutdownTimeout = TimeSpan.FromMinutes(5);
-        options.WorkerSubscriber.LockRenewalInterval = TimeSpan.FromMilliseconds(20);
+        // Longer than the join: one renew is given up after an interval, and here the join must end first.
+        options.WorkerSubscriber.LockRenewalInterval = TimeSpan.FromMinutes(2);
         var subscriber = Worker(options, [Delivery("m1", "first", hooks)], ingress.Object, logger);
         subscriber.Clock = clock;
 
         try
         {
             await subscriber.StartAsync(CancellationToken.None);
-            await WaitUntilAsync(() => clock.NextTimerDueAt is not null);
-            clock.Advance(TimeSpan.FromMilliseconds(20));
+            await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMinutes(2), "no renewal is planned");
             await renewStarted.Task.WaitAsync(Wait);
-            await WaitUntilAsync(() => Volatile.Read(ref hooks.CompleteCalls) == 1 && clock.NextTimerDueAt is not null);
-            clock.Advance(TimeSpan.FromSeconds(60));
+            // The join's own timer, not the next best one: the renew's limit is armed as well, due a minute later.
+            await clock.AdvanceToTimerAsync(clock.GetUtcNow() + options.ShutdownTimeout, "the join does not wait on the injected clock");
             await logger.WaitForAsync("did not stop within the shutdown budget");
+            Assert.Equal(1, Volatile.Read(ref hooks.CompleteCalls));
         }
         finally
         {
@@ -137,7 +138,9 @@ public sealed class AzureServiceBusCoverageGapTests
     {
         // m1's renew is in flight when the stop ends the batch: it returns only once the renewal is
         // cancelled, and the sweep must then leave without renewing m2 (whose handler never ran).
-        // m2's hand-back fails — logged, never escaping the stop.
+        // m2's hand-back fails — logged, never escaping the stop. The clock moves to the first beat and
+        // then stands still, so the parked renew is not given up.
+        var clock = new VirtualTimeProvider();
         var firstRenewStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var firstHooks = new Hooks
@@ -162,8 +165,10 @@ public sealed class AzureServiceBusCoverageGapTests
             [Delivery("m1", "first", firstHooks), Delivery("m2", "second", secondHooks)],
             ingress.Object,
             logger);
+        subscriber.Clock = clock;
 
         await subscriber.StartAsync(CancellationToken.None);
+        await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMilliseconds(20), "no renewal is planned");
         await firstRenewStarted.Task.WaitAsync(Wait);
 
         var stopping = subscriber.StopAsync(CancellationToken.None);

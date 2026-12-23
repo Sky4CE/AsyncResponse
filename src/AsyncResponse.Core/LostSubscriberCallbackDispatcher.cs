@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
+using System.Transactions;
 
 namespace AsyncResponse;
 
@@ -70,6 +71,8 @@ internal sealed class LostSubscriberCallbackDispatcher(
     ILogger _logger,
     TimeProvider? _timeProvider = null)
 {
+    private static readonly string FlowEngineName = typeof(IDurableFlowExecutor).FullName!;
+
     /// <summary>
     /// Loads every recovery registration for <paramref name="correlationId"/> and dispatches a lost
     /// response to each registration's resume/failure callback.
@@ -610,15 +613,21 @@ internal sealed class LostSubscriberCallbackDispatcher(
         // a hash). The full JSON still travels on AsyncResponseDomainFailureException.PayloadJson,
         // which deliberately keeps it out of Exception.Message and therefore out of generic
         // exception logging.
+        //
+        // What reading the payload threw goes along: a remote operation that may have succeeded ends
+        // as a failure here, and nothing else says why. The library's own readers name the position in
+        // the body and never quote it (JsonSafety).
         var reason = DescribeFailureRoute(classification);
         if (recoveryState.FailureCallback == null)
         {
-            SafeLog.Try((Logger: _logger, Channel: channel, Reason: reason, Length: payloadJson?.Length ?? 0), static state => state.Logger.LogError(
+            SafeLog.Try((Logger: _logger, classification.Fault, Channel: channel, Reason: reason, Length: payloadJson?.Length ?? 0), static state => state.Logger.LogError(
+                state.Fault,
                 "No subscribers for channel {Channel} and the response {Reason}, but no failure callback is available; the response is NOT routed to resume. Payload: {PayloadLength} UTF-16 code units.", state.Channel, state.Reason, state.Length));
             return false;
         }
 
-        SafeLog.Try((Logger: _logger, Channel: channel, Reason: reason, Length: payloadJson?.Length ?? 0), static state => state.Logger.LogWarning(
+        SafeLog.Try((Logger: _logger, classification.Fault, Channel: channel, Reason: reason, Length: payloadJson?.Length ?? 0), static state => state.Logger.LogWarning(
+            state.Fault,
             "No subscribers for channel {Channel}; response {Reason}, invoking failure callback. Payload: {PayloadLength} UTF-16 code units.", state.Channel, state.Reason, state.Length));
 
         // The type name goes into the exception's MESSAGE, which generic exception logging
@@ -629,7 +638,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
             : null;
         var domainFailure = classification.Action == RecoveryAction.Fail
             ? new AsyncResponseDomainFailureException(recoveryState.CorrelationId, payloadTypeName, payloadJson)
-            : new AsyncResponseDomainFailureException(recoveryState.CorrelationId, payloadTypeName, payloadJson, reason);
+            : new AsyncResponseDomainFailureException(recoveryState.CorrelationId, payloadTypeName, payloadJson, reason, classification.Fault);
 
         return await InvokeFailureCallbackAsync(recoveryState, classification.MaterializedPayload ?? wirePayload, domainFailure, channel, activity).ConfigureAwait(false);
     }
@@ -643,6 +652,8 @@ internal sealed class LostSubscriberCallbackDispatcher(
         { Action: RecoveryAction.Fail } => "declined to resume",
         { Action: RecoveryAction.Resume } => "asked to resume, but no resume callback is registered",
         { TypeUnresolved: true } => "could not be classified (its payload type does not resolve in this process)",
+        { Fault: not null, FaultInVerdict: true } => $"could not be classified (its {nameof(IAsyncResponsePayload.OnRecovery)} threw)",
+        { Fault: not null } => "could not be classified (it cannot be read as its payload type)",
         _ => "could not be classified"
     };
 
@@ -925,24 +936,142 @@ internal sealed class LostSubscriberCallbackDispatcher(
         }
     }
 
-    private async Task InvokeAsync(ReflectionInvocationDto invocation, IReadOnlyDictionary<string, string>? context)
+    /// <summary>
+    /// Invokes a callback under the context its registration captured, and under nothing that a propagator
+    /// carries for whoever publishes the lost signal.
+    /// <para>
+    /// A propagator can restore a value but not take one away: on the publisher's flow, a callback
+    /// registered without a tenant ran as the tenant whose webhook published the response. So where
+    /// something of the publisher's would show through, the callback runs apart from that flow. The flow
+    /// engine's callbacks always do. A run has its context in its ledger, and the wake-up they publish
+    /// would join a transaction the publisher has open (PostgreSQL and SQL Server transports) and vanish
+    /// if that rolls back, while the registration is consumed for good.
+    /// </para>
+    /// </summary>
+    private Task InvokeAsync(ReflectionInvocationDto invocation, IReadOnlyDictionary<string, string>? context)
     {
-        await using var serviceScope = _scopeFactory.CreateAsyncScope();
+        var isFlowEngines = string.Equals(invocation.ServiceInterfaceFullName, FlowEngineName, StringComparison.Ordinal);
+        if (!isFlowEngines && !PublisherShowsThrough(context))
+            return InvokeHereAsync(invocation, context);
 
-        // Authorize first, on the raw persisted descriptor. Both the callback target and the
-        // context carrier come out of the recovery store, so anyone who can write a row there
-        // supplies both — and restoring the context first would let the row pick the ambient
-        // tenant/principal an authorizer consults to decide whether that same row's target may
-        // run. The scope exists by now only to resolve the authorizer; nothing has been invoked.
-        ReflectionExtensions.ThrowIfNotAuthorized(
-            serviceScope.ServiceProvider.GetService<IAsyncResponseCallbackAuthorizer>(),
-            invocation.ServiceInterfaceFullName,
-            invocation.MethodName);
+        // What the library itself keeps ambient goes along: the trace, the ids a follow-up job is stamped
+        // with, and that a job is running here, whose publishes the transports find room for.
+        var activity = Activity.Current;
+        var correlationId = AsyncResponseContext.CorrelationId;
+        var replyTarget = AsyncResponseContext.ReplyTarget;
+        var insideJob = WorkerJobScope.Current is not null;
+        var inMemoryFlow = InMemoryWorkerTransport.InJobScope.Marker;
+        var timerOwner = InMemoryWorkerTransport.TimerAttribution.Current;
 
-        // The recovery callback may run in a different deployment than the original waiter, so
-        // restore any ambient context captured at registration before resolving and invoking it.
-        using var contextScope = _propagation.Restore(context);
-        await serviceScope.ServiceProvider.InvokeAsync(invocation).ConfigureAwait(false);
+        // So does the publisher's transaction, for a callback of the application's: what that does to a
+        // database is the publisher's to commit, as on the publisher's own flow. Outside the transaction it
+        // would wait for the rows the publisher has changed, and the publisher for the callback.
+        var transaction = isFlowEngines ? null : AmbientTransaction();
+
+        // SuppressFlow throws when flow is suppressed already, and then nothing goes along anyway.
+        if (ExecutionContext.IsFlowSuppressed())
+            return Task.Run(InvokeApartAsync);
+
+        using (ExecutionContext.SuppressFlow())
+            return Task.Run(InvokeApartAsync);
+
+        async Task InvokeApartAsync()
+        {
+            Activity.Current = activity;
+            using var ids = AsyncResponseContext.PushContext(correlationId, replyTarget);
+            using var job = insideJob ? WorkerJobScope.EnterPartOfJob() : null;
+            InMemoryWorkerTransport.InJobScope.Marker = inMemoryFlow;
+            InMemoryWorkerTransport.TimerAttribution.Current = timerOwner;
+
+            if (transaction is null)
+                await InvokeHereAsync(invocation, context).ConfigureAwait(false);
+            else
+                await InvokeInTransactionAsync(transaction, invocation, context).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The transaction ambient here, if work can still join it: once its scope is complete, none can.</summary>
+    private static Transaction? AmbientTransaction()
+    {
+        try
+        {
+            return Transaction.Current;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private async Task InvokeInTransactionAsync(Transaction transaction, ReflectionInvocationDto invocation, IReadOnlyDictionary<string, string>? context)
+    {
+        var scope = new TransactionScope(transaction, TransactionScopeAsyncFlowOption.Enabled);
+        try
+        {
+            await InvokeHereAsync(invocation, context).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                // After a failure, too: a scope that is left incomplete rolls the transaction back, and
+                // that is for the publisher to decide.
+                scope.Complete();
+                scope.Dispose();
+            }
+            catch (Exception ex) when (ex is TransactionException or InvalidOperationException)
+            {
+                // The transaction has ended under the callback, or the callback has left a scope of its own
+                // open. The publisher's scope will say so; here it would replace the callback's outcome.
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether a propagator finds something on the publisher's flow that restoring
+    /// <paramref name="context"/> would leave in force.
+    /// </summary>
+    private bool PublisherShowsThrough(IReadOnlyDictionary<string, string>? context)
+    {
+        Dictionary<string, string>? publishers;
+        try
+        {
+            publishers = _propagation.Capture();
+        }
+        catch
+        {
+            // The propagator cannot tell. Away from the publisher's flow the callback is right either way.
+            return true;
+        }
+
+        return publishers is not null
+            && (context is null || publishers.Keys.Any(key => !context.ContainsKey(key)));
+    }
+
+    private async Task InvokeHereAsync(ReflectionInvocationDto invocation, IReadOnlyDictionary<string, string>? context)
+    {
+        var serviceScope = _scopeFactory.CreateAsyncScope();
+        try
+        {
+            // Authorize first, on the raw persisted descriptor. Both the callback target and the
+            // context carrier come out of the recovery store, so anyone who can write a row there
+            // supplies both — and restoring the context first would let the row pick the ambient
+            // tenant/principal an authorizer consults to decide whether that same row's target may
+            // run. The scope exists by now only to resolve the authorizer; nothing has been invoked.
+            ReflectionExtensions.ThrowIfNotAuthorized(
+                serviceScope.ServiceProvider.GetService<IAsyncResponseCallbackAuthorizer>(),
+                invocation.ServiceInterfaceFullName,
+                invocation.MethodName);
+
+            // The recovery callback may run in a different deployment than the original waiter, so
+            // restore any ambient context captured at registration before resolving and invoking it.
+            using var contextScope = _propagation.Restore(context);
+            await serviceScope.ServiceProvider.InvokeAsync(invocation).ConfigureAwait(false);
+        }
+        finally
+        {
+            await serviceScope.DisposeAfterCallAsync(invocation, _logger).ConfigureAwait(false);
+        }
     }
 
 }

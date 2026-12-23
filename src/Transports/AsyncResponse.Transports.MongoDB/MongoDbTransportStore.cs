@@ -44,11 +44,19 @@ internal sealed class MongoDbTransportStore : IDisposable
     private readonly IMongoCollection<BsonDocument> _rawLeaseMessages;
     private readonly MongoDbAsyncResponseTransportOptions _options;
     private readonly ILogger<MongoDbTransportStore>? _logger;
-    private readonly SemaphoreSlim _ensureGate = new(1, 1);
+    private readonly FirstUseGate _firstUse = new();
     private readonly CancellationTokenSource _lifetime = new();
     private readonly CancellationToken _lifetimeToken;
     private readonly IMongoClient? _ownedClient;
+    private readonly TimeSpan _writeTimeLimit;
     private bool _created;
+
+    // The index work of the first use. It belongs to the store, not to the caller who came first, and
+    // goes on when that one leaves (see FirstUseAsync).
+    private Task? _indexWork;
+
+    // How many claims in a row the server has cut short (see TryClaimAsync).
+    private int _claimsCutShort;
     private long _lastDeadLetterPruneStamp;
     private readonly IMongoDatabase _database;
 
@@ -102,8 +110,12 @@ internal sealed class MongoDbTransportStore : IDisposable
         // those hazards there.
         var primaryMessages = database.GetCollection<MongoTransportMessageDocument>(_options.MessageCollection)
             .WithReadPreference(ReadPreference.Primary);
+        var majority = MongoWriteConcerns.BoundedMajority(database);
         _leaseMessages = primaryMessages.WithWriteConcern(MongoWriteConcerns.PrimaryAcknowledged(database));
-        _messages = primaryMessages.WithWriteConcern(MongoWriteConcerns.BoundedMajority(database));
+        _messages = primaryMessages.WithWriteConcern(majority);
+        // The server may answer such a write only once its replication wait has lapsed, and that answer says
+        // the write is done (see InsertAsync): no limit must come before it.
+        _writeTimeLimit = CommandTimeLimit + majority.WTimeout.GetValueOrDefault();
         // The same namespace, untyped, for the claim and the unreadable-document delete only: the
         // claim reads the stamped document as raw BSON and maps it inside a try (see
         // TryClaimAsync), so a document no class map can read is buried instead of throwing from
@@ -115,69 +127,192 @@ internal sealed class MongoDbTransportStore : IDisposable
         _lifetimeToken = _lifetime.Token;
     }
 
-    public async Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
-    {
-        // Not short-circuited on AutoCreateIndexes/UseOwnershipLedger both being off: the
-        // read-only index check below still runs once, and _created then keeps this cheap.
-        if (_created)
-            return;
+    /// <summary>The clock of the time limits on the driver's calls (test seam; see <see cref="CommandTimeLimit"/>).</summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
-        await _ensureGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+    /// <summary>
+    /// The time limit of a call that has no better one: what the SQL transports get from their drivers.
+    /// <para>
+    /// This driver waits for a reply without a limit (its socket timeout is infinite by default). On a
+    /// connection that ends without a word, as behind a firewall that forgot it, a call would last until the
+    /// operating system gives up, about 15 minutes on Linux, and hold up whatever waits for it: the one
+    /// claim loop of a subscriber, the settlement of a finished job. So every call has a limit of its own,
+    /// except the index work of the first use, which may take long for good reason. The driver drops the
+    /// connection of a call that is given up, so the next call is not handed the dead one.
+    /// </para>
+    /// </summary>
+    private static readonly TimeSpan CommandTimeLimit = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The limit of one batch of the change stream. The server answers a quiet stream about once a second,
+    /// with an empty batch, so a stream that says nothing for this long is not quiet but gone.
+    /// </summary>
+    private static readonly TimeSpan StreamTimeLimit = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// How much longer than the server the transport waits for a claim or a write. The server is told their
+    /// limit as well (<c>maxTimeMS</c>), because it carries an operation through after its client has hung up.
+    /// It ends one at the limit and says so, which is worth waiting for: only then is it certain that nothing
+    /// was done.
+    /// </summary>
+    private static readonly TimeSpan AnswerGrace = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The server's limit for a claim: the lease it asks for. At least 5 s, since a lease of a second or two
+    /// says nothing about how long a busy server may need, and at most 5 minutes. For each claim in a row that
+    /// the server has cut short it is doubled, up to an hour (see <see cref="TryClaimAsync"/>). A claim whose
+    /// answer is lost may still have been taken: the document then comes back when its lease ends, one
+    /// delivery attempt poorer.
+    /// </summary>
+    private static TimeSpan ClaimTimeLimit(TimeSpan lockTimeout, int cutShort)
+        => TimeSpan.FromTicks(Math.Min(
+            Math.Clamp(lockTimeout.Ticks, 5 * TimeSpan.TicksPerSecond, 5 * TimeSpan.TicksPerMinute) << Math.Min(cutShort, 10),
+            TimeSpan.TicksPerHour));
+
+    /// <summary>
+    /// Runs one call of the driver under <paramref name="limit"/>. When that lapses, the error also says what
+    /// the driver knows of the servers. For a deployment that cannot be reached the driver reports it itself,
+    /// but not before its own server selection timeout, 30 s by default, which most limits here do not wait for.
+    /// </summary>
+    private async Task<T> CallAsync<T>(Func<CancellationToken, Task<T>> call, TimeSpan limit, string what, CancellationToken cancellationToken)
+    {
         try
         {
-            if (_created)
-                return;
-
-            // Persisted cross-host ownership, independent of AutoCreateIndexes: see
-            // MongoOwnershipLedger.
-            if (_options.UseOwnershipLedger)
-            {
-                await MongoOwnershipLedger.ClaimAsync(
-                    _database,
-                    "MongoDB transport",
-                    [(_options.MessageCollection, nameof(_options.MessageCollection))],
-                    cancellationToken).ConfigureAwait(false);
-            }
-
-            if (!_options.AutoCreateIndexes)
-            {
-                // Channel / flow-store parity: verify (read-only, warn-only) instead of skipping
-                // silently. A missing claim index turned every claim into a full collection scan
-                // per poll tick, per subscriber, with no error and no log line.
-                await WarnIfClaimIndexMissingAsync(cancellationToken).ConfigureAwait(false);
-                _created = true;
-                return;
-            }
-
-            // Through the lease handle's w=1, like the claim itself: createIndexes carries the
-            // handle's write concern, so under the bounded majority a host that started
-            // during a replication stall could fail EnsureCreated — which every claim runs first —
-            // and could not claim through the very stall the lease handle exists to ride out. Index
-            // DDL is idempotent, and a build a failover rolled back simply reruns on the next start.
-            // An equivalent index under another name — the default-named one the
-            // AutoCreateIndexes = false warning prescribes — is accepted (see MongoIndexes).
-            await MongoIndexes.CreateOrAcceptEquivalentAsync(
-                _leaseMessages,
-                new CreateIndexModel<MongoTransportMessageDocument>(
-                    Builders<MongoTransportMessageDocument>.IndexKeys
-                        .Ascending(item => item.Queue)
-                        .Ascending(item => item.AvailableAtUtc)
-                        .Ascending(item => item.CreatedAtUtc),
-                    new CreateIndexOptions { Name = $"{_options.MessageCollection}_claim_idx" }),
-                replaceConflicting: false,
-                cancellationToken).ConfigureAwait(false);
-            await MongoIndexes.CreateOrAcceptEquivalentAsync(
-                _leaseMessages,
-                new CreateIndexModel<MongoTransportMessageDocument>(
-                    Builders<MongoTransportMessageDocument>.IndexKeys.Ascending(item => item.CreatedAtUtc),
-                    new CreateIndexOptions { Name = $"{_options.MessageCollection}_created_idx" }),
-                replaceConflicting: false,
-                cancellationToken).ConfigureAwait(false);
-            _created = true;
+            return await BoundedCall.RunAsync(call, limit, what, cancellationToken, Clock).ConfigureAwait(false);
         }
-        finally
+        catch (TimeoutException ex) when (ex.InnerException is TimeoutException && _database.Client?.Cluster?.Description is { } servers)
         {
-            _ensureGate.Release();
+            throw new TimeoutException($"{ex.Message} The driver's view of the servers is {servers}.", ex.InnerException);
+        }
+    }
+
+    /// <summary>
+    /// Does the first use's work once: claims the collection, and creates or checks its indexes. Whoever comes
+    /// meanwhile waits for the same attempt and shares its failure (see <see cref="FirstUseGate"/>).
+    /// </summary>
+    public Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
+        // Not short-circuited on AutoCreateIndexes/UseOwnershipLedger both being off: the
+        // read-only index check still runs once, and _created then keeps this cheap.
+        => _created ? Task.CompletedTask : _firstUse.RunAsync(() => _created, FirstUseAsync, cancellationToken);
+
+    private async Task FirstUseAsync(CancellationToken cancellationToken)
+    {
+        // Persisted cross-host ownership, independent of AutoCreateIndexes: see
+        // MongoOwnershipLedger.
+        if (_options.UseOwnershipLedger)
+        {
+            await CallAsync(
+                async token =>
+                {
+                    await MongoOwnershipLedger.ClaimAsync(
+                        _database,
+                        "MongoDB transport",
+                        [(_options.MessageCollection, nameof(_options.MessageCollection))],
+                        token).ConfigureAwait(false);
+                    return true;
+                },
+                _writeTimeLimit + AnswerGrace,
+                "The MongoDB transport's claim of its collection",
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        if (!_options.AutoCreateIndexes)
+        {
+            // Channel / flow-store parity: verify (read-only, warn-only) instead of skipping
+            // silently. A missing claim index turned every claim into a full collection scan
+            // per poll tick, per subscriber, with no error and no log line.
+            await WarnIfClaimIndexMissingAsync(cancellationToken).ConfigureAwait(false);
+            _created = true;
+            return;
+        }
+
+        // On a large collection an index takes as long as it takes, and nothing here needs to wait for that:
+        // a publish does not use one, and a claim is only slower without. A failure that comes at once
+        // (no right to create indexes, another index in the way) still fails the first use.
+        if (_indexWork is not { IsCompleted: false } work)
+        {
+            work = _indexWork = CreateIndexesAsync(_lifetimeToken);
+            // Observed here, for a caller who leaves before it has failed.
+            _ = work.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        try
+        {
+            await work.WaitAsync(CommandTimeLimit, Clock, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!work.IsCompleted)
+        {
+            SafeLog.Try((Logger: _logger, Database: _database.DatabaseNamespace.DatabaseName, _options.MessageCollection), static state => state.Logger?.LogWarning(
+                "The MongoDB transport's indexes on {Database}.{Collection} are still being built after {Limit}. Publishing and " +
+                "consuming go on meanwhile; until the claim index is ready every claim searches the whole collection.",
+                state.Database,
+                state.MessageCollection,
+                CommandTimeLimit));
+            // Before the report, which takes it back when the work fails. By now it may have failed already.
+            _created = true;
+            _ = ReportIndexWorkAsync(work);
+            return;
+        }
+
+        _created = true;
+    }
+
+    private async Task CreateIndexesAsync(CancellationToken cancellationToken)
+    {
+        // Through the lease handle's w=1, like the claim itself: createIndexes carries the
+        // handle's write concern, so under the bounded majority a host that started
+        // during a replication stall could fail EnsureCreated — which every claim runs first —
+        // and could not claim through the very stall the lease handle exists to ride out. Index
+        // DDL is idempotent, and a build a failover rolled back simply reruns on the next start.
+        // An equivalent index under another name — the default-named one the
+        // AutoCreateIndexes = false warning prescribes — is accepted (see MongoIndexes).
+        await MongoIndexes.CreateOrAcceptEquivalentAsync(
+            _leaseMessages,
+            new CreateIndexModel<MongoTransportMessageDocument>(
+                Builders<MongoTransportMessageDocument>.IndexKeys
+                    .Ascending(item => item.Queue)
+                    .Ascending(item => item.AvailableAtUtc)
+                    .Ascending(item => item.CreatedAtUtc),
+                new CreateIndexOptions { Name = $"{_options.MessageCollection}_claim_idx" }),
+            replaceConflicting: false,
+            cancellationToken).ConfigureAwait(false);
+        await MongoIndexes.CreateOrAcceptEquivalentAsync(
+            _leaseMessages,
+            new CreateIndexModel<MongoTransportMessageDocument>(
+                Builders<MongoTransportMessageDocument>.IndexKeys.Ascending(item => item.CreatedAtUtc),
+                new CreateIndexOptions { Name = $"{_options.MessageCollection}_created_idx" }),
+            replaceConflicting: false,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Says how index work ended that the first use did not wait for. After a failure the next use tries again.</summary>
+    private async Task ReportIndexWorkAsync(Task work)
+    {
+        try
+        {
+            await work.ConfigureAwait(false);
+            SafeLog.Try((Logger: _logger, Database: _database.DatabaseNamespace.DatabaseName, _options.MessageCollection), static state => state.Logger?.LogInformation(
+                "The MongoDB transport's indexes on {Database}.{Collection} are ready.",
+                state.Database,
+                state.MessageCollection));
+        }
+        catch (Exception) when (_lifetimeToken.IsCancellationRequested)
+        {
+            // The store was disposed; a build that has begun goes on without it.
+        }
+        catch (Exception ex)
+        {
+            _created = false;
+            SafeLog.Try((Logger: _logger, Error: ex, Database: _database.DatabaseNamespace.DatabaseName, _options.MessageCollection), static state => state.Logger?.LogWarning(
+                state.Error,
+                "The MongoDB transport could not create its indexes on {Database}.{Collection}; the next publish or claim tries again. " +
+                "Until the claim index exists every claim searches the whole collection.",
+                state.Database,
+                state.MessageCollection));
         }
     }
 
@@ -188,8 +323,15 @@ internal sealed class MongoDbTransportStore : IDisposable
             List<BsonDocument> indexes;
             try
             {
-                using var cursor = await _messages.Indexes.ListAsync(cancellationToken).ConfigureAwait(false);
-                indexes = await cursor.ToListAsync(cancellationToken).ConfigureAwait(false);
+                indexes = await CallAsync(
+                    async token =>
+                    {
+                        using var cursor = await _messages.Indexes.ListAsync(token).ConfigureAwait(false);
+                        return await cursor.ToListAsync(token).ConfigureAwait(false);
+                    },
+                    CommandTimeLimit,
+                    "The MongoDB transport's list of its indexes",
+                    cancellationToken).ConfigureAwait(false);
             }
             catch (MongoCommandException ex) when (ex.Code == 26)
             {
@@ -228,7 +370,8 @@ internal sealed class MongoDbTransportStore : IDisposable
 
     /// <summary>
     /// Publishes a queue document. The caller supplies the id so a retried publish is idempotent —
-    /// a duplicate-key insert is treated as success rather than enqueuing the same job twice.
+    /// a duplicate-key insert is treated as success rather than enqueuing the same job twice — and, when it
+    /// repeats one, the same <paramref name="session"/> for every attempt (see <see cref="StartSession"/>).
     /// </summary>
     public async Task PublishAsync(
         Guid id,
@@ -236,12 +379,13 @@ internal sealed class MongoDbTransportStore : IDisposable
         string payload,
         IReadOnlyDictionary<string, string>? headers,
         CancellationToken cancellationToken,
-        TimeSpan? delay = null)
+        TimeSpan? delay = null,
+        IClientSessionHandle? session = null)
     {
         // Read here, before the first await (see DbAmbientTransaction.Current). The driver joins no
         // System.Transactions transaction; the prune keeps to the same rule as in the other stores.
         var ambient = DbAmbientTransaction.Current;
-        await InsertAsync(id, queue, payload, headers, deadLetterReason: null, cancellationToken, delay).ConfigureAwait(false);
+        await InsertAsync(id, queue, payload, headers, deadLetterReason: null, cancellationToken, delay, session).ConfigureAwait(false);
 
         // The document is committed: nothing after this line may fail the publish. A prune that
         // threw (a connection error, the caller's token firing mid-delete) reported a FAILED
@@ -258,6 +402,22 @@ internal sealed class MongoDbTransportStore : IDisposable
             cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// A session for all attempts of one publish; to start one is no round trip. The driver numbers the writes
+    /// of a session, and the server refuses one whose number is lower than that of a write it has begun since
+    /// (<c>TransactionTooOld</c>). So an attempt that was given up and reaches the server late, held back by the
+    /// network or sent once more by the driver itself, cannot re-create a job that a later attempt has brought
+    /// and that has been run and acknowledged by then. Numbers need retryable writes, the driver's default, and
+    /// a replica set or a sharded cluster; elsewhere the server's time limit is what there is.
+    /// </summary>
+    internal IClientSessionHandle? StartSession()
+        => _database.Client?.StartSession(new ClientSessionOptions { CausalConsistency = false });
+
+    /// <remarks>
+    /// Without an index that serves it a claim reads the whole collection, and once that takes longer than the
+    /// limit the server ends every claim before it has found a document: the queue would stand still. So the next
+    /// one gets twice the time, until one gets through, and the log says what is missing.
+    /// </remarks>
     public async Task<MongoDbTransportDelivery?> TryClaimAsync(string queue, TimeSpan lockTimeout, CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
@@ -278,16 +438,52 @@ internal sealed class MongoDbTransportStore : IDisposable
             // no dead-letter record. An explicit simple collation cannot use an index built with a
             // folding one, so correctness costs a scan there; the default (bare) collection is
             // unaffected.
-            var raw = await _rawLeaseMessages.FindOneAndUpdateAsync(
-                BuildClaimFilter(queue),
-                BuildClaimUpdate(lockId, lockTimeout),
-                new FindOneAndUpdateOptions<BsonDocument>
-                {
-                    Sort = ClaimSort,
-                    ReturnDocument = ReturnDocument.After,
-                    Collation = Collation.Simple
-                },
-                cancellationToken).ConfigureAwait(false);
+            //
+            // The server is told the time limit too: one that is slow rather than gone would go on taking the
+            // claims given up here, each at the cost of a delivery attempt, until it buried jobs that never ran.
+            var cutShort = Volatile.Read(ref _claimsCutShort);
+            var timeLimit = ClaimTimeLimit(lockTimeout, cutShort);
+            var started = Clock.GetTimestamp();
+            BsonDocument? raw;
+            try
+            {
+                raw = await CallAsync(
+                    token => _rawLeaseMessages.FindOneAndUpdateAsync(
+                        BuildClaimFilter(queue),
+                        BuildClaimUpdate(lockId, lockTimeout),
+                        new FindOneAndUpdateOptions<BsonDocument>
+                        {
+                            Sort = ClaimSort,
+                            ReturnDocument = ReturnDocument.After,
+                            Collation = Collation.Simple,
+                            MaxTime = timeLimit
+                        },
+                        token),
+                    timeLimit + AnswerGrace,
+                    "The MongoDB transport's claim",
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (MongoExecutionTimeoutException ex) when (Clock.GetElapsedTime(started) >= timeLimit / 2)
+            {
+                // It did use its time (a refusal that comes at once is left to the subscriber's backoff), and
+                // nothing was claimed.
+                Interlocked.CompareExchange(ref _claimsCutShort, cutShort + 1, cutShort);
+                SafeLog.Try((Self: this, Error: ex, Queue: queue, Limit: timeLimit, Next: ClaimTimeLimit(lockTimeout, cutShort + 1)), static state => state.Self._logger?.LogWarning(
+                    state.Error,
+                    "A claim on MongoDB queue {Queue} searched {Database}.{Collection} for {Limit} without finding its document, and the server " +
+                    "ended it; the next one gets {NextLimit}. Usually no index serves the claim: create one on (queue, available_at, created_at) " +
+                    "with the simple collation. Until then the queue is consumed only as fast as the collection can be searched.",
+                    state.Queue,
+                    state.Self._database.DatabaseNamespace.DatabaseName,
+                    state.Self._options.MessageCollection,
+                    state.Limit,
+                    state.Next));
+                continue;
+            }
+
+            var took = Clock.GetElapsedTime(started);
+            if (cutShort > 0 && took < ClaimTimeLimit(lockTimeout, cutShort: 0))
+                Interlocked.CompareExchange(ref _claimsCutShort, 0, cutShort);
             if (raw is null)
                 return null;
 
@@ -304,11 +500,24 @@ internal sealed class MongoDbTransportStore : IDisposable
             try
             {
                 claimed = BsonSerializer.Deserialize<MongoTransportMessageDocument>(raw);
-                break;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                await BuryUnreadableAsync(raw, lockId, queue, ex).ConfigureAwait(false);
+                await BuryUnreadableAsync(raw, lockId, lockTimeout, queue, ex).ConfigureAwait(false);
+                continue;
+            }
+
+            // The lease began when the server started to search, not when it answered. After a third of it the
+            // heartbeat would renew it, so a claim that took longer is renewed before its job starts, which also
+            // shows whether a peer has taken the document over: then it is that one's, and the next is claimed.
+            if (took < lockTimeout / 3
+                || await CallAsync(
+                    token => RenewLeaseAsync(claimed.Id, lockId, lockTimeout, token).AsTask(),
+                    CommandTimeLimit,
+                    "The MongoDB transport's confirmation of a claim",
+                    cancellationToken).ConfigureAwait(false))
+            {
+                break;
             }
         }
 
@@ -331,15 +540,16 @@ internal sealed class MongoDbTransportStore : IDisposable
             headers = copied;
         }
 
+        var limits = new DbSettlementLimits(lockTimeout);
         return new MongoDbTransportDelivery(
             claimed.Id,
             claimed.Queue,
             claimed.Payload,
             headers,
             claimed.Attempts,
-            () => AckAsync(claimed.Id, lockId),
-            delay => NakAsync(claimed.Id, lockId, delay),
-            (exception, deleteOriginal, token) => DeadLetterAsync(claimed.Id, lockId, queue, claimed.Payload, headers, exception, deleteOriginal, token),
+            () => AckAsync(claimed.Id, lockId, limits),
+            delay => NakAsync(claimed.Id, lockId, limits, delay),
+            (exception, deleteOriginal, token) => DeadLetterAsync(claimed.Id, lockId, limits, queue, claimed.Payload, headers, exception, deleteOriginal, token),
             token => RenewLeaseAsync(claimed.Id, lockId, lockTimeout, token));
     }
 
@@ -416,12 +626,12 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// document and why it could not be read before the failure propagates, so a burial that
     /// fails on every claim (a dead-letter copy over the document size limit) still names it.
     /// </summary>
-    private async Task BuryUnreadableAsync(BsonDocument raw, Guid lockId, string queue, Exception error)
+    private async Task BuryUnreadableAsync(BsonDocument raw, Guid lockId, TimeSpan lockTimeout, string queue, Exception error)
     {
         var rawId = raw.GetValue("_id", BsonNull.Value);
         try
         {
-            await BuryUnreadableCoreAsync(raw, rawId, lockId, queue, error).ConfigureAwait(false);
+            await BuryUnreadableCoreAsync(raw, rawId, lockId, lockTimeout, queue, error).ConfigureAwait(false);
         }
         catch (Exception buryFailure)
         {
@@ -437,7 +647,7 @@ internal sealed class MongoDbTransportStore : IDisposable
         }
     }
 
-    private async Task BuryUnreadableCoreAsync(BsonDocument raw, BsonValue rawId, Guid lockId, string queue, Exception error)
+    private async Task BuryUnreadableCoreAsync(BsonDocument raw, BsonValue rawId, Guid lockId, TimeSpan lockTimeout, string queue, Exception error)
     {
         var reason = $"The document could not be read as a transport message: {DbDeadLetterReason.For(error)}";
 
@@ -467,12 +677,16 @@ internal sealed class MongoDbTransportStore : IDisposable
         // By _id, the one of the two that is indexed: a delete on lock_id alone would read the whole
         // collection, dead letters kept for good included, for every unreadable document. lock_id
         // is the fence.
-        await _rawLeaseMessages.DeleteOneAsync(
-            new BsonDocument
-            {
-                ["_id"] = rawId,
-                ["lock_id"] = new BsonBinaryData(lockId, GuidRepresentation.Standard)
-            },
+        await CallAsync(
+            token => _rawLeaseMessages.DeleteOneAsync(
+                new BsonDocument
+                {
+                    ["_id"] = rawId,
+                    ["lock_id"] = new BsonBinaryData(lockId, GuidRepresentation.Standard)
+                },
+                token),
+            new DbSettlementLimits(lockTimeout).Next(),
+            "The MongoDB transport's removal of an unreadable document",
             CancellationToken.None).ConfigureAwait(false);
 
         SafeLog.Try(() =>
@@ -532,24 +746,39 @@ internal sealed class MongoDbTransportStore : IDisposable
         IReadOnlyDictionary<string, string>? headers,
         string? deadLetterReason,
         CancellationToken cancellationToken,
-        TimeSpan? delay = null)
+        TimeSpan? delay = null,
+        IClientSessionHandle? session = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+
+        // findOneAndUpdate, because it is the write that takes a limit for the server. Without one, a server that
+        // is slow rather than gone would get round to a write given up here when the job that its repetition
+        // brought has run and been acknowledged, and would create it anew.
+        var filter = Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.Id, id);
+        var update = BuildInsertPipeline(queue, payload, headers, deadLetterReason, delay);
+        var options = new FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>
+        {
+            IsUpsert = true,
+            Projection = Builders<MongoTransportMessageDocument>.Projection.Include(item => item.Id),
+            MaxTime = _writeTimeLimit
+        };
         try
         {
-            await _messages.UpdateOneAsync(
-                Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.Id, id),
-                BuildInsertPipeline(queue, payload, headers, deadLetterReason, delay),
-                new UpdateOptions { IsUpsert = true },
+            await CallAsync(
+                token => session is null
+                    ? _messages.FindOneAndUpdateAsync(filter, update, options, token)
+                    : _messages.FindOneAndUpdateAsync(session, filter, update, options, token),
+                _writeTimeLimit + AnswerGrace,
+                "The MongoDB transport's write of a queue document",
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
+        catch (MongoCommandException ex) when (ex.Code is 11000 or 11001 or 12582)
         {
             // Two concurrent upserts of one id can both attempt the insert; the loser's
             // duplicate-key error is the outcome the caller asked for (a retried publish found the
             // document already present): idempotent success.
         }
-        catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex))
+        catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex) || IsReplicationWaitCutShort(ex))
         {
             // The upsert applied on the primary — subscribers claim from there, so the job will
             // run — and only its majority acknowledgement timed out. Reporting it failed made the
@@ -569,6 +798,19 @@ internal sealed class MongoDbTransportStore : IDisposable
                 state.Queue));
         }
     }
+
+    /// <summary>
+    /// Whether the server's time limit (<c>maxTimeMS</c>) ended the wait for the majority rather than the write:
+    /// the reply then says that the write is done, and <c>MaxTimeMSExpired</c> in the place of a lapsed
+    /// <c>wtimeout</c>. A write that was itself ended by the limit fails as a whole.
+    /// </summary>
+    private static bool IsReplicationWaitCutShort(Exception exception)
+        => exception is MongoWriteConcernException { WriteConcernResult.Response: { } response }
+           && response.TryGetValue("writeConcernError", out var error)
+           && error is BsonDocument details
+           && details.TryGetValue("code", out var code)
+           && code.IsNumeric
+           && code.ToInt32() == 50;
 
     /// <summary>
     /// Upsert pipeline for a queue document. <c>available_at</c> and <c>created_at</c> — the claim
@@ -630,23 +872,24 @@ internal sealed class MongoDbTransportStore : IDisposable
         });
     }
 
-    private async ValueTask AckAsync(Guid id, Guid lockId)
-    {
-        await _leaseMessages.DeleteOneAsync(
-            Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.Id, id)
-            & Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.LockId, lockId),
+    private async ValueTask AckAsync(Guid id, Guid lockId, DbSettlementLimits limits)
+        => await CallAsync(
+            token => _leaseMessages.DeleteOneAsync(ClaimedBy(id, lockId), token),
+            limits.Next(),
+            "The MongoDB transport's ACK",
             CancellationToken.None).ConfigureAwait(false);
-    }
 
-    private async ValueTask NakAsync(Guid id, Guid lockId, TimeSpan delay)
-    {
-        await _leaseMessages.UpdateOneAsync(
-            Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.Id, id)
-            & Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.LockId, lockId),
-            BuildNakUpdate(delay),
-            options: null,
+    private async ValueTask NakAsync(Guid id, Guid lockId, DbSettlementLimits limits, TimeSpan delay)
+        => await CallAsync(
+            token => _leaseMessages.UpdateOneAsync(ClaimedBy(id, lockId), BuildNakUpdate(delay), options: null, token),
+            limits.Next(),
+            "The MongoDB transport's release of a claim",
             CancellationToken.None).ConfigureAwait(false);
-    }
+
+    /// <summary>The document for as long as the claim that took it under <paramref name="lockId"/> is the last one.</summary>
+    private static FilterDefinition<MongoTransportMessageDocument> ClaimedBy(Guid id, Guid lockId)
+        => Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.Id, id)
+           & Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.LockId, lockId);
 
     // The token is the heartbeat's per-attempt bound: the driver's socket timeout is infinite by
     // default, so a renew hung on a dead connection or a failover never came back and the lease
@@ -654,8 +897,7 @@ internal sealed class MongoDbTransportStore : IDisposable
     private async ValueTask<bool> RenewLeaseAsync(Guid id, Guid lockId, TimeSpan lockTimeout, CancellationToken cancellationToken)
     {
         var result = await _leaseMessages.UpdateOneAsync(
-            Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.Id, id)
-            & Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.LockId, lockId),
+            ClaimedBy(id, lockId),
             BuildRenewUpdate(lockTimeout),
             options: null,
             cancellationToken).ConfigureAwait(false);
@@ -689,6 +931,7 @@ internal sealed class MongoDbTransportStore : IDisposable
     private async ValueTask<bool> DeadLetterAsync(
         Guid id,
         Guid lockId,
+        DbSettlementLimits limits,
         string sourceQueue,
         string payload,
         IReadOnlyDictionary<string, string> headers,
@@ -699,7 +942,7 @@ internal sealed class MongoDbTransportStore : IDisposable
         if (!_options.DeadLetterEnabled)
         {
             if (deleteOriginal)
-                await AckAsync(id, lockId).ConfigureAwait(false);
+                await AckAsync(id, lockId, limits).ConfigureAwait(false);
             return true;
         }
 
@@ -750,9 +993,10 @@ internal sealed class MongoDbTransportStore : IDisposable
             // by dead-letter retention, and strictly better than losing the only record. (The SQL
             // siblings avoid the dilemma by making delete+insert one atomic statement; standalone
             // MongoDB has no equivalent.)
-            var removed = await _leaseMessages.DeleteOneAsync(
-                Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.Id, id)
-                & Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.LockId, lockId),
+            var removed = await CallAsync(
+                token => _leaseMessages.DeleteOneAsync(ClaimedBy(id, lockId), token),
+                limits.Next(),
+                "The MongoDB transport's removal of a dead-lettered document",
                 CancellationToken.None).ConfigureAwait(false);
 
             if (removed.DeletedCount == 0)
@@ -786,16 +1030,23 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// <paramref name="queue"/>. Runs until cancellation or a stream error; callers treat the wake
     /// as an optimization over <see cref="MongoDbSubscriberOptions.EmptyPollDelay"/> polling.
     /// <paramref name="onWatching"/> runs once the stream is open: it has no resume point, so it
-    /// never reports a document inserted before that.
+    /// never reports a document inserted before that. A stream whose connection has gone silent ends with a
+    /// <see cref="TimeoutException"/> (see <see cref="StreamTimeLimit"/>).
     /// </summary>
     public async Task WatchQueueAsync(string queue, Func<Task> onNotification, CancellationToken cancellationToken, Action? onWatching = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        using var cursor = await _messages.WatchAsync(
-            BuildQueueWatchPipeline(queue),
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        using var cursor = await CallAsync(
+            token => _messages.WatchAsync(BuildQueueWatchPipeline(queue), cancellationToken: token),
+            CommandTimeLimit,
+            "The opening of the MongoDB transport's change stream",
+            cancellationToken).ConfigureAwait(false);
         onWatching?.Invoke();
-        while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
+        while (await CallAsync(
+            cursor.MoveNextAsync,
+            StreamTimeLimit,
+            "The wait for an answer from the MongoDB transport's change stream",
+            cancellationToken).ConfigureAwait(false))
         {
             foreach (var change in cursor.Current)
             {
@@ -877,16 +1128,24 @@ internal sealed class MongoDbTransportStore : IDisposable
         // collection collation this prune matched live-queue documents whose name differed only
         // by case. The delete re-applies the eligibility filter to the ids it was handed.
         var eligible = BuildDeadLetterPruneFilter(_options.DeadLetterQueue, retention);
-        var ids = await _leaseMessages.Find(eligible, new FindOptions { Collation = Collation.Simple })
-            .Project(item => item.Id)
-            .Limit(OpportunisticPrune.BatchSize)
-            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        var ids = await CallAsync(
+            token => _leaseMessages.Find(eligible, new FindOptions { Collation = Collation.Simple })
+                .Project(item => item.Id)
+                .Limit(OpportunisticPrune.BatchSize)
+                .ToListAsync(token),
+            CommandTimeLimit,
+            "The MongoDB transport's search for expired dead letters",
+            cancellationToken).ConfigureAwait(false);
         if (ids.Count == 0)
             return 0;
 
-        var result = await _leaseMessages.DeleteManyAsync(
-            Builders<MongoTransportMessageDocument>.Filter.In(item => item.Id, ids) & eligible,
-            new DeleteOptions { Collation = Collation.Simple },
+        var result = await CallAsync(
+            token => _leaseMessages.DeleteManyAsync(
+                Builders<MongoTransportMessageDocument>.Filter.In(item => item.Id, ids) & eligible,
+                new DeleteOptions { Collation = Collation.Simple },
+                token),
+            CommandTimeLimit,
+            "The MongoDB transport's removal of expired dead letters",
             cancellationToken).ConfigureAwait(false);
         return result.IsAcknowledged ? (int)result.DeletedCount : 0;
     }
@@ -929,9 +1188,12 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// </summary>
     public void Dispose()
     {
+        if (_lifetime.IsCancellationRequested)
+            return;
+
         _lifetime.Cancel();
         _lifetime.Dispose();
-        _ensureGate.Dispose();
+        _firstUse.Dispose();
         (_ownedClient as IDisposable)?.Dispose();
     }
 }

@@ -13,8 +13,8 @@ namespace AsyncResponse.Tests;
 /// Settlement edges of the RabbitMQ dispatchers, publish-channel reuse in the worker transport and
 /// header rendering in the correlation-id extractor that the main RabbitMQ suites do not reach:
 /// failed ACKs after a handler or a park, a stop landing inside the park backoff, dead-letter copies
-/// that wait for (or give up on) the next attempt's channel, the shutdown reserve lapsing on the
-/// publish gate, and the drain's handling of a worker that faulted outside its handler guard.
+/// that do not depend on the subscriber's channel, the shutdown reserve spent on one copy, and the
+/// drain's handling of a worker that faulted outside its handler guard.
 /// </summary>
 public class RabbitMqCoverageGapTests
 {
@@ -107,7 +107,8 @@ public class RabbitMqCoverageGapTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 2 },
             new GapLogger(),
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("payload", DeathCount(2), deliveryTag: 4, redelivered: true), channel, CancellationToken.None);
 
@@ -144,7 +145,8 @@ public class RabbitMqCoverageGapTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 2 },
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("payload", DeathCount(2), deliveryTag: 8, redelivered: true), channel, stop.Token)
             .WaitAsync(Wait);
@@ -165,7 +167,8 @@ public class RabbitMqCoverageGapTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 2 },
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("payload", DeathCount(2), deliveryTag: 9, redelivered: true), channel, CancellationToken.None);
 
@@ -230,7 +233,8 @@ public class RabbitMqCoverageGapTests
             subscriber,
             new GapLogger(),
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("payload", properties, deliveryTag: 21), channel, CancellationToken.None);
         var context = await notified.Task.WaitAsync(Wait);
@@ -239,11 +243,12 @@ public class RabbitMqCoverageGapTests
     }
 
     [Fact]
-    public async Task Queued_DeadLetter_WithNoOpenChannelAttachedInTime_GivesUpAndStillNotifies()
+    public async Task Queued_DeadLetter_WithTheSubscribersChannelClosed_StillWritesTheCopy()
     {
-        // The channel the delivery arrived on closed and no subscriber attempt attached a new one
-        // within the (short) channel wait: no copy, one error, and OnBackgroundFailure still runs.
+        // Round 69: the copy goes out on a connection of its own. It used to need the subscriber's channel, and
+        // with none attached within twice the retry delay the already-ACKed job was lost with one log line.
         var channel = new GapChannel();
+        var copies = new GapChannel();
         var logger = new GapLogger();
         var notified = new TaskCompletionSource<RabbitMqBackgroundFailureContext>(TaskCreationOptions.RunContinuationsAsynchronously);
         var subscriber = EnqueueSubscriber();
@@ -259,91 +264,47 @@ public class RabbitMqCoverageGapTests
                 channel.Open = false;
                 throw new InvalidOperationException("handler boom");
             },
-            new RabbitMqAsyncResponseOptions
-            {
-                DeadLetterExchange = "dlx",
-                SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(10),
-                SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(20)
-            },
+            new RabbitMqAsyncResponseOptions { DeadLetterExchange = "dlx" },
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: copies);
 
         await dispatcher.HandleAsync(Delivery("payload", deliveryTag: 5), channel, CancellationToken.None);
         var context = await notified.Task.WaitAsync(Wait);
 
         Assert.Equal(5UL, context.DeliveryTag);
         Assert.Empty(channel.Publishes);
-        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error
-            && e.Message.Contains("Cannot dead-letter already-ACKed RabbitMQ delivery 5", StringComparison.Ordinal)
-            && e.Message.Contains("no new one was attached", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public async Task Queued_ChannelDyingUnderTheDeadLetterPublish_RetriesOnTheNextAttemptsChannel()
-    {
-        // The attached channel dies mid-publish: the copy waits for the NEXT attach (not the one
-        // that already happened) and lands on the rebuilt attempt's channel.
-        var first = new GapChannel();
-        first.OnPublish = (_, _) =>
-        {
-            first.Open = false;
-            throw new InvalidOperationException("channel closed under the publish");
-        };
-        var second = new GapChannel();
-        var logger = new GapLogger();
-        var notified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var subscriber = EnqueueSubscriber();
-        subscriber.OnBackgroundFailure = _ =>
-        {
-            notified.TrySetResult();
-            return ValueTask.CompletedTask;
-        };
-
-        await using var dispatcher = RabbitMqMessageDispatcher.Create(
-            (_, _) => throw new InvalidOperationException("handler boom"),
-            new RabbitMqAsyncResponseOptions { DeadLetterExchange = "dlx" },
-            subscriber,
-            logger,
-            "worker.q",
-            RabbitMqSubscriberRole.Worker);
-
-        using var firstAttempt = dispatcher.AttachChannel(first);
-        await dispatcher.HandleAsync(Delivery("payload", deliveryTag: 6), first, CancellationToken.None);
-
-        // Read 1: the publish's exception filter; read 2: the channel wait, which then parks on a
-        // fresh attach signal while holding the attach gate. Attaching now wakes exactly that wait.
-        await first.SecondClosedRead.Task.WaitAsync(Wait);
-        using var secondAttempt = dispatcher.AttachChannel(second);
-        await notified.Task.WaitAsync(Wait);
-
-        var copy = Assert.Single(second.Publishes);
-        Assert.Equal("dlx", copy.Exchange);
-        Assert.Empty(first.Publishes);
-        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Debug
-            && e.Message.Contains("closed while dead-lettering already-ACKed RabbitMQ delivery 6", StringComparison.Ordinal));
+        Assert.Equal("dlx", Assert.Single(copies.Publishes).Exchange);
     }
 
     // ---------- QueuedRabbitMqMessageDispatcher: drain lapse ----------
 
     [Fact]
-    public async Task Queued_DrainLapse_ReserveSpentOnThePublishGate_CountsTheRestAndAWorkerBuriesItLater()
+    public async Task Queued_DrainLapse_ReserveSpentOnOneCopy_CountsTheRestAndAWorkerBuriesItLater()
     {
-        // Worker holds the dead-letter publish gate (its copy of d1 is stuck on the broker) through
-        // the drain. The reserve then lapses while d2's burial waits for that gate — no copy, an
-        // error — and d3, never reached, is counted. Once the worker frees up it buries d3 itself.
+        // The worker's copy of d1 is stuck on the broker through the drain. The reserve then goes into the
+        // copy of d2, which is confirmed only after it has lapsed, and d3, never reached, is counted. Once
+        // the worker frees up it buries d3 itself.
         var publishEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePublish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var publishes = 0;
         var channel = new GapChannel
         {
-            OnPublish = async (_, _) =>
+            OnPublish = async (_, cancellationToken) =>
             {
-                if (Interlocked.Increment(ref publishes) == 1)
+                switch (Interlocked.Increment(ref publishes))
                 {
-                    publishEntered.TrySetResult();
-                    await releasePublish.Task;
+                    case 1:
+                        publishEntered.TrySetResult();
+                        await releasePublish.Task;
+                        break;
+                    case 2:
+                        // The token ends at half the reserve; as long again and the reserve is over.
+                        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                        await Task.Delay(TimeSpan.FromMilliseconds(200), CancellationToken.None);
+                        break;
                 }
             }
         };
@@ -370,7 +331,8 @@ public class RabbitMqCoverageGapTests
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("m1", deliveryTag: 1), channel, CancellationToken.None);
         await publishEntered.Task.WaitAsync(Wait);
@@ -379,9 +341,6 @@ public class RabbitMqCoverageGapTests
 
         await dispatcher.DisposeAsync().AsTask().WaitAsync(Wait);
 
-        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error
-            && e.Message.Contains("Cannot dead-letter already-ACKed RabbitMQ delivery 2", StringComparison.Ordinal)
-            && e.Message.Contains("shutdown budget ran out", StringComparison.Ordinal));
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error
             && e.Message.StartsWith("1 already-ACKed RabbitMQ deliveries on worker.q were neither handled nor dead-lettered", StringComparison.Ordinal));
 
@@ -394,7 +353,7 @@ public class RabbitMqCoverageGapTests
         List<GapChannel.Publish> copies;
         lock (channel.Publishes)
             copies = [.. channel.Publishes];
-        Assert.Equal(["m1", "m3"], copies.Select(p => Encoding.UTF8.GetString(p.Body.Span)).Order(StringComparer.Ordinal));
+        Assert.Equal(["m1", "m2", "m3"], copies.Select(p => Encoding.UTF8.GetString(p.Body.Span)).Order(StringComparer.Ordinal));
         var lapsedCopy = copies.Single(p => Encoding.UTF8.GetString(p.Body.Span) == "m3");
         Assert.StartsWith(
             RabbitMqMessageDispatcher.DrainLapsedAfterCommitReason,
@@ -410,7 +369,8 @@ public class RabbitMqCoverageGapTests
         // Synchronous continuations: the observing continuation runs inside SetException below.
         var hangingCallback = new TaskCompletionSource();
         var logger = new GapLogger();
-        var subscriber = EnqueueSubscriber(drain: TimeSpan.FromMilliseconds(400));
+        // A quarter of it is the reserve the callback outlives. It must get that far on a slow machine too.
+        var subscriber = EnqueueSubscriber(drain: TimeSpan.FromSeconds(4));
         subscriber.OnBackgroundFailure = context => context.DeliveryTag == 2
             ? new ValueTask(hangingCallback.Task)
             : ValueTask.CompletedTask;
@@ -472,7 +432,8 @@ public class RabbitMqCoverageGapTests
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("m1", deliveryTag: 1), channel, CancellationToken.None);
         await started.Task.WaitAsync(Wait);
@@ -553,6 +514,7 @@ public class RabbitMqCoverageGapTests
             reported.TrySetResult(context);
             return ValueTask.CompletedTask;
         };
+        var channel = new GapChannel { OnPublish = static (_, _) => throw new InvalidOperationException("dead-letter publish boom") };
         var dispatcher = RabbitMqMessageDispatcher.Create(
             (delivery, _) =>
             {
@@ -565,8 +527,8 @@ public class RabbitMqCoverageGapTests
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
-        var channel = new GapChannel { OnPublish = static (_, _) => throw new InvalidOperationException("dead-letter publish boom") };
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("m1", deliveryTag: 1), channel, CancellationToken.None);
         await dispatcher.HandleAsync(Delivery("m2", deliveryTag: 2), channel, CancellationToken.None);
@@ -789,9 +751,8 @@ public class RabbitMqCoverageGapTests
     /// is an ordinary message), so the test does not depend on whether an activity listener is on.
     /// </summary>
 
-    private sealed class GapChannel : IRabbitMqChannel
+    private sealed class GapChannel : IRabbitMqChannel, IRabbitMqCopyPublisher
     {
-        private int _closedReads;
         private volatile bool _open = true;
 
         public bool Open
@@ -800,21 +761,10 @@ public class RabbitMqCoverageGapTests
             set => _open = value;
         }
 
-        /// <summary>Completed on the second read of <see cref="IsOpen"/> that returns false.</summary>
-        public TaskCompletionSource SecondClosedRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool IsOpen => _open;
 
-        public bool IsOpen
-        {
-            get
-            {
-                if (_open)
-                    return true;
-
-                if (Interlocked.Increment(ref _closedReads) == 2)
-                    SecondClosedRead.TrySetResult();
-                return false;
-            }
-        }
+        Task IRabbitMqCopyPublisher.PublishAsync(string exchange, string routingKey, BasicProperties properties, ReadOnlyMemory<byte> body, RabbitMqPublishKind kind, CancellationToken cancellationToken)
+            => BasicPublishAsync(exchange, routingKey, properties, body, cancellationToken).AsTask();
 
         public List<ulong> Acks { get; } = [];
         public List<(ulong DeliveryTag, bool Requeue)> Nacks { get; } = [];

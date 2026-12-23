@@ -54,7 +54,9 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         IOptions<PostgreSqlAsyncResponseTransportOptions> options,
         ILogger<PostgreSqlTransportStore>? logger = null)
     {
-        _dataSource = dataSource;
+        // Every statement here writes, or listens for a write, and with several hosts Npgsql otherwise takes
+        // the first that answers: after a failover that can be the old primary, now a standby.
+        _dataSource = dataSource is NpgsqlMultiHostDataSource hosts ? hosts.WithTargetSession(TargetSessionAttributes.Primary) : dataSource;
         _options = options.Value;
         _logger = logger;
         PostgreSqlTransportOptionsValidator.ValidateCommon(_options);
@@ -69,7 +71,10 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     public string Schema { get; }
     public string MessageTable { get; }
 
-    /// <summary>The clock of the startup-DDL retry-after window (test seam; see <see cref="DdlLockTimeoutBackoff"/>).</summary>
+    /// <summary>
+    /// The clock of the startup-DDL retry-after window (see <see cref="DdlLockTimeoutBackoff"/>) and of the
+    /// time limits on a settlement (test seam).
+    /// </summary>
     internal TimeProvider Clock
     {
         get => _ddl.Clock;
@@ -176,6 +181,22 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             _created = true;
             return;
+        }
+
+        // The catalog first, and no DDL at all when it lacks nothing. PostgreSQL checks the right to create
+        // before it looks whether CREATE … IF NOT EXISTS has anything to do, so it would refuse a role with
+        // data rights only on a complete schema; and hosts that start together would queue for the schema's
+        // advisory key for nothing.
+        await using (var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (await RelationExistsAsync(connection, transaction, _options.MessageTable, cancellationToken).ConfigureAwait(false)
+                && await ReadTableWorkAsync(connection, transaction, cancellationToken).ConfigureAwait(false) is { IsEmpty: true } nothing)
+            {
+                await VerifyRelationsAsync(connection, transaction, nothing.ReadyIndex, cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                _created = true;
+                return;
+            }
         }
 
         // The dequeue index is (queue, available_at, created_at) and the claim orders by
@@ -368,7 +389,11 @@ internal sealed class PostgreSqlTransportStore : IDisposable
                 readyIndex));
         }
 
-        await PostgreSqlRelationVerifier.VerifyAsync(
+        // The index on created_at is required on both paths. On an operator-managed schema the verifier only
+        // reports it, since its own message is written for a store that has just run the DDL: there an absent
+        // index means that something else took the name.
+        var createdIndex = IndexName(_options.MessageTable, "created");
+        var (absent, notReady) = await PostgreSqlRelationVerifier.VerifyAsync(
             connection,
             transaction,
             _options.SchemaName,
@@ -391,9 +416,19 @@ internal sealed class PostgreSqlTransportStore : IDisposable
                     ? (PostgreSqlRelationVerifier.ExpectedRelation[])
                         [new(readyIndex, 'i', _options.MessageTable, ["queue", "available_at", "created_at"])]
                     : [],
-                new(IndexName(_options.MessageTable, "created"), 'i', _options.MessageTable, ["created_at"]),
+                new(createdIndex, 'i', _options.MessageTable, ["created_at"]) { Optional = !_options.AutoCreateSchema },
             ],
             cancellationToken).ConfigureAwait(false);
+        var problem = absent.Contains(createdIndex) ? "does not exist"
+            : notReady.Contains(createdIndex) ? "is not valid and ready (its CREATE INDEX CONCURRENTLY is still running, or has failed: then drop it first)"
+            : null;
+        if (problem is not null)
+        {
+            throw new InvalidOperationException(
+                $"The PostgreSQL transport needs the index '{_options.SchemaName}.{createdIndex}', which {problem}, and with " +
+                $"AutoCreateSchema disabled it does not create the index itself. Run: CREATE INDEX {Quote(createdIndex)} ON {MessageTable} " +
+                "(created_at); — see 'Creating the transport table yourself' in docs/postgresql.md.");
+        }
     }
 
     /// <summary>
@@ -415,7 +450,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             """;
         command.Parameters.AddWithValue("schema", _options.SchemaName);
         command.Parameters.AddWithValue("table", relation);
-        return (bool)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
 
     /// <summary>
@@ -509,7 +544,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     {
         // Read here, before the first await (see DbAmbientTransaction.Current).
         var ambient = DbAmbientTransaction.Current;
-        await InsertAsync(id, queue, payload, headers, deadLetterReason: null, notify: WakesSubscribers(delay), cancellationToken, delay).ConfigureAwait(false);
+        await InsertAsync(id, queue, payload, headers, deadLetterReason: null, notify: WakesSubscribers(delay), cancellationToken, delay, IfJoined(ambient)).ConfigureAwait(false);
 
         // The row is committed: nothing after this line may fail the publish. A prune that threw
         // (a lock timeout, a dropped connection, the caller's token firing mid-DELETE) reported a
@@ -528,6 +563,17 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             _lifetimeToken,
             cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Whether a publish that begins here and now becomes part of the caller's own transaction. To be
+    /// asked before the first <c>await</c> (see <see cref="DbAmbientTransaction.Current"/>).
+    /// </summary>
+    internal bool PublishJoinsTheCaller => IfJoined(DbAmbientTransaction.Current).Exists;
+
+    // With Enlist=false the driver keeps the data source's connections out of every ambient transaction, and
+    // a publish commits by itself.
+    private DbAmbientTransaction IfJoined(DbAmbientTransaction ambient)
+        => ambient.Exists && new NpgsqlConnectionStringBuilder(_dataSource.ConnectionString).Enlist ? ambient : default;
 
     /// <summary>
     /// Whether a publish NOTIFYs the queue's subscribers: only when its row is claimable at once.
@@ -584,14 +630,15 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         var attempt = reader.GetInt32(4);
         var headers = DeserializeHeaders(headerJson);
 
+        var limits = new DbSettlementLimits(lockTimeout);
         return new PostgreSqlTransportDelivery(
             id,
             reader.GetString(1),
             payload,
             headers,
             attempt,
-            () => AckAsync(id, lockId),
-            delay => NakAsync(id, lockId, delay),
+            () => SettleAsync(token => AckAsync(id, lockId, token), limits.Next(), "The PostgreSQL transport's ACK"),
+            delay => SettleAsync(token => NakAsync(id, lockId, delay, token), limits.Next(), "The PostgreSQL transport's release of a claim"),
             (exception, deleteOriginal, token) => DeadLetterAsync(id, lockId, queue, payload, headers, exception, deleteOriginal, token),
             token => RenewLeaseAsync(id, lockId, lockTimeout, token));
     }
@@ -619,10 +666,12 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         string? deadLetterReason,
         bool notify,
         CancellationToken cancellationToken,
-        TimeSpan? delay = null)
+        TimeSpan? delay = null,
+        DbAmbientTransaction caller = default)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await caller.OpenJoinedAsync(
+            _dataSource, static (dataSource, token) => dataSource.OpenConnectionAsync(token).AsTask(), cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         // Native delayed delivery: available_at gates the claim query, and the delay arithmetic
         // runs on the DATABASE clock (now() + interval), matching the claim-side now() so client
@@ -659,14 +708,19 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask AckAsync(Guid id, Guid lockId)
+    // On a connection that has died without a word a statement takes until Npgsql's command timeout, 30 s, and
+    // by then the lease is over (see DbSettlementLimits).
+    private async ValueTask SettleAsync(Func<CancellationToken, Task> call, TimeSpan limit, string what)
+        => await BoundedCall.RunAsync(call, limit, what, CancellationToken.None, Clock).ConfigureAwait(false);
+
+    private async Task AckAsync(Guid id, Guid lockId, CancellationToken cancellationToken)
     {
-        await using var connection = await _dataSource.OpenConnectionAsync(CancellationToken.None).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText = $"DELETE FROM {MessageTable} WHERE id = @id AND lock_id = @lock_id;";
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("lock_id", lockId);
-        await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // The token is the heartbeat's per-attempt bound: a renew hung on a black-holed pooled
@@ -688,9 +742,9 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
     }
 
-    private async ValueTask NakAsync(Guid id, Guid lockId, TimeSpan delay)
+    private async Task NakAsync(Guid id, Guid lockId, TimeSpan delay, CancellationToken cancellationToken)
     {
-        await using var connection = await _dataSource.OpenConnectionAsync(CancellationToken.None).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         // No NOTIFY: after a handler failure the released row only becomes claimable once
         // RedeliveryDelay (validated positive) has passed, so a wake sent now made every idle
@@ -708,7 +762,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("lock_id", lockId);
         command.Parameters.AddWithValue("delay", delay);
-        await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<bool> DeadLetterAsync(
@@ -724,7 +778,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         if (!_options.DeadLetterEnabled)
         {
             if (deleteOriginal)
-                await AckAsync(id, lockId).ConfigureAwait(false);
+                await AckAsync(id, lockId, CancellationToken.None).ConfigureAwait(false);
             return true;
         }
 

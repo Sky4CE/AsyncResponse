@@ -43,6 +43,10 @@ public static class AzureServiceBusAsyncResponseServiceCollectionExtensions
             var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<AzureServiceBusAsyncResponseOptions>>().Value;
             return new AsyncResponseTransportMarker(AzureServiceBusAsyncResponseOptions.TransportName)
             {
+                HostShutdownTimeout = options.HostShutdownTimeout,
+                WorkerHandlerStopWait = options.WorkerSubscriber.AckMode == AzureServiceBusAckMode.AckAfterEnqueue
+                    ? options.WorkerSubscriber.BackgroundDrainTimeout
+                    : null,
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == AzureServiceBusAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == AzureServiceBusAckMode.AckAfterEnqueue,

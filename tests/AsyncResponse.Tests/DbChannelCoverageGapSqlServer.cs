@@ -48,6 +48,12 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
     /// <summary>One executed batch or RPC: its text and its parameters by name (without the <c>@</c>).</summary>
     public sealed record Statement(string Sql, IReadOnlyDictionary<string, object?> Parameters)
     {
+        /// <summary>
+        /// The parameters' declared types as the driver sent them (<c>@id uniqueidentifier,@name nvarchar(401)</c>).
+        /// Together with <see cref="Sql"/> they are the server's plan-cache key.
+        /// </summary>
+        public string Declarations { get; init; } = string.Empty;
+
         public bool Contains(string fragment) => Sql.Contains(fragment, StringComparison.Ordinal);
 
         public object? this[string name] => Parameters.TryGetValue(name, out var value) ? value : null;
@@ -544,6 +550,7 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
 
         var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
         var sql = string.Empty;
+        var declarations = string.Empty;
         var index = 0;
         try
         {
@@ -554,7 +561,9 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
                 var value = ParameterValue(body, ref offset);
                 if (index == 0)
                     sql = value as string ?? string.Empty;
-                else if (index > 1)
+                else if (index == 1)
+                    declarations = value as string ?? string.Empty;
+                else
                     parameters[name.TrimStart('@')] = value;
                 index++;
             }
@@ -564,7 +573,7 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
             // A parameter type this fake does not decode: the rest are left out.
         }
 
-        return new Statement(sql, parameters);
+        return new Statement(sql, parameters) { Declarations = declarations };
     }
 
     private static object? ParameterValue(byte[] body, ref int offset)
@@ -620,6 +629,18 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
                     : type == 0xE7 ? Encoding.Unicode.GetString(bytes)
                     : type == 0xA7 ? Encoding.ASCII.GetString(bytes)
                     : bytes;
+            }
+            case 0x63:
+            {
+                // ntext: how the driver sends a statement, or its parameter list, of more than 4,000 characters.
+                offset += 4 + 5; // declared length, collation
+                var length = BinaryPrimitives.ReadInt32LittleEndian(body.AsSpan(offset));
+                offset += 4;
+                if (length < 0)
+                    return null;
+                var text = Encoding.Unicode.GetString(body, offset, length);
+                offset += length;
+                return text;
             }
             case 0x24:
             case 0x26:

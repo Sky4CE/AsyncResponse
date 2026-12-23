@@ -26,9 +26,11 @@ public static class NatsAsyncResponseChannelServiceCollectionExtensions
     /// Requires a <c>NATS.Client.Core.INatsConnection</c> singleton registered by the host — for
     /// example via <c>builder.Services.AddNatsClient(...)</c> from
     /// <c>NATS.Extensions.Microsoft.DependencyInjection</c>. Reuse the application's existing
-    /// connection; don't create a second one. The recovery store requires JetStream to be enabled on
-    /// the NATS server. Publisher/subscriber resolve to one shared instance: per-interface instances
-    /// would split the channel's internal state.
+    /// connection; don't create a second one (its serializer registry does not matter: this package
+    /// writes and reads plain UTF-8 text). The recovery store requires JetStream to be enabled on the
+    /// NATS server. Nothing but the channel's waiters may listen on its response subjects, see
+    /// <see cref="NatsAsyncResponseChannelOptions.SubjectPrefix"/>. Publisher/subscriber resolve to one
+    /// shared instance: per-interface instances would split the channel's internal state.
     /// </para>
     /// </summary>
     public static AsyncResponseRegistrationBuilder WithNatsChannel(
@@ -53,7 +55,10 @@ public static class NatsAsyncResponseChannelServiceCollectionExtensions
 
         // NATS Core request/reply client adapter (raw extension calls isolated in NatsRawRequester).
         services.TryAddSingleton<INatsResponseChannelClient>(provider => new NatsResponseChannelClient(
-            new NatsRawRequester(provider.GetRequiredService<INatsConnection>())));
+            new NatsRawRequester(
+                provider.GetRequiredService<INatsConnection>(),
+                provider.GetService<TimeProvider>(),
+                logger: provider.GetService<ILogger<NatsResponseChannelClient>>())));
 
         // NATS response channel: publisher + subscriber + the watchdog's liveness probe, all one shared instance.
         services.TryAddSingleton<NatsAsyncResponseChannel>();
@@ -62,6 +67,8 @@ public static class NatsAsyncResponseChannelServiceCollectionExtensions
         services.Replace(ServiceDescriptor.Singleton<IAsyncResponseSubscriber>(provider => provider.GetRequiredService<NatsAsyncResponseChannel>()));
         services.Replace(ServiceDescriptor.Singleton<IRecoverableAsyncResponseSubscriber>(provider => provider.GetRequiredService<NatsAsyncResponseChannel>()));
         services.Replace(ServiceDescriptor.Singleton<IActiveSubscriberProbe>(provider => provider.GetRequiredService<NatsAsyncResponseChannel>()));
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IResponseChannelStartupProbe, NatsAsyncResponseChannel>(
+            provider => provider.GetRequiredService<NatsAsyncResponseChannel>()));
 
         // Durable recovery capability: expose the recoverable fluent builder only when the NATS channel
         // package is the selected response channel. Plain IAsyncResponseBuilder still works and shares

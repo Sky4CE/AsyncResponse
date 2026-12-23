@@ -21,10 +21,12 @@ public class RedisAsyncResponseChannelWaiterTests
     private readonly Mock<ISubscriber> _subscriber = new();
     private readonly Mock<IRecoveryStateStore> _store = new();
     private readonly FakeRedisChannelSubscriber _channelSubscriber = new();
-    private readonly ServiceProvider _services = new ServiceCollection().BuildServiceProvider();
+    private readonly Mock<IRecoverySpy> _resumedFlow = new();
+    private readonly ServiceProvider _services;
 
     public RedisAsyncResponseChannelWaiterTests()
     {
+        _services = new ServiceCollection().AddSingleton(_resumedFlow.Object).BuildServiceProvider();
         _multiplexer.Setup(m => m.GetSubscriber(It.IsAny<object?>())).Returns(_subscriber.Object);
         _store
             .Setup(s => s.SaveAsync(
@@ -1584,37 +1586,50 @@ public class RedisAsyncResponseChannelWaiterTests
         // Pre-commit review of fixpoint round 1: the per-waiter cleanups retire the shared
         // executor only once nothing is registered on the channel, but the retirement after a
         // recovery-routed publish still ran unconditionally. A waiter that re-attached in that
-        // window (a publish found no subscriber on the endpoint it asked, then routed to recovery)
-        // had its executor marked retiring while its predicate held it; its next message read as a
-        // full queue and it was faulted as overloaded (indeterminate), its response discarded.
-        // The endpoint this publisher asks answers zero: the waiter subscribed elsewhere.
+        // window (the resumed flow waits for the same id again) had its executor marked retiring
+        // while its predicate held it; its next message read as a full queue and it was faulted as
+        // overloaded (indeterminate), its response discarded.
         var channel = CreateProbeChannel(ProbeClusterServer("10.0.0.1", connected: true, subscribers: 0));
         var insidePredicate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePredicate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var waiter = await channel.CreateResponseWaiter<OperationResult>(
-            "corr-reattached",
-            completionPredicate: async payload =>
-            {
-                if (payload.Message != "first")
-                    return true;
+        IAsyncResponseWaiter<OperationResult>? reattached = null;
+        _resumedFlow.Setup(flow => flow.OnResume(It.IsAny<object>())).Returns(async () =>
+        {
+            reattached = await channel.CreateResponseWaiter<OperationResult>(
+                "corr-reattached",
+                completionPredicate: async payload =>
+                {
+                    if (payload.Message != "first")
+                        return true;
 
-                insidePredicate.TrySetResult();
-                await releasePredicate.Task;
-                return false;
-            },
-            timeout: TimeSpan.FromSeconds(30));
+                    insidePredicate.TrySetResult();
+                    await releasePredicate.Task;
+                    return false;
+                },
+                timeout: TimeSpan.FromSeconds(30));
+            await _channelSubscriber.Handler!(_channelSubscriber.SubscribedChannel, Envelope(new OperationResult { Status = OperationStatus.Running, Message = "first" }));
+        });
         _subscriber
             .Setup(s => s.PublishAsync(It.IsAny<RedisChannel>(), It.IsAny<RedisValue>(), It.IsAny<CommandFlags>()))
             .ReturnsAsync(0L);
         _store
             .Setup(s => s.GetAllAsync("corr-reattached", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<RecoveryState>());
-
-        await _channelSubscriber.Handler!(_channelSubscriber.SubscribedChannel, Envelope(new OperationResult { Status = OperationStatus.Running, Message = "first" }));
-        await insidePredicate.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            .ReturnsAsync([new RecoveryState
+            {
+                RegistrationId = Guid.NewGuid(),
+                CorrelationId = "corr-reattached",
+                PayloadTypeFullName = typeof(OperationResult).FullName,
+                ResumeCallback = new ReflectionCallDto
+                {
+                    ServiceInterfaceFullName = typeof(IRecoverySpy).FullName!,
+                    MethodName = nameof(IRecoverySpy.OnResume),
+                    Params = [CallbackParam.ForPlaceholder(PlaceholderType.Payload)]
+                }
+            }]);
 
         // A publish that reached no subscriber routes to recovery, then retires the executor.
         var publish = channel.SetResponse(new OperationResult { Status = OperationStatus.Completed, Message = "lost" }, "corr-reattached");
+        await insidePredicate.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var registry = GetExecutorRegistry(channel);
         var deadline = DateTime.UtcNow.AddSeconds(10); // hang guard only: one of the two always happens
         while (!publish.IsCompleted && !AnyExecutorRetiring(registry) && DateTime.UtcNow < deadline)
@@ -1623,6 +1638,7 @@ public class RedisAsyncResponseChannelWaiterTests
         await _channelSubscriber.Handler!(_channelSubscriber.SubscribedChannel, Envelope(new OperationResult { Status = OperationStatus.Completed, Message = "second" }));
         releasePredicate.TrySetResult();
 
+        await using var waiter = reattached!;
         var result = await waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("second", result.Message);
         await publish.WaitAsync(TimeSpan.FromSeconds(10));
@@ -2158,11 +2174,28 @@ public class RedisAsyncResponseChannelWaiterTests
         _subscriber
             .Setup(s => s.PublishAsync(It.IsAny<RedisChannel>(), It.IsAny<RedisValue>(), It.IsAny<CommandFlags>()))
             .ReturnsAsync(0L);
+        var resumedWith = new List<object>();
+        _resumedFlow.Setup(flow => flow.OnResume(Capture.In(resumedWith))).Returns(Task.CompletedTask);
+        var registration = new RecoveryState
+        {
+            RegistrationId = Guid.NewGuid(),
+            CorrelationId = "corr-lost",
+            PayloadTypeFullName = typeof(OperationResult).FullName,
+            ResumeCallback = new ReflectionCallDto
+            {
+                ServiceInterfaceFullName = typeof(IRecoverySpy).FullName!,
+                MethodName = nameof(IRecoverySpy.OnResume),
+                Params = [CallbackParam.ForPlaceholder(PlaceholderType.Payload)]
+            }
+        };
         _store
             .Setup(s => s.GetAllAsync("corr-lost", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Array.Empty<RecoveryState>());
+            .ReturnsAsync([registration]);
 
-        await channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr-lost");
+        await channel.SetResponse(new OperationResult { Status = OperationStatus.Completed, Message = "lost" }, "corr-lost");
+
+        Assert.Equal("lost", Assert.IsType<OperationResult>(Assert.Single(resumedWith)).Message);
+        _store.Verify(s => s.TryDeleteAsync("corr-lost", registration.RegistrationId, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>

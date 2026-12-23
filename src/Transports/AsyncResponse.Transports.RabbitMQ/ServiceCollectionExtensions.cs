@@ -1,6 +1,7 @@
 using AsyncResponse;
 using AsyncResponse.Transports.RabbitMQ;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 
 namespace Microsoft.Extensions.DependencyInjection;
 
@@ -30,7 +31,9 @@ public static class RabbitMqAsyncResponseServiceCollectionExtensions
         services.AddOptions();
         services.Configure(configure);
 
-        services.TryAddSingleton<RabbitMqWorkerTransport>();
+        services.TryAddSingleton(provider => new RabbitMqWorkerTransport(
+            provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<RabbitMqAsyncResponseOptions>>(),
+            provider.GetService<ILogger<RabbitMqWorkerTransport>>()));
         services.Replace(ServiceDescriptor.Singleton<IWorkerTransport>(provider =>
             provider.GetRequiredService<RabbitMqWorkerTransport>()));
         services.Replace(ServiceDescriptor.Singleton<IAsyncResponseReplyTargetProvider, RabbitMqReplyTargetProvider>());
@@ -41,6 +44,10 @@ public static class RabbitMqAsyncResponseServiceCollectionExtensions
             var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<RabbitMqAsyncResponseOptions>>().Value;
             return new AsyncResponseTransportMarker("RabbitMQ")
             {
+                HostShutdownTimeout = options.HostShutdownTimeout,
+                WorkerHandlerStopWait = options.WorkerSubscriber.AckMode == RabbitMqAckMode.AckAfterEnqueue
+                    ? options.WorkerSubscriber.BackgroundDrainTimeout
+                    : AwaitingRabbitMqMessageDispatcher.ResolveInFlightDrainTimeout(options, options.WorkerSubscriber, RabbitMqSubscriberRole.Worker),
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == RabbitMqAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(RabbitMqAsyncResponseOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == RabbitMqAckMode.AckAfterEnqueue,

@@ -1,5 +1,6 @@
 using System.Reflection;
 using AsyncResponse.Channels.MongoDB;
+using AsyncResponse.Conformance;
 using AsyncResponse.Sample;
 using AsyncResponse.Transports.MongoDB;
 using Microsoft.Extensions.DependencyInjection;
@@ -407,14 +408,23 @@ public sealed class MongoDbDirectIntegrationTests(DataBatchFixture fixture) : In
         }
     }
 
+    /// <summary>
+    /// A subscriber document outlives its process until it expires. The publisher sees a waiter, stores
+    /// the response, gets no acknowledgement, and must hand the response to the recovery callback then.
+    /// </summary>
     [Fact]
     public async Task Channel_PublisherFallsBackWhenAStoredSubscriberNeverAcknowledges()
     {
         var databaseName = NewDatabaseName("channel-unacked");
-        var provider = BuildChannelProvider(databaseName, TimeSpan.FromMilliseconds(50));
+        var spy = new ConformanceRecoverySpy();
+        var provider = BuildChannelProvider(
+            databaseName,
+            TimeSpan.FromMilliseconds(50),
+            configureServices: services => services.AddSingleton<IConformanceRecoverySpy>(spy));
         try
         {
             var store = provider.GetRequiredService<MongoDbChannelStore>();
+            var recovery = provider.GetRequiredService<IRecoveryStateStore>();
             var publisher = provider.GetRequiredService<IAsyncResponsePublisher>();
             var rawPublisher = provider.GetRequiredService<IRawAsyncResponsePublisher>();
 
@@ -426,16 +436,31 @@ public sealed class MongoDbDirectIntegrationTests(DataBatchFixture fixture) : In
                     "missing-process",
                     TimeSpan.FromMinutes(1),
                     CancellationToken.None);
+                await recovery.SaveAsync(
+                    correlationId,
+                    new RecoveryState
+                    {
+                        RegistrationId = Guid.NewGuid(),
+                        CorrelationId = correlationId,
+                        PayloadTypeFullName = typeof(ConformanceResult).FullName,
+                        RegisteredAtUtc = DateTime.UtcNow,
+                        ResumeCallback = SpyCallback(nameof(IConformanceRecoverySpy.OnResume), PlaceholderType.Payload),
+                        FailureCallback = SpyCallback(nameof(IConformanceRecoverySpy.OnFailure), PlaceholderType.Exception)
+                    },
+                    TimeSpan.FromMinutes(1));
             }
 
             await publisher.SetResponse(
-                new OperationResult { Status = OperationStatus.Completed, Message = "unacked" },
+                new ConformanceResult { Status = ConformanceStatus.Completed, Message = "unacked" },
                 "unacked-response");
             await rawPublisher.SetRawResponseJson(
                 """{"Status":2,"Message":"unacked raw"}""",
                 "unacked-raw",
                 CancellationToken.None);
             await publisher.SetException(new InvalidOperationException("unacked error"), "unacked-exception");
+
+            Assert.Equal(["unacked", "unacked raw"], spy.Resumed.Cast<ConformanceResult>().Select(result => result.Message));
+            Assert.Equal("unacked error", Assert.Single(spy.Failures).Message);
         }
         finally
         {
@@ -514,13 +539,22 @@ public sealed class MongoDbDirectIntegrationTests(DataBatchFixture fixture) : In
         }
     }
 
+    private static ReflectionCallDto SpyCallback(string method, PlaceholderType argument) => new()
+    {
+        ServiceInterfaceFullName = typeof(IConformanceRecoverySpy).FullName!,
+        MethodName = method,
+        Params = [CallbackParam.ForPlaceholder(argument)]
+    };
+
     private ServiceProvider BuildChannelProvider(
         string databaseName,
         TimeSpan? deliveryConfirmationTimeout = null,
-        Action<MongoDbAsyncResponseChannelOptions>? configure = null)
+        Action<MongoDbAsyncResponseChannelOptions>? configure = null,
+        Action<IServiceCollection>? configureServices = null)
     {
         var services = new ServiceCollection();
         services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
+        configureServices?.Invoke(services);
         services.AddSingleton<IMongoClient>(_ => new MongoClient(Fixture.MongoDbConnectionString));
         services.AddAsyncResponse().WithMongoDbChannel(options =>
         {
@@ -724,10 +758,14 @@ public sealed class MongoDbDirectIntegrationTests(DataBatchFixture fixture) : In
         subsDict.Clear();
 
         addSubMethod.Invoke(channelClean, ["corr-dropped-only", subscription1.Instance]);
+        var unclaimedId = Guid.NewGuid();
+        await store.InsertMessageAsync(unclaimedId, "corr-dropped-only", "{}", TimeSpan.FromMinutes(1), CancellationToken.None);
 
         var dispatchPendingMethod = typeof(MongoDbAsyncResponseChannel).GetMethod("DispatchPendingMessagesAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var scope = new HashSet<string> { "corr-dropped-only" };
         await (Task)dispatchPendingMethod.Invoke(channelClean, [scope, CancellationToken.None])!;
+        // Nobody is left to take the message, so the sweep must not claim it.
+        Assert.False(await store.IsMessageAcknowledgedAsync(unclaimedId, CancellationToken.None));
 
         // 2. Cover WaitForAcknowledgementAsync break branch and pollDelay branches
         var beginConfirmationMethod = typeof(MongoDbAsyncResponseChannel).GetMethod("BeginConfirmation", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -737,7 +775,10 @@ public sealed class MongoDbDirectIntegrationTests(DataBatchFixture fixture) : In
         await store.InsertMessageAsync(messageId, "corr", "{}", TimeSpan.FromMinutes(1), CancellationToken.None);
 
         var confirmation = beginConfirmationMethod.Invoke(channel, [messageId])!;
-        await (Task)tryConfirmMethod.Invoke(channel, [confirmation, CancellationToken.None])!;
+        var confirmed = await (Task<bool>)tryConfirmMethod.Invoke(channel, [confirmation, CancellationToken.None])!;
+        // The window lapsed with the message never acked: the poll loop must report
+        // non-delivery, not merely terminate.
+        Assert.False(confirmed);
 
         // 3. Cover DispatchMessageToSubscribersAsync continue branch (dropped & seen & live)
         var messageId2 = Guid.NewGuid();
@@ -756,6 +797,15 @@ public sealed class MongoDbDirectIntegrationTests(DataBatchFixture fixture) : In
         subArray.SetValue(subscription3.Instance, 2); // Live (covers ProcessUnderCapturedContextAsync)
 
         await (Task)dispatchMethod.Invoke(channel, [message2, subArray, CancellationToken.None])!;
+
+        // The fan-out discriminated: the dropped and the already-seen waiter were skipped, and only the
+        // live one was processed. It settles with the envelope converter's refusal of this "{}" body,
+        // which carries no SchemaVersion, so ProcessUnderCapturedContextAsync ran end to end.
+        Assert.False(subscription1.Completion.Task.IsCompleted);
+        Assert.False(subscription2.Completion.Task.IsCompleted);
+        var liveError = await Assert.ThrowsAsync<JsonException>(
+            () => subscription3.Completion.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Contains("SchemaVersion", liveError.Message, StringComparison.Ordinal);
 
         // Start listener to cover background task dispose/cancellation
         var ensureListenerStartedMethod = typeof(MongoDbAsyncResponseChannel).GetMethod("EnsureListenerStarted", BindingFlags.Instance | BindingFlags.NonPublic)!;

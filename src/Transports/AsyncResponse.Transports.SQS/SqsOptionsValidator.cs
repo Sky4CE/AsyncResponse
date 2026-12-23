@@ -196,10 +196,11 @@ internal static class SqsOptionsValidator
         switch (subscriberOptions.AckMode)
         {
             case SqsAckMode.AckAfterHandlerCompletes:
-                // ShutdownTimeout is spent at shutdown even without a background drain: the
-                // visibility-renewal join on the final batch waits it out against a degraded
-                // endpoint, exactly as its own XML doc says ("at shutdown it counts against the
-                // host's budget").
+                // ShutdownTimeout is spent at shutdown even without a background drain: settling the
+                // message in hand, then the visibility-renewal join on its batch (which the hand-back
+                // of the unstarted messages overlaps), wait it out between them against a degraded
+                // endpoint, exactly as its own XML doc says ("at shutdown one ShutdownTimeout counts
+                // against the host's budget").
                 ShutdownBudgetValidator.Validate(
                     "SQS",
                     $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.HostShutdownTimeout)}",
@@ -225,10 +226,10 @@ internal static class SqsOptionsValidator
                 AsyncResponseChannelOptions.EnsureTimerBacked(subscriberOptions.BackgroundDrainTimeout, optionPath, nameof(SqsSubscriberOptions.BackgroundDrainTimeout));
 
                 // The receive loop stops with the host token and the SDK client needs no bounded
-                // close, but shutdown spends BOTH the background drain and one ShutdownTimeout for
-                // handing a batch's unstarted messages back (there is no renewal to join in early
-                // ACK; Azure Service Bus parity) — validating only the drain let a raised
-                // ShutdownTimeout blow the host budget and cut the drain off.
+                // close, but shutdown spends BOTH the background drain and one ShutdownTimeout for a
+                // delete still in flight and handing a batch's unstarted messages back (there is no
+                // renewal to join in early ACK; Azure Service Bus parity) — validating only the drain
+                // let a raised ShutdownTimeout blow the host budget and cut the drain off.
                 // The worker and response subscribers are two hosted services that the host stops
                 // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK both stop
                 // paths are summed (Kafka/RabbitMQ parity): each validated alone let the second

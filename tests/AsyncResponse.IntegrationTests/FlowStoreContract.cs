@@ -33,11 +33,20 @@ internal static class FlowStoreContract
         throw new TimeoutException($"The backing store did not become ready within {timeout}.", last);
     }
 
+    /// <param name="store">The store under test.</param>
+    /// <param name="expiryTtl">The shortest time to live the store can tell apart from none.</param>
+    /// <param name="expiryDelay">How long to wait until such a ledger must read as gone.</param>
+    /// <param name="seedRawStateAsync">Writes a raw ledger under a flow id, as another build would.</param>
+    /// <param name="openAnother">
+    /// Opens one more store on the same data. The contention contract gives each contender a store of its
+    /// own, which stands for a process of its own; without this they share <paramref name="store"/>.
+    /// </param>
     internal static async Task AssertStoreContractAsync(
         IFlowStateStore store,
         TimeSpan? expiryTtl = null,
         TimeSpan? expiryDelay = null,
-        Func<string, string, Task>? seedRawStateAsync = null)
+        Func<string, string, Task>? seedRawStateAsync = null,
+        Func<IFlowStateStore>? openAnother = null)
     {
         var state = CreateState("flow-itest");
 
@@ -99,13 +108,19 @@ internal static class FlowStoreContract
             expectedRevision: 0,
             TimeSpan.FromMinutes(5),
             leaseId: "owner-a"));
+        // Another write against the revision that one moved on from is refused and changes nothing. It
+        // carries another ledger, as another write does: offered the very ledger it already holds, a
+        // store whose client repeats a write after a lost answer may say it is written (DynamoDB).
+        concurrentState.LastMessage = "a late write";
         Assert.False(await concurrent.TryUpdateAsync(
             concurrentFlowId,
             concurrentState,
             expectedRevision: 0,
             TimeSpan.FromMinutes(5),
             leaseId: "owner-a"));
-        Assert.Equal(1, (await store.LoadAsync(concurrentFlowId))!.Revision);
+        var kept = (await store.LoadAsync(concurrentFlowId))!;
+        Assert.Equal(1, kept.Revision);
+        Assert.Equal("started", kept.LastMessage);
 
         Assert.False(await concurrent.TryRenewLeaseAsync(
             concurrentFlowId,
@@ -138,6 +153,7 @@ internal static class FlowStoreContract
         await AssertLargeStateContractAsync(store);
         await AssertCaseSensitiveFlowIdContractAsync(store);
         await AssertSchemaVersionContractAsync(store, seedRawStateAsync);
+        await AssertContentionContractAsync(openAnother ?? (() => store));
     }
 
     /// <summary>
@@ -184,9 +200,11 @@ internal static class FlowStoreContract
         var flowId = $"flow-lease-expiry-{Guid.NewGuid():N}";
         Assert.True(await store.TryCreateAsync(flowId, CreateState(flowId), TimeSpan.FromMinutes(5)));
 
-        // A lease short enough to expire during the test, then long enough to hold afterwards.
-        Assert.True(await store.TryAcquireLeaseAsync(flowId, "dead-worker", TimeSpan.FromMilliseconds(250)));
+        // Refused under a lease that cannot lapse before the question is asked, however slow the machine;
+        // then renewed for just long enough to expire during the test.
+        Assert.True(await store.TryAcquireLeaseAsync(flowId, "dead-worker", TimeSpan.FromMinutes(1)));
         Assert.False(await store.TryAcquireLeaseAsync(flowId, "live-worker", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TryRenewLeaseAsync(flowId, "dead-worker", TimeSpan.FromMilliseconds(250)));
 
         // Poll rather than sleep once: stores differ in clock granularity (DynamoDB's TTL epoch is
         // whole seconds), so the steal becomes possible at slightly different moments.
@@ -207,6 +225,121 @@ internal static class FlowStoreContract
 
         await store.ReleaseLeaseAsync(flowId, "live-worker");
         Assert.True(await store.TryDeleteAsync(flowId));
+    }
+
+    /// <summary>
+    /// Several workers want one run at the same moment: a redelivery meets the execution it repeats, a
+    /// lapsed lease is offered to every replica. Everything above asks one caller at a time, and the
+    /// engine relies on more. Of all who ask at once exactly one gets the lease; exactly one write per
+    /// revision lands; an owner whose lease has lapsed writes nothing, whether or not anybody has taken
+    /// over yet; and a renewal and a takeover that meet at the expiry never both succeed.
+    /// </summary>
+    /// <param name="open">Called once per contender.</param>
+    private static async Task AssertContentionContractAsync(Func<IFlowStateStore> open)
+    {
+        const int contenders = 16;
+        const int expiryRaces = 25;
+        var ttl = TimeSpan.FromMinutes(5);
+        var lease = TimeSpan.FromMinutes(1);
+        var stores = new IFlowStateStore[contenders];
+        for (var i = 0; i < contenders; i++)
+        {
+            stores[i] = open();
+            Assert.Null(await stores[i].LoadAsync($"flow-warm-{Guid.NewGuid():N}")); // the first-use schema work, before any race
+        }
+
+        var flowId = $"flow-contended-{Guid.NewGuid():N}";
+        Assert.True(await stores[0].TryCreateAsync(flowId, CreateState(flowId), ttl));
+
+        // A free lease, and then one revision under the winner's lease.
+        var owner = $"owner-{SingleWinner("a free lease", await RaceAsync(contenders, i => stores[i].TryAcquireLeaseAsync(flowId, $"owner-{i}", lease)))}";
+        Assert.Equal(owner, (await stores[0].ObserveLeaseAsync(flowId))!.LeaseId);
+        var saver = SingleWinner("one revision", await RaceAsync(contenders, i => stores[i].TryUpdateAsync(flowId, Checkpoint(1, $"save-{i}"), 0, ttl, owner)));
+        var saved = (await stores[0].LoadAsync(flowId))!;
+        Assert.Equal(1, saved.Revision);
+        Assert.Equal($"save-{saver}", saved.LastMessage);
+
+        // A lapsed lease writes nothing, although nobody has taken it over yet. "Lapsed" is the store's
+        // own verdict, never this test's clock. (A renewal that still lands leaves a 1 ms lease behind.)
+        await stores[0].ReleaseLeaseAsync(flowId, owner);
+        Assert.True(await stores[0].TryAcquireLeaseAsync(flowId, "dead", TimeSpan.FromMilliseconds(300)));
+        await EventuallyAsync(async () =>
+            Assert.False(
+                await stores[0].TryRenewLeaseAsync(flowId, "dead", TimeSpan.FromMilliseconds(1)),
+                "a lapsed lease must stop being renewable"),
+            TimeSpan.FromSeconds(15));
+        Assert.False(await stores[0].TryUpdateAsync(flowId, Checkpoint(2, "from the grave"), 1, ttl, "dead"), "a checkpoint under a lapsed lease landed");
+
+        // The takeover, by everybody at once. The dead owner then comes back and changes nothing.
+        var successor = $"successor-{SingleWinner("a lapsed lease", await RaceAsync(contenders, i => stores[i].TryAcquireLeaseAsync(flowId, $"successor-{i}", lease)))}";
+        Assert.False(await stores[0].TryUpdateAsync(flowId, Checkpoint(2, "from the grave"), 1, ttl, "dead"));
+        Assert.False(await stores[0].TryRenewLeaseAsync(flowId, "dead", lease));
+        await stores[0].ReleaseLeaseAsync(flowId, "dead");
+        Assert.Equal(successor, (await stores[1].ObserveLeaseAsync(flowId))!.LeaseId);
+
+        // The successor goes on, and the current read, which MongoDB and Cosmos DB implement separately,
+        // shows it to another process.
+        Assert.True(await stores[2].TryUpdateAsync(flowId, Checkpoint(2, "carried on"), 1, ttl, successor));
+        var current = await stores[3].LoadCurrentAsync(flowId);
+        Assert.NotNull(current);
+        Assert.Equal(2, current.Revision);
+        Assert.Equal("carried on", current.LastMessage);
+        await stores[0].ReleaseLeaseAsync(flowId, successor);
+        Assert.True(await stores[0].TryDeleteAsync(flowId));
+
+        // The owner's renewal against another worker's takeover, both at about the moment the lease
+        // lapses. Either may win, and so may neither.
+        for (var race = 0; race < expiryRaces; race++)
+        {
+            var raced = $"flow-expiry-{race}-{Guid.NewGuid():N}";
+            Assert.True(await stores[0].TryCreateAsync(raced, CreateState(raced), ttl));
+            Assert.True(await stores[0].TryAcquireLeaseAsync(raced, "old", TimeSpan.FromMilliseconds(80)));
+            await Task.Delay(Random.Shared.Next(55, 95));
+
+            var won = await RaceAsync(2, i => i == 0 ? RenewAsync(raced) : stores[1].TryAcquireLeaseAsync(raced, "new", lease));
+            Assert.False(won[0] && won[1], "the old owner renewed its lease AND another worker took it over");
+            Assert.Equal(won[1] ? "new" : "old", (await stores[2].ObserveLeaseAsync(raced))!.LeaseId);
+            Assert.True(await stores[0].TryDeleteAsync(raced));
+        }
+
+        FlowState Checkpoint(long revision, string message)
+        {
+            var state = CreateState(flowId);
+            state.Revision = revision;
+            state.LastMessage = message;
+            return state;
+        }
+
+        async Task<bool> RenewAsync(string raced)
+        {
+            try
+            {
+                return await stores[0].TryRenewLeaseAsync(raced, "old", lease);
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("ETag race", StringComparison.Ordinal))
+            {
+                return false; // Cosmos DB reports a renewal that kept losing to other writes this way
+            }
+        }
+
+        static async Task<bool[]> RaceAsync(int count, Func<int, Task<bool>> attempt)
+        {
+            var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var attempts = Enumerable.Range(0, count).Select(async i =>
+            {
+                await go.Task;
+                return await attempt(i);
+            }).ToArray();
+            go.SetResult();
+            return await Task.WhenAll(attempts);
+        }
+
+        static int SingleWinner(string what, bool[] won)
+        {
+            var winners = Enumerable.Range(0, won.Length).Where(i => won[i]).ToArray();
+            Assert.True(winners.Length == 1, $"{what}: {winners.Length} of {won.Length} concurrent callers won ({string.Join(", ", winners)})");
+            return winners[0];
+        }
     }
 
     /// <summary>

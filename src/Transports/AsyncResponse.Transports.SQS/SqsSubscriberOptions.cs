@@ -29,6 +29,8 @@ public sealed class SqsBackgroundFailureContext
         string messageId,
         int receiveCount,
         string? correlationId,
+        string body,
+        IReadOnlyDictionary<string, string> messageAttributes,
         Exception exception)
     {
         Queue = queue;
@@ -36,6 +38,8 @@ public sealed class SqsBackgroundFailureContext
         MessageId = messageId;
         ReceiveCount = receiveCount;
         CorrelationId = correlationId;
+        Body = body;
+        MessageAttributes = messageAttributes;
         Exception = exception;
     }
 
@@ -53,6 +57,16 @@ public sealed class SqsBackgroundFailureContext
 
     /// <summary>The AsyncResponse correlation id, when one was available.</summary>
     public string? CorrelationId { get; }
+
+    /// <summary>
+    /// The message body, as it was received: SQS has forgotten the message, so this is the only copy
+    /// left to replay or to dead-letter. It is the application's own data and may be sensitive: keep it
+    /// out of logs.
+    /// </summary>
+    public string Body { get; }
+
+    /// <summary>The message attributes the message carried (string values only).</summary>
+    public IReadOnlyDictionary<string, string> MessageAttributes { get; }
 
     /// <summary>The exception thrown by the background handler.</summary>
     public Exception Exception { get; }
@@ -92,9 +106,10 @@ public sealed class SqsSubscriberOptions
     /// ceiling, logs one warning and stops, and SQS then redelivers the message however alive its
     /// handler is. The heartbeat is not ended by the host stop: it ends when the handler has
     /// returned and its message has been deleted.
-    /// Requires <see cref="VisibilityTimeout"/> to be set and must be shorter than it. Renewal
-    /// failures are logged and processing continues — the message simply redelivers, preserving
-    /// at-least-once semantics.
+    /// Requires <see cref="VisibilityTimeout"/> to be set and must be shorter than it. A renewal that
+    /// fails, or gets no answer within one interval, is logged and repeated after about a second, a little
+    /// later each time, while processing continues; should the visibility lapse all the same, the message
+    /// simply redelivers, preserving at-least-once semantics.
     /// <c>null</c> (the default) disables renewal: it is off by default because extending visibility
     /// silently changes redrive timing operators tune on the queue, and on FIFO queues an extended
     /// message keeps its whole message group blocked if the consumer wedges, delaying failover.
@@ -113,8 +128,9 @@ public sealed class SqsSubscriberOptions
 
     /// <summary>
     /// Optional callback invoked when a background handler fails after the message was already
-    /// deleted. Use it to publish to a dead-letter path, increment operator-visible metrics, or
-    /// alert on already-ACKed work that SQS cannot redeliver.
+    /// deleted, and for every deleted message a stop could not start any more. The context carries the
+    /// message, so use it to publish to a dead-letter path or to replay the job, to increment
+    /// operator-visible metrics, or to alert on already-ACKed work that SQS cannot redeliver.
     /// </summary>
     public Func<SqsBackgroundFailureContext, ValueTask>? OnBackgroundFailure { get; set; }
 

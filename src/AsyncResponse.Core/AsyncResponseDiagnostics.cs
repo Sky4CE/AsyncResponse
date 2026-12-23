@@ -237,10 +237,16 @@ public static class AsyncResponseDiagnostics
         return total;
     }
 
+    /// <summary>
+    /// Starts a span under the ambient one, or returns <c>null</c> when nobody listens or samples it.
+    /// <paramref name="detachParent"/> keeps the parent's ids and drops the reference to it, for a span
+    /// whose parent has ended and must not be kept in memory by it (see <see cref="StartDetached"/>).
+    /// </summary>
     internal static Activity? StartActivity(
         string name,
         ActivityKind kind = ActivityKind.Internal,
-        string? correlationId = null)
+        string? correlationId = null,
+        bool detachParent = false)
     {
         if (!ActivitySource.HasListeners())
             return null;
@@ -249,7 +255,10 @@ public static class AsyncResponseDiagnostics
         Activity? activity;
         try
         {
-            activity = ActivitySource.StartActivity(name, kind);
+            // The hierarchical id format has no context to take over, so there the parent stays attached.
+            activity = detachParent && ambient is { IdFormat: ActivityIdFormat.W3C }
+                ? StartDetached(name, kind, ambient)
+                : ActivitySource.StartActivity(name, kind);
         }
         catch
         {
@@ -272,8 +281,9 @@ public static class AsyncResponseDiagnostics
                 }
 
                 // Whatever the stop got to before it threw, the operation runs under the span it
-                // started under.
-                if (ReferenceEquals(Activity.Current, orphan))
+                // started under. (A detached span leaves none behind. Its parent is put back if it
+                // is still running; one that has ended cannot be made current again.)
+                if (Activity.Current is null || ReferenceEquals(Activity.Current, orphan))
                     Activity.Current = ambient;
             }
 
@@ -284,6 +294,30 @@ public static class AsyncResponseDiagnostics
             SetCorrelationId(activity, correlationId);
 
         return activity;
+    }
+
+    /// <summary>
+    /// Starts a span as the child of <paramref name="parent"/> by trace id and span id alone. An
+    /// <see cref="Activity"/> holds its parent object, and that one its own parent: a chain of jobs, each
+    /// started under the span that enqueued it, keeps all their spans in memory for as long as it goes on.
+    /// </summary>
+    private static Activity? StartDetached(string name, ActivityKind kind, Activity parent)
+    {
+        // Created before anything ambient is touched: when nobody samples it, the parent stays the
+        // current span and its trace id goes on reaching the job's log lines.
+        var activity = ActivitySource.CreateActivity(name, kind, parent.Context);
+        if (activity is null)
+            return null;
+
+        // Baggage is found through the parent object, so it has to be carried over. From last to first,
+        // because each item is put in front of those already there.
+        var baggage = parent.Baggage as IReadOnlyList<KeyValuePair<string, string?>> ?? [.. parent.Baggage];
+        for (var index = baggage.Count - 1; index >= 0; index--)
+            activity.AddBaggage(baggage[index].Key, baggage[index].Value);
+
+        // A span also remembers the one that was current when it started, to put it back at its end.
+        Activity.Current = null;
+        return activity.Start();
     }
 
     /// <summary>

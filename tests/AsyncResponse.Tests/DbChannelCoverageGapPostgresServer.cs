@@ -34,6 +34,7 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource _stop = new();
     private readonly ConcurrentQueue<Statement> _statements = new();
+    private readonly ConcurrentQueue<string> _transactionControl = new();
     private readonly List<Task> _served = [];
     private readonly Task _acceptLoop;
 
@@ -57,8 +58,14 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
     /// <summary>Asked for every new connection; <c>false</c> refuses it at startup. Default: every one is let in.</summary>
     public Func<Task<bool>> Admit { get; set; } = () => Task.FromResult(true);
 
+    /// <summary>The SQLSTATE <see cref="Admit"/> refuses with. Default: 57P03, a server that is starting up.</summary>
+    public string Refusal { get; set; } = "57P03";
+
     /// <summary>Every statement received so far, in arrival order.</summary>
     public IReadOnlyList<Statement> Statements => _statements.ToArray();
+
+    /// <summary>The transaction control the client sent (<c>BEGIN …</c>, <c>COMMIT</c>), which is not in <see cref="Statements"/>.</summary>
+    public IReadOnlyList<string> TransactionControl => _transactionControl.ToArray();
 
     /// <summary>One executed statement: its SQL and its bound parameter values (raw binary, <c>null</c> for SQL NULL).</summary>
     public sealed record Statement(int Session, string Sql, IReadOnlyList<byte[]?> Parameters)
@@ -161,7 +168,7 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
             if (!await Admit().WaitAsync(token).ConfigureAwait(false))
             {
                 var refusal = new MemoryStream();
-                Write(refusal, 'E', [(byte)'S', .. CString("FATAL"), (byte)'V', .. CString("FATAL"), (byte)'C', .. CString("57P03"), (byte)'M', .. CString("the database system is starting up"), 0]);
+                Write(refusal, 'E', [(byte)'S', .. CString("FATAL"), (byte)'V', .. CString("FATAL"), (byte)'C', .. CString(Refusal), (byte)'M', .. CString("the database system is starting up"), 0]);
                 await stream.WriteAsync(refusal.ToArray(), token).ConfigureAwait(false);
                 return;
             }
@@ -187,6 +194,7 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
                     {
                         // Simple query (transaction control): completed, with the status tracked.
                         var sql = Encoding.UTF8.GetString(body, 0, Array.IndexOf(body, (byte)0));
+                        _transactionControl.Enqueue(sql);
                         var word = sql.TrimStart().Split(' ', ';')[0].ToUpperInvariant();
                         if (word is "BEGIN" or "START")
                             inTransaction = true;

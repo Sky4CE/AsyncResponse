@@ -100,7 +100,99 @@ public class ChannelTransportRegistrationTests
         Assert.Contains("WorkerSubscriber", marker.WorkerAckModePath, StringComparison.Ordinal);
         Assert.NotNull(marker.ResponseAckModePath);
         Assert.Contains("ResponseSubscriber", marker.ResponseAckModePath, StringComparison.Ordinal);
+
+        // The flow engine sizes by them how long an awaited step may wait on while the host stops.
+        Assert.Equal(TimeSpan.FromSeconds(30), marker.HostShutdownTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(20), marker.WorkerHandlerStopWait);
     }
+
+    /// <summary>
+    /// How long the stop waits for a running worker handler that settles its delivery itself: until the host
+    /// gives up, which needs no value, but on RabbitMQ and Google Pub/Sub only as long as they have worked out.
+    /// </summary>
+    [Theory]
+    [InlineData("PostgreSQL", null)]
+    [InlineData("SqlServer", null)]
+    [InlineData("MongoDB", null)]
+    [InlineData("Kafka", null)]
+    [InlineData("Redis", null)]
+    [InlineData("NATS", null)]
+    [InlineData("AzureServiceBus", null)]
+    [InlineData("SQS", null)]
+    [InlineData("RabbitMQ", 20)]
+    [InlineData("GooglePubSub", 20)]
+    public void EveryBrokerTransport_DeclaresHowLongItsStopWaitsForAWorkerHandler(string transport, int? seconds)
+    {
+        var provider = Build(builder => RegisterTransport(builder, transport));
+
+        Assert.Equal(
+            seconds is { } wait ? TimeSpan.FromSeconds(wait) : null,
+            provider.GetRequiredService<AsyncResponseTransportMarker>().WorkerHandlerStopWait);
+    }
+
+    /// <summary>
+    /// What RabbitMQ and Google Pub/Sub have left for it under other options. The first row starts with every
+    /// timeout at its default, and leaves nothing. The last ones are refused when the subscriber starts, which
+    /// has to be what the operator reads: the marker is asked before.
+    /// </summary>
+    [Theory]
+    [InlineData("RabbitMQ", "responses are ACKed early", 0)]
+    [InlineData("RabbitMQ", "a budget of 13 s", 3)]
+    [InlineData("RabbitMQ", "a drain of 2 s", 2)]
+    [InlineData("GooglePubSub", "a budget of 13 s", 8)]
+    [InlineData("GooglePubSub", "a drain of 2 s", 2)]
+    [InlineData("RabbitMQ", "an endless close", 0)]
+    [InlineData("GooglePubSub", "an endless close", 0)]
+    public void TheWaitForAWorkerHandler_IsWhatTheOptionsLeave(string transport, string options, int seconds)
+    {
+        var provider = Build(builder =>
+        {
+            if (transport == "RabbitMQ")
+            {
+                builder.WithRabbitMqTransport(rabbit =>
+                {
+                    if (options == "responses are ACKed early")
+                        rabbit.ResponseSubscriber.UseAckAfterEnqueue(4, 100);
+                    else if (options == "a budget of 13 s")
+                        rabbit.HostShutdownTimeout = TimeSpan.FromSeconds(13);
+                    else if (options == "a drain of 2 s")
+                        rabbit.WorkerSubscriber.BackgroundDrainTimeout = TimeSpan.FromSeconds(2);
+                    else
+                        rabbit.ShutdownTimeout = TimeSpan.MaxValue;
+                });
+            }
+            else
+            {
+                builder.WithGooglePubSubTransport(pubSub =>
+                {
+                    if (options == "a budget of 13 s")
+                        pubSub.HostShutdownTimeout = TimeSpan.FromSeconds(13);
+                    else if (options == "a drain of 2 s")
+                        pubSub.WorkerSubscriber.BackgroundDrainTimeout = TimeSpan.FromSeconds(2);
+                    else
+                        pubSub.ShutdownTimeout = TimeSpan.MinValue;
+                });
+            }
+        });
+
+        Assert.Equal(TimeSpan.FromSeconds(seconds), provider.GetRequiredService<AsyncResponseTransportMarker>().WorkerHandlerStopWait);
+    }
+
+    private static void RegisterTransport(AsyncResponseRegistrationBuilder builder, string transport)
+        => _ = transport switch
+        {
+            "PostgreSQL" => builder.WithPostgreSqlTransport(static _ => { }),
+            "SqlServer" => builder.WithSqlServerTransport(static _ => { }),
+            "MongoDB" => builder.WithMongoDbTransport(static _ => { }),
+            "Kafka" => builder.WithKafkaTransport(static _ => { }),
+            "RabbitMQ" => builder.WithRabbitMqTransport(static _ => { }),
+            "Redis" => builder.WithRedisTransport(static _ => { }),
+            "NATS" => builder.WithNatsTransport(static _ => { }),
+            "AzureServiceBus" => builder.WithAzureServiceBusTransport(static _ => { }),
+            "GooglePubSub" => builder.WithGooglePubSubTransport(static _ => { }),
+            "SQS" => builder.WithSqsTransport(static _ => { }),
+            _ => throw new ArgumentOutOfRangeException(nameof(transport), transport, "Unknown transport case.")
+        };
 
     private static void RegisterTransportWithWorkerEarlyAck(AsyncResponseRegistrationBuilder builder, string transport)
     {

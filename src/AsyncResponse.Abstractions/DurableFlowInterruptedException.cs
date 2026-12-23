@@ -5,15 +5,15 @@ namespace AsyncResponse;
 /// a flow was interrupted — not when the step, or the run, failed:
 /// <list type="bullet">
 /// <item>the run parked (a durable timer or a child flow suspended it, or the host stopped while a
-/// timer waited in process and the wait was handed over to a fresh delivery; its wake-up is
-/// already published and the next delivery replays from the checkpoints);</item>
+/// timer or an awaited step waited in process and the wait was handed over to a fresh delivery; its
+/// wake-up is already published and the next delivery replays from the checkpoints);</item>
 /// <item>the host is stopping and the delivery is handed back to the worker transport, to be
-/// redelivered after the restart: a timer reached — or waiting in process — when its hand-over
-/// cannot be published, or a wake-up still waiting for another worker's execution lease. The
-/// step's checkpoint is left untouched, so the replay waits out the remainder. Flow code that
-/// swallows it gets it again from every later context call. (An awaited response is not
-/// interrupted by host stop: the channel's own shutdown ends that wait, keeping the response's
-/// lost-subscriber recovery registration.)</item>
+/// redelivered after the restart: a wait whose hand-over cannot be published, a timer reached or a
+/// wait taken up again on a host that was stopping already, or a wake-up still waiting for another
+/// worker's execution lease. The step's checkpoint is left untouched, so the replay waits out the
+/// remainder; an awaited step also keeps its lost-subscriber recovery registration, which catches a
+/// response that lands meanwhile. Flow code that swallows the exception gets it again from every
+/// later context call.</item>
 /// </list>
 /// <para>
 /// Nothing went wrong with the work, so flow code must let it propagate: a catch-all that treats

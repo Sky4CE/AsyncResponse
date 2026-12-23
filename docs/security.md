@@ -46,10 +46,23 @@ What bounds that reach:
   constructed when it names an array (never a payload) or an instantiation whose loaded generic
   definition does not implement `IAsyncResponsePayload` — so a store writer cannot grow the process
   by naming distinct instantiations of arbitrary loaded generics (``Dictionary`2`` over pairs of
-  loaded types). Residual: the type *arguments* of a genuine generic payload (`Envelope<T>`) are
+  loaded types). The flow and input type names of a run are held to the same rule: a flow name must come
+  from a definition that implements `IDurableFlow<T>`, and the input type is picked from the ones that
+  class declares; another name is resolved only when its definition could be passed for one of those.
+  A flow that takes `object` or an interface therefore accepts every loaded type that fits, so declare a
+  concrete input type where the flow store or the worker stream is shared with less-trusted writers.
+  Residual: the type *arguments* of a genuine generic payload (`Envelope<T>`) are
   not constrained — naming distinct arguments to it still constructs closed types, and its `T`
   members are materialized from the stored JSON before any callback authorization. Prefer
   non-generic payload types where the recovery store is shared with less-trusted writers.
+- **So are the names of generic callback services.** A worker job or recovery callback that names an
+  array, or an instantiation of a generic type nobody registered as a service, openly or closed, is
+  refused before anything is constructed. Residual: the type arguments of a registered definition
+  are not constrained, and every host has a few of those (`ILogger<T>`, `IOptions<T>`); the callback
+  allowlist below judges the whole name and has no such gap. Where the library cannot be sure to see
+  every registration (a container other than the default one, no Generic Host, or `AddAsyncResponse()`
+  called on a module's collection that is then copied into the application's), the name is resolved
+  first and the container then says that there is no such service.
 
 What you must do:
 
@@ -60,7 +73,10 @@ What you must do:
 - Use a dedicated namespace per app/tenant/environment so they can't read or write each other's
   recovery state and jobs: a `KeyPrefix` (Redis), subject prefix and recovery bucket (NATS),
   schema/table set (PostgreSQL / SQL Server), database/collection set (MongoDB), distinct queues
-  (Azure Service Bus, SQS, RabbitMQ), or topic/consumer-group names (Kafka, Google Pub/Sub).
+  (Azure Service Bus, SQS), a virtual host or distinct exchanges, routing keys **and** queues
+  (RabbitMQ), or topic/consumer-group names (Kafka, Google Pub/Sub). On RabbitMQ distinct queue names
+  are not enough: the exchange copies a message to every queue bound with its routing key, so two
+  deployments that keep the default exchanges both get, and run, each other's jobs and responses.
 - Enable transport-level TLS and credentials end to end. For NATS that means `tls://` URLs: a
   `nats://` URL can stay in plaintext (see the [NATS channel example](provider-examples.md#nats-channel)).
 - Mind local conveniences too: the repository's `docker-compose.yml` binds its Redis to
@@ -110,6 +126,17 @@ The builder offers several `Allow` shapes, plus a fully custom authorizer:
 .AuthorizeCallbacks(new MyCustomAuthorizer());              // IAsyncResponseCallbackAuthorizer
 ```
 
+**What a rule is asked.** The service name in a message is its writer's spelling. `MyApp.IAdminFlow`,
+`MyApp.IAdminFlow, MyApp` and an old name that one of your
+[resolvers](#type-resolution-for-plugins--assemblyloadcontext) answers can all mean the same service. A
+predicate or a custom authorizer is therefore asked about the name in the message and, when the type it
+resolves to has another full name, about that one (`typeof(T).FullName`) as well. Both answers have to
+be yes, so a service that a rule leaves out stays out however it is spelled; write rules against full
+names. What you allow by type or by name (`Allow<T>()`, `Allow(Type)`, `Allow(string)`) needs no second
+answer. A rule that reads ambient state, such as the current tenant or principal, does not see the one a
+message carries: it is asked before that is in force. The second question about a *generic* service is
+the exception, because its type is only resolved for the call itself.
+
 Configure authorization in **one** `AuthorizeCallbacks` call. Every consumer resolves a single
 authorizer — the last one registered — so a second call (a module's allowlist followed by the
 application's) would silently discard the first, and its targets would be refused; the host
@@ -133,9 +160,11 @@ the **allowlist builder admits the executor by default** — rejecting it would 
 recovery. This is a deliberate, visible trade-off: an attacker with write access to the recovery
 store or worker transport can then drive those methods, which is bounded to waking/failing flows
 by id, checkpointing a chosen payload into a flow's pending step (`RecoverAsync`), and starting a
-run of a *registered* flow type with a chosen input (`CreateAndExecuteAsync` — the same thing a
+run of a flow type the container knows with a chosen input (`CreateAndExecuteAsync` — the same thing a
 worker-transport writer could already do by publishing any worker job) — not arbitrary service
-invocation. If you do not use durable flows, or want to gate the executor yourself, opt out:
+invocation. A start job carries the whole initial ledger, and only that of a new run is accepted: one that
+claims attempts, steps, values, a parent flow or another status than `Running` is refused, so nobody can
+start a flow whose authorization step reads as already done. If you do not use durable flows, or want to gate the executor yourself, opt out:
 
 ```csharp
 .AuthorizeCallbacks(a =>
@@ -146,7 +175,9 @@ invocation. If you do not use durable flows, or want to gate the executor yourse
 ```
 
 A **custom** `IAsyncResponseCallbackAuthorizer` gets no implicit entries: when durable flows are
-enabled it must allow `IDurableFlowExecutor` itself, or flow recovery callbacks will be refused.
+enabled it must allow `IDurableFlowExecutor` itself, or every flow start, wake-up and recovery will be
+refused. An application that registers a flow (`WithDurableFlow`, `WithScheduledFlow`) and an authorizer
+that refuses one of the methods the engine uses does not start; the error names the method.
 Register it as a singleton, as `AuthorizeCallbacks` does: with a broker transport the ingress (a
 singleton) takes the authorizer directly, so a scoped authorizer fails scope validation
 (`ValidateScopes`/`ValidateOnBuild`).
@@ -345,7 +376,8 @@ actually reclaim them, keep the types AsyncResponse touches — payload types an
 **interfaces** — in a shared, non-collectible **contracts assembly**, and load only the plugin's
 *implementations* into the collectible context. This is the standard .NET plugin architecture, and
 under it unloading works: AsyncResponse's own resolution caches additionally skip any type from a
-collectible assembly (resolving it per call instead), so the library never pins your context.
+collectible assembly, and any generic type of yours over one (`IHandler<PluginCommand>`), and resolve
+it per call instead, so the library never pins your context.
 What the library cannot control is `System.Text.Json` itself: serializing or deserializing a type
 that *lives in* a collectible assembly pins that context through runtime-internal caches
 (regardless of `JsonSerializerOptions` instance, verified through .NET 10) — which is exactly why

@@ -1724,7 +1724,8 @@ public sealed class DbTransportSharedCoverageTests
         Assert.True(
             afterHandler.Elapsed < TimeSpan.FromSeconds(1),
             $"settlement waited {afterHandler.Elapsed} on the wedged renewal while stopping (LockTimeout is 2 s)");
-        Assert.DoesNotContain(logger.Messages, message => message.Contains("did not stop within LockTimeout", StringComparison.Ordinal));
+        // Leaving a beat behind is how every such stop ends, so there is nothing to report.
+        Assert.Empty(logger.Messages);
         calls.RenewGate.TrySetResult(true);
     }
 

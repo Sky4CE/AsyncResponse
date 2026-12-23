@@ -151,15 +151,15 @@ public sealed class Round68DbTransportIntegrationTests(DataBatchFixture fixture)
     }
 
     /// <summary>
-    /// The publish's insert keeps the next key of the id index locked until the caller's transaction ends
-    /// (its duplicate check reads under HOLDLOCK), and nothing sorts after the id of the expired dead
-    /// letter here, so that is always the one. The prune ran within the publish, on a session of its own,
-    /// and deleting the row takes that key as well, where READPAST does not help: the prune waited for the
-    /// caller's transaction, the caller for the publish, and the publish for the prune. Red before: a
-    /// publish that lasts until the command timeout, and the prune's failure in the log.
+    /// A SERIALIZABLE read in the caller's transaction keeps the next key of the id index locked until that
+    /// transaction ends, and nothing sorts after the id of the expired dead letter here, so that is always
+    /// the one. The prune ran within the publish, on a session of its own, and deleting the row takes that
+    /// key as well, where READPAST does not help: the prune waited for the caller's transaction, the caller
+    /// for the publish, and the publish for the prune. Red before: a publish that lasts until the command
+    /// timeout, and the prune's failure in the log.
     /// </summary>
     [Fact]
-    public async Task SqlServerPublish_InAScope_DoesNotWaitForTheKeyItsOwnInsertHasLocked()
+    public async Task SqlServerPublish_InAScopeThatHasLockedADeadLettersKey_DoesNotWaitForItself()
     {
         await WithSqlServerAsync("scope_key", async (schema, options) =>
         {
@@ -175,6 +175,7 @@ public sealed class Round68DbTransportIntegrationTests(DataBatchFixture fixture)
             var job = Guid.NewGuid();
             using (var scope = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
             {
+                await SqlServerExecuteAsync($"SELECT 1 FROM {table} WITH (UPDLOCK, HOLDLOCK) WHERE id = '{job}';");
                 await store.PublishAsync(job, options.WorkerQueue, EmptyJson, null, CancellationToken.None);
                 Assert.Empty(log.Warnings);
                 scope.Complete();

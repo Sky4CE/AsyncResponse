@@ -332,7 +332,7 @@ internal sealed class AsyncResponseIngress(
 
             // The job crossed a serialization boundary (broker → ingress): restore any ambient
             // context its propagators captured before executing it.
-            using (_propagation.Restore(job.Context))
+            using (_propagation.RestoreFor(job))
                 await _workerJobExecutor.ExecuteAsync(job).ConfigureAwait(false);
         }
         catch (DurableFlowInterruptedException)

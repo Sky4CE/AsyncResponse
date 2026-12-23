@@ -42,4 +42,13 @@ public sealed class DurableFlowLeaseContendedException : InvalidOperationExcepti
 
     /// <summary>Why the contention could not be resolved, for operator triage.</summary>
     public string Reason { get; }
+
+    /// <summary>
+    /// Whether the lease is held by a live execution of <em>this same job</em>: the second case above.
+    /// Nothing failed, and the contention ends by itself, because the holder either finishes the run or
+    /// dies and lets the lease lapse. A transport that counts delivery attempts itself should therefore
+    /// keep the job and try it again without counting. False in the first case, which may never end (a
+    /// store that reports no leases, a skewed clock), so that one has to count.
+    /// </summary>
+    public bool IsHeldByOwnJob { get; init; }
 }

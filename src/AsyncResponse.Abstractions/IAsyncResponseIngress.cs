@@ -58,6 +58,11 @@ public interface IAsyncResponseIngress
     /// container. Execution failures are logged and then propagated — the transport dispatcher
     /// owns the retry/dead-letter decision, so swallowing here would acknowledge failed jobs
     /// as successes and disable redelivery.
+    /// <para>
+    /// A <see cref="DurableFlowInterruptedException"/> is no failure: the host is stopping, and the job is
+    /// a flow's that has to go on elsewhere. Hand the message back unsettled, and do not have it delivered
+    /// to this process again (see <see cref="IWorkerTransport"/>).
+    /// </para>
     /// </summary>
     /// <param name="messageJson">The raw message body.</param>
     Task HandleWorkerMessageAsync(string messageJson);

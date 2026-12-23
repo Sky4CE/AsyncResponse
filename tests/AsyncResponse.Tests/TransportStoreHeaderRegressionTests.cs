@@ -241,13 +241,13 @@ public sealed class TransportStoreHeaderRegressionTests
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         var upserts = new List<(FilterDefinition<MongoTransportMessageDocument> Filter, UpdateDefinition<MongoTransportMessageDocument> Update)>();
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .Callback((FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update, UpdateOptions _, CancellationToken _) => upserts.Add((filter, update)))
-            .ReturnsAsync(new UpdateResult.Acknowledged(0, 0, BsonNull.Value));
+            .Callback((FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update, FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument> _, CancellationToken _) => upserts.Add((filter, update)))
+            .ReturnsAsync((BsonDocument)null!);
         var database = new Mock<IMongoDatabase>(MockBehavior.Loose).WithTestNamespace();
         database
             .Setup(d => d.GetCollection<MongoTransportMessageDocument>(It.IsAny<string>(), It.IsAny<MongoCollectionSettings>()))

@@ -38,14 +38,14 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
         var databasePath = Path.Combine(Path.GetTempPath(), $"ar-durable-flow-itest-{Guid.NewGuid():N}.db");
         try
         {
-            var store = new SqliteFlowStateStore(
+            SqliteFlowStateStore Open() => new(
                 Options.Create(new SqliteDurableFlowOptions
                 {
                     ConnectionString = $"Data Source={databasePath}",
                     TableName = "flow_state"
                 }));
 
-            await AssertStoreContractAsync(store);
+            await AssertStoreContractAsync(Open(), openAnother: Open);
         }
         finally
         {
@@ -60,7 +60,7 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
         await using var dataSource = NpgsqlDataSource.Create(Fixture.PostgreSqlConnectionString);
         try
         {
-            var store = new PostgreSqlFlowStateStore(
+            PostgreSqlFlowStateStore Open() => new(
                 dataSource,
                 Options.Create(new PostgreSqlDurableFlowOptions
                 {
@@ -68,7 +68,7 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
                     TableName = "flow_state"
                 }));
 
-            await AssertStoreContractAsync(store, seedRawStateAsync: async (flowId, stateJson) =>
+            await AssertStoreContractAsync(Open(), openAnother: Open, seedRawStateAsync: async (flowId, stateJson) =>
             {
                 await using var connection = await dataSource.OpenConnectionAsync();
                 await using var seed = connection.CreateCommand();
@@ -222,7 +222,7 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
         var schema = NewIdentifier("df_sql", 32);
         try
         {
-            var store = new SqlServerFlowStateStore(
+            SqlServerFlowStateStore Open() => new(
                 Options.Create(new SqlServerDurableFlowOptions
                 {
                     ConnectionString = Fixture.SqlServerConnectionString,
@@ -230,7 +230,7 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
                     TableName = "flow_state"
                 }));
 
-            await AssertStoreContractAsync(store, seedRawStateAsync: async (flowId, stateJson) =>
+            await AssertStoreContractAsync(Open(), openAnother: Open, seedRawStateAsync: async (flowId, stateJson) =>
             {
                 await using var connection = new SqlConnection(Fixture.SqlServerConnectionString);
                 await connection.OpenAsync();
@@ -279,11 +279,12 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
             await using (var context = await factory.CreateDbContextAsync())
                 await context.GetService<IRelationalDatabaseCreator>().CreateTablesAsync();
 
-            var store = new EFCoreFlowStateStore<EFCoreFlowDbContext>(
+            EFCoreFlowStateStore<EFCoreFlowDbContext> Open() => new(
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 Options.Create(new EFCoreDurableFlowOptions()));
+            var store = Open();
 
-            await AssertStoreContractAsync(store);
+            await AssertStoreContractAsync(store, openAnother: Open);
 
             // Concurrency storm: parallel save/load/delete against the real database must never
             // share a DbContext (the store leases one per operation).
@@ -448,14 +449,14 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
         var table = NewIdentifier("df_mysql", 64);
         try
         {
-            var store = new MySqlFlowStateStore(
+            MySqlFlowStateStore Open() => new(
                 Options.Create(new MySqlDurableFlowOptions
                 {
                     ConnectionString = Fixture.MySqlConnectionString,
                     TableName = table
                 }));
 
-            await AssertStoreContractAsync(store);
+            await AssertStoreContractAsync(Open(), openAnother: Open);
         }
         finally
         {
@@ -1228,14 +1229,15 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
         var client = new MongoClient(Fixture.MongoDbConnectionString);
         try
         {
-            var store = new MongoDbFlowStateStore(
+            MongoDbFlowStateStore Open() => new(
                 client.GetDatabase(databaseName),
                 Options.Create(new MongoDbDurableFlowOptions
                 {
                     CollectionName = "flow_state"
                 }));
+            var store = Open();
 
-            await AssertStoreContractAsync(store, seedRawStateAsync: async (flowId, stateJson) =>
+            await AssertStoreContractAsync(store, openAnother: Open, seedRawStateAsync: async (flowId, stateJson) =>
                 await client.GetDatabase(databaseName).GetCollection<BsonDocument>("flow_state").InsertOneAsync(new BsonDocument
                 {
                     ["_id"] = flowId,
@@ -1270,17 +1272,18 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
         var table = "AsyncResponseFlowState" + Guid.NewGuid().ToString("N");
         try
         {
-            var store = new DynamoDbFlowStateStore(
+            DynamoDbFlowStateStore Open() => new(
                 client,
                 Options.Create(new DynamoDbDurableFlowOptions
                 {
                     TableName = table
                 }));
+            var store = Open();
 
             // DynamoDB TTL has whole-second granularity and the store now rounds the expiry epoch
             // UP (never shorter than requested), so the read-filter can consider a 1s-TTL item live
             // for up to ~2s after the save — wait past that worst case.
-            await AssertStoreContractAsync(store, TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(2500));
+            await AssertStoreContractAsync(store, TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(2500), openAnother: Open);
 
             var legacyFlowId = "legacy-dynamo-flow";
             var now = DateTimeOffset.UtcNow;

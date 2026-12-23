@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using System.Diagnostics;
 using System.Threading.Channels;
 using System.Collections.Concurrent;
+using System.Transactions;
 
 namespace AsyncResponse;
 
@@ -23,7 +24,8 @@ namespace AsyncResponse;
 /// Because the job stays in-process, the enqueuer's <see cref="ExecutionContext"/> is captured and
 /// the job runs under it (see <see cref="InMemoryWorkerHost"/>), so ambient <see cref="AsyncLocal{T}"/>
 /// state — trace id, principal, logging scope — flows automatically without any serializable
-/// context propagator.
+/// context propagator. The one exception is an ambient <see cref="Transaction"/>: a job is a unit of
+/// work of its own and never runs in its enqueuer's.
 /// </para>
 /// </summary>
 public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTransport
@@ -241,14 +243,39 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     }
 
     /// <summary>
+    /// A completion predicate that the in-memory channel runs on the flow of a publisher that is no job.
+    /// </summary>
+    internal interface IPredicateFlow
+    {
+        /// <summary>
+        /// Completes once a worker waits for the predicate to end: a running job has published to the same
+        /// wait, and its response is in line behind the one the predicate looks at.
+        /// </summary>
+        Task WorkerWaits { get; }
+    }
+
+    /// <summary>
     /// Marks the ambient flow as "executing a worker job", so a publish made beneath it is
     /// recognised as follow-up work rather than an external producer.
     /// </summary>
     internal static class InJobScope
     {
-        private static readonly AsyncLocal<bool> _active = new();
+        private static readonly object Job = new();
 
-        public static bool IsActive => _active.Value;
+        // Job, the predicate the flow runs (IPredicateFlow), or null for a flow that is neither.
+        private static readonly AsyncLocal<object?> _flow = new();
+
+        public static bool IsActive => ReferenceEquals(_flow.Value, Job);
+
+        /// <summary>The predicate the caller runs in, unless its flow is a job's.</summary>
+        public static IPredicateFlow? Predicate => _flow.Value as IPredicateFlow;
+
+        /// <summary>The marker itself, for work that goes on apart from this flow and still belongs to it.</summary>
+        public static object? Marker
+        {
+            get => _flow.Value;
+            set => _flow.Value = value;
+        }
 
         /// <summary>
         /// Must be called from INSIDE the <see cref="ExecutionContext.Run"/> that restores the
@@ -257,12 +284,39 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         /// flag raised outside it never reaches the handler at all. Nothing clears it: Run restores
         /// the caller's context when it returns, and the no-context path raises it on a flow that
         /// ends with the job. It also clears <see cref="TimerAttribution"/>, scoped the same way:
-        /// a job is never part of the operation that enqueued it.
+        /// a job is never part of the operation that enqueued it — nor of its transaction.
         /// </summary>
         public static void MarkActive()
         {
-            _active.Value = true;
+            _flow.Value = Job;
             TimerAttribution.Current = null;
+
+            // A TransactionScope with async flow is ambient state too and came along with the
+            // enqueuer's context. The job's writes would then commit or vanish with the enqueuer's,
+            // although the job reported success, and both would use one transaction at a time.
+            // Assigned without looking first: reading it throws while the scope is complete and not
+            // disposed yet. Without a transaction this costs one thread-static and one AsyncLocal
+            // read, and allocates nothing.
+            Transaction.Current = null;
+        }
+
+        /// <summary>
+        /// Keeps the marker where a captured context has replaced the flow it was raised on: the
+        /// in-memory channel runs a wait's completion predicate on the publisher's flow, under the
+        /// context of whoever waits. On a worker's flow, what the predicate enqueues is follow-up
+        /// work all the same.
+        /// </summary>
+        public static void StayActive() => _flow.Value = Job;
+
+        /// <summary>
+        /// Marks the flow as a predicate's, unless it is a job's. What the predicate enqueues is an external
+        /// producer's work then and waits for room, but only until a worker waits for the predicate: that
+        /// worker may be the only one to make the room.
+        /// </summary>
+        public static void EnterPredicate(IPredicateFlow predicate)
+        {
+            if (!IsActive)
+                _flow.Value = predicate;
         }
     }
 
@@ -619,31 +673,17 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
             // it the publish is REJECTED, never parked — the publishing job fails and rides the
             // in-process redelivery ladder, which is the only backpressure a worker can be given
             // without waiting on itself. The catch below undoes this publish's outstanding count.
+            //
+            // A completion predicate on an external publisher's flow is an external producer as well,
+            // and waits. But it holds up the next response of its wait, and when that comes from a
+            // running job, a worker waits for the predicate, and the predicate for a worker. From
+            // then on its publish is follow-up work.
             if (InJobScope.IsActive)
-            {
-                // Never into the overflow once the writer has completed: the workers have left
-                // their read loops and nothing would run it. A running job keeps the writer open
-                // (it is outstanding), so only code that OUTLIVED its job gets here — a
-                // fire-and-forget task inherits the flag with the job's execution context — and
-                // it gets what any other publisher after the drain gets.
-                if (_queue.Writer.TryWrite(queued) || (!_writerCompleted && TryEnqueueOverflow(queued)))
-                    return;
-
-                if (_writerCompleted)
-                {
-                    throw new ChannelClosedException(
-                        $"The in-memory worker transport completed its shutdown drain and no longer accepts jobs ({job.Call.ServiceInterfaceFullName}.{job.Call.MethodName} was published after it).");
-                }
-
-                AsyncResponseDiagnostics.RecordInMemoryOverflowRejection();
-                throw new InvalidOperationException(
-                    $"The in-memory worker transport rejected a follow-up job ({job.Call.ServiceInterfaceFullName}.{job.Call.MethodName}) published from inside a running job: " +
-                    $"the queue is full ({nameof(InMemoryWorkerTransportOptions)}.{nameof(InMemoryWorkerTransportOptions.QueueCapacity)} = {Options.QueueCapacity}) and the in-job overflow is at its capacity " +
-                    $"({nameof(InMemoryWorkerTransportOptions)}.{nameof(InMemoryWorkerTransportOptions.InJobOverflowCapacity)} = {Options.InJobOverflowCapacity}). Follow-up publishes never wait for queue room " +
-                    "(a worker waiting on itself would deadlock), so the publishing job fails and is redelivered — make its publishes idempotent, raise the capacities, or add workers to drain the backlog.");
-            }
-
-            await _queue.Writer.WriteAsync(queued, cancellationToken).ConfigureAwait(false);
+                AdmitFollowUp(queued);
+            else if (InJobScope.Predicate is { } predicate)
+                await WriteFromPredicateAsync(queued, predicate, cancellationToken).ConfigureAwait(false);
+            else
+                await _queue.Writer.WriteAsync(queued, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -654,6 +694,82 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
             OnJobFinished();
             AsyncResponseDiagnostics.SetError(activity, ex);
             throw;
+        }
+    }
+
+    /// <summary>Takes follow-up work in without waiting: into the queue, into the overflow, or not at all.</summary>
+    private void AdmitFollowUp(QueuedJob queued)
+    {
+        if (_queue.Writer.TryWrite(queued))
+            return;
+
+        // Never into the overflow once the writer has completed: the workers have left
+        // their read loops and nothing would run it. A running job keeps the writer open
+        // (it is outstanding), so only code that OUTLIVED its job gets here — a
+        // fire-and-forget task inherits the flag with the job's execution context — and
+        // it gets what any other publisher after the drain gets.
+        if (!_writerCompleted && TryEnqueueOverflow(queued))
+        {
+            // The publisher need not be a running job, whose end would pump (see Readmit).
+            PumpOverflow();
+            return;
+        }
+
+        var call = queued.Job.Call;
+        if (_writerCompleted)
+        {
+            throw new ChannelClosedException(
+                $"The in-memory worker transport completed its shutdown drain and no longer accepts jobs ({call.ServiceInterfaceFullName}.{call.MethodName} was published after it).");
+        }
+
+        AsyncResponseDiagnostics.RecordInMemoryOverflowRejection();
+        throw new InvalidOperationException(
+            $"The in-memory worker transport rejected a follow-up job ({call.ServiceInterfaceFullName}.{call.MethodName}) {FollowUpOrigin}: " +
+            $"the queue is full ({nameof(InMemoryWorkerTransportOptions)}.{nameof(InMemoryWorkerTransportOptions.QueueCapacity)} = {Options.QueueCapacity}) and the in-job overflow is at its capacity " +
+            $"({nameof(InMemoryWorkerTransportOptions)}.{nameof(InMemoryWorkerTransportOptions.InJobOverflowCapacity)} = {Options.InJobOverflowCapacity}). Follow-up publishes never wait for queue room " +
+            $"(a worker waiting on itself would deadlock), so {FollowUpFate}, raise the capacities, or add workers to drain the backlog.");
+    }
+
+    // Who is refused, and what comes of it: the two kinds of publisher whose jobs do not wait.
+    private static string FollowUpOrigin => InJobScope.IsActive
+        ? "published from inside a running job"
+        : "published by a completion predicate that a worker waits for";
+
+    private static string FollowUpFate => InJobScope.IsActive
+        ? "the publishing job fails and is redelivered — make its publishes idempotent"
+        : "the predicate fails, and its wait with it — catch this in the predicate";
+
+    private async Task WriteFromPredicateAsync(QueuedJob queued, IPredicateFlow predicate, CancellationToken cancellationToken)
+    {
+        if (!_queue.Writer.TryWrite(queued)
+            && !await WaitUnlessAWorkerWaitsAsync(token => _queue.Writer.WriteAsync(queued, token).AsTask(), predicate, cancellationToken).ConfigureAwait(false))
+        {
+            AdmitFollowUp(queued);
+        }
+    }
+
+    /// <summary>
+    /// Waits for room as an external producer does, in the queue or for a delayed slot, for as long as no
+    /// worker waits for <paramref name="predicate"/>. <c>false</c> once one does, with nothing taken.
+    /// </summary>
+    private static async Task<bool> WaitUnlessAWorkerWaitsAsync(
+        Func<CancellationToken, Task> room,
+        IPredicateFlow predicate,
+        CancellationToken cancellationToken)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var waiting = room(stop.Token);
+        if (await Task.WhenAny(waiting, predicate.WorkerWaits).ConfigureAwait(false) != waiting)
+            await stop.CancelAsync().ConfigureAwait(false);
+
+        try
+        {
+            await waiting.ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
         }
     }
 
@@ -684,14 +800,7 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         if (InJobScope.IsActive)
         {
             if (!_delayedSlots.Wait(0))
-            {
-                AsyncResponseDiagnostics.RecordInMemoryDelayedRejection();
-                throw new InvalidOperationException(
-                    $"The in-memory worker transport rejected a delayed job ({job.Call.ServiceInterfaceFullName}.{job.Call.MethodName}) published from inside a running job: " +
-                    $"{nameof(InMemoryWorkerTransportOptions)}.{nameof(InMemoryWorkerTransportOptions.DelayedJobCapacity)} ({Options.DelayedJobCapacity}) delayed jobs are already scheduled. " +
-                    "Follow-up publishes never wait for room (a worker waiting on itself would deadlock), so the publishing job fails and is redelivered — " +
-                    "make its publishes idempotent, or raise the capacity.");
-            }
+                throw DelayedRejection(job);
 
             ScheduleDelayed(new QueuedJob(job, ExecutionContext.Capture()), delay);
             return Task.CompletedTask;
@@ -700,12 +809,31 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         return PublishDelayedFromOutsideAsync(job, delay, cancellationToken);
     }
 
+    private InvalidOperationException DelayedRejection(WorkerJobEnvelope job)
+    {
+        AsyncResponseDiagnostics.RecordInMemoryDelayedRejection();
+        return new InvalidOperationException(
+            $"The in-memory worker transport rejected a delayed job ({job.Call.ServiceInterfaceFullName}.{job.Call.MethodName}) {FollowUpOrigin}: " +
+            $"{nameof(InMemoryWorkerTransportOptions)}.{nameof(InMemoryWorkerTransportOptions.DelayedJobCapacity)} ({Options.DelayedJobCapacity}) delayed jobs are already scheduled. " +
+            $"Follow-up publishes never wait for room (a worker waiting on itself would deadlock), so {FollowUpFate}, or raise the capacity.");
+    }
+
     private async Task PublishDelayedFromOutsideAsync(WorkerJobEnvelope job, TimeSpan delay, CancellationToken cancellationToken)
     {
         // Backpressure on an external producer, exactly as the bounded queue is for its immediate
         // publishes: the wait ends when a scheduled job fires and enters the queue, a drain drops
-        // the scheduled set, or the caller's token cancels.
-        await _delayedSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // the scheduled set, or the caller's token cancels. In a completion predicate it also ends
+        // when a worker waits for that, as an immediate publish's does (see above).
+        if (InJobScope.Predicate is not { } predicate)
+        {
+            await _delayedSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else if (!_delayedSlots.Wait(0)
+            && !await WaitUnlessAWorkerWaitsAsync(_delayedSlots.WaitAsync, predicate, cancellationToken).ConfigureAwait(false))
+        {
+            throw DelayedRejection(job);
+        }
+
         ScheduleDelayed(new QueuedJob(job, ExecutionContext.Capture()), delay);
     }
 
@@ -902,15 +1030,16 @@ public sealed class InMemoryWorkerTransportOptions
 
     /// <summary>
     /// Maximum number of follow-up jobs — publishes made from <em>inside</em> a running job, such
-    /// as a durable flow starting a child or a child waking its parent — held beyond
+    /// as a durable flow starting a child or a child waking its parent, or by the completion
+    /// predicate of an in-memory wait while a worker waits for that predicate — held beyond
     /// <see cref="QueueCapacity"/>. Follow-up publishes never wait for queue room (the workers are
     /// the only consumers, so a worker waiting for capacity would be waiting on itself; with the
     /// default <see cref="WorkerCount"/> of 1, forever) and spill into this overflow instead. Past
     /// it a follow-up publish throws <see cref="InvalidOperationException"/>: the publishing job
     /// fails and is redelivered by the in-process retry ladder, so make in-job publishes
-    /// idempotent. Sized so an ordinary fan-out never hits it while a runaway one is bounded —
-    /// every held job retains its materialized envelope and captured execution context. The
-    /// current depth is the <c>asyncresponse.worker.inmemory_overflow_depth</c> gauge; rejections
+    /// idempotent; a predicate that does not catch it fails its wait. Sized so an ordinary fan-out
+    /// never hits it while a runaway one is bounded — every held job retains its materialized
+    /// envelope and captured execution context. The current depth is the <c>asyncresponse.worker.inmemory_overflow_depth</c> gauge; rejections
     /// count on <c>asyncresponse.worker.inmemory_overflow_rejections</c>. Default: 4096.
     /// </summary>
     public int InJobOverflowCapacity { get; set; } = 4096;
@@ -922,10 +1051,10 @@ public sealed class InMemoryWorkerTransportOptions
     /// <see cref="InJobOverflowCapacity"/> covers them, and every held job retains its
     /// materialized envelope and captured execution context. At the bound a delayed publish from
     /// outside a job waits (honoring its cancellation token) until a scheduled job enters the
-    /// queue; one made from <em>inside</em> a running job — a flow parking on a timer — never
-    /// waits (a worker waiting for room only a fired timer draining through that worker can free
-    /// would be waiting on itself) and throws <see cref="InvalidOperationException"/> instead:
-    /// the publishing job fails and is redelivered by the in-process retry ladder, so make in-job
+    /// queue; one made from <em>inside</em> a running job — a flow parking on a timer — or by a
+    /// completion predicate that a worker waits for, never waits (a worker waiting for room only a
+    /// fired timer draining through that worker can free would be waiting on itself) and throws
+    /// <see cref="InvalidOperationException"/> instead: the publishing job fails and is redelivered by the in-process retry ladder, so make in-job
     /// publishes idempotent. The current count is the
     /// <c>asyncresponse.worker.inmemory_delayed_jobs</c> gauge; in-job rejections count on
     /// <c>asyncresponse.worker.inmemory_delayed_rejections</c>. Size it above the number of
@@ -1301,7 +1430,7 @@ internal sealed class InMemoryWorkerHost(
         if (queued.Context is null)
         {
             InMemoryWorkerTransport.InJobScope.MarkActive();
-            return _executor.ExecuteAsync(queued.Job);
+            return _executor.ExecuteAsync(queued.Job, detachParentSpan: true);
         }
 
         // Run under the enqueue-time ExecutionContext so the job inherits its ambient AsyncLocals.
@@ -1309,13 +1438,16 @@ internal sealed class InMemoryWorkerHost(
         // state with the enqueue-time snapshot, so a marker raised around this call would be wiped
         // before the handler ever saw it — and a publish the handler makes would take the
         // capacity-waiting path the marker exists to avoid.
+        //
+        // The span is detached because this context holds the enqueuer's. A job that enqueues its
+        // successor would otherwise keep the span of every job before it in memory.
         Task? task = null;
         ExecutionContext.Run(
             queued.Context,
             _ =>
             {
                 InMemoryWorkerTransport.InJobScope.MarkActive();
-                task = _executor.ExecuteAsync(queued.Job);
+                task = _executor.ExecuteAsync(queued.Job, detachParentSpan: true);
             },
             null);
         return task!;

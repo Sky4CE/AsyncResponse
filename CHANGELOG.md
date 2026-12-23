@@ -69,6 +69,118 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
 
 ### Changed
 
+- **Round-69 review (2026-12-23, whole repository, checked against real servers): responses no longer get lost over a
+  short database outage or behind a busy waiter, a job no longer outlives the transaction it was published in,
+  recovery works on Redis Cluster and next to other listeners, and about ninety further fixes.**
+  - *Upgrading: what can need a change on your side.*
+    - A value tuple as flow input, child input, job argument or callback argument throws `ArgumentException`, also
+      inside a collection or your own type. JSON never stored its items. A schedule with such an input fails the host
+      start.
+    - Inside a `TransactionScope`, `IDurableFlows.StartAsync` publishes once and leaves the ledger to the worker:
+      `GetStateAsync` returns null until a worker has received the job. A publish on the PostgreSQL and SQL Server
+      transports is likewise tried once there; repeat the whole unit of work when it fails.
+    - Hosts that used to start with a setup that could not work now say so at start: a flow table, collection or
+      container the store refuses (all stores), an EF Core ledger column with a length limit (Oracle's default
+      `NVARCHAR2(2000)` is one, MySQL's `text` another), a `CosmosClient` whose `ReadConsistencyStrategy` weakens its
+      reads, a callback authorizer that refuses the flow engine's own methods, a JetStream stream over the NATS
+      channel's response subjects, and Kafka settings that switch off commits or the brokers' confirmation
+      (`EnableAutoCommit = false`, `AutoCommitIntervalMs = 0`, `EnableAutoOffsetStore = true`, `EnableDeliveryReports
+      = false`, `EnableBackgroundPoll = false`, `Acks = None`). A server that cannot be reached never stops a start.
+      If a hosted service of your own migrates the table, do it in `IHostedLifecycleService.StartingAsync`, which runs
+      before every `StartAsync`, or register it before `AddAsyncResponse()`.
+    - Rights: the Oracle flow store needs `SELECT` on its table (`READ` is no longer enough, because it locks a row
+      before it changes it), and a Kafka application should be allowed to write to its response topic (see Kafka).
+    - NATS packages always write plain UTF-8. Only if your `NatsConnection` has a JSON serializer registry: stop all
+      hosts of the previous version first, they would acknowledge the new messages without running them.
+    - A worker job or callback whose method returns `IAsyncEnumerable<T>`, an iterator or an awaitable other than
+      `Task`/`ValueTask` is refused; it used to count as done without having run. Work saved only in `Dispose` no
+      longer makes a finished job repeat when it fails: save it in the job's method.
+    - Callback predicates and custom authorizers are asked twice when a message spells a service other than by its
+      full name; both answers must be yes.
+    - Flow code: a timer or child flow that would suspend the run from inside the trigger of an awaited step is
+      refused (await it in a step of its own before), asking a step that completed without a result for one throws
+      (give such a step a new name), and step names with half a surrogate pair are refused.
+    - Testing: a crash armed with `CrashBeforeStep`/`CrashAfterStep` that never fires fails the disposal of the
+      `FlowTestHarness` and names the step.
+  - *Responses and outages.* On the PostgreSQL, SQL Server and MongoDB channels a response for a wait without a
+    recovery callback is never taken off the live path any more: it stays stored until its waiter takes it, however
+    busy the `Until` predicate is and also when the waiter's row lapsed in an outage. After an outage a publish that
+    counts no waiter waits up to 20 s (`RecoveryStateUnconfirmedException`, the transport delivers again) before a
+    recovery callback runs. Errors of a server that is failing over, starting, read-only or out of resources
+    (PostgreSQL, SQL Server, MongoDB, Redis) hand the response back to the transport instead of failing its waiter,
+    and recovery callbacks also wait while a full or read-only database lets nobody renew a registration. A claim or
+    page read on a dead connection is repeated, a stored response that vanished in a failover fails its publish, and a
+    wait that ends beside an open claim says `AsyncResponseIndeterminateDeliveryException`.
+  - *Durable flows.* A response that reaches a step while the flow store is down is kept and stored when it is back;
+    one that can never be stored (over `MaxStateBytes`) ends the run with a message that names step, size and limit. A
+    step whose request was never sent, because the checkpoint before it failed after the store had applied it, sends
+    it on the next delivery. At host stop an awaited step waits a moment longer (at most 5 s) and then hands its wait
+    over like a timer, with its deadline and recovery registration, so a wait across many deploys no longer uses up
+    the delivery attempts. A failed store call on a child's or parent's ledger is no longer taken for a failed step. A
+    restart leaves no registration behind that later looked like a stuck flow. A run executes under the ambient
+    context it was started with, also when that was none; the context of whoever wakes it only serves to find it. The
+    engine's own wake-ups stay outside a transaction that flow code holds open. The lease is renewed through a store
+    instance of its own, a flow class that accepts several inputs runs with each, a start job that claims finished
+    steps is refused, and an occurrence older than `StateExpiry` counts as missed instead of running twice.
+  - *Transactions.* SQL Server could commit a job, and everything after it, although a deadlock had rolled the
+    caller's transaction back. The flow stores no longer join a caller's `TransactionScope`: a failed statement could
+    silently undo the caller's writes on PostgreSQL. A publish in an open transaction no longer blocks others on SQL
+    Server. In-memory jobs no longer run inside their publisher's transaction.
+  - *Flow stores.* DynamoDB, Cosmos DB (gateway mode) and EF Core with retries: a checkpoint that the client library
+    sent twice counts as written instead of lost. SQL Server and EF Core pin READ COMMITTED, so a pooled Snapshot
+    session no longer breaks a checkpoint (3960). PostgreSQL before 13.23, 14.20, 15.15, 16.11, 17.7 and 18.1 could
+    delete a run that had just been created under a reused id. Oracle: a change behind a locked row ends after 25 s
+    and is not applied later, and no operation waits longer than 55 s for a server that does not answer (the driver's
+    own limit does not work through proxies that drop its signal). Callers behind a failed first connection fail
+    together with it. A user with data rights only can use a finished table. MongoDB accepts a host-wide string format
+    for `long`; MySQL's one-time `utf8mb4` conversion is no longer cut off after 30 s.
+  - *Database channels and transports.* A poll reads what is new instead of all that an id has kept. Clean-up skips
+    rows that others have locked and also removes the registrations of crashed hosts. SQL Server caches one plan per
+    statement, its channel is back about a second after the server (it could take a minute), and the heartbeat of a
+    busy host no longer locks the whole subscriber table. A start on a complete PostgreSQL schema sends no DDL and
+    takes no lock, and a missing `GRANT` is reported as one. Several PostgreSQL hosts mean the primary. MongoDB calls
+    and change streams have time limits; on a connection that died silently they used to wait for the operating
+    system. An index build that takes longer than 30 s goes on in the background instead of holding up the host. A
+    finished job is acknowledged for as long as its lease can last, so a database that refused connections for a
+    second no longer makes it run again.
+  - *Redis.* Recovery works on a cluster without `allowAdmin`; a client that listens by pattern no longer passes for a
+    waiter; a process no longer declares its own live waiter lost. Registering a wait takes one command and ending it
+    two, instead of transactions that held the shared connection for a round trip each. A running job may fill the
+    worker stream up to twice `StreamMaxLength`, so it is not refused by the stream it is part of.
+  - *NATS.* A publish or probe during an outage ends (30 s for a response) instead of waiting for the reconnect. A
+    deleted recovery bucket is created again. A leader cut off by a partition no longer decides that nothing is
+    registered. A message the client cannot decode is dead-lettered instead of acknowledged as empty, and so is a job
+    close to `max_payload`. Created consumers filter for the transport's subject.
+  - *RabbitMQ.* New `PublishTimeout` (30 s) bounds every publish, and publishes are held back while the broker blocks
+    the connection. `MaxDeliveryAttempts` counts exactly on quorum queues; a job that kills its process is given up
+    after ten returns there. A classic queue cannot count that, which the docs now say. Parks and dead-letter copies
+    have a connection of their own. The background failure report carries the whole message. The docs told deployments
+    to separate by queue name alone; they need an exchange and routing key each, and the start warns.
+  - *Kafka.* A replica that waits for its last job during shutdown no longer freezes its consumer group and lets the
+    job finish. A flow's wake-up that finds the flow running on another replica
+    (`DurableFlowLeaseContendedException.IsHeldByOwnJob`, for transports of your own), and a response whose channel
+    cannot tell yet whether its waiter lives, no longer use up attempts. Such a response is tried again for up to four
+    minutes; after ten seconds it is written to the end of its partition once more (header `asyncResponsePutBack`), so
+    that the responses behind it do not wait. A full early-ACK queue no longer downloads its backlog again and again.
+    The broker no longer creates missing topics with its own defaults. The docs now say how many jobs one replica
+    really runs at once.
+  - *Azure Service Bus, SQS, Google Pub/Sub.* New `RedeliveryDelay` (5 s) on Service Bus: a failed message used to
+    come back at once, so a one-second outage of a dependency dead-lettered it. The failure reports of SQS and Service
+    Bus carry the message. Renewals, settlements at the stop and Service Bus sends have limits of their own. A Pub/Sub
+    pull refused with `CANCELLED` is opened again.
+  - *Core and security.* A malformed response body no longer appears in logs, traces or the waiter's exception. An
+    authorization rule that leaves a service out is no longer bypassed by another spelling of its name. Names from
+    messages build no types that nobody registered, and ids from the worker stream are escaped in log lines. A
+    callback runs without the publisher's tenant when its registration has none. In-memory: a predicate that enqueues
+    a job, or never returns, no longer stops the worker or its publisher for good, and a dispose no longer overtakes
+    an accepted response. A service that throws in `Dispose` no longer fails work that is done.
+  - *Testing kit.* `DropAmbientContext` runs jobs without their publisher's `AsyncLocal` state, as a broker does. The
+    first `AdvanceAsync` no longer skips cron occurrences, unnamed replies find the open wait, and your own hosted
+    services get their full time to stop.
+  - *Tests and CI.* The container batches can now break connections (`FaultProxy`), share a server with somebody else
+    and use a failing caller transaction; the flow-store contract lets owners compete. CI no longer retries an
+    application that does not start, judges a dead test host as a failure, checks that every package pins its
+    siblings, survives an outage of NuGet's advisory feed, and tests Redis 6.2 weekly.
 - **Round-68 review (2026-12-22, whole repository, together with a refresh of every dependency): an
   awaited step no longer waits out its timeout for an answer another process already recovered, an
   outage no longer costs a live waiter its recovery registration, and more than a hundred fixes in all.**

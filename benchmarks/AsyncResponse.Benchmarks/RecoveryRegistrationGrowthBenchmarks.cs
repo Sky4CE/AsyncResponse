@@ -142,8 +142,9 @@ public class RecoveryRegistrationGrowthBenchmarks
     }
 
     /// <summary>
-    /// The Redis commands a recovery save issues — GET, then MULTI with a value condition, SET, EXEC —
-    /// against one in-memory value, counting what is written. Anything else throws.
+    /// The Redis commands a recovery save issues — SET … NX, and for an id that is taken GET, then MULTI
+    /// with a value condition, SET, EXEC — against one in-memory value, counting what is stored. Anything
+    /// else throws.
     /// </summary>
     private sealed class CountingRedis
     {
@@ -151,8 +152,9 @@ public class RecoveryRegistrationGrowthBenchmarks
 
         public CountingRedis()
         {
-            var database = RedisRecoveryScanBenchmarks.LatencyProxy.Create<IDatabase>((method, _) => method.Name switch
+            var database = RedisRecoveryScanBenchmarks.LatencyProxy.Create<IDatabase>((method, args) => method.Name switch
             {
+                nameof(IDatabase.StringSetAsync) => Task.FromResult(_value.IsNull && Store((RedisValue)args![1]!)),
                 nameof(IDatabase.StringGetAsync) => Task.FromResult(_value),
                 nameof(IDatabase.CreateTransaction) => NewTransaction(),
                 _ => throw new NotSupportedException(method.Name)
@@ -174,6 +176,14 @@ public class RecoveryRegistrationGrowthBenchmarks
             BytesWritten = 0;
         }
 
+        private bool Store(RedisValue written)
+        {
+            _value = written;
+            LastValueBytes = Encoding.UTF8.GetByteCount(written.ToString());
+            BytesWritten += LastValueBytes;
+            return true;
+        }
+
         private ITransaction NewTransaction()
         {
             var readAtCreation = _value;
@@ -192,16 +202,7 @@ public class RecoveryRegistrationGrowthBenchmarks
                 return Task.FromResult(true);
             }
 
-            bool Commit()
-            {
-                if (_value != readAtCreation || pending is not { } written)
-                    return false;
-
-                _value = written;
-                LastValueBytes = Encoding.UTF8.GetByteCount(written.ToString());
-                BytesWritten += LastValueBytes;
-                return true;
-            }
+            bool Commit() => _value == readAtCreation && pending is { } written && Store(written);
         }
     }
 }

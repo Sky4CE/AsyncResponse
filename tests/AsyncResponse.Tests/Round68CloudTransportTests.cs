@@ -268,6 +268,7 @@ public sealed class Round68CloudTransportTests
 
         var options = new AzureServiceBusAsyncResponseOptions { WorkerQueue = "workers", ResponseQueue = "responses" };
         options.WorkerSubscriber.LockRenewalInterval = RenewalInterval;
+        options.WorkerSubscriber.RedeliveryDelay = TimeSpan.Zero; // the abandon goes out within the batch, as the other two do
         var client = new OneMessageServiceBusClient(new AzureServiceBusTransportDelivery(
             "workers",
             "{}",
@@ -404,7 +405,8 @@ public sealed class Round68CloudTransportTests
         var subscriber = RenewingSqsSubscriber(client, release.Task, logger, clock);
 
         await subscriber.StartAsync(CancellationToken.None);
-        await AdvanceUntil(clock, () => renewing.Task.IsCompleted);
+        await clock.AdvanceToTimerAsync(clock.GetUtcNow() + RenewalInterval, "no renewal is planned"); // and no further: the renewal has a limit of its own
+        await renewing.Task.WaitAsync(HangGuard);
         release.TrySetResult();
         await deleted.Task.WaitAsync(HangGuard);
 

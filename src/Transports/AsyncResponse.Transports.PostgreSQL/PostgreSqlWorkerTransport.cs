@@ -74,13 +74,17 @@ public sealed class PostgreSqlWorkerTransport : IWorkerTransport, IDelayedWorker
             var messageId = Guid.NewGuid();
             if (delay is { } delayTag)
                 activity?.SetTag("asyncresponse.worker.delay_seconds", delayTag.TotalSeconds);
+            // As part of the caller's transaction it is tried once, and a failure is the caller's, who repeats
+            // the whole unit of work. PostgreSQL refuses every further statement of a failed transaction, so
+            // a second attempt could only replace the error that says why (a deadlock, say) by that refusal.
+            var attempts = _store.PublishJoinsTheCaller ? 1 : _options.PublishMaxAttempts;
             await PostgreSqlTransportRetry.ExecuteAsync(
                 async token =>
                 {
                     await _store.PublishAsync(messageId, _options.WorkerQueue, payload, headers, token, delay).ConfigureAwait(false);
                     return true;
                 },
-                _options.PublishMaxAttempts,
+                attempts,
                 _options.PublishRetryBaseDelay,
                 _options.PublishRetryMaxDelay,
                 cancellationToken).ConfigureAwait(false);

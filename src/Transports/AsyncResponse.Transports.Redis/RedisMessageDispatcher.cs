@@ -1,3 +1,4 @@
+using AsyncResponse.Internal;
 using Microsoft.Extensions.Logging;
 using StackExchange.Redis;
 using System.Diagnostics;
@@ -330,8 +331,73 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         if (!TransportOptions.DeadLetterEnabled)
             return false;
 
-        var fields = new[]
+        await _database.StreamAddAsync(
+            _keys.DeadLetterStream,
+            DeadLetterFields(delivery, exception, reason),
+            TransportOptions.DeadLetterStreamMaxLength,
+            TransportOptions.UseApproximateStreamTrimming,
+            cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
+    /// <see cref="WriteDeadLetterAsync"/> for a job that Redis will not deliver again. The copy is all that
+    /// is left of it, so a transient fault is retried like a publish (<c>PublishMaxAttempts</c> and its
+    /// backoff), under one identity: an attempt that timed out may have been applied all the same.
+    /// </summary>
+    private async Task<bool> WriteOnlyCopyAsync(
+        RedisStreamDelivery delivery,
+        Exception exception,
+        string reason,
+        CancellationToken cancellationToken)
+    {
+        if (!TransportOptions.DeadLetterEnabled)
+            return false;
+
+        var fields = DeadLetterFields(delivery, exception, reason);
+        var identity = _keys.DeadLetterDedupKey(Guid.NewGuid().ToString("N"));
+        await RedisTransportRetry.ExecuteAsync(
+            token => AppendCopyAsync(identity, fields, token),
+            TransportOptions.PublishMaxAttempts,
+            TransportOptions.PublishRetryBaseDelay,
+            TransportOptions.PublishRetryMaxDelay,
+            cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<RedisValue> AppendCopyAsync(RedisKey? identity, NameValueEntry[] fields, CancellationToken cancellationToken)
+    {
+        if (identity is { } dedupKey)
         {
+            try
+            {
+                return await _database.StreamAddTrimmedOnceAsync(
+                    _keys.DeadLetterStream,
+                    dedupKey,
+                    RedisTransportRetry.DedupTtl(TransportOptions),
+                    fields,
+                    TransportOptions.DeadLetterStreamMaxLength,
+                    TransportOptions.UseApproximateStreamTrimming,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (RedisReplies.IsRefusal(ex))
+            {
+                // A host that only consumes may have an ACL for the streams, and none for scripts or for the
+                // marker's key. A copy that could be there twice is better than none.
+            }
+        }
+
+        return await _database.StreamAddAsync(
+            _keys.DeadLetterStream,
+            fields,
+            TransportOptions.DeadLetterStreamMaxLength,
+            TransportOptions.UseApproximateStreamTrimming,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private NameValueEntry[] DeadLetterFields(RedisStreamDelivery delivery, Exception exception, string reason)
+        =>
+        [
             new NameValueEntry("sourceStream", delivery.Stream.ToString()),
             new NameValueEntry("consumerGroup", delivery.ConsumerGroup.ToString()),
             new NameValueEntry("subscriberRole", _role.ToString()),
@@ -343,16 +409,7 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
             new NameValueEntry("exceptionMessage", SafeMessage(exception)),
             new NameValueEntry("payload", delivery.Payload),
             new NameValueEntry("occurredAtUtc", DateTimeOffset.UtcNow.ToString("O"))
-        };
-
-        await _database.StreamAddAsync(
-            _keys.DeadLetterStream,
-            fields,
-            TransportOptions.DeadLetterStreamMaxLength,
-            TransportOptions.UseApproximateStreamTrimming,
-            cancellationToken).ConfigureAwait(false);
-        return true;
-    }
+        ];
 
     /// <summary>Longest <c>exceptionMessage</c> a dead-letter entry records, in UTF-16 code units.</summary>
     internal const int MaxDeadLetterExceptionMessageLength = 4096;
@@ -409,8 +466,8 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
 
     /// <summary>
     /// Dead-letters an entry the early ACK already settled — Redis will never redeliver it, so the
-    /// copy is its only durable record — then XACKs it again, which only matters when the
-    /// enqueue-time XACK failed. Never throws. Returns whether a copy was written: <c>false</c>
+    /// copy is its only durable record and is written with retries — then XACKs it again, which only
+    /// matters when the enqueue-time XACK failed. Never throws. Returns whether a copy was written: <c>false</c>
     /// when dead-lettering is disabled or the write failed (a failed write skips the XACK, so an
     /// entry whose enqueue-time XACK also failed stays pending and is redelivered).
     /// </summary>
@@ -423,7 +480,7 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         bool copied;
         try
         {
-            copied = await WriteDeadLetterAsync(delivery, exception, reason, cancellationToken).ConfigureAwait(false);
+            copied = await WriteOnlyCopyAsync(delivery, exception, reason, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception deadLetterException)
         {
@@ -756,12 +813,16 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
             .Select(workerIndex => Task.Run(() => RunWorkerAsync(workerIndex)))
             .ToArray();
 
-        Logger.LogInformation(
-            "Created Redis ACK-after-enqueue dispatcher for {Stream} with {WorkerCount} worker(s), queue capacity {QueueCapacity}, drain timeout {DrainTimeout}.",
-            _stream,
-            subscriberOptions.BackgroundWorkerCount,
-            subscriberOptions.BackgroundQueueCapacity,
-            _drainTimeout);
+        // Guarded (SQS/RabbitMQ parity): the workers are running by now, and a logging provider that throws
+        // here failed the subscriber for good, with nobody left to complete the queue they read.
+        SafeLog.Try(
+            (Logger, _stream, subscriberOptions, _drainTimeout),
+            static s => s.Logger.LogInformation(
+                "Created Redis ACK-after-enqueue dispatcher for {Stream} with {WorkerCount} worker(s), queue capacity {QueueCapacity}, drain timeout {DrainTimeout}.",
+                s._stream,
+                s.subscriberOptions.BackgroundWorkerCount,
+                s.subscriberOptions.BackgroundQueueCapacity,
+                s._drainTimeout));
     }
 
     internal int PendingCount => Volatile.Read(ref _pendingCount);

@@ -20,7 +20,8 @@ internal sealed record KafkaIncomingMessage(
     int Partition,
     long Offset,
     byte[]? Payload,
-    IReadOnlyList<KafkaTransportHeader> Headers);
+    IReadOnlyList<KafkaTransportHeader> Headers,
+    string? Key = null);
 
 /// <summary>Broker coordinates assigned to a produced message.</summary>
 internal sealed record KafkaPublishResult(string Topic, int Partition, long Offset);
@@ -32,12 +33,17 @@ internal sealed record KafkaPublishResult(string Topic, int Partition, long Offs
 /// </summary>
 internal interface IKafkaProducerClient : IDisposable
 {
+    /// <summary>
+    /// Produces one message and returns once the brokers have it. Without a <paramref name="partition"/>
+    /// the client chooses one by the key.
+    /// </summary>
     Task<KafkaPublishResult> PublishAsync(
         string topic,
         string? key,
         byte[] payload,
         IReadOnlyList<KafkaTransportHeader> headers,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        int? partition = null);
 }
 
 /// <summary>
@@ -119,6 +125,12 @@ internal interface IKafkaConsumerClient : IDisposable
     /// back, and for a client that cannot tell.
     /// </summary>
     bool HasMovedAway(string topic, int partition) => false;
+
+    /// <summary>
+    /// Whether a rebalance is under way: partitions were revoked, and the assignment that ends it has not
+    /// arrived. False for a client that cannot tell.
+    /// </summary>
+    bool IsRebalancing => false;
 
     /// <summary>Leaves the group cleanly, committing stored offsets.</summary>
     void Close();
@@ -228,7 +240,8 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
         string? key,
         byte[] payload,
         IReadOnlyList<KafkaTransportHeader> headers,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? partition = null)
     {
         var message = new Message<string?, byte[]>
         {
@@ -243,11 +256,27 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
                 message.Headers.Add(header.Key, header.Value);
         }
 
-        var result = await Producer
-            .ProduceAsync(topic, message, cancellationToken)
-            .ConfigureAwait(false);
+        try
+        {
+            var producer = Producer;
+            var result = await (partition is { } target
+                    ? producer.ProduceAsync(new TopicPartition(topic, new Partition(target)), message, cancellationToken)
+                    : producer.ProduceAsync(topic, message, cancellationToken))
+                .ConfigureAwait(false);
 
-        return new KafkaPublishResult(result.Topic, result.Partition.Value, result.Offset.Value);
+            return new KafkaPublishResult(result.Topic, result.Partition.Value, result.Offset.Value);
+        }
+        catch (KafkaException ex) when (KafkaTransportRetry.IsMissingTopic(ex))
+        {
+            // The client's own text names neither the topic nor a remedy.
+            throw new KafkaException(
+                new Error(
+                    ex.Error.Code,
+                    $"Kafka topic '{topic}' does not exist." + (_options.CreateTopics
+                        ? string.Empty
+                        : $" Create it, or turn on {nameof(KafkaAsyncResponseTransportOptions)}.{nameof(KafkaAsyncResponseTransportOptions.CreateTopics)}.")),
+                ex);
+        }
     }
 
     /// <summary>Releases resources held by this instance.</summary>
@@ -306,9 +335,13 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
     }
 
     private IProducer<string?, byte[]> CreateProducer()
-        => new ProducerBuilder<string?, byte[]>(BuildConfig(_options))
+    {
+        var config = BuildConfig(_options);
+        KafkaTransportOptionsValidator.EnsureProducerConfigAccepted(config);
+        return new ProducerBuilder<string?, byte[]>(config)
             .SetErrorHandler(OnProducerError)
             .Build();
+    }
 
     /// <summary>
     /// The client's error callback. A fatal error marks the instance for replacement (see
@@ -377,7 +410,14 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
 
-    private static ProducerConfig BuildConfig(KafkaAsyncResponseTransportOptions options)
+    /// <summary>librdkafka's <c>topic.metadata.propagation.max.ms</c> default.</summary>
+    private const int DefaultTopicPropagationMs = 30_000;
+
+    /// <summary>
+    /// The producer configuration as the package will build it: its defaults, then
+    /// <see cref="KafkaAsyncResponseTransportOptions.ConfigureProducer"/>.
+    /// </summary>
+    internal static ProducerConfig BuildConfig(KafkaAsyncResponseTransportOptions options)
     {
         var config = new ProducerConfig
         {
@@ -394,6 +434,16 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
             // other partitions idle. Zero picks a partition per job.
             StickyPartitioningLingerMs = 0
         };
+
+        if (options.CreateTopics)
+        {
+            // Whatever the producer publishes to is created by this package, with the configured
+            // partitions and replicas. A broker with auto.create.topics.enable, its default, would
+            // otherwise create a topic that is asked for too early, with its own defaults and for good.
+            // A produce then waits for the topic to appear and fails once this time is over.
+            config.AllowAutoCreateTopics = false;
+            config.TopicMetadataPropagationMaxMs = (int)Math.Clamp(options.OperationTimeout.TotalMilliseconds, 1, DefaultTopicPropagationMs);
+        }
 
         options.ConfigureProducer?.Invoke(config);
         return config;
@@ -463,8 +513,8 @@ internal sealed class KafkaConsumerClientAdapter(
     private readonly HashSet<(string Topic, int Partition)> _awaitingFirstMessage = [];
 
     /// <summary>
-    /// Whether a rebalance is under way: partitions were revoked and the assignment that ends it has
-    /// not arrived. The client reports that assignment even when it is empty. Poll-thread only.
+    /// Set between a revoke and the assignment that ends its rebalance, which the client reports even
+    /// when it is empty. Poll-thread only.
     /// </summary>
     private bool _rebalancing;
 
@@ -498,7 +548,8 @@ internal sealed class KafkaConsumerClientAdapter(
             result.Partition.Value,
             result.Offset.Value,
             result.Message?.Value,
-            ReadHeaders(result.Message?.Headers));
+            ReadHeaders(result.Message?.Headers),
+            result.Message?.Key);
     }
 
     /// <summary>Marks the message resolved by storing the next offset for its partition.</summary>
@@ -523,6 +574,9 @@ internal sealed class KafkaConsumerClientAdapter(
     /// <inheritdoc />
     public bool HasMovedAway(string topic, int partition)
         => !_rebalancing && !_consumer.Assignment.Contains(new TopicPartition(topic, new Partition(partition)));
+
+    /// <inheritdoc />
+    public bool IsRebalancing => _rebalancing;
 
     /// <summary>
     /// Pauses fetching on all currently assigned partitions but those still
@@ -852,14 +906,37 @@ internal static class KafkaTransportClientDefaults
 
 internal static class KafkaTransportRetry
 {
-    /// <summary>Runs this background operation until cancellation is requested.</summary>
+    /// <summary>
+    /// How long the producer needs at most to find a topic that has just been created: it asks the
+    /// brokers about a topic it does not know once a second.
+    /// </summary>
+    internal static readonly TimeSpan TopicDiscoveryDelay = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>
+    /// Whether a produce failed because its topic does not exist: with the brokers' answer for one that
+    /// has waited for the topic, with the client's own code for one it refuses at once after that.
+    /// </summary>
+    internal static bool IsMissingTopic(Exception exception)
+        => exception is KafkaException { Error.Code: ErrorCode.Local_UnknownTopic or ErrorCode.UnknownTopicOrPart };
+
+    /// <summary>
+    /// Runs a produce with retries. Without <paramref name="retryMissingTopic"/> a missing topic ends it at
+    /// once, for a caller that has it created before it tries again.
+    /// </summary>
     public static Task<T> ExecuteAsync<T>(
         Func<CancellationToken, Task<T>> action,
         int maxAttempts,
         TimeSpan baseDelay,
         TimeSpan maxDelay,
-        CancellationToken cancellationToken)
-        => AsyncResponseRetry.ExecuteAsync(action, IsTransient, maxAttempts, baseDelay, maxDelay, cancellationToken);
+        CancellationToken cancellationToken,
+        bool retryMissingTopic = true)
+        => AsyncResponseRetry.ExecuteAsync(
+            action,
+            retryMissingTopic ? IsTransient : static exception => IsTransient(exception) && !IsMissingTopic(exception),
+            maxAttempts,
+            baseDelay,
+            maxDelay,
+            cancellationToken);
 
     /// <summary>
     /// Whether a failed produce is worth another attempt: timeouts and non-fatal Kafka errors,

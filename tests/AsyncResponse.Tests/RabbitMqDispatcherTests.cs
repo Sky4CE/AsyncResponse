@@ -385,7 +385,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8),
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -428,7 +429,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8),
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -473,7 +475,8 @@ public class RabbitMqDispatcherTests
             subscriber,
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -696,7 +699,7 @@ public class RabbitMqDispatcherTests
             "worker.q",
             RabbitMqSubscriberRole.Worker);
 
-        Assert.Equal(2, RabbitMqMessageDispatcher.ResolveDeliveryAttempt(Delivery("payload", properties)));
+        Assert.Equal(2, ResolveDeliveryAttempt(Delivery("payload", properties)));
 
         await dispatcher.HandleAsync(Delivery("payload", properties, deliveryTag: 1), channel, CancellationToken.None);
 
@@ -731,7 +734,8 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 3 },
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("poison-payload", properties, routingKey: "worker.route", deliveryTag: 72), channel, CancellationToken.None);
 
@@ -768,11 +772,12 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 3 },
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         var delivery = Delivery("poison-payload", properties, routingKey: "worker.route", deliveryTag: 71);
-        Assert.Equal(3, RabbitMqMessageDispatcher.ResolveDeliveryAttempt(delivery)); // at the cap, and countable
-        Assert.Equal(3, dispatcher.EffectiveDeliveryCap(delivery));
+        Assert.Equal(3, ResolveDeliveryAttempt(delivery)); // at the cap, and countable
+        Assert.Equal(3, dispatcher.EffectiveDeliveryCap(RabbitMqDeliveryHistory.Read(delivery, "worker.q")));
 
         await dispatcher.HandleAsync(delivery, channel, CancellationToken.None);
 
@@ -812,7 +817,8 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 3 },
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("payload", properties, deliveryTag: 72), channel, CancellationToken.None);
 
@@ -853,7 +859,8 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 1 },
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("payload", deliveryTag: 81, redelivered: true), channel, CancellationToken.None);
 
@@ -884,7 +891,8 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 1 },
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("payload", deliveryTag: 84, redelivered: true), channel, CancellationToken.None);
 
@@ -954,10 +962,11 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 2 },
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         var delivery = Delivery("payload", properties, deliveryTag: 83);
-        Assert.Equal(3, RabbitMqMessageDispatcher.ResolveDeliveryAttempt(delivery)); // past a cap of 2
+        Assert.Equal(3, ResolveDeliveryAttempt(delivery)); // past a cap of 2
 
         await dispatcher.HandleAsync(delivery, channel, CancellationToken.None);
 
@@ -971,11 +980,13 @@ public class RabbitMqDispatcherTests
 
     [Fact]
     public void ResolveDeliveryAttempt_FreshDelivery_IsOne()
-        => Assert.Equal(1, RabbitMqMessageDispatcher.ResolveDeliveryAttempt(Delivery("{}")));
+        => Assert.Equal(1, ResolveDeliveryAttempt(Delivery("{}")));
 
     [Fact]
     public void ResolveDeliveryAttempt_Redelivered_IsTwo()
-        => Assert.Equal(2, RabbitMqMessageDispatcher.ResolveDeliveryAttempt(Delivery("{}", redelivered: true)));
+        => Assert.Equal(2, ResolveDeliveryAttempt(Delivery("{}", redelivered: true)));
+
+    private static int ResolveDeliveryAttempt(RabbitMqDelivery delivery) => RabbitMqDeliveryHistory.Read(delivery, "worker.q").Attempt;
 
     [Fact]
     public void ResolveDeliveryAttempt_UsesXDeathCount()
@@ -991,7 +1002,7 @@ public class RabbitMqDispatcherTests
             }
         };
 
-        Assert.Equal(5, RabbitMqMessageDispatcher.ResolveDeliveryAttempt(Delivery("{}", properties, redelivered: true)));
+        Assert.Equal(5, ResolveDeliveryAttempt(Delivery("{}", properties, redelivered: true)));
     }
 
     [Fact]
@@ -1003,7 +1014,7 @@ public class RabbitMqDispatcherTests
         };
 
         // No usable count: falls back to the redelivered flag (attempt 2).
-        Assert.Equal(2, RabbitMqMessageDispatcher.ResolveDeliveryAttempt(Delivery("{}", properties, redelivered: true)));
+        Assert.Equal(2, ResolveDeliveryAttempt(Delivery("{}", properties, redelivered: true)));
     }
 
     [Fact]
@@ -1021,7 +1032,7 @@ public class RabbitMqDispatcherTests
         };
 
         // Unparseable count is ignored; a fresh, non-redelivered message stays at attempt 1.
-        Assert.Equal(1, RabbitMqMessageDispatcher.ResolveDeliveryAttempt(Delivery("{}", properties)));
+        Assert.Equal(1, ResolveDeliveryAttempt(Delivery("{}", properties)));
     }
 
     // ---------- QueuedRabbitMqMessageDispatcher (AckAfterEnqueue) ----------
@@ -1468,7 +1479,8 @@ public class RabbitMqDispatcherTests
             subscriber,
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("m1", deliveryTag: 1), channel, CancellationToken.None);
         await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -1813,7 +1825,8 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 3 },
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("payload", properties, deliveryTag: 73), channel, CancellationToken.None);
 
@@ -1852,7 +1865,8 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 3 },
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("payload", properties, deliveryTag: 74), channel, CancellationToken.None);
 
@@ -1880,7 +1894,7 @@ public class RabbitMqDispatcherTests
             }
         });
 
-        Assert.Equal(int.MaxValue, RabbitMqMessageDispatcher.ResolveDeliveryAttempt(delivery));
+        Assert.Equal(int.MaxValue, ResolveDeliveryAttempt(delivery));
     }
 
     [Fact]
@@ -1898,7 +1912,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8),
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -1935,7 +1950,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8),
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -1972,7 +1988,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8),
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2027,7 +2044,8 @@ public class RabbitMqDispatcherTests
             subscriber,
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2074,7 +2092,8 @@ public class RabbitMqDispatcherTests
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2122,7 +2141,8 @@ public class RabbitMqDispatcherTests
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2294,7 +2314,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8),
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2336,7 +2357,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8, drain: TimeSpan.FromSeconds(2)), // a 500 ms reserve
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2381,7 +2403,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8, drain: TimeSpan.FromSeconds(2)), // a 500 ms reserve
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2433,7 +2456,8 @@ public class RabbitMqDispatcherTests
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2486,7 +2510,8 @@ public class RabbitMqDispatcherTests
             subscriber,
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2525,7 +2550,8 @@ public class RabbitMqDispatcherTests
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2565,7 +2591,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8, drain: TimeSpan.FromSeconds(2)),
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2622,7 +2649,8 @@ public class RabbitMqDispatcherTests
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         try
         {
@@ -2667,7 +2695,8 @@ public class RabbitMqDispatcherTests
             EnqueueSubscriber(workers: 1, capacity: 8),
             new ThrowingLogger(LogLevel.Warning),
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("m1", deliveryTag: 1), channel, CancellationToken.None);
         await dispatcher.HandleAsync(Delivery("m2", deliveryTag: 2), channel, CancellationToken.None);
@@ -2737,7 +2766,8 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 2 },
             new ThrowingLogger(LogLevel.Warning),
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
         var cycled = new BasicProperties
         {
             Headers = new Dictionary<string, object?>
@@ -2778,7 +2808,8 @@ public class RabbitMqDispatcherTests
             NullLogger.Instance,
             "worker.q",
             RabbitMqSubscriberRole.Worker,
-            host);
+            host,
+            copies: channel);
 
         try
         {
@@ -2937,7 +2968,8 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 3 },
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         var delivery = Delivery("poison", AtCapDeath("cid-gone"), deliveryTag: 72) with { CancellationToken = gone.Token };
         await dispatcher.HandleAsync(delivery, channel, CancellationToken.None);
@@ -2960,7 +2992,8 @@ public class RabbitMqDispatcherTests
             new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 3 },
             NullLogger.Instance,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            copies: channel);
 
         await dispatcher.HandleAsync(Delivery("poison", AtCapDeath("cid-msg"), deliveryTag: 73), channel, CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(10));
@@ -2993,8 +3026,12 @@ public class RabbitMqDispatcherTests
             Encoding.UTF8.GetBytes(body),
             CancellationToken.None);
 
-    private sealed class FakeDispatcherChannel : IRabbitMqChannel
+    /// <summary>The subscriber's channel, and — where a test passes it as <c>copies</c> — the publisher of parks and dead-letter copies.</summary>
+    private sealed class FakeDispatcherChannel : IRabbitMqChannel, IRabbitMqCopyPublisher
     {
+        Task IRabbitMqCopyPublisher.PublishAsync(string exchange, string routingKey, BasicProperties properties, ReadOnlyMemory<byte> body, RabbitMqPublishKind kind, CancellationToken cancellationToken)
+            => BasicPublishAsync(exchange, routingKey, properties, body, cancellationToken).AsTask();
+
         public bool IsOpen { get; set; } = true;
         public List<ulong> Acks { get; } = [];
         public List<CancellationToken> AckTokens { get; } = [];

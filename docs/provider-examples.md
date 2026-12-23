@@ -115,7 +115,7 @@ builder.Services.AddSingleton<INatsConnection>(
 builder.Services.AddAsyncResponse()
     .WithNatsChannel(options =>
     {
-        options.SubjectPrefix = "orders";
+        options.SubjectPrefix = "asyncresponse.orders"; // not "orders": your own streams may capture orders.>
         options.RecoveryBucket = "orders-recovery";
         options.RecoveryBucketReplicas = 1; // raise on a multi-node production cluster
     })
@@ -125,6 +125,17 @@ builder.Services.AddAsyncResponse()
 
 The response path uses NATS Core request/reply. Lost-waiter recovery uses a JetStream Key-Value
 bucket, so JetStream must be enabled. Use one replica for a single-node development server.
+
+Nothing but the channel's waiters may listen on `{SubjectPrefix}.response.>`, neither a JetStream
+stream nor a wildcard subscriber (`nats sub ">"`, an audit service): it passes for a live waiter, and
+lost responses are no longer recovered. A stream keeps the host from starting, with an error that names
+it; a subscriber cannot be detected. See [recovery-state durability](recovery.md#recovery-state-durability).
+
+The connection may have a serializer registry of your own (`NatsOpts.SerializerRegistry`). The channel
+and the transport always write and read plain UTF-8 text. Earlier builds used that registry instead: when
+you upgrade such an application, stop every host with an earlier build first, because it acknowledges new
+jobs and responses without being able to read them (and if the registry does not write strings as JSON,
+let the streams run empty before that).
 
 For TLS use `tls://` URLs. A `nats://` URL upgrades only if the server's plaintext greeting offers TLS,
 so it can stay in plaintext. One `tls://` or `wss://` URL in a comma-separated list requires TLS for
@@ -198,6 +209,14 @@ replica set is enough); on a standalone server, or with `UseChangeStreams = fals
 to polling (see [`UseChangeStreams`](configuration.md#channel-options)). A registered
 `IMongoDatabase`, or an `IMongoClient` plus `DatabaseName`, is reused automatically.
 
+The MongoDB driver waits for a reply without a limit unless you configure one (`socketTimeoutMS`),
+so the channel limits its calls itself and drops the connection of one that runs over: 30 s for a
+read, 30 s plus the `wtimeout` (10 s by default) for a write, half of `DeliveryConfirmationTimeout`,
+at least 1 s, for a poll for the acknowledgement, and 5 minutes for the watchdog's scan. An insert
+that is given up is repeated under the same message id, as often as `PublishMaxAttempts` allows, so
+the waiter receives one copy. The first use waits 30 s for its indexes. A build that takes longer goes
+on in the background, and so does the channel, whose lookups are slower until it is done.
+
 ## Transport examples
 
 Each transport example uses the in-memory channel and flow store to isolate worker delivery.
@@ -261,7 +280,8 @@ implements the Streams command set. Reuse the same multiplexer when the Redis ch
 unsettled entries, a publish is **refused** (`RedisServerException` starting
 `ASYNCRESPONSE_STREAM_FULL`, after `PublishMaxAttempts`) and nothing is evicted, so size it well
 above the deepest backlog a worker outage can build, or set `null` for no limit (see
-[Redis semantics](transport-semantics.md#redis)). Leave `ConsumerName` unset (a unique name
+[Redis semantics](transport-semantics.md#redis)). Jobs that are running may enqueue further ones up to
+twice that number, so plan the memory for it. Leave `ConsumerName` unset (a unique name
 is generated per process, and a stopping subscriber removes it from the group once it has no
 pending entries) unless your orchestrator guarantees a unique value per running process.
 
@@ -289,9 +309,15 @@ builder.Services.AddAsyncResponse()
 
 `DeclareTopology = true` creates the durable exchanges, queues, and bindings, plus the configured
 `DeadLetterExchange`, `DeadLetterQueue`, and `ParkQueue`. Set it to `false` when infrastructure
-tooling owns those resources. `WorkerSubscriber.MaxDeliveryAttempts` defaults to `0` (unlimited
-requeues) on RabbitMQ; a cap above 2 also needs a TTL-retry dead-letter cycle, which the library
-never declares (see [RabbitMQ semantics](transport-semantics.md#rabbitmq)).
+tooling owns those resources.
+
+Give every deployment that shares a virtual host all six names of its own. Queue names alone do not
+separate two deployments: both queues are bound to the one default exchange with the one default
+routing key, so each gets a copy of every job, and both run it.
+
+`WorkerSubscriber.MaxDeliveryAttempts` defaults to `0` (unlimited requeues) on RabbitMQ. A quorum queue
+counts the attempts of a failing handler; on a classic queue a cap above 2 also needs a TTL-retry
+dead-letter cycle, which the library never declares (see [RabbitMQ semantics](transport-semantics.md#rabbitmq)).
 
 ### Azure Service Bus transport
 
@@ -375,8 +401,9 @@ builder.Services.AddAsyncResponse()
 
 The package speaks the Kafka protocol and also works with Redpanda, Amazon MSK, WarpStream, Aiven,
 and Confluent Cloud. Correlation ids are message keys, so ordering and head-of-line blocking are
-per partition. Give each deployment sharing a cluster its own consumer groups, or a member change
-in one rebalances the others.
+per partition. One replica runs jobs shorter than `DetachHandlerAfter` (1 s) one at a time, however
+many partitions it has ([how much runs at once](transport-semantics.md#kafka)). Give each deployment
+sharing a cluster its own consumer groups, or a member change in one rebalances the others.
 
 ### NATS JetStream transport
 
@@ -396,7 +423,7 @@ builder.Services.AddAsyncResponse()
     .WithInMemoryChannel()
     .WithNatsTransport(options =>
     {
-        options.SubjectPrefix = "orders";
+        options.SubjectPrefix = "asyncresponse.orders"; // subjects no other stream captures
         options.CreateStreams = true;
         options.StreamMaxMessages = 100_000;
     })
@@ -533,7 +560,13 @@ builder.Services.AddAsyncResponse()
     .WithRabbitMqTransport(options =>
     {
         options.ConnectionString = rabbitConnectionString;
+        // All six belong to this deployment: another one bound to the same exchange and routing key
+        // would get a copy of every job and response, whatever its queues are called.
+        options.WorkerExchange = "orders-worker";
+        options.WorkerRoutingKey = "orders-worker";
         options.WorkerQueue = "orders-worker";
+        options.ResponseExchange = "orders-response";
+        options.ResponseRoutingKey = "orders-response";
         options.ResponseQueue = "orders-response";
     })
     .WithPostgreSqlDurableFlows(options =>

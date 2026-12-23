@@ -669,6 +669,8 @@ public sealed class TestingHarnessParkedRestartTests
         await harness.SimulateRestartAsync();
         var live = QuiesceObserver(harness);
 
+        // A step is parked while the channel holds its waiter.
+        await using var waiter = await harness.Services.GetRequiredService<IAsyncResponseSubscriber>().CreateResponseWaiter<OperationResult>("cid-z");
         await live.OnStepWaitingAsync(new DurableFlowStepEvent("flow-z", "remote", DurableFlowStepKind.Awaited, CorrelationId: "cid-z"));
         Assert.Equal(1, ParkedCount(harness));
 

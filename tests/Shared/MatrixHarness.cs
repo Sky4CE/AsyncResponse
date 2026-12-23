@@ -42,6 +42,12 @@ using NATS.Client.Core;
 using Npgsql;
 using Oracle.ManagedDataAccess.Client;
 using StackExchange.Redis;
+using System.Collections.Concurrent;
+using System.Reflection;
+using Xunit;
+using Xunit.v3;
+
+[assembly: AsyncResponse.Conformance.ReportCleanupFailures]
 
 namespace AsyncResponse.Conformance;
 
@@ -68,6 +74,9 @@ public sealed class MatrixHarness : IAsyncDisposable
 
     /// <summary>How often the readiness probe re-publishes while waiting.</summary>
     private static readonly TimeSpan ReadinessRepublishInterval = TimeSpan.FromSeconds(2);
+
+    /// <summary>What each hosted service gets to stop in: the Generic Host's own default.</summary>
+    private static readonly TimeSpan StopBudget = TimeSpan.FromSeconds(30);
 
     private readonly List<IHostedService> _started = [];
 
@@ -730,6 +739,8 @@ public sealed class MatrixHarness : IAsyncDisposable
                         options.WorkerSubscriber.MaxDeliveryAttempts = attempts;
                     if (Tuning.EarlyAck)
                         options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                    if (Tuning.RedeliveryDelay is { } busRedelivery)
+                        options.WorkerSubscriber.RedeliveryDelay = busRedelivery;
                     if (Tuning.HostShutdownTimeout is { } busShutdown)
                         options.HostShutdownTimeout = busShutdown;
                 });
@@ -1007,7 +1018,11 @@ public sealed class MatrixHarness : IAsyncDisposable
 
     private int _disposed;
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Stops the host and removes what the cell provisioned. A service that does not stop cleanly fails
+    /// the test, but nothing is thrown from here: <c>await using</c> would replace the test's own
+    /// failure with it (see <see cref="CleanupFailures"/>), and the rest of the clean-up has to run.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
         // Idempotent: facts that time or interleave disposal explicitly also sit inside
@@ -1016,22 +1031,24 @@ public sealed class MatrixHarness : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
+        var failures = new List<string>();
         foreach (var hosted in Enumerable.Reverse(_started))
         {
-            try
-            {
-                using var stopping = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                await hosted.StopAsync(stopping.Token);
-            }
-            catch
-            {
-                // A subscriber that cannot stop cleanly must not mask the test's own outcome, and the
-                // provider disposal below tears the rest down regardless.
-            }
+            if (await StopAsync(hosted, StopBudget) is { } failure)
+                failures.Add(failure);
         }
 
         if (_provider is not null)
-            await _provider.DisposeAsync();
+        {
+            try
+            {
+                await _provider.DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"disposing its services failed: {ex}");
+            }
+        }
 
         // Teardown in reverse registration order: the store's objects go before the transport's,
         // which go before the channel's, mirroring how they were provisioned.
@@ -1039,14 +1056,52 @@ public sealed class MatrixHarness : IAsyncDisposable
             await RunBestEffortAsync(_teardown);
 
         await RunBestEffortAsync(_always);
+
+        // A failure message quotes only the first few entries, and a passing test would leave no trace
+        // of them at all.
+        if (Diagnostics.Report() is { Length: > 0 } logged)
+            TestContext.Current.TestOutputHelper?.WriteLine($"{Cell} logged:{Environment.NewLine}{logged}");
+
+        foreach (var failure in failures)
+            CleanupFailures.Add($"{Cell}: {failure}");
     }
 
     /// <summary>
-    /// Runs cleanup in reverse registration order, swallowing failures. Best-effort on purpose: a
-    /// leaked schema costs disk in a disposable container, whereas a throwing teardown would report a
-    /// passing cell as failed.
+    /// Stops one hosted service the way a host does and says what went wrong, or null when nothing did.
+    /// A service that ignores its token is given up after <paramref name="hardLimit"/>, twice the budget by default.
     /// </summary>
-    private static async Task RunBestEffortAsync(List<Func<Task>> steps)
+    internal static async Task<string?> StopAsync(IHostedService hosted, TimeSpan budget, TimeSpan? hardLimit = null)
+    {
+        var name = hosted.GetType().Name;
+        using var stopping = new CancellationTokenSource(budget);
+        try
+        {
+            // The second limit is for a service that ignores its token: it must not hang the whole run.
+            await hosted.StopAsync(stopping.Token).WaitAsync(hardLimit ?? budget + budget);
+        }
+        catch (Exception ex)
+        {
+            return $"{name} failed to stop: {ex}";
+        }
+
+        // A stop returns when its budget ends, whether or not the work it was waiting for has.
+        if (stopping.IsCancellationRequested)
+            return $"{name} did not stop within {budget.TotalSeconds:0.#} s";
+
+        // Every subscriber is a BackgroundService. What its ExecuteAsync threw does not come out of
+        // StopAsync: a host looks at the task, so this does too.
+        if (hosted is BackgroundService { ExecuteTask: { IsFaulted: true } execution })
+            return $"{name} failed: {execution.Exception!.InnerException}";
+
+        return null;
+    }
+
+    /// <summary>
+    /// Runs cleanup in reverse registration order. Best-effort on purpose: a leaked schema costs disk
+    /// in a disposable container, whereas a throwing teardown would report a passing cell as failed. A
+    /// step that failed is listed with what the host logged.
+    /// </summary>
+    private async Task RunBestEffortAsync(List<Func<Task>> steps)
     {
         foreach (var step in Enumerable.Reverse(steps))
         {
@@ -1054,8 +1109,9 @@ public sealed class MatrixHarness : IAsyncDisposable
             {
                 await step();
             }
-            catch
+            catch (Exception ex)
             {
+                Diagnostics.Add($"Clean-up step failed -> {ex.GetType().Name}: {ex.Message}");
             }
         }
     }
@@ -1291,6 +1347,58 @@ public sealed class MatrixDiagnostics
         return distinct.Length == 0
             ? "no warnings or errors were logged"
             : string.Join(" | ", distinct);
+    }
+
+    /// <summary>
+    /// Every distinct entry on a line of its own, with how often it was logged; empty when there is none.
+    /// </summary>
+    internal string Report()
+    {
+        const int limit = 50;
+        var distinct = _entries.GroupBy(entry => entry, StringComparer.Ordinal).ToArray();
+        var lines = distinct.Take(limit).Select(group => group.Count() == 1 ? group.Key : $"{group.Count()} x {group.Key}");
+        if (distinct.Length > limit)
+            lines = lines.Append($"... and {distinct.Length - limit} more");
+        return string.Join(Environment.NewLine, lines);
+    }
+}
+
+/// <summary>
+/// What went wrong while a test cleaned up. Thrown from the clean-up it would hide the failure of a test
+/// that is failing already, because <c>await using</c> disposes first and reports only the later
+/// exception; caught there it would leave no trace. Recorded here it fails the test after its own
+/// outcome is known, so a test that had failed reports both.
+/// </summary>
+internal static class CleanupFailures
+{
+    private static readonly ConcurrentDictionary<string, ConcurrentQueue<string>> ByTest = new(StringComparer.Ordinal);
+
+    /// <summary>Fails the running test once its body is through. Without a running test there is nobody to tell later, so it throws.</summary>
+    internal static void Add(string failure)
+    {
+        if (TestContext.Current.Test is not { } test)
+            throw new InvalidOperationException(failure);
+
+        ByTest.GetOrAdd(test.UniqueID, static _ => new ConcurrentQueue<string>()).Enqueue(failure);
+    }
+
+    /// <summary>Hands over, and forgets, what the running test recorded so far.</summary>
+    internal static IReadOnlyList<string> Take()
+        => TestContext.Current.Test is { } test && ByTest.TryRemove(test.UniqueID, out var failures) ? [.. failures] : [];
+}
+
+/// <summary>
+/// Reports <see cref="CleanupFailures"/> after every test of the assembly. xUnit runs it once the test
+/// method has returned or thrown, and adds its exception to the test's own.
+/// </summary>
+[AttributeUsage(AttributeTargets.Assembly)]
+internal sealed class ReportCleanupFailuresAttribute : BeforeAfterTestAttribute
+{
+    /// <inheritdoc />
+    public override void After(MethodInfo methodUnderTest, IXunitTest test)
+    {
+        if (CleanupFailures.Take() is { Count: > 0 } failures)
+            Assert.Fail($"The test's clean-up failed.{Environment.NewLine}{string.Join(Environment.NewLine, failures)}");
     }
 }
 

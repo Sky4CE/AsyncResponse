@@ -9,13 +9,12 @@ namespace AsyncResponse.Testing;
 /// awaited steps, deterministic crash injection at step boundaries, and virtual-time control for
 /// durable timers — without touching the flow class under test.
 /// <para>
-/// A flow can be driven two ways. <see cref="FlowRunHandle.ExecuteDirectAsync"/> invokes the
-/// executor inline — single-threaded and fully deterministic, ideal for crash-at-checkpoint
-/// matrices (an injected crash surfaces as the returned attempt's
-/// <see cref="SimulatedCrashException"/>; call it again to "restart"). Alternatively, starting via
 /// <see cref="StartFlowAsync{TFlow, TInput}"/> runs the whole production pipeline: the worker
 /// queue executes the run, crashes ride the transport's redelivery-with-backoff, and
-/// <see cref="AsyncResponseTestHarness.AdvanceAsync"/> drives retries, timers, and schedules.
+/// <see cref="AsyncResponseTestHarness.AdvanceAsync"/> drives retries, timers, and schedules. Once
+/// the worker has let go of a run — after a simulated restart, say —
+/// <see cref="FlowRunHandle.ExecuteDirectAsync"/> runs a further attempt inline, and an injected
+/// crash then surfaces to the caller as <see cref="SimulatedCrashException"/>.
 /// </para>
 /// </summary>
 public sealed class FlowTestHarness : IAsyncDisposable
@@ -37,7 +36,8 @@ public sealed class FlowTestHarness : IAsyncDisposable
             configure?.Invoke(options);
             options.FlowObservers.Add(probe);
         }).ConfigureAwait(false);
-        probe.Diagnosis = engine.Diagnose;
+        probe.TimedOut = engine.TimedOut;
+        probe.HasLiveWaiter = engine.HasLiveWaiter;
         return new FlowTestHarness(engine, probe);
     }
 
@@ -103,7 +103,8 @@ public sealed class FlowTestHarness : IAsyncDisposable
     /// next delivery — the flow class under test needs no instrumentation. Pass
     /// <paramref name="flowId"/> when more than one run (concurrent flows, or a parent and its
     /// child) can reach the step: an unscoped crash fires on whichever run gets there first, so a
-    /// test could pass without the intended run ever exercising its recovery path.
+    /// test could pass without the intended run ever exercising its recovery path. A crash that has
+    /// not fired by then fails <see cref="DisposeAsync"/>.
     /// </summary>
     public void CrashBeforeStep(string stepName, string? flowId = null)
         => _probe.ArmCrash(stepName, beforeStep: true, flowId);
@@ -119,8 +120,40 @@ public sealed class FlowTestHarness : IAsyncDisposable
 
     internal FlowProbe Probe => _probe;
 
-    /// <inheritdoc/>
-    public ValueTask DisposeAsync() => Engine.DisposeAsync();
+    /// <summary>Stops the engine and disposes the current incarnation's services.</summary>
+    /// <exception cref="InvalidOperationException">
+    /// A crash armed with <see cref="CrashBeforeStep"/> or <see cref="CrashAfterStep"/> has not
+    /// fired, so the test did not exercise the recovery it asked for. Thrown once everything is torn
+    /// down. An <c>await using</c> lets a disposal's exception replace the one the test body threw:
+    /// the last failure of the harness's own waits is therefore the inner exception, and to see any
+    /// other, run the test again without the crash. Also thrown for a background service that failed
+    /// (see <see cref="AsyncResponseTestHarness.DisposeAsync"/>); with both, or with a service that
+    /// failed to stop, an <see cref="AggregateException"/> carries each.
+    /// </exception>
+    public async ValueTask DisposeAsync()
+    {
+        // Judged as the test left it. The stop may still run queued jobs, and a crash that fires in
+        // there is one the test has seen nothing of either.
+        var unfired = _probe.DisarmCrash() is { } crash
+            ? new InvalidOperationException(
+                $"The crash armed {crash} has not fired, so this test did not exercise the recovery it asked for. " +
+                "Check the step name, the side and the flow id, and arm the crash before the run can pass the step. " +
+                "If the test had failed already, this hides its own exception: run it again without the crash to see that one.",
+                Engine.LastFailure)
+            : null;
+
+        try
+        {
+            await Engine.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception teardown) when (unfired is not null)
+        {
+            throw new AggregateException("An armed crash has not fired, and the harness failed to stop.", unfired, teardown);
+        }
+
+        if (unfired is not null)
+            throw unfired;
+    }
 }
 
 /// <summary>A handle on one flow run under test.</summary>
@@ -145,21 +178,80 @@ public sealed class FlowRunHandle
     /// Executes the run inline on the calling thread (no worker queue): returns when the executor
     /// attempt finishes — completed, suspended (timer/child parked), or failed. An injected crash
     /// or a step exception propagates to the caller; call again to simulate the next delivery.
+    /// <para>
+    /// For a run the worker has let go of. <see cref="FlowTestHarness.StartFlowAsync{TFlow, TInput}"/>
+    /// publishes the start job, so the worker executes every run first, and while it does, an inline
+    /// attempt only waits for the run's execution lease, on the virtual clock. The worker is out of
+    /// the way after <see cref="AsyncResponseTestHarness.SimulateRestartAsync"/> has abandoned its
+    /// execution, while a crashed attempt waits out its redelivery backoff, and once
+    /// <see cref="AsyncResponseTestHarness.WaitForWorkerIdleAsync"/> returns.
+    /// </para>
+    /// <para>
+    /// An attempt that waits for a reply or for the clock needs the test to go on: do not await it
+    /// before replying or advancing.
+    /// </para>
     /// </summary>
+    /// <exception cref="TimeoutException">
+    /// The attempt got nowhere for <see cref="AsyncResponseTestHarnessOptions.RealTimeGuard"/>: the
+    /// clock did not move and the run recorded nothing.
+    /// </exception>
     public async Task ExecuteDirectAsync()
     {
-        // Counted so AdvanceAsync's settle treats this attempt like a worker job: it holds no
-        // worker slot, so a step it parks would otherwise tip ParkedCount past OutstandingJobs
-        // and let the clock advance mid-attempt.
-        var directRun = _harness.Engine.OnDirectRunStarted();
-        try
+        var engine = _harness.Engine;
+        var attempt = AttemptAsync();
+        while (true)
         {
-            await _harness.Engine.FlowExecutor.ExecuteAsync(FlowId).ConfigureAwait(false);
+            var progress = Progress();
+            try
+            {
+                await attempt.WaitAsync(engine.RealTimeGuard, TimeProvider.System).ConfigureAwait(false);
+                return;
+            }
+            catch (TimeoutException)
+            {
+                // A step's own timeout, or an attempt that ended just now: its outcome, not the guard's.
+                if (attempt.IsCompleted)
+                {
+                    await attempt.ConfigureAwait(false);
+                    return;
+                }
+
+                // Not a hang while the test moves the clock or the run goes on, however long that takes.
+                if (Progress() != progress)
+                    continue;
+
+                // Given up, not ended: whatever it ends with later is nobody's to await.
+                _ = attempt.ContinueWith(
+                    static task => _ = task.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                throw engine.TimedOut(
+                    $"The inline execution of flow '{FlowId}' got nowhere for {engine.RealTimeGuard} (real time).",
+                    engine.LeaseContended
+                        ? "It waits for the run's execution lease: the worker is executing this run, as it does with every run StartFlowAsync starts. " +
+                          "Use ExecuteDirectAsync once the worker has let go of the run, after SimulateRestartAsync for example."
+                        : "If it waits for a reply or for the virtual clock, do not await it before replying or advancing.");
+            }
         }
-        finally
+
+        async Task AttemptAsync()
         {
-            _harness.Engine.OnDirectRunFinished(directRun);
+            // Counted so AdvanceAsync's settle treats this attempt like a worker job: it holds no
+            // worker slot, so a step it parks would otherwise tip ParkedCount past OutstandingJobs
+            // and let the clock advance mid-attempt.
+            var directRun = engine.OnDirectRunStarted();
+            try
+            {
+                await engine.FlowExecutor.ExecuteAsync(FlowId).ConfigureAwait(false);
+            }
+            finally
+            {
+                engine.OnDirectRunFinished(directRun);
+            }
         }
+
+        (DateTimeOffset Now, int Events) Progress() => (engine.Clock.GetUtcNow(), Events.Count);
     }
 
     /// <summary>Re-enqueues the run on the worker queue (the operator's resume action).</summary>
@@ -334,8 +426,11 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
     /// </summary>
     private readonly Dictionary<string, List<int>> _endedWaits = new(StringComparer.Ordinal);
 
-    /// <summary>The harness's own explanation for a wait that times out, appended to the message (see <see cref="AsyncResponseTestHarness.Diagnose"/>).</summary>
-    internal Func<string>? Diagnosis { get; set; }
+    /// <summary>Builds the exception of a wait that times out (see <see cref="AsyncResponseTestHarness.TimedOut"/>).</summary>
+    internal Func<string, string, TimeoutException>? TimedOut { get; set; }
+
+    /// <summary>Whether a response to a correlation id still reaches a waiter (see <see cref="AsyncResponseTestHarness.HasLiveWaiter"/>).</summary>
+    internal Func<string, bool>? HasLiveWaiter { get; set; }
 
     /// <summary>Whether anything is recorded under <paramref name="flowId"/>.</summary>
     internal bool HasRecorded(string flowId) => _events.ContainsKey(flowId) || _finished.ContainsKey(flowId);
@@ -388,6 +483,19 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
                     "arm one crash at a time, after the previous one has fired.");
 
             _armedCrash = (stepName, beforeStep, flowId);
+        }
+    }
+
+    /// <summary>Disarms a crash that has not fired and says which one it was; <c>null</c> when none is armed.</summary>
+    internal string? DisarmCrash()
+    {
+        lock (_gate)
+        {
+            if (_armedCrash is not { } armed)
+                return null;
+
+            _armedCrash = null;
+            return $"{(armed.Before ? "before" : "after")} step '{armed.Step}'" + (armed.FlowId is null ? "" : $" of flow '{armed.FlowId}'");
         }
     }
 
@@ -452,14 +560,24 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
                 recorded.Event is { Kind: EventKind.Waiting, Step.Kind: DurableFlowStepKind.Awaited }
                 && recorded.Event.Step.StepName == stepName);
             // An execution that never got as far as Waiting ends no recorded wait.
-            if (index < 0 || list[index].Incarnation != incarnation || list[index].WaitEnded)
-                return;
-
-            list[index] = list[index] with { WaitEnded = true };
-            if (!_endedWaits.TryGetValue(flowId, out var ended))
-                _endedWaits[flowId] = ended = [];
-            ended.Add(index);
+            if (index >= 0 && list[index].Incarnation == incarnation)
+                EndWait(flowId, list, index);
         }
+    }
+
+    /// <summary>
+    /// Marks <paramref name="list"/>[<paramref name="index"/>], a Waiting event, as over. Told twice as a
+    /// rule, by the reply lookup and by the engine; the first one counts. Caller holds <c>_gate</c>.
+    /// </summary>
+    private void EndWait(string flowId, List<Recorded> list, int index)
+    {
+        if (list[index].WaitEnded)
+            return;
+
+        list[index] = list[index] with { WaitEnded = true };
+        if (!_endedWaits.TryGetValue(flowId, out var ended))
+            _endedWaits[flowId] = ended = [];
+        ended.Add(index);
     }
 
     /// <summary>
@@ -593,14 +711,19 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
     internal string? LatestAwaitedCorrelationId(string flowId, string? stepName)
     {
         lock (_gate)
-            return LatestAwaitedCorrelationIdCore(flowId, stepName);
+        {
+            return _events.TryGetValue(flowId, out var list) && LatestAwaited(flowId, list, stepName) is var index and >= 0
+                ? list[index].Event.Step.CorrelationId
+                : null;
+        }
     }
 
-    /// <summary>Same as <see cref="LatestAwaitedCorrelationId"/>; the caller holds <c>_gate</c>.</summary>
-    private string? LatestAwaitedCorrelationIdCore(string flowId, string? stepName)
+    /// <summary>
+    /// The position of the wait <see cref="LatestAwaitedCorrelationId"/> answers with, or -1. Caller holds
+    /// <c>_gate</c>.
+    /// </summary>
+    private int LatestAwaited(string flowId, List<Recorded> list, string? stepName)
     {
-        if (!_events.TryGetValue(flowId, out var list))
-            return null;
 
         // Walking backwards, remember the correlation ids of already-answered awaited steps: a
         // Waiting event whose step has a LATER Completed event is consumed — a reply published
@@ -651,20 +774,21 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
                     continue;
 
                 if (stepName is null || candidate.Step.StepName == stepName)
-                    return correlationId;
+                    return index;
             }
         }
 
-        return null;
+        return -1;
     }
 
     /// <summary>
     /// Returns the newest un-answered awaited-step correlation id, or waits for the run's NEXT
-    /// awaited park when none is live. The liveness re-check runs under the same gate as the
-    /// waiter registration, so a park recorded between the caller's
-    /// <see cref="LatestAwaitedCorrelationId"/> miss and this call cannot be skipped — and,
-    /// unlike a history replay, an already-answered Waiting is never returned (a reply published
-    /// to a consumed correlation id is silently dropped by the channel).
+    /// awaited park when none is live. The look at the history runs under the same gate as the
+    /// waiter registration, so a park recorded in between cannot be skipped — and, unlike a history
+    /// replay, an already-answered Waiting is never returned (a reply published to a consumed
+    /// correlation id is silently dropped by the channel): what the history still shows as waiting is
+    /// checked with the channel (<see cref="HasLiveWaiter"/>), a park that has only just been recorded
+    /// included — the step's own trigger may have been answered already.
     /// </summary>
     internal async Task<string> WaitForNextAwaitedAsync(
         string flowId,
@@ -672,32 +796,61 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
         TimeSpan realTimeGuard,
         string description)
     {
-        Waiter waiter;
-        lock (_gate)
+        // Every further turn uses up one recorded wait: the one the channel says is over.
+        while (true)
         {
-            if (LatestAwaitedCorrelationIdCore(flowId, stepName) is { } live)
-                return live;
-
-            waiter = new Waiter(
-                flowId,
-                e => e.Kind == EventKind.Waiting
-                    && e.Step.Kind == DurableFlowStepKind.Awaited
-                    && e.Step.CorrelationId is not null
-                    && (stepName is null || e.Step.StepName == stepName),
-                new TaskCompletionSource<FlowProbeEvent>(TaskCreationOptions.RunContinuationsAsynchronously));
-            _waiters.Add(waiter);
-        }
-
-        try
-        {
-            var stepEvent = await AwaitBoundedAsync(waiter.Completion.Task, realTimeGuard, description).ConfigureAwait(false);
-            return stepEvent.Step.CorrelationId!;
-        }
-        finally
-        {
-            // Same cleanup contract as WaitForAsync below: timed-out waiters must not accumulate.
+            Waiter? waiter = null;
+            string? correlationId = null;
+            List<Recorded>? list;
+            int index;
             lock (_gate)
-                _waiters.Remove(waiter);
+            {
+                index = _events.TryGetValue(flowId, out list) ? LatestAwaited(flowId, list, stepName) : -1;
+                if (index >= 0)
+                {
+                    correlationId = list![index].Event.Step.CorrelationId!;
+                    // A wait that survived a restart has no waiter: recovery takes the reply.
+                    if (list[index].Incarnation != _incarnation)
+                        return correlationId;
+                }
+                else
+                {
+                    waiter = new Waiter(
+                        flowId,
+                        e => e.Kind == EventKind.Waiting
+                            && e.Step.Kind == DurableFlowStepKind.Awaited
+                            && e.Step.CorrelationId is not null
+                            && (stepName is null || e.Step.StepName == stepName),
+                        new TaskCompletionSource<FlowProbeEvent>(TaskCreationOptions.RunContinuationsAsynchronously));
+                    _waiters.Add(waiter);
+                }
+            }
+
+            if (correlationId is not null)
+            {
+                if (HasLiveWaiter is null || HasLiveWaiter(correlationId))
+                    return correlationId;
+
+                lock (_gate)
+                {
+                    // Unless a restart, or a new run under the id, has come in between.
+                    if (_events.TryGetValue(flowId, out var current) && ReferenceEquals(current, list) && current[index].Incarnation == _incarnation)
+                        EndWait(flowId, current, index);
+                }
+
+                continue;
+            }
+
+            try
+            {
+                await AwaitBoundedAsync(waiter!.Completion.Task, realTimeGuard, description).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Same cleanup contract as WaitForAsync below: timed-out waiters must not accumulate.
+                lock (_gate)
+                    _waiters.Remove(waiter!);
+            }
         }
     }
 
@@ -800,11 +953,12 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
         }
         catch (TimeoutException)
         {
-            throw new TimeoutException(
-                $"Timed out after {realTimeGuard} (real time) waiting for {description}. " +
+            var whatHappened = $"Timed out after {realTimeGuard} (real time) waiting for {description}.";
+            const string advice =
                 "If the flow is sleeping on a timer or a retry backoff, advance the virtual clock first. " +
                 "A run whose last execution failed and exhausted the transport's retry budget also never " +
-                "finishes — it stays Running with its wake-up dropped; check the logs for 'dropping it'." + Diagnosis?.Invoke());
+                "finishes — it stays Running with its wake-up dropped; check the logs for 'dropping it'.";
+            throw TimedOut?.Invoke(whatHappened, advice) ?? new TimeoutException($"{whatHappened} {advice}");
         }
     }
 

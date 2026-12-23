@@ -430,6 +430,18 @@ internal sealed class FakeNatsResponseChannelClient : INatsResponseChannelClient
         return Task.FromResult(outcome);
     }
 
+    /// <summary>Which stream captures the response subjects; none by default.</summary>
+    public Func<CancellationToken, Task<NatsSubjectCapture?>>? CaptureAnswer { get; set; }
+
+    /// <summary>The subjects <see cref="FindCapturingStreamAsync"/> was asked about.</summary>
+    public readonly ConcurrentQueue<string> CaptureQuestions = new();
+
+    public Task<NatsSubjectCapture?> FindCapturingStreamAsync(string subject, CancellationToken cancellationToken)
+    {
+        CaptureQuestions.Enqueue(subject);
+        return CaptureAnswer is { } answer ? answer(cancellationToken) : Task.FromResult<NatsSubjectCapture?>(null);
+    }
+
     /// <summary>The drop callback the channel handed to the live subscription.</summary>
     private Action<int>? _onMessagesDropped;
 

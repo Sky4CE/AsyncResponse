@@ -89,9 +89,9 @@ while its own handler is still running is recognised and never acknowledged as a
 delayed delivery nor a ceiling waits a sleep longer than the ~49.7-day .NET timer ceiling in hops
 of that length.
 
-Awaited-response steps are **not** hopped: a step re-attaches to a correlation id, so handing its
-delivery back would mean re-establishing the wait from the ledger on every hop. Instead, a step
-whose timeout exceeds half the transport's ceiling logs a warning naming both, once per park
+Awaited-response steps are **not** hopped: a step re-attaches to a correlation id, so every hop would
+re-establish the wait from the ledger (only a host stop does that). Instead, a step whose timeout
+exceeds half the transport's ceiling logs a warning naming both, once per park
 (`MaxInProcessParkDuration` shortens timer hops only).
 
 **Host stop** ends an in-process timer wait the same way: the run checkpoints, publishes an
@@ -101,10 +101,13 @@ attempt cap would eventually dead-letter the run's only wake-up without running 
 on a host that is already stopping, or whose hand-over cannot be published, hands the delivery back
 to the transport instead (`DurableFlowInterruptedException`) for redelivery to a live replica or
 after the restart. That redelivery does count: on RabbitMQ it arrives `redelivered`, so a worker
-`MaxDeliveryAttempts` of 1 rejects it unrun (the worker subscriber warns at startup) — keep it at 2
-or more. Either way host stop decides, even when the token passed to `DelayAsync` is one it also
-cancels (`ApplicationStopping` injected into the flow), and the executor runs none of its failure
-path (no failure checkpoint, no error span).
+`MaxDeliveryAttempts` of 1 rejects it unrun (the worker subscriber warns at startup) — keep it at 5
+or more, because a quorum queue counts every such return as an attempt. Either way host stop decides,
+even when the token passed to `DelayAsync` is one it also cancels (`ApplicationStopping` injected into
+the flow), and the executor runs none of its failure path (no failure checkpoint, no error span).
+
+An awaited step's wait is handed over at host stop the same way, a few seconds later and with its
+original deadline; see [Compensation](durable-flows.md#compensation) for what is specific to it.
 
 ### How long one sleep can be
 
@@ -187,9 +190,10 @@ and creates the run when executed (see
 the start's own retry ladder (a broker outage; `DurableFlowNotDispatchedException`) persists
 nothing. The scheduler keeps such an occurrence in an in-process re-drive queue and repeats the
 idempotent start every `RedriveInterval` until the job is published or the run is seen to have
-executed (another replica started it); an absent ledger means "not yet published", never
-"expired". The queue holds at most 256 occurrences per schedule: beyond that it drops the oldest
-with an error naming its id, which stays startable by hand. The queue dies with its process: an
+executed (another replica started it). It goes on for `StateExpiry` after the occurrence was due;
+later, an absent ledger no longer means "not yet published" (see
+[below](#semantics-worth-knowing)). The queue holds at most 256 occurrences per schedule: beyond that
+it drops the oldest with an error naming its id, which stays startable by hand. The queue dies with its process: an
 occurrence whose publish was still failing at shutdown — or whose publish the host stop cancelled —
 persisted nothing, so it is skipped like any occurrence missed while no replica was up.
 
@@ -245,6 +249,12 @@ Gregorian cycle, so only genuinely impossible dates ("Feb 30") are rejected.
   due (a paused VM, a clock jump) starts only the latest. An occurrence the loop reached but could not
   publish is re-driven in process (see above); a published start whose job was then lost in transit is
   found by the startup probe.
+- **An occurrence is never started later than `StateExpiry` after it was due.** The ledger is all that
+  tells one replica that another has run it, and a finished run's ledger lives that long (14 days by
+  default). A replica that gets to an occurrence later than that — a host suspended for three weeks
+  under a monthly schedule, a broker outage as long — cannot tell any more, so the occurrence counts as
+  missed instead of running a second time. A warning names it; start it by hand with that id if it did
+  not run. Keep `StateExpiry` longer than any outage a schedule should survive.
 - **A system clock that is set back does not silence a schedule.** The loop notices a step of more
   than a minute at its next wake-up (within the hour), logs a warning, and continues on the new time.
   An occurrence that already ran keeps its id, so it does not run twice.

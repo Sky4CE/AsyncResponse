@@ -68,7 +68,11 @@ across replicas and no leader election. In test projects, `AsyncResponse.Testing
 engine on a virtual clock: script replies to awaited steps, skip multi-day timers instantly, inject
 crashes at exact checkpoints, and simulate restarts with real lost-subscriber recovery.
 
-Packages target .NET 8 and .NET 10 and are trim- and Native AOT-compatible.
+Packages target .NET 8 and .NET 10, and their own code works trimmed and as Native AOT. Whether your
+app can be published natively also depends on the client library of the server you choose: the NATS and
+PostgreSQL channels and transports run natively in CI, while the SQL Server and MongoDB drivers do not
+work in a native binary today
+([details per driver](https://github.com/Sky4CE/AsyncResponse/blob/main/docs/aot.md#vendor-sdk-compatibility)).
 `AsyncResponse.Abstractions` contains contracts only — reference it from class libraries that
 define payloads or flows.
 

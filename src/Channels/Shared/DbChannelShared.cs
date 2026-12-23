@@ -1,12 +1,10 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
-using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 
@@ -78,6 +76,9 @@ internal abstract class DbAsyncResponseChannelBase :
     private protected readonly DbChannelOptions _options;
     private protected readonly ILogger _logger;
     private readonly SerialExecutorRegistry _executors;
+    // What this process has seen of the store going away. On the REAL clock, like the loops below: it
+    // judges subscriber rows, which expire on the server's.
+    private protected readonly StoreOutageWatch _storeOutages;
     private readonly string _instanceId = $"{Environment.MachineName}-{Environment.ProcessId}-{Guid.NewGuid():N}";
 
     // Provider text used in diagnostics. The emitted strings must stay byte-identical to the
@@ -129,6 +130,7 @@ internal abstract class DbAsyncResponseChannelBase :
         _timeProvider = timeProvider ?? TimeProvider.System;
         _lostSubscriberDispatcher = new LostSubscriberCallbackDispatcher(scopeFactory, propagation, logger, _timeProvider);
         _executors = new SerialExecutorRegistry(logger, timeProvider: _timeProvider);
+        _storeOutages = new StoreOutageWatch(options, TimeProvider.System);
         _teardownDeadline = new CancellationTokenSource(Timeout.InfiniteTimeSpan, _timeProvider);
     }
 
@@ -448,7 +450,7 @@ internal abstract class DbAsyncResponseChannelBase :
             await PublishResponseWithRecoveryAsync<object>(
                 activity,
                 correlationId,
-                SerializeRawSuccessEnvelope(responseJson),
+                AsyncResponseEnvelopeJson.SerializeRawSuccess(responseJson),
                 typedResponse: null,
                 rawResponseJson: responseJson,
                 cancellationToken).ConfigureAwait(false);
@@ -511,12 +513,12 @@ internal abstract class DbAsyncResponseChannelBase :
 
         // One dispatch shape per payload source, so generic inference binds the declared type on
         // the typed path and object on the raw path — never object for both.
-        Task<LostSubscriberDispatchResult> DispatchToRecoveryAsync(Func<ValueTask<bool>>? hasLiveSubscriber)
+        Task<LostSubscriberDispatchResult> DispatchToRecoveryAsync(IRecoveryStateStore registrations, Func<ValueTask<bool>>? hasLiveSubscriber)
         {
             if (rawResponseJson is null)
             {
                 return _lostSubscriberDispatcher.DispatchLostResponses(
-                    _recoveryStateStore, correlationId, typedResponse, ChannelName(correlationId), cancellationToken, hasLiveSubscriber);
+                    registrations, correlationId, typedResponse, ChannelName(correlationId), cancellationToken, hasLiveSubscriber);
             }
 
             if (!rawRecoveryPayloadMaterialized)
@@ -526,15 +528,23 @@ internal abstract class DbAsyncResponseChannelBase :
             }
 
             return _lostSubscriberDispatcher.DispatchLostResponses(
-                _recoveryStateStore, correlationId, rawRecoveryPayload, ChannelName(correlationId), cancellationToken, hasLiveSubscriber);
+                registrations, correlationId, rawRecoveryPayload, ChannelName(correlationId), cancellationToken, hasLiveSubscriber);
         }
 
         var subscribers = await CountSubscribersForPublishAsync(correlationId, cancellationToken).ConfigureAwait(false);
         activity?.SetTag("asyncresponse.subscribers", subscribers);
         if (subscribers <= 0 && !HasLocalLiveSubscription(correlationId))
         {
+            var registrations = await RegistrationLookup.MakeAsync(this, correlationId, cancellationToken).ConfigureAwait(false);
+            if (registrations.NoneCanRecover)
+            {
+                await StoreForItsWaiterAsync(activity, "response", correlationId, envelopeJson, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             var dispatchResult = await DispatchToRecoveryAsync(
-                    hasLiveSubscriber: () => HasLiveSubscriberAsync(correlationId, cancellationToken))
+                    registrations,
+                    hasLiveSubscriber: () => HasLiveSubscriberAsync(correlationId, registrations, cancellationToken))
                 .ConfigureAwait(false);
             if (!dispatchResult.RetryLive)
             {
@@ -549,12 +559,19 @@ internal abstract class DbAsyncResponseChannelBase :
         }
 
         var messageId = Guid.NewGuid();
-        using var confirmation = BeginConfirmation(messageId);
+        using var confirmation = BeginConfirmation(messageId) with { CorrelationId = correlationId };
         await PublishMessageAsync(messageId, correlationId, envelopeJson, cancellationToken).ConfigureAwait(false);
 
         if (!await TryConfirmDeliveryAsync(confirmation, cancellationToken).ConfigureAwait(false))
         {
-            var dispatchResult = await DispatchToRecoveryAsync(hasLiveSubscriber: null).ConfigureAwait(false);
+            var registrations = await RegistrationLookup.MakeAsync(this, correlationId, cancellationToken).ConfigureAwait(false);
+            if (registrations.NoneCanRecover)
+            {
+                await StoreForItsWaiterAsync(activity, "response", correlationId, envelopeJson, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            var dispatchResult = await DispatchToRecoveryAsync(registrations, hasLiveSubscriber: null).ConfigureAwait(false);
             AsyncResponseDiagnostics.SetLostSubscriberRoute(activity, dispatchResult.Action, dispatchResult.RouteMixed);
             AsyncResponseDiagnostics.RecordLostSubscriber("response", dispatchResult.Action, dispatchResult.CallbackInvoked, dispatchResult.RouteMixed);
             activity?.SetTag("asyncresponse.recovery.callback_invoked", dispatchResult.CallbackInvoked);
@@ -577,18 +594,36 @@ internal abstract class DbAsyncResponseChannelBase :
 
         try
         {
+            var envelope = new AsyncResponseEnvelope<object>
+            {
+                Success = false,
+                // An application exception's getters may throw, and the failure itself must still
+                // reach the waiter.
+                ExceptionMessage = AsyncResponseDiagnostics.SafeDescription(exception, exception.GetType().Name),
+                ExceptionStackTrace = RemoteStackTrace.ForWire(AsyncResponseDiagnostics.SafeStackTrace(exception), _options.IncludeRemoteStackTrace, _options.MaxRemoteStackTraceLength),
+                Payload = null
+            };
+            var json = AsyncResponseEnvelopeJson.Serialize(envelope);
+
             var subscribers = await CountSubscribersForPublishAsync(correlationId, cancellationToken).ConfigureAwait(false);
             activity?.SetTag("asyncresponse.subscribers", subscribers);
             if (subscribers <= 0 && !HasLocalLiveSubscription(correlationId))
             {
+                var registrations = await RegistrationLookup.MakeAsync(this, correlationId, cancellationToken).ConfigureAwait(false);
+                if (registrations.NoneCanRecover)
+                {
+                    await StoreForItsWaiterAsync(activity, "exception", correlationId, json, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+
                 var dispatchResult = await _lostSubscriberDispatcher
                     .DispatchLostExceptions(
-                        _recoveryStateStore,
+                        registrations,
                         correlationId,
                         exception,
                         ChannelName(correlationId),
                         cancellationToken,
-                        hasLiveSubscriber: () => HasLiveSubscriberAsync(correlationId, cancellationToken))
+                        hasLiveSubscriber: () => HasLiveSubscriberAsync(correlationId, registrations, cancellationToken))
                     .ConfigureAwait(false);
                 if (!dispatchResult.RetryLive)
                 {
@@ -601,26 +636,23 @@ internal abstract class DbAsyncResponseChannelBase :
                 // instead of consuming its registration.
             }
 
-            var envelope = new AsyncResponseEnvelope<object>
-            {
-                Success = false,
-                // An application exception's getters may throw, and the failure itself must still
-                // reach the waiter.
-                ExceptionMessage = AsyncResponseDiagnostics.SafeDescription(exception, exception.GetType().Name),
-                ExceptionStackTrace = RemoteStackTrace.ForWire(AsyncResponseDiagnostics.SafeStackTrace(exception), _options.IncludeRemoteStackTrace, _options.MaxRemoteStackTraceLength),
-                Payload = null
-            };
-            var json = AsyncResponseEnvelopeJson.Serialize(envelope);
             var messageId = Guid.NewGuid();
-            using var confirmation = BeginConfirmation(messageId);
+            using var confirmation = BeginConfirmation(messageId) with { CorrelationId = correlationId };
             await PublishMessageAsync(messageId, correlationId, json, cancellationToken).ConfigureAwait(false);
 
             if (!await TryConfirmDeliveryAsync(confirmation, cancellationToken).ConfigureAwait(false))
             {
+                var registrations = await RegistrationLookup.MakeAsync(this, correlationId, cancellationToken).ConfigureAwait(false);
+                if (registrations.NoneCanRecover)
+                {
+                    await StoreForItsWaiterAsync(activity, "exception", correlationId, json, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+
                 // No live re-check here: TryClaimForRecoveryAsync already won the message for the
                 // recovery path, so live delivery of it is no longer possible.
                 var dispatchResult = await _lostSubscriberDispatcher
-                    .DispatchLostExceptions(_recoveryStateStore, correlationId, exception, ChannelName(correlationId), cancellationToken)
+                    .DispatchLostExceptions(registrations, correlationId, exception, ChannelName(correlationId), cancellationToken)
                     .ConfigureAwait(false);
                 activity?.SetTag("asyncresponse.recovery.callback_invoked", dispatchResult.CallbackInvoked);
                 AsyncResponseDiagnostics.RecordLostSubscriber("exception", action: RecoveryAction.Fail, dispatchResult.CallbackInvoked);
@@ -647,12 +679,17 @@ internal abstract class DbAsyncResponseChannelBase :
         if (string.IsNullOrWhiteSpace(correlationId))
             return 0L;
 
+        var startedAt = _storeOutages.Now;
         try
         {
-            return await _store.CountActiveSubscribersAsync(correlationId, cancellationToken).ConfigureAwait(false);
+            var subscribers = await _store.CountActiveSubscribersAsync(correlationId, cancellationToken).ConfigureAwait(false);
+            _storeOutages.Answered();
+            return subscribers;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            if (DbChannelStore.IsTransient(ex))
+                _storeOutages.Failed(startedAt);
             SafeLog.Try(
                 (Logger: _logger, Error: ex, Provider: _providerName, CorrelationId: correlationId),
                 static state => state.Logger.LogDebug(state.Error, "Failed to count {Provider} subscribers for correlationId {CorrelationId}.", state.Provider, state.CorrelationId));
@@ -691,33 +728,276 @@ internal abstract class DbAsyncResponseChannelBase :
     /// Re-probes waiter liveness for the lost-subscriber dispatcher's snapshot-race re-check,
     /// using the same liveness rule the publish path consulted: a live local subscription, or
     /// the store's active-subscriber count.
+    /// <para>
+    /// A second zero throws when a callback is at stake and the store has been away: the waiter may be
+    /// alive in another process that has not renewed its row yet (see <see cref="StoreOutageWatch"/>).
+    /// <see cref="RecoveryStateUnconfirmedException"/> leaves the response to the transport, which
+    /// delivers it again: to the waiter, once its row is back, or to its callback, once the zero counts.
+    /// </para>
     /// </summary>
-    private async ValueTask<bool> HasLiveSubscriberAsync(string correlationId, CancellationToken cancellationToken)
-        => HasLocalLiveSubscription(correlationId)
-           || await CountSubscribersForPublishAsync(correlationId, cancellationToken).ConfigureAwait(false) > 0;
+    private async ValueTask<bool> HasLiveSubscriberAsync(string correlationId, RegistrationLookup registrations, CancellationToken cancellationToken)
+    {
+        if (HasLocalLiveSubscription(correlationId)
+            || await CountSubscribersForPublishAsync(correlationId, cancellationToken).ConfigureAwait(false) > 0)
+        {
+            return true;
+        }
+
+        if (!registrations.SomeCanRecover)
+            return false;
+
+        if (_storeOutages.AWriteFailedLast)
+            await EnsureRowsCanBeRenewedAsync(correlationId, cancellationToken).ConfigureAwait(false);
+
+        if (_storeOutages.RowsMayHaveLapsed())
+        {
+            throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
+                $"No live waiter is registered for correlationId '{correlationId}', but the {_providerName} channel's store was away until " +
+                "moments ago, and a live waiter may not have renewed its registration yet. Its recovery callback was not run. Retry the publish."));
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Fails the publish while the store takes no writes: its disk is full, or it has been made read-only. It
+    /// goes on answering counts, and the rows of all live waiters lapse, because none can be renewed. Nothing
+    /// that is counted shows when that is over, and a process without waiters has nothing to write once the
+    /// count is zero. So it renews a row of its own, as a waiter would, but only while a failed write is on
+    /// record: a healthy store is not asked.
+    /// </summary>
+    private async Task EnsureRowsCanBeRenewedAsync(string correlationId, CancellationToken cancellationToken)
+    {
+        var startedAt = _storeOutages.Now;
+        try
+        {
+            await BoundedCall.RunAsync(
+                token => _store.HeartbeatSubscribersAsync(_instanceId, [(StoreCheckCorrelationId, _storeCheckRegistration)], StoreCheckRowLifetime, token),
+                StoreCheckLimit,
+                $"Asking the {_providerName} channel's store whether it takes writes",
+                cancellationToken).ConfigureAwait(false);
+            _storeOutages.Answered(write: true);
+        }
+        catch (Exception ex) when (DbChannelStore.IsTransient(ex))
+        {
+            _storeOutages.Failed(startedAt, write: true);
+            throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
+                $"No live waiter is registered for correlationId '{correlationId}', but the {_providerName} channel's store takes no writes at the " +
+                "moment, so a live waiter cannot renew its registration. Its recovery callback was not run. Retry the publish.", ex));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The store refused this write for a reason of its own, such as a login that may not write there.
+            // That says nothing about the waiters, so the time decides, as after any other outage.
+            SafeLog.Try(
+                (Logger: _logger, Error: ex, Provider: _providerName),
+                static state => state.Logger.LogDebug(state.Error, "Could not find out whether the {Provider} channel's store takes writes again.", state.Provider));
+        }
+    }
+
+    /// <summary>
+    /// The registrations of a correlation id as one publish found them: what it decides on, and what it
+    /// then gives the dispatcher in place of the store. A second lookup could find something else, and
+    /// what the publish did on the strength of the first would be wrong. One that failed, for all the
+    /// publish's retries, fails there again, because each kind of failure has its answer there.
+    /// </summary>
+    private sealed class RegistrationLookup : IRecoveryStateStore
+    {
+        private readonly DbAsyncResponseChannelBase _channel;
+        private readonly Task<IReadOnlyList<RecoveryState>> _found;
+
+        private RegistrationLookup(DbAsyncResponseChannelBase channel, Task<IReadOnlyList<RecoveryState>> found)
+        {
+            _channel = channel;
+            _found = found;
+            if (!found.IsCompletedSuccessfully || found.Result is not { Count: > 0 } states)
+                return;
+
+            SomeCanRecover = states.Any(static state => state.ResumeCallback is not null || state.FailureCallback is not null);
+            NoneCanRecover = !SomeCanRecover;
+        }
+
+        /// <summary>Whether waits are registered and none of them has a callback, so that only a waiter can take the response.</summary>
+        public bool NoneCanRecover { get; }
+
+        /// <summary>Whether a registration has a callback the response could go to.</summary>
+        public bool SomeCanRecover { get; }
+
+        public static async Task<RegistrationLookup> MakeAsync(DbAsyncResponseChannelBase channel, string correlationId, CancellationToken cancellationToken)
+        {
+            var found = LookUpAsync();
+            await ((Task)found).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            return new RegistrationLookup(channel, found);
+
+            // A store that throws before it returns a task has failed like any other.
+            async Task<IReadOnlyList<RecoveryState>> LookUpAsync()
+                => await AsyncResponseRetry.ExecuteAsync(
+                    token => channel._recoveryStateStore.GetAllAsync(correlationId, token),
+                    DbChannelStore.IsTransient,
+                    channel._options.PublishMaxAttempts,
+                    channel._options.PublishRetryBaseDelay,
+                    channel._options.PublishRetryMaxDelay,
+                    cancellationToken).ConfigureAwait(false);
+        }
+
+        public Task<IReadOnlyList<RecoveryState>> GetAllAsync(string correlationId, CancellationToken cancellationToken = default) => _found;
+
+        public Task SaveAsync(string correlationId, RecoveryState state, TimeSpan ttl, CancellationToken cancellationToken = default)
+            => _channel._recoveryStateStore.SaveAsync(correlationId, state, ttl, cancellationToken);
+
+        /// <summary>
+        /// Removes a registration whose callback has run. In a process that has nothing to store this is the
+        /// only write, so a failure is noted: without it, one after the other, the callbacks of all live waiters
+        /// would run while the store takes no writes. A success is not, because the application may keep its
+        /// registrations in another store than the waiters' rows.
+        /// </summary>
+        public async Task<bool> TryDeleteAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken = default)
+        {
+            var startedAt = _channel._storeOutages.Now;
+            try
+            {
+                return await _channel._recoveryStateStore.TryDeleteAsync(correlationId, registrationId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (DbChannelStore.IsTransient(ex))
+            {
+                _channel._storeOutages.Failed(startedAt, write: true);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Stores a response that nobody is known to be ready for, because waits are registered for its id and
+    /// none of them has a callback: dropped, it would be lost for good, and its waiter may be alive. It has
+    /// no subscriber row any more when it was cut off from the database for longer than that lasts; or it is
+    /// busy, and the recovery claim has just taken the response away from it, before it was certain that
+    /// there is no callback. Either way it finds this one in the table. When that will be nobody knows, so
+    /// the publish does not wait for it.
+    /// </summary>
+    private async Task StoreForItsWaiterAsync(Activity? activity, string kind, string correlationId, string envelopeJson, CancellationToken cancellationToken)
+    {
+        await PublishMessageAsync(Guid.NewGuid(), correlationId, envelopeJson, cancellationToken).ConfigureAwait(false);
+        SafeLog.Try(
+            (Logger: _logger, Provider: _providerName, CorrelationId: correlationId, Retention: _options.MessageRetention),
+            static state => state.Logger.LogWarning(
+                "No waiter took the {Provider} response for correlationId {CorrelationId}, and its wait has no recovery callback. The response is kept for {MessageRetention}, in case the waiter is only busy or cut off from the database.",
+                state.Provider, state.CorrelationId, state.Retention));
+        activity?.SetTag("asyncresponse.recovery.callback_invoked", false);
+        AsyncResponseDiagnostics.RecordLostSubscriber(kind, action: null, callbackInvoked: false);
+    }
 
     /// <summary>
     /// The store's live-subscriber count, for a publish.
     /// <para>
-    /// This call, the insert, the recovery claim and the registration lookup
-    /// (<see cref="DbRecoveryStateStoreBase.GetAllAsync"/>) are the channel's own store calls on the
-    /// publish path. Where one fails with an error the store calls transient, the error is marked as
-    /// an outage of the channel (<see cref="ChannelOutage"/>), and the ingress leaves the response to
-    /// the transport instead of failing its waiter with it. The marking filter never matches, so a
-    /// direct publisher catches what the driver threw; and what a recovery callback throws passes
-    /// none of these calls, so it is never marked.
+    /// This call, the insert, the recovery claim, the check that the response is still stored and the
+    /// registration lookup (<see cref="DbRecoveryStateStoreBase.GetAllAsync"/>) are the channel's own
+    /// store calls on the publish path. Where one fails with an error the store calls transient, the
+    /// error is marked as an outage of the channel (<see cref="ChannelOutage"/>), and the ingress leaves
+    /// the response to the transport instead of failing its waiter with it. The marking filter never
+    /// matches, so a direct publisher catches what the driver threw; and what a recovery callback throws
+    /// passes none of these calls, so it is never marked.
     /// </para>
     /// </summary>
     private async Task<long> CountSubscribersForPublishAsync(string correlationId, CancellationToken cancellationToken)
     {
+        var startedAt = _storeOutages.Now;
         try
         {
-            return await _store.CountActiveSubscribersAsync(correlationId, cancellationToken).ConfigureAwait(false);
+            var subscribers = await _store.CountActiveSubscribersAsync(correlationId, cancellationToken).ConfigureAwait(false);
+            _storeOutages.Answered();
+            return subscribers;
         }
-        catch (Exception ex) when (DbChannelStore.IsTransient(ex) && ChannelOutage.Mark(ex))
+        catch (Exception ex) when (MarkIfTransient(ex, startedAt))
         {
             throw;
         }
+    }
+
+    // The store call the wake listener has asked for (CheckStore), and the Stopwatch timestamp at which the
+    // last one was made. The listener's loop alone starts them, one after the other.
+    private Task _storeCheck = Task.CompletedTask;
+    private long? _storeCheckedAt;
+
+    /// <summary>The longest wait for a call that only asks the store something: a heartbeat's first attempt gets the same.</summary>
+    private TimeSpan StoreCheckLimit
+        => HeartbeatCallLimit(_options.SubscriberHeartbeatInterval, _options.SubscriberHeartbeatTimeout, lapsedCalls: 0, rowsLeft: TimeSpan.Zero);
+
+    /// <summary>
+    /// The wake listener has got an answer from the store. In a process without waiters that is the only
+    /// sign that the store is there, for hours maybe, and without it the next short restart would look as
+    /// if the store had been away since the last publish.
+    /// </summary>
+    private protected void WakeListenerAnswered(CancellationToken cancellationToken)
+    {
+        if (!_storeOutages.ListenerAnswered())
+            CheckStore(cancellationToken);
+    }
+
+    /// <summary>
+    /// Asks the store with an ordinary call whether it is away. What happens to the wake listener does not
+    /// say: it has a connection of its own, and it can fail alone (LISTEN never works behind a
+    /// transaction-mode pooler) as well as work alone (a server out of connections keeps the ones it has).
+    /// Its loop asks when it has failed, and when it has got through while ordinary calls were failing.
+    /// <para>
+    /// One question at a time, because it can hang, and no more often than the listener itself tries to come
+    /// back. It hears of every response that any host publishes. Asked each time, every idle host would burden
+    /// a server that has run out of connections with one more attempt to connect per response. A question that
+    /// comes too early waits until it is due, and answers for all that come meanwhile.
+    /// </para>
+    /// </summary>
+    private protected void CheckStore(CancellationToken cancellationToken)
+    {
+        if (_storeCheck.IsCompleted)
+            _storeCheck = AskAsync(_storeCheckedAt is { } last ? WakeListenerMaxRetryDelay - Stopwatch.GetElapsedTime(last) : TimeSpan.Zero);
+
+        async Task AskAsync(TimeSpan tooEarlyBy)
+        {
+            var startedAt = _storeOutages.Now;
+            try
+            {
+                if (tooEarlyBy > TimeSpan.Zero)
+                {
+                    await Task.Delay(tooEarlyBy, cancellationToken).ConfigureAwait(false);
+                    startedAt = _storeOutages.Now;
+                }
+
+                _storeCheckedAt = Stopwatch.GetTimestamp();
+                await BoundedCall.RunAsync(
+                    token => _store.CountActiveSubscribersAsync(StoreCheckCorrelationId, token),
+                    StoreCheckLimit,
+                    $"Asking the {_providerName} channel's store whether it is there",
+                    cancellationToken).ConfigureAwait(false);
+                _storeOutages.Answered();
+            }
+            catch (Exception ex)
+            {
+                // Anything but an outage is for the call that needs the store to report.
+                if (DbChannelStore.IsTransient(ex))
+                    _storeOutages.Failed(startedAt);
+            }
+        }
+    }
+
+    /// <summary>
+    /// No wait has this id: it is counted to see whether an answer comes, and a row under it is renewed to see
+    /// whether rows can be. That one counts for nobody and goes with the expired ones.
+    /// </summary>
+    private const string StoreCheckCorrelationId = "asyncresponse:store-check";
+
+    private static readonly TimeSpan StoreCheckRowLifetime = TimeSpan.FromSeconds(1);
+    private readonly Guid _storeCheckRegistration = Guid.NewGuid();
+
+    /// <summary>
+    /// Marks a transient failure of a publish's store call as an outage of the channel, notes it for
+    /// <see cref="StoreOutageWatch"/>, and returns <c>false</c>, like <see cref="ChannelOutage.Mark"/>.
+    /// </summary>
+    private bool MarkIfTransient(Exception exception, long startedAt, bool write = false)
+    {
+        if (!DbChannelStore.IsTransient(exception))
+            return false;
+
+        _storeOutages.Failed(startedAt, write);
+        return ChannelOutage.Mark(exception);
     }
 
     /// <summary>
@@ -1009,7 +1289,7 @@ internal abstract class DbAsyncResponseChannelBase :
                 {
                     // No rows, so none to lose: the next waiter's is written when it registers.
                     failures = 0;
-                    _lapsedHeartbeatRounds = 0;
+                    _lapsedHeartbeatCalls = 0;
                     _subscriberRowsRenewedAt = Stopwatch.GetTimestamp();
                 }
                 else
@@ -1096,10 +1376,10 @@ internal abstract class DbAsyncResponseChannelBase :
     private static readonly TimeSpan HeartbeatRetryBaseDelay = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan HeartbeatRetryMaxDelay = TimeSpan.FromSeconds(1);
 
-    // What the limit of a heartbeat call is worked out from (HeartbeatCallLimit): how many rounds in
-    // a row had a call run into its limit, and the Stopwatch timestamp at which the last round that
-    // renewed every row started. Touched only by the heartbeat loop.
-    private int _lapsedHeartbeatRounds;
+    // What the limit of a heartbeat call is worked out from (HeartbeatCallLimit): how many calls ran
+    // into theirs since the last round that renewed every row, and the Stopwatch timestamp at which
+    // that round started. Touched only by the heartbeat loop.
+    private int _lapsedHeartbeatCalls;
     private long _subscriberRowsRenewedAt;
 
     /// <summary>Most rows one heartbeat call renews: what SQL Server takes in one statement.</summary>
@@ -1117,17 +1397,24 @@ internal abstract class DbAsyncResponseChannelBase :
     /// because a round grows with the number of waiters: a long one would be cut at the same place
     /// every time, and the rows behind that place would never be renewed.
     /// </para>
+    /// <para>
+    /// For the same reason a call that fails does not end the round. Every round starts with the same
+    /// rows, so the ones behind a call that fails every time would lapse although nothing is wrong with
+    /// them. The round goes on and then fails with the first failure.
+    /// </para>
     /// </summary>
     private async Task RenewSubscriberRowsAsync(List<(string CorrelationId, Guid RegistrationId)> registrations, CancellationToken cancellationToken)
     {
         var startedAt = Stopwatch.GetTimestamp();
+        Exception? failure = null;
         for (var offset = 0; offset < registrations.Count; offset += HeartbeatBatchSize)
         {
             var limit = HeartbeatCallLimit(
                 _options.SubscriberHeartbeatInterval,
                 _options.SubscriberHeartbeatTimeout,
-                _lapsedHeartbeatRounds,
+                _lapsedHeartbeatCalls,
                 rowsLeft: _options.SubscriberHeartbeatTimeout - Stopwatch.GetElapsedTime(_subscriberRowsRenewedAt));
+            var callStartedAt = _storeOutages.Now;
             using var call = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             call.CancelAfter(limit);
             try
@@ -1137,15 +1424,26 @@ internal abstract class DbAsyncResponseChannelBase :
                     registrations.GetRange(offset, Math.Min(HeartbeatBatchSize, registrations.Count - offset)),
                     _options.SubscriberHeartbeatTimeout,
                     call.Token).ConfigureAwait(false);
+                _storeOutages.Answered(write: true);
             }
-            catch (Exception ex) when (call.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                _lapsedHeartbeatRounds++;
-                throw new TimeoutException($"A {_providerName} subscriber heartbeat did not finish within {limit}.", ex);
+                // Whatever the reason: rows that are not renewed lapse, here as in every other process.
+                _storeOutages.Failed(callStartedAt, write: true);
+                if (call.IsCancellationRequested)
+                {
+                    _lapsedHeartbeatCalls++;
+                    failure ??= new TimeoutException($"A {_providerName} subscriber heartbeat did not finish within {limit}.", ex);
+                }
+
+                failure ??= ex;
             }
         }
 
-        _lapsedHeartbeatRounds = 0;
+        if (failure is not null)
+            ExceptionDispatchInfo.Throw(failure);
+
+        _lapsedHeartbeatCalls = 0;
         _subscriberRowsRenewedAt = startedAt;
     }
 
@@ -1159,23 +1457,23 @@ internal abstract class DbAsyncResponseChannelBase :
     /// the retry still has the other half.
     /// </para>
     /// <para>
-    /// After a round that was cut short the limit doubles, up to <paramref name="timeout"/> (rows
+    /// After a call that ran into it the limit doubles, up to <paramref name="timeout"/> (rows
     /// written by a longer call have expired when it commits), so a call the database needs longer
     /// for gets through in the end. It grows within the time the rows have left
     /// (<paramref name="rowsLeft"/>), less a second for another attempt; once less than that is left
     /// the rows lapse whatever the limit, and only a call that gets through brings them back.
     /// </para>
     /// </summary>
-    internal static TimeSpan HeartbeatCallLimit(TimeSpan interval, TimeSpan timeout, int lapsedRounds, TimeSpan rowsLeft)
+    internal static TimeSpan HeartbeatCallLimit(TimeSpan interval, TimeSpan timeout, int lapsedCalls, TimeSpan rowsLeft)
     {
         var half = (timeout - interval) / 2;
         if (half < MinStoreCallTimeout)
             half = MinStoreCallTimeout;
 
         var limit = half;
-        if (lapsedRounds > 0)
+        if (lapsedCalls > 0)
         {
-            limit = half * (1 << Math.Min(lapsedRounds, MaxLimitDoublings));
+            limit = half * (1 << Math.Min(lapsedCalls, MaxLimitDoublings));
             if (limit > timeout)
                 limit = timeout > half ? timeout : half;
 
@@ -1194,7 +1492,7 @@ internal abstract class DbAsyncResponseChannelBase :
     /// </summary>
     private TimeSpan HeartbeatCleanupLimit()
     {
-        var limit = HeartbeatCallLimit(_options.SubscriberHeartbeatInterval, _options.SubscriberHeartbeatTimeout, lapsedRounds: 0, rowsLeft: TimeSpan.Zero) / 2;
+        var limit = HeartbeatCallLimit(_options.SubscriberHeartbeatInterval, _options.SubscriberHeartbeatTimeout, lapsedCalls: 0, rowsLeft: TimeSpan.Zero) / 2;
         return limit > MinStoreCallTimeout ? limit : MinStoreCallTimeout;
     }
 
@@ -1619,12 +1917,18 @@ internal abstract class DbAsyncResponseChannelBase :
         ConcurrentDictionary<Guid, IDbSubscription> group,
         CancellationToken cancellationToken)
     {
+        var startedAt = _storeOutages.Now;
         try
         {
-            return (await DispatchPendingCorrelationAsync(correlationId, group, cancellationToken).ConfigureAwait(false), null);
+            var queried = await DispatchPendingCorrelationAsync(correlationId, group, cancellationToken).ConfigureAwait(false);
+            if (queried)
+                _storeOutages.Answered();
+            return (queried, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
+            if (DbChannelStore.IsTransient(ex))
+                _storeOutages.Failed(startedAt);
             return (true, ex);
         }
     }
@@ -1822,7 +2126,7 @@ internal abstract class DbAsyncResponseChannelBase :
         // Stopwatch timestamp the reconciliation interval runs from: a pure interval over
         // commits that land in real time, so a wall clock stepping back must not postpone it and
         // a virtual clock nobody advances must not suspend it.
-        public long ReconciledAt;
+        public long ReconciledAt = Stopwatch.GetTimestamp();
         // Set by a work item whose delivery failed; RewindToUtcTicks says how far back the next
         // pass must start for it (MaxValue: not known, start over).
         public int RewindRequested;
@@ -1830,6 +2134,8 @@ internal abstract class DbAsyncResponseChannelBase :
         // Reads of this id that ran into their time limit since the last pass whose reads all
         // answered in time (see DispatchReadLimit).
         public int LapsedReads;
+        // The page read a pass stopped waiting for and that may still answer (see LateRead).
+        public LateRead? LateRead;
         // Ids this scan admitted to the executor whose work item has not finished yet. Rows are
         // marked seen only when their work item runs, so without this the lookback window, the
         // last-tick revisit and reconciliation re-read a row that is still queued and queued it
@@ -1840,6 +2146,13 @@ internal abstract class DbAsyncResponseChannelBase :
         // Created by the first admission: a scan is built and reset once per correlation id's
         // lifecycle, and most admit a row or two.
         public ConcurrentDictionary<Guid, byte>? Queued;
+
+        /// <summary>Gives up the page read that is still under way, if there is one.</summary>
+        public void DropLateRead()
+        {
+            LateRead?.Drop();
+            LateRead = null;
+        }
 
         /// <summary>
         /// Asks the next pass to read again from the row created at <paramref name="createdAtUtc"/>;
@@ -1897,7 +2210,10 @@ internal abstract class DbAsyncResponseChannelBase :
         return sinceRevisit < throttle ? throttle - sinceRevisit : null;
     }
 
-    /// <summary>One correlation id's pass; <c>false</c> when no subscription of it is live, so the store was not queried.</summary>
+    /// <summary>
+    /// One correlation id's pass; <c>false</c> when the store was not queried: no subscription of the id is
+    /// live, or the page it needs is being read already.
+    /// </summary>
     private async Task<bool> DispatchPendingCorrelationAsync(
         string correlationId,
         ConcurrentDictionary<Guid, IDbSubscription> group,
@@ -1929,43 +2245,66 @@ internal abstract class DbAsyncResponseChannelBase :
             subscription.PruneSeen(seenMaxAge);
 
         var scan = _dispatchScans.GetOrCreateValue(group);
-        var registrations = subscriptions.Select(subscription => subscription.Id).ToHashSet();
-        // Only a registration the scan has not served yet resets it. One that left changes nothing
-        // for the others: every row behind the cursor was admitted with them among its recipients,
-        // and reading the id's whole retained history again would hold its new rows back meanwhile.
-        //
-        // Both operands are always evaluated: a short-circuit would leave a pending rewind set when
-        // a registration was added, and the next pass would go back a second time for it.
-        var registrationAdded = !registrations.IsSubsetOf(scan.Registrations);
+        // Only a registration the scan has not served yet moves it back. One that left changes nothing
+        // for the others: every row behind the cursor was admitted with them among its recipients.
+        long? joinedFrom = null;
+        foreach (var subscription in subscriptions)
+        {
+            if (!scan.Registrations.Contains(subscription.Id))
+                joinedFrom = Math.Min(joinedFrom ?? long.MaxValue, subscription.StartedAtUtc.AddSeconds(-1).UtcTicks);
+        }
+
+        // Taken in any case: a pending rewind left behind by a pass that goes back for a new
+        // registration would send the next pass back a second time.
         var rewindRequested = Interlocked.Exchange(ref scan.RewindRequested, 0) != 0;
         var rewindTo = rewindRequested ? Interlocked.Exchange(ref scan.RewindToUtcTicks, long.MaxValue) : long.MaxValue;
-        if (registrationAdded || (rewindRequested && rewindTo == long.MaxValue))
+        if (rewindRequested && rewindTo == long.MaxValue)
         {
-            scan.Registrations = registrations;
+            // How far back is not known: start over.
+            scan.DropLateRead();
             scan.Forward = new MessageCursor();
             scan.ForwardCaughtUp = false;
             scan.ForwardAdvancedAt = null;
             scan.WindowRevisitedAt = null;
             scan.Reconciliation = null;
             scan.ReconciledAt = Stopwatch.GetTimestamp();
-            scan.Queued = null;
         }
-        else if (rewindRequested)
+
+        if (joinedFrom is { } joined)
         {
-            // Back to just before the earliest row whose delivery failed, not to the start of the
-            // history. A millisecond, the coarsest precision a provider stores its instants with:
-            // anything finer could be rounded onto the row itself and leave it behind the cursor.
-            // Rows read again are screened by the seen and queued sets.
+            // A new waiter can be given rows from one second before its own start on (IsWithinWatermark),
+            // so the scan goes back that far. From the start of the history it read up to
+            // MessageRetention of rows nobody can be given, ahead of every new row of the id.
+            rewindTo = Math.Min(rewindTo, joined);
+            scan.Registrations = [.. subscriptions.Select(static subscription => subscription.Id)];
+            // What is queued goes to the waiters it was queued for, so it is admitted again for this one.
+            scan.Queued = null;
+            // Rows read before it registered may have been taken by an earlier waiter since, and an
+            // open row in that answer would hand the new one a consumed response.
+            scan.DropLateRead();
+        }
+
+        if (rewindTo != long.MaxValue)
+        {
+            // Back to just before the earliest row in question: the first a new waiter can be given, or
+            // one whose delivery failed. A millisecond, the coarsest precision a provider stores its
+            // instants with: anything finer could be rounded onto the row itself and leave it behind the
+            // cursor. Rows read again are screened by the seen and queued sets.
             var before = new DateTimeOffset(Math.Max(0, rewindTo - TimeSpan.TicksPerMillisecond), TimeSpan.Zero);
             if (scan.Forward.CreatedAtUtc > before)
             {
                 scan.Forward = new MessageCursor { CreatedAtUtc = before, Id = LastMessageId };
                 scan.ForwardCaughtUp = false;
+                scan.DropLateRead(); // It reads a later page.
             }
         }
 
-        // Normal polls and targeted signals continue after the last admitted page. A new waiter
-        // resets progress so its own watermark, not another waiter's seen set, decides fan-out.
+        // The page this pass would start with is still being read. Its reader signals the id when it has
+        // the rows, and before that when it is time to try a second read beside it.
+        if (scan.LateRead is { IsOver: false, SecondReadDue: false })
+            return false;
+
+        // Normal polls and targeted signals continue after the last admitted page.
         // A snapshot, not the live cursor: a walk that continues from an earlier pass advances
         // the cursor object in place, and this pass must still see where it started.
         var previousForward = new MessageCursor { CreatedAtUtc = scan.Forward.CreatedAtUtc, Id = scan.Forward.Id };
@@ -2081,12 +2420,15 @@ internal abstract class DbAsyncResponseChannelBase :
 
         async Task<(bool More, bool Admitted, bool ReachedEnd)> DispatchPageAsync(MessageCursor cursor, bool reconcile = false)
         {
-            var messages = await ReadForDispatchAsync(
-                correlationId,
-                scan,
-                (Since: since, Limit: _options.PendingMessageBatchSize, AfterCreatedAtUtc: cursor.CreatedAtUtc, AfterId: cursor.Id),
-                static (store, id, page, token) => store.LoadMessagesAsync(id, page.Since, page.Limit, page.AfterCreatedAtUtc, page.AfterId, token),
-                cancellationToken).ConfigureAwait(false);
+            var request = new PageRequest(since, _options.PendingMessageBatchSize, cursor.CreatedAtUtc, cursor.Id);
+            var (messages, late) = reconcile
+                ? (await ReadForDispatchAsync(
+                    correlationId,
+                    scan,
+                    request,
+                    static (store, id, page, token) => store.LoadMessagesAsync(id, page.Since, page.Limit, page.AfterCreatedAtUtc, page.AfterId, token),
+                    cancellationToken).ConfigureAwait(false), false)
+                : await ReadForwardPageAsync(correlationId, scan, request, cancellationToken).ConfigureAwait(false);
 
             // Acknowledged rows stay eligible for fan-out, but travel header-only. Hydrate
             // only those a live subscription still needs, then enqueue in page order.
@@ -2145,7 +2487,9 @@ internal abstract class DbAsyncResponseChannelBase :
             }
             var reachedEnd = reconcile && messages.Any(message =>
                 message.Id == scan.ReconciliationEndId || message.CreatedAtUtc > scan.ReconciliationEndUtc);
-            return (messages.Count == _options.PendingMessageBatchSize, true, reachedEnd);
+            // A late page shows the table as it was when its read began. The passes that found it under way
+            // have used up the wakes of what was stored since, so this one reads on, however short the page.
+            return (late || messages.Count == _options.PendingMessageBatchSize, true, reachedEnd);
         }
     }
 
@@ -2228,8 +2572,195 @@ internal abstract class DbAsyncResponseChannelBase :
         return true;
     }
 
+    /// <summary>One page of an id's rows.</summary>
+    private readonly record struct PageRequest(DateTimeOffset Since, int Limit, DateTimeOffset? AfterCreatedAtUtc, Guid? AfterId)
+    {
+        /// <summary>
+        /// Whether this page can stand in for <paramref name="other"/>. It may begin earlier, as it does
+        /// once the oldest waiter has left: every waiter is given only what its own watermark allows.
+        /// </summary>
+        public bool Covers(in PageRequest other) => Since <= other.Since && this with { Since = other.Since } == other;
+    }
+
     /// <summary>
-    /// One store read of a dispatch pass, under a time limit of its own (<see cref="DispatchReadLimit"/>).
+    /// A page read its pass stopped waiting for, so that the dispatch loop could go on. It keeps running,
+    /// and the id's next pass, which asks for the same page, takes its rows
+    /// (<see cref="ReadForwardPageAsync"/>). The dispatch loop alone puts it into the scan and takes it out.
+    /// </summary>
+    private sealed class LateRead(PageRequest page, Task<IReadOnlyList<DbChannelMessage>> rows)
+    {
+        private readonly TaskCompletionSource _dropped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _secondReadDue;
+
+        public PageRequest Page => page;
+        public Task<IReadOnlyList<DbChannelMessage>> Rows => rows;
+
+        /// <summary>Ends when nobody waits for the rows any more.</summary>
+        public Task Dropped => _dropped.Task;
+
+        /// <summary>The read has ended, or nobody waits for it any more.</summary>
+        public bool IsOver => rows.IsCompleted || _dropped.Task.IsCompleted;
+
+        /// <summary>
+        /// The read has been silent for so long that its connection may be dead: one pass may read the
+        /// page a second time beside it, and takes this back.
+        /// </summary>
+        public bool SecondReadDue
+        {
+            get => _secondReadDue;
+            set => _secondReadDue = value;
+        }
+
+        public void Drop() => _dropped.TrySetResult();
+    }
+
+    // Page reads that go on without the loop. Each holds a pooled connection, so there are never more
+    // of them than reads in a pass (FullSweepParallelism); one more is cut off instead.
+    private int _lateReads;
+
+    /// <summary>
+    /// Reads the next page of an id's new rows. The dispatch loop waits for it for half of the
+    /// confirmation timeout, so that one id does not hold up the others; then the pass fails, like after
+    /// any read that ran out of time, but the read goes on (<see cref="LateReadLimit"/>) and the id's next
+    /// pass takes its rows. Cut off and read again from the start, a page that needs longer than the loop
+    /// waits (large envelopes, a slow database) would be too late for its publisher every time.
+    /// <para>
+    /// A connection that a firewall dropped looks the same and never answers. So a read that stays silent
+    /// for three quarters of the confirmation timeout gets a second one beside it, on another connection,
+    /// and the first of the two to answer is used.
+    /// </para>
+    /// </summary>
+    /// <returns>The page, and whether a read that an earlier pass began has brought it.</returns>
+    private async Task<(IReadOnlyList<DbChannelMessage> Rows, bool Late)> ReadForwardPageAsync(
+        string correlationId,
+        DispatchScan scan,
+        PageRequest page,
+        CancellationToken cancellationToken)
+    {
+        // Of no use when it ended without rows, or reads another page.
+        if (scan.LateRead is { } last && (!last.Page.Covers(page) || (last.IsOver && !last.Rows.IsCompletedSuccessfully)))
+            scan.DropLateRead();
+
+        var late = scan.LateRead;
+        if (late is { Rows.IsCompletedSuccessfully: true })
+        {
+            scan.LateRead = null;
+            return (await late.Rows.ConfigureAwait(false), true);
+        }
+
+        if (late is not null)
+            late.SecondReadDue = false;
+
+        var patience = DispatchReadLimit(_options.DeliveryConfirmationTimeout, lapsedReads: 0);
+        var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var rows = _store.LoadMessagesAsync(correlationId, page.Since, page.Limit, page.AfterCreatedAtUtc, page.AfterId, cancellation.Token);
+        var waitingSince = Stopwatch.GetTimestamp();
+        if (late is not null)
+        {
+            await ((Task)Task.WhenAny(rows, late.Rows)).WaitAsync(patience).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (late.Rows.IsCompletedSuccessfully)
+            {
+                _ = AbandonReadAsync(rows, cancellation);
+                scan.LateRead = null;
+                return (await late.Rows.ConfigureAwait(false), true);
+            }
+        }
+
+        var left = patience - Stopwatch.GetElapsedTime(waitingSince);
+        await ((Task)rows).WaitAsync(left > TimeSpan.Zero ? left : TimeSpan.Zero).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (rows.IsCompleted)
+        {
+            cancellation.Dispose();
+            try
+            {
+                var answer = await rows.ConfigureAwait(false);
+                scan.DropLateRead();
+                return (answer, false);
+            }
+            catch when (late is not null)
+            {
+                late.SecondReadDue = true; // This one did not get through, so the next pass may try again.
+                throw;
+            }
+        }
+
+        var goesOn = LateReadLimit(_options.DeliveryConfirmationTimeout, scan.LapsedReads);
+        scan.LapsedReads++;
+        // The earlier of two silent reads stays: it has had more of its time.
+        if (late is { IsOver: false } || goesOn <= TimeSpan.Zero || !TryTakeLateReadSlot())
+        {
+            _ = AbandonReadAsync(rows, cancellation);
+        }
+        else
+        {
+            scan.LateRead = new LateRead(page, rows);
+            _ = WatchLateReadAsync(correlationId, scan.LateRead, cancellation, goesOn, cancellationToken);
+        }
+
+        throw new TimeoutException($"The {_providerName} dispatch read for correlationId {correlationId} did not answer within {patience}; the pass went on without it.");
+    }
+
+    private bool TryTakeLateReadSlot()
+    {
+        if (Interlocked.Increment(ref _lateReads) <= FullSweepParallelism)
+            return true;
+
+        Interlocked.Decrement(ref _lateReads);
+        return false;
+    }
+
+    /// <summary>
+    /// Sees a <see cref="LateRead"/> to its end: signals the id as soon as the rows are there, or when a
+    /// second read is due; and cuts the read off after <paramref name="goesOn"/>.
+    /// </summary>
+    private async Task WatchLateReadAsync(string correlationId, LateRead late, CancellationTokenSource cancellation, TimeSpan goesOn, CancellationToken cancellationToken)
+    {
+        var silence = _options.DeliveryConfirmationTimeout / 4;
+        if (!await IsOverWithinAsync(silence).ConfigureAwait(false))
+        {
+            late.SecondReadDue = true;
+            SignalDispatcher(correlationId);
+            await IsOverWithinAsync(goesOn - silence).ConfigureAwait(false);
+        }
+
+        if (!late.Dropped.IsCompleted)
+        {
+            // Also when it ends without rows: passes that waited for them have used up the id's wakes.
+            if (!late.Rows.IsCompleted)
+                late.Drop();
+            SignalDispatcher(correlationId);
+        }
+
+        await AbandonReadAsync(late.Rows, cancellation).ConfigureAwait(false);
+        Interlocked.Decrement(ref _lateReads);
+
+        async Task<bool> IsOverWithinAsync(TimeSpan limit)
+        {
+            await ((Task)Task.WhenAny(late.Rows, late.Dropped)).WaitAsync(limit, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            return late.IsOver || cancellationToken.IsCancellationRequested;
+        }
+    }
+
+    /// <summary>
+    /// How long a page read may go on after the loop has stopped waiting for it: until it has had the whole
+    /// confirmation timeout. That doubles with every read of the id that ran out of time
+    /// (<paramref name="lapsedReads"/>), up to 16 times, so that a page needing longer still gets through.
+    /// Zero where the loop itself waits for as long as the drivers do.
+    /// </summary>
+    internal static TimeSpan LateReadLimit(TimeSpan confirmationTimeout, int lapsedReads)
+    {
+        if (confirmationTimeout / 2 < MinStoreCallTimeout)
+            return TimeSpan.Zero;
+
+        var limit = 2 * DispatchReadLimit(confirmationTimeout, lapsedReads) - DispatchReadLimit(confirmationTimeout, lapsedReads: 0);
+        return limit < AsyncResponseChannelOptions.MaxTimerBackedTimeout ? limit : AsyncResponseChannelOptions.MaxTimerBackedTimeout;
+    }
+
+    /// <summary>
+    /// One store read of a dispatch pass, under a time limit of its own (<see cref="DispatchReadLimit"/>):
+    /// a page of retained history, or the envelopes of acknowledged rows. No publisher is waiting for
+    /// those, so unlike a page of new rows (<see cref="ReadForwardPageAsync"/>) they are cut off at the
+    /// limit and read again.
     /// <para>
     /// Every waiter of the process shares the one dispatch loop. A read that hangs, on a pooled
     /// connection a NAT or a failover silently dropped, would hold it for the provider's command
@@ -2291,6 +2822,11 @@ internal abstract class DbAsyncResponseChannelBase :
     /// merely slow (large envelopes, an overloaded database) gets the time it needs instead of being
     /// cut short on every pass. A confirmation budget under two seconds cannot be served by cutting
     /// reads without cutting healthy ones; the limit is then the relational drivers' own default.
+    /// <para>
+    /// A page of new rows holds the loop for the first of these limits at most, because it goes on
+    /// without the loop (<see cref="LateReadLimit"/>). A delivery claim is made again by the same rule
+    /// (<see cref="ClaimForDeliveryAsync"/>).
+    /// </para>
     /// </summary>
     internal static TimeSpan DispatchReadLimit(TimeSpan confirmationTimeout, int lapsedReads)
     {
@@ -2344,12 +2880,14 @@ internal abstract class DbAsyncResponseChannelBase :
         // consumed response to a waiter registered since — the sweep path never had the problem
         // because LoadMessagesAsync reads acked_at.
         DbChannelMessage message;
+        var startedAt = _storeOutages.Now;
         try
         {
             message = await _store.InsertMessageAsync(messageId, correlationId, envelopeJson, _options.MessageRetention, cancellationToken)
                 .ConfigureAwait(false);
+            _storeOutages.Answered(write: true);
         }
-        catch (Exception ex) when (DbChannelStore.IsTransient(ex) && ChannelOutage.Mark(ex))
+        catch (Exception ex) when (MarkIfTransient(ex, startedAt, write: true))
         {
             throw;
         }
@@ -2392,20 +2930,28 @@ internal abstract class DbAsyncResponseChannelBase :
         // instead: by the drain budget, or here. One that ends before it is sent (it got no
         // connection, say) took nothing: its waiters end cancelled like any other's, and the
         // response is still there for recovery.
+        //
+        // Before the stop, the rewind reads the row again and a new claim finds out. Until it has, the
+        // waiter keeps the open claim in mind: whatever ends the wait first, the database staying away
+        // until the host stops for one, must not report that nothing was delivered.
         cancellationToken.ThrowIfCancellationRequested();
         var sent = false;
         bool claimed;
         try
         {
-            claimed = await _store.TryClaimForDeliveryAsync(message.Id, cancellationToken, onSending: () => sent = true).ConfigureAwait(false);
+            claimed = await ClaimForDeliveryAsync(message.Id, onSending: () => Volatile.Write(ref sent, true), cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (sent && cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (Volatile.Read(ref sent))
         {
-            // Only once the stop has begun: until then the rewind reads the row again and finds out.
             foreach (var subscription in subscriptions)
             {
-                if (WouldDeliver(message, subscription))
-                    subscription.FaultIndeterminate(ex);
+                if (!WouldDeliver(message, subscription))
+                    continue;
+
+                if (cancellationToken.IsCancellationRequested)
+                    subscription.FaultIndeterminate(ex, "while the channel was stopping");
+                else
+                    subscription.KeepOpenClaim(message.Id, ex);
             }
 
             throw;
@@ -2462,6 +3008,127 @@ internal abstract class DbAsyncResponseChannelBase :
         // exception's stack trace, and AggregateException carries every inner one intact.
         if (failures is not null)
             throw new AggregateException($"Delivering the response for correlationId {message.CorrelationId} failed for {failures.Count} waiter(s).", failures);
+    }
+
+    /// <summary>
+    /// The delivery claim of one message, made again beside one that does not answer.
+    /// <para>
+    /// On a pooled connection that a firewall or a failover silently dropped, a claim never gets a reply:
+    /// the drivers give up after their command timeout (30 s on Npgsql and SqlClient), or not at all
+    /// (MongoDB). The id's later responses wait behind it, and the publisher gives the waiter up. So after
+    /// half of the confirmation timeout the claim goes out once more, on another connection. The first one
+    /// is not cancelled: it may only be slow, on a replica set waiting for its majority for one, and
+    /// starting over would never let it finish. Two claims for one message do no harm, as those of two
+    /// processes do none; one applied late finds the stamp of the other.
+    /// </para>
+    /// <para>
+    /// So the first one decides when it ends, the other one only when it succeeds: a claim that got no
+    /// connection from a busy pool says nothing about one that is running.
+    /// </para>
+    /// <para>
+    /// While the channel stops no further claim is made. What was sent may still finish, for as long as
+    /// the disposal's drain waits for it.
+    /// </para>
+    /// </summary>
+    private async Task<bool> ClaimForDeliveryAsync(Guid messageId, Action onSending, CancellationToken cancellationToken)
+    {
+        var startedAt = _storeOutages.Now;
+        var first = new DeliveryClaim(_store, messageId, onSending, cancellationToken);
+        DeliveryClaim? second = null;
+        try
+        {
+            var lapses = 0;
+            var wait = DispatchReadLimit(_options.DeliveryConfirmationTimeout, lapses);
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                Task ended = second is null ? first.Outcome : Task.WhenAny(first.Outcome, second.Outcome);
+                await ended.WaitAsync(wait, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                // Before anything else: from here on an unsent claim ends with the token.
+                if (cancellationToken.IsCancellationRequested)
+                    break;
+
+                if (first.Outcome.IsCompleted || second is { Outcome.IsCompletedSuccessfully: true })
+                {
+                    var claimed = await (first.Outcome.IsCompletedSuccessfully ? first : second is { Outcome.IsCompletedSuccessfully: true } ? second : first)
+                        .Outcome.ConfigureAwait(false);
+                    _storeOutages.Answered(write: true);
+                    return claimed;
+                }
+
+                _storeOutages.Failed(startedAt, write: true);
+                var failed = second is { Outcome.IsCompleted: true };
+                second?.GiveUp();
+                second = null;
+                if (failed)
+                {
+                    wait = CurrentPollInterval(); // A pause, and then another one.
+                    continue;
+                }
+
+                second = new DeliveryClaim(_store, messageId, onSending, cancellationToken);
+                wait = DispatchReadLimit(_options.DeliveryConfirmationTimeout, ++lapses);
+            }
+
+            // Stopping. A claim that had not been sent yet says nothing about the other one by ending.
+            if (second is null)
+                return await first.Outcome.ConfigureAwait(false);
+
+            var earlier = await Task.WhenAny(first.Outcome, second.Outcome).ConfigureAwait(false);
+            var other = earlier == first.Outcome ? second.Outcome : first.Outcome;
+            return await (earlier.IsCompletedSuccessfully ? earlier : other).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (DbChannelStore.IsTransient(ex))
+        {
+            _storeOutages.Failed(startedAt, write: true);
+            throw;
+        }
+        finally
+        {
+            first.GiveUp();
+            second?.GiveUp();
+        }
+    }
+
+    /// <summary>One delivery claim on its way, which can be given up even when it has been sent.</summary>
+    private sealed class DeliveryClaim
+    {
+        private readonly CancellationTokenSource _givenUp = new();
+        private readonly CancellationTokenSource _unsent;
+
+        public DeliveryClaim(DbChannelStore store, Guid messageId, Action onSending, CancellationToken stopping)
+        {
+            _unsent = CancellationTokenSource.CreateLinkedTokenSource(stopping, _givenUp.Token);
+            Outcome = store.TryClaimForDeliveryAsync(messageId, _unsent.Token, onSending, _givenUp.Token);
+        }
+
+        public Task<bool> Outcome { get; }
+
+        /// <summary>
+        /// Ends the claim if it is still on its way, so that its connection is free again; whether the
+        /// server applies it does not matter any more. Called once, also for a claim that has ended.
+        /// </summary>
+        public void GiveUp()
+        {
+            if (Outcome.IsCompleted)
+                Release();
+            else
+                _ = EndAsync();
+        }
+
+        private async Task EndAsync()
+        {
+            // On the pool, not on the caller's thread: a driver's callbacks can block (see AbandonReadAsync).
+            await _givenUp.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await ((Task)Outcome).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            Release();
+        }
+
+        private void Release()
+        {
+            _ = Outcome.Exception; // Observed: the other claim's outcome was used.
+            _unsent.Dispose();
+            _givenUp.Dispose();
+        }
     }
 
     /// <summary>
@@ -2596,28 +3263,84 @@ internal abstract class DbAsyncResponseChannelBase :
     /// acknowledged it; on confirmation timeout, atomically claims the message for the lost-subscriber
     /// path and returns <c>false</c> only if that claim wins — so the recovery callback and a
     /// slow-but-live waiter are mutually exclusive.
+    /// <para>
+    /// The claim takes the response away from the waiter, so it is made only for a callback that can run.
+    /// When waits are registered for the id and none has one, the message is left as it is and this
+    /// returns <c>true</c>: a waiter that is alive but busy, or cut off, takes it when it is ready.
+    /// Claimed, the answer behind a slow <c>Until</c> predicate would be lost to a caller that is still
+    /// waiting.
+    /// </para>
+    /// <para>
+    /// A lookup that keeps failing says nothing about callbacks. The claim is made then too, to keep the
+    /// waiter from getting this response as well as the one a redelivery would publish again. So
+    /// <c>false</c> is no permission to end the publish: the caller looks the registrations up once more,
+    /// and the response goes to a callback, back to the waits that are left
+    /// (<see cref="StoreForItsWaiterAsync"/>), or the publish fails.
+    /// </para>
     /// </summary>
     private protected async Task<bool> TryConfirmDeliveryAsync(PendingConfirmation confirmation, CancellationToken cancellationToken)
     {
         if (await WaitForAcknowledgementAsync(confirmation, cancellationToken).ConfigureAwait(false))
             return true;
 
-        // Retried on the insert's policy. The claim runs AFTER the row is stored, so a single
-        // transient fault here failed the publish, and the ingress's own retry then re-published
-        // the response under a NEW message id — a duplicate an Until waiter received twice. It is
-        // idempotent: it sets recovery_claimed only while acked_at is null, delivery claims
-        // refuse a recovery-claimed row, so a retry after a lost reply finds its own claim.
+        if (confirmation.CorrelationId is { } correlationId
+            && (await RegistrationLookup.MakeAsync(this, correlationId, cancellationToken).ConfigureAwait(false)).NoneCanRecover)
+        {
+            await EnsureStillStoredAsync(confirmation, cancellationToken).ConfigureAwait(false);
+            SafeLog.Try(
+                (Logger: _logger, Provider: _providerName, CorrelationId: correlationId, Timeout: _options.DeliveryConfirmationTimeout, Retention: _options.MessageRetention),
+                static state => state.Logger.LogWarning(
+                    "No waiter took the {Provider} response for correlationId {CorrelationId} within {DeliveryConfirmationTimeout}. Its wait has no recovery callback, so the response stays stored for its waiter, for {MessageRetention} at most.",
+                    state.Provider, state.CorrelationId, state.Timeout, state.Retention));
+            return true;
+        }
+
+        // Idempotent: it sets recovery_claimed only while acked_at is null, and delivery claims refuse
+        // a recovery-claimed row, so a retry after a lost reply finds its own claim.
+        if (await RunAfterInsertAsync(token => _store.TryClaimForRecoveryAsync(confirmation.MessageId, token), write: true, cancellationToken).ConfigureAwait(false))
+            return false;
+
+        // The claim matches no row when a waiter has taken the message, and when the message is gone.
+        await EnsureStillStoredAsync(confirmation, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
+    /// Fails the publish when its stored response has vanished before anybody took it: a failover to a
+    /// replica that never had the row, whose commit had not travelled yet. The publisher still holds the
+    /// response, so it is told to publish it again instead of that it was delivered.
+    /// </summary>
+    private async Task EnsureStillStoredAsync(PendingConfirmation confirmation, CancellationToken cancellationToken)
+    {
+        if (await RunAfterInsertAsync(token => _store.MessageExistsAsync(confirmation.MessageId, token), write: false, cancellationToken).ConfigureAwait(false))
+            return;
+
+        throw new RecoveryStateUnconfirmedException(confirmation.CorrelationId, new InvalidOperationException(
+            $"The response stored for correlationId '{confirmation.CorrelationId}' is no longer in the {_providerName} channel's store, and no waiter " +
+            "is known to have taken it. A database failover can lose a row that had just been written. Publish the response again."));
+    }
+
+    /// <summary>
+    /// A store call of a publish whose response is stored already, on the insert's retry policy. Without
+    /// it a single transient fault failed the publish, and the ingress's own retry then published the
+    /// response again under a NEW message id: a duplicate an Until waiter received twice.
+    /// </summary>
+    private async Task<bool> RunAfterInsertAsync(Func<CancellationToken, Task<bool>> call, bool write, CancellationToken cancellationToken)
+    {
+        var startedAt = _storeOutages.Now;
         try
         {
-            return !await AsyncResponseRetry.ExecuteAsync(
-                token => _store.TryClaimForRecoveryAsync(confirmation.MessageId, token),
+            var result = await AsyncResponseRetry.ExecuteAsync(
+                call,
                 DbChannelStore.IsTransient,
                 _options.PublishMaxAttempts,
                 _options.PublishRetryBaseDelay,
                 _options.PublishRetryMaxDelay,
                 cancellationToken).ConfigureAwait(false);
+            _storeOutages.Answered(write);
+            return result;
         }
-        catch (Exception ex) when (DbChannelStore.IsTransient(ex) && ChannelOutage.Mark(ex))
+        catch (Exception ex) when (MarkIfTransient(ex, startedAt, write))
         {
             throw;
         }
@@ -2810,37 +3533,21 @@ internal abstract class DbAsyncResponseChannelBase :
     /// </summary>
     private async Task<bool> IsAcknowledgedToleratingTransientFaultsAsync(Guid messageId, CancellationToken cancellationToken)
     {
+        var startedAt = _storeOutages.Now;
         try
         {
-            return await _store.IsMessageAcknowledgedAsync(messageId, cancellationToken).ConfigureAwait(false);
+            var acknowledged = await _store.IsMessageAcknowledgedAsync(messageId, cancellationToken).ConfigureAwait(false);
+            _storeOutages.Answered();
+            return acknowledged;
         }
         catch (Exception ex) when (DbChannelStore.IsTransient(ex))
         {
+            _storeOutages.Failed(startedAt);
             SafeLog.Try(
                 (Logger: _logger, Error: ex, Provider: _providerName, MessageId: messageId),
                 static state => state.Logger.LogDebug(state.Error, "{Provider} delivery-confirmation poll for message {MessageId} failed transiently; polling on.", state.Provider, state.MessageId));
             return false;
         }
-    }
-
-    private static string SerializeRawSuccessEnvelope(string payloadJson)
-    {
-        JsonSafety.ThrowIfClearlyNotJson(payloadJson);
-
-        var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            writer.WriteNumber("SchemaVersion", AsyncResponseEnvelopeSchema.Current);
-            writer.WriteBoolean("Success", true);
-            writer.WritePropertyName("Payload");
-            writer.WriteRawValue(payloadJson);
-            writer.WriteNull("ExceptionMessage");
-            writer.WriteNull("ExceptionStackTrace");
-            writer.WriteEndObject();
-        }
-
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
     [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
@@ -3067,6 +3774,10 @@ internal abstract class DbAsyncResponseChannelBase :
     {
         public Guid MessageId => messageId;
         public Task<bool> Delivered => tcs.Task;
+
+        /// <summary>The published response's correlation id; what decides at the deadline whether anything can recover it.</summary>
+        public string? CorrelationId { get; init; }
+
         public void Dispose() => owner._pendingConfirmations.TryRemove(messageId, out _);
     }
 
@@ -3081,7 +3792,8 @@ internal abstract class DbAsyncResponseChannelBase :
         bool MarkSeen(Guid messageId);
         void PruneSeen(TimeSpan maxAge);
         Task ProcessAsync(DbChannelMessage message);
-        void FaultIndeterminate(Exception claimFailure);
+        void FaultIndeterminate(Exception claimFailure, string when);
+        void KeepOpenClaim(Guid messageId, Exception claimFailure);
         ValueTask CleanupOnceAsync(bool deleteRecoveryState);
         ValueTask DrainThenCleanupAsync(bool deleteRecoveryState, Exception? terminalIfUndelivered = null);
         ValueTask DrainForDisposalAsync();
@@ -3102,6 +3814,10 @@ internal abstract class DbAsyncResponseChannelBase :
         private readonly HashSet<Guid> _seen = [];
         private readonly Queue<(Guid Id, long SeenAt)> _seenOrder = [];
         private readonly object _seenGate = new();
+
+        // Messages whose delivery claim was sent and failed: the store may have applied it, and nobody has
+        // found out since. Guarded by _seenGate, because the claim that does find out marks the message seen.
+        private Dictionary<Guid, Exception>? _openClaims;
         private int _cleanupStarted;
         private volatile bool _dropped;
 
@@ -3152,6 +3868,7 @@ internal abstract class DbAsyncResponseChannelBase :
         {
             lock (_seenGate)
             {
+                _openClaims?.Remove(messageId);
                 if (!_seen.Add(messageId))
                     return false;
 
@@ -3249,22 +3966,44 @@ internal abstract class DbAsyncResponseChannelBase :
         }
 
         /// <summary>
-        /// Ends the wait with its outcome unknown: a delivery claim sent for it failed while the
-        /// channel was stopping, so the response may already be taken from the store. Left to the
-        /// cleanup, the wait would end cancelled, which tells its caller that nothing was delivered.
+        /// Ends the wait with its outcome unknown: a delivery claim sent for it failed
+        /// (<paramref name="when"/> completes that sentence), so the response may already be taken from
+        /// the store. Left to the cleanup, the wait would end cancelled, which tells its caller that
+        /// nothing was delivered.
         /// </summary>
-        public void FaultIndeterminate(Exception claimFailure)
+        public void FaultIndeterminate(Exception claimFailure, string when)
         {
             if (!_tcs.TrySetException(new AsyncResponseIndeterminateDeliveryException(_correlationId, _owner._options.DisposalDrainTimeout)))
                 return;
 
-            AsyncResponseDiagnostics.SetError(_activity, "indeterminate_delivery", "A delivery claim failed while the channel was stopping.");
+            AsyncResponseDiagnostics.SetError(_activity, "indeterminate_delivery", $"A delivery claim failed {when}.");
             SafeLog.Try(
-                (Logger: _owner._logger, Error: claimFailure, Provider: _owner._providerName, CorrelationId: _correlationId),
+                (Logger: _owner._logger, Error: claimFailure, Provider: _owner._providerName, CorrelationId: _correlationId, When: when),
                 static state => state.Logger.LogWarning(
                     state.Error,
-                    "A {Provider} delivery claim for correlationId {CorrelationId} failed while the channel was stopping, so it is unknown whether the response was taken; faulting the waiter as indeterminate.",
-                    state.Provider, state.CorrelationId));
+                    "A {Provider} delivery claim for correlationId {CorrelationId} failed {When}, so it is unknown whether the response was taken; faulting the waiter as indeterminate.",
+                    state.Provider, state.CorrelationId, state.When));
+        }
+
+        /// <summary>
+        /// Notes that a delivery claim was sent for this wait and failed. The claim that is made again
+        /// settles it (<see cref="MarkSeen"/>); if the wait ends before that, its outcome is unknown.
+        /// </summary>
+        public void KeepOpenClaim(Guid messageId, Exception claimFailure)
+        {
+            lock (_seenGate)
+            {
+                if (!_seen.Contains(messageId))
+                    (_openClaims ??= [])[messageId] = claimFailure;
+            }
+        }
+
+        private Exception? OpenClaim()
+        {
+            lock (_seenGate)
+            {
+                return _openClaims?.Values.FirstOrDefault();
+            }
         }
 
         /// <summary>
@@ -3308,7 +4047,8 @@ internal abstract class DbAsyncResponseChannelBase :
         /// contract instead, routing durable flows to a fresh idempotent restart. An enqueue
         /// suppressed by the registry's tombstone is the opposite case — the retired executor
         /// finished everything it ever admitted, so nothing is in flight and the plain cancel
-        /// below is truthful.
+        /// below is truthful. Unless a delivery claim was sent for this wait earlier and its reply was
+        /// lost: the store may have applied it, so that ends the wait as indeterminate too.
         /// </para>
         /// <para>
         /// With <paramref name="deleteRecoveryState"/> <c>false</c> the recovery registration stays
@@ -3346,7 +4086,8 @@ internal abstract class DbAsyncResponseChannelBase :
         /// <summary>
         /// The drain half of <see cref="DrainThenCleanupAsync"/>: waits (at most one
         /// <c>DisposalDrainTimeout</c>) for any delivery in flight on the waiter's executor, and
-        /// faults the waiter as indeterminate when that cannot be proven. Holds no connection, so
+        /// faults the waiter as indeterminate when that cannot be proven, or when an earlier delivery
+        /// claim is still open (<see cref="KeepOpenClaim"/>). Holds no connection, so
         /// channel disposal runs it for every waiter at once. Never throws.
         /// </summary>
         public ValueTask DrainForDisposalAsync() => DrainAsync(endWait: false);
@@ -3403,6 +4144,10 @@ internal abstract class DbAsyncResponseChannelBase :
                                 state.Logger.LogDebug(state.Error, "Dispatch drain failed for correlationId {CorrelationId}.", state.CorrelationId);
                         });
                 }
+
+                // Nothing is in flight, but a claim that was may have taken the response all the same.
+                if (OpenClaim() is { } claimFailure)
+                    FaultIndeterminate(claimFailure, "after it had been sent, and the wait ended before another one found out what became of it");
             }
         }
 
@@ -3574,5 +4319,188 @@ internal abstract class DbAsyncResponseChannelBase :
             _dropped = true;
             await _owner._store.DeleteSubscriberAsync(_correlationId, Id, cancellationToken).ConfigureAwait(false);
         }
+    }
+}
+
+/// <summary>
+/// What this process has seen of its store going away, so that a publish can tell a subscriber count of
+/// zero that proves nobody is waiting from one that an outage left behind. A waiter keeps its row alive
+/// by renewing it. After an outage longer than the row lasts the count stays at zero until the waiter's
+/// next renewal, and a publisher that gets through before it would run the recovery callback of a waiter
+/// that is alive.
+/// <para>
+/// So for a while after an outage a zero proves nothing: for as long as a live waiter may need to renew
+/// its row (<see cref="RenewalTime"/>), counted from the store's first answer. It may have come back any
+/// time since the last failure, and a process that calls it seldom learns of that late: counted from the
+/// failure, the time was over before the waiters had any of it. An outage is a stretch without an
+/// answer that is long enough to cost a live waiter its row, and in which calls kept failing, or one
+/// hung. A failure whose repetition gets through at once is none, whatever came before it: a deadlock, or
+/// a pooled connection that was closed in a quiet hour. A process that has never had an answer cannot
+/// tell how long the store has been away; there any failure counts.
+/// </para>
+/// <para>
+/// That has to end, or the callback of a waiter that is really gone would never run while the store
+/// keeps failing now and then. Outages that follow each other closely share one such while, counted in
+/// time the store does answer, and the next one is granted after as much time again.
+/// </para>
+/// <para>
+/// Failed writes are kept apart, and only a write that succeeds ends them. A database that has turned
+/// read-only, or whose disk is full, answers every count, and no waiter can renew its row. A process that
+/// has nothing to write would never learn that this is over, so before it trusts a zero it tries
+/// (<see cref="AWriteFailedLast"/>).
+/// </para>
+/// <para>
+/// Only ordinary calls count as failed or answered. The wake listener has a connection of its own, which
+/// can fail alone and work alone (<see cref="ListenerAnswered"/>).
+/// </para>
+/// </summary>
+internal sealed class StoreOutageWatch(DbChannelOptions options, TimeProvider clock)
+{
+    /// <summary>Failures all within less time than this are one incident, not a store that is away.</summary>
+    private static readonly TimeSpan ShortestFailure = TimeSpan.FromMilliseconds(500);
+
+    private readonly object _gate = new();
+
+    // Timestamps of the clock: the last answer to an ordinary call, and to the wake listener.
+    private long? _answeredAt;
+    private long? _listenerAnsweredAt;
+    private Failures _reads;
+    private Failures _writes;
+
+    // The end of the last outage (the first answer after it), and how long the store had answered since
+    // the first one of its series when it began.
+    private long? _endedAt;
+    private TimeSpan _answeredInSeries;
+
+    /// <summary>The failed reads, or writes, that no successful one has ended yet.</summary>
+    private struct Failures
+    {
+        public long? Since;
+        public long LastAt;
+
+        // The last answer of any kind before them, and the first one after them. A write that fails can be
+        // followed by reads that are answered, long before a write succeeds again.
+        public long? AnsweredBefore;
+        public long? AnsweredAgainAt;
+    }
+
+    /// <summary>The time now, for the start of a call that may fail.</summary>
+    public long Now => clock.GetTimestamp();
+
+    /// <summary>
+    /// How long a live waiter's next renewal may take once the store is back: what a row has left after a
+    /// heartbeat interval. A failed heartbeat is repeated within a second, and its calls are limited to
+    /// half of this at first (<c>HeartbeatCallLimit</c>), so one that hung through the end of the outage
+    /// and the next one both fit. Shorter than <c>SubscriberHeartbeatTimeout</c> on purpose: the response
+    /// waits for it in the transport's redeliveries, and by default those of the database transports last
+    /// for about 25 seconds.
+    /// </summary>
+    private TimeSpan RenewalTime => options.SubscriberHeartbeatTimeout - options.SubscriberHeartbeatInterval;
+
+    /// <summary>The store answered an ordinary call; <paramref name="write"/> when the call wrote something.</summary>
+    public void Answered(bool write = false)
+    {
+        var now = Now;
+        lock (_gate)
+        {
+            _answeredAt = now;
+            _reads.AnsweredAgainAt ??= now;
+            _writes.AnsweredAgainAt ??= now;
+            End(ref _reads, now);
+            if (write)
+                End(ref _writes, now);
+        }
+    }
+
+    /// <summary>
+    /// The store answered the wake listener. That counts as an answer as long as no ordinary call has failed
+    /// since the last one. Otherwise this returns <c>false</c>: the listener's connection may be the only one
+    /// that still works, so the caller has to find out with an ordinary call.
+    /// </summary>
+    public bool ListenerAnswered()
+    {
+        lock (_gate)
+        {
+            if (_reads.Since is not null || _writes is { Since: not null, AnsweredAgainAt: null })
+                return false;
+
+            _listenerAnsweredAt = Now;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Whether the last thing this process tried to write has failed, so that no answered count shows whether
+    /// the waiters can renew their rows.
+    /// </summary>
+    public bool AWriteFailedLast
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _writes.Since is not null;
+            }
+        }
+    }
+
+    /// <summary>A call that began at <paramref name="startedAt"/> failed for want of the store, or got no answer in time.</summary>
+    public void Failed(long startedAt, bool write = false)
+    {
+        var now = Now;
+        lock (_gate)
+        {
+            ref var failures = ref write ? ref _writes : ref _reads;
+            // Writes that failed belong to an incident that is over once the store has answered for a while,
+            // although nothing has been written since.
+            if (failures.Since is null
+                || (failures.AnsweredAgainAt is { } again && clock.GetElapsedTime(again, now) >= options.SubscriberHeartbeatTimeout))
+            {
+                // What the listener has heard since this call began says nothing about the call: it has hung all
+                // the while, in front of a locked table for one, and the waiters' heartbeats with it.
+                var answeredBefore = _listenerAnsweredAt is { } heard
+                    ? Math.Max(_answeredAt ?? long.MinValue, Math.Min(heard, startedAt))
+                    : _answeredAt;
+                failures = new Failures { Since = Math.Max(startedAt, _answeredAt ?? startedAt), AnsweredBefore = answeredBefore };
+            }
+
+            failures.LastAt = now;
+            failures.AnsweredAgainAt = null;
+        }
+    }
+
+    /// <summary>Whether a live waiter may be missing from the subscriber table because of an outage.</summary>
+    public bool RowsMayHaveLapsed()
+    {
+        var now = Now;
+        lock (_gate)
+        {
+            if (IsOutage(_writes, now) && clock.GetElapsedTime(_writes.AnsweredAgainAt ?? now, now) < RenewalTime)
+                return true;
+
+            return _endedAt is { } endedAt && _answeredInSeries + clock.GetElapsedTime(endedAt, now) < RenewalTime;
+        }
+    }
+
+    private bool IsOutage(in Failures failures, long now)
+        => failures.Since is { } since
+           && (failures.AnsweredBefore is not { } answeredBefore
+               || (clock.GetElapsedTime(since, failures.LastAt) >= ShortestFailure
+                   && clock.GetElapsedTime(answeredBefore, failures.AnsweredAgainAt ?? now) >= RenewalTime / 2));
+
+    private void End(ref Failures failures, long now)
+    {
+        if (IsOutage(failures, now))
+        {
+            // One that ran into the last one (reads and writes fail together) has no answered time between.
+            var answered = _endedAt is { } endedAt
+                ? _answeredInSeries + TimeSpan.FromTicks(Math.Max(0, clock.GetElapsedTime(endedAt, failures.Since!.Value).Ticks))
+                : TimeSpan.MaxValue;
+            _answeredInSeries = answered < 2 * RenewalTime ? answered : TimeSpan.Zero;
+            var end = failures.AnsweredAgainAt ?? now;
+            _endedAt = Math.Max(_endedAt ?? end, end);
+        }
+
+        failures = default;
     }
 }

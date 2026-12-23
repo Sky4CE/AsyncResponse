@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
@@ -90,10 +92,12 @@ internal static class AsyncResponseEnvelopeJson
     /// Per-<typeparamref name="T"/> memo of the resolved metadata, saving the options' dictionary
     /// lookup + cast + catch frame on every publish and dispatch. A plain field with a
     /// success-only latch, deliberately NOT a <c>static readonly</c> initializer: resolution can
-    /// fail with the actionable register-a-context error (trimmed/AOT app, payload context
-    /// registered later at startup), and an initializer would poison the type — every later call
-    /// would surface a <see cref="TypeInitializationException"/> instead of retrying. The benign
-    /// latch race resolves to the same instance either way (the serializer caches per options).
+    /// fail with the actionable register-a-context error (trimmed/AOT app), and an initializer would
+    /// poison the type — every later call would surface a <see cref="TypeInitializationException"/>
+    /// instead of that error. It stays an error for the life of the process, though, even when the
+    /// context is registered afterwards: the serializer's options remember that they found nothing
+    /// (see <see cref="AsyncResponseJsonSerialization"/>). The benign latch race resolves to the same
+    /// instance either way (the serializer caches per options).
     /// </summary>
     private static class Cache<T>
     {
@@ -103,6 +107,36 @@ internal static class AsyncResponseEnvelopeJson
     /// <summary>Serializes an envelope for publishing.</summary>
     public static string Serialize<T>(AsyncResponseEnvelope<T> envelope)
         => JsonSerializer.Serialize(envelope, TypeInfo<T>());
+
+    /// <summary>
+    /// Wraps a response that arrived as raw JSON in a success envelope, without reading it into a type.
+    /// <para>
+    /// The writer checks the JSON as a reader would, and its message quotes what it could not read. The
+    /// body comes from another system, and that message went to the error log, the trace and the
+    /// waiter's exception, so it is replaced by the size and the position, as everywhere else
+    /// (<see cref="JsonSafety"/>).
+    /// </para>
+    /// </summary>
+    /// <exception cref="InvalidDataException">The body is empty, HTML, or not JSON.</exception>
+    public static string SerializeRawSuccess(string payloadJson)
+    {
+        JsonSafety.ThrowIfClearlyNotJson(payloadJson);
+
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteNumber("SchemaVersion", AsyncResponseEnvelopeSchema.Current);
+            writer.WriteBoolean("Success", true);
+            writer.WritePropertyName("Payload");
+            JsonSafety.WriteRawValue(writer, payloadJson);
+            writer.WriteNull("ExceptionMessage");
+            writer.WriteNull("ExceptionStackTrace");
+            writer.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
 
     /// <summary>Deserializes an envelope with the standard broker-ingress guards (see <see cref="JsonSafety"/>).</summary>
     public static AsyncResponseEnvelope<T>? SafeDeserialize<T>(string json)

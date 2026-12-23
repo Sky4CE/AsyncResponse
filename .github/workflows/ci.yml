@@ -14,10 +14,15 @@ on:
 permissions:
   contents: read
 
-# One CI run per ref: a superseded push to a pull request cancels its in-flight run; pushes to
-# main and the weekly schedule queue behind the current run instead of cancelling it.
+# One CI run per ref: a superseded push to a pull request cancels its in-flight run, while a push to
+# main queues behind the current run instead of cancelling it. The queue holds ONE run, and the next
+# one to arrive replaces it (`queue: max` is not an option here, because GitHub rejects it together
+# with the cancelling that pull requests want). Of two pushes that is right: the newer commit contains
+# the older one. Every weekly run and every run started by hand has a group of its own, as in the
+# benchmark and load-test workflows: in this one it could replace the waiting run of main's newest push,
+# and publish.yml releases only a commit whose push run is green.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -61,6 +66,11 @@ jobs:
       # here against a stub gh, so an edit cannot silently turn the gate into a pass.
       - name: Release gate self-test
         run: bash scripts/tests/require-ci-success.test.sh
+
+      # The check of the packed packages below (and in publish.yml, right before the push), against
+      # packages that lost their sibling dependency or are pinned to another version.
+      - name: Package check self-test
+        run: bash scripts/tests/verify-package-dependencies.test.sh
 
       # Coverage runs through coverlet rather than MTP's `--coverage` flag or `dotnet-coverage`:
       # pre-instrumenting with `dotnet-coverage instrument` discards condition data, so the published
@@ -120,8 +130,9 @@ jobs:
 
       # The exact-version sibling pins (src/Directory.Build.targets) hang on a PRIVATE NuGet pack
       # target; an SDK that renames it packs open ">= x" ranges again, and nothing else notices —
-      # a consumer's mixed install is then only a NU1608 restore WARNING. Checked on every push,
-      # not first at release time.
+      # a consumer's mixed install is then only a NU1608 restore WARNING. A package that lost its
+      # sibling dependency, or pins another version, would install without the Core it needs.
+      # Checked on every push, not first at release time.
       - name: Verify sibling package dependencies are pinned
         run: bash scripts/verify-package-dependencies.sh ./artifacts
 
@@ -193,14 +204,16 @@ jobs:
         run: ./artifacts/aot-smoke/AsyncResponse.AotSmoke
 
   integration-tests-aot:
-    # The same integration suite, but the 20 SUT resources run the Native AOT-published sample
-    # binary instead of the JIT project (ASYNCRESPONSE_ITEST_SUT=aot). MongoDB-configured SUTs
-    # stay JIT (MongoDB.Driver is not trim/AOT-compatible; vendor matrix in docs/aot.md). This is
-    # what actually proves every channel/transport package works when compiled into a trimmed
-    # native app against the real broker fleet.
+    # The same integration suite with the Native AOT-published sample binary in place of the JIT
+    # project (ASYNCRESPONSE_ITEST_SUT=aot), for the SUTs whose whole driver stack runs natively: 4 of
+    # the 20, the NATS and PostgreSQL pairs. The others stay JIT here, some because their driver does
+    # not work in a native binary and some because it has not been tried in this harness (vendor matrix
+    # in docs/aot.md; the flags are in the AppHost). So this job proves those two channel and transport
+    # pairs in a trimmed native app against real servers, not every package.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Room for the suite twice: the step below repeats it once after an infrastructure flake.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -334,7 +347,7 @@ jobs:
     runs-on: ubuntu-latest
     # The cross-product shards run hundreds of cells each and boot a larger fleet than the original
     # batches: database-light alone is 288 cells (~7 minutes of cells locally, plus fleet startup).
-    timeout-minutes: ${{ startsWith(matrix.batch, 'matrix-') && 90 || 30 }}
+    timeout-minutes: ${{ startsWith(matrix.batch, 'matrix-') && 90 || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -442,17 +455,18 @@ jobs:
     # and Garnet do NOT and are validated separately (see docs/configuration.md#redis-compatible-servers):
     # Dragonfly's RESP is compatible but its container entrypoint differs, so it is validated by direct
     # connection; Garnet has no stream commands, so it is a channel-only server.
-    # This focused matrix runs on each normal CI invocation and retains the weekly scheduled check.
+    # This focused matrix runs on each normal CI invocation and retains the weekly scheduled check,
+    # which adds the oldest Redis the docs support (docs/configuration.md#redis-compatible-servers):
+    # everything else here runs a current one. A CI run started by hand does the same.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - server: valkey
-            image: valkey/valkey
-            tag: '8'
-            registry: ''
+        include: >-
+          ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+          && '[{"server":"valkey","image":"valkey/valkey","tag":"8","registry":""},{"server":"redis-6.2","image":"library/redis","tag":"6.2","registry":""}]'
+          || '[{"server":"valkey","image":"valkey/valkey","tag":"8","registry":""}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -480,11 +494,14 @@ jobs:
           ASYNCRESPONSE_ITEST_REDIS_TAG: ${{ matrix.tag }}
           ASYNCRESPONSE_ITEST_REDIS_REGISTRY: ${{ matrix.registry }}
         run: |
+          # The Redis classes of the brokers batch, by name rather than from a list: a new one was
+          # left out of the list and never ran here. Both filters have to match (the other batches'
+          # Redis classes need servers this profile does not start), and Round69CiContractTests
+          # fails when a brokers class drives Redis without saying so in its name.
           dotnet test --project tests/AsyncResponse.IntegrationTests/AsyncResponse.IntegrationTests.csproj \
             --configuration Release --no-build \
-            --filter-class \
-              AsyncResponse.IntegrationTests.RedisChannelTests \
-              AsyncResponse.IntegrationTests.RedisTransportTests \
+            --filter-trait "batch=brokers" \
+            --filter-class "*Redis*" \
             --report-trx \
             --results-directory "${{ github.workspace }}/TestResults/Integration-${{ matrix.server }}"
 
@@ -509,12 +526,16 @@ jobs:
       contents: write
     # Shared with the benchmark and load-test workflows: all three commit to gh-pages, and
     # concurrent pushes to the same branch fail on a non-fast-forward. Only a main push publishes,
-    # so only it joins the shared group: the group keeps ONE pending entry and cancels the older
-    # one, so a pull request's coverage job queued behind a benchmark run used to cancel main's
-    # pending coverage job (a "cancelled" CI run and a skipped publish).
+    # so only it joins the shared group. `queue: max` lets everybody wait: by default a group keeps
+    # ONE waiting entry and cancels it when another arrives, so a benchmark or load-test run could
+    # evict this job — which ends the CI run as "cancelled", and publish.yml releases only a commit
+    # whose CI run is green. All three workflows set it: whoever arrives without it would cancel. This
+    # job waits for one benchmark and one load-test run at most: each of those two workflows runs one
+    # push at a time and drops the superseded ones in a group of its own.
     concurrency:
       group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'benchmark-publish' || format('coverage-{0}', github.run_id) }}
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

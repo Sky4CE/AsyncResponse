@@ -84,6 +84,11 @@ public sealed class RedisAsyncResponseTransportOptions
     /// settled, so the stream fills to the capacity and then refuses.
     /// </para>
     /// <para>
+    /// A publish from inside a running worker job may fill the stream up to twice this number. Each job
+    /// in the stream holds a place until it ends, so in a full one a job that has to enqueue another
+    /// before it can end would otherwise be refused, fail, and in the end be dead-lettered.
+    /// </para>
+    /// <para>
     /// Earlier versions appended with <c>XADD … MAXLEN ~ N</c>, which trimmed by length alone and
     /// deleted unread and in-flight jobs, with no dead-letter copy, once the backlog passed the cap.
     /// Only the worker group is consulted: another consumer group an operator attaches to the
@@ -156,7 +161,11 @@ public sealed class RedisAsyncResponseTransportOptions
     /// <summary>Per-command timeout applied by the transport wrapper before retry/backoff logic.</summary>
     public TimeSpan OperationTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
-    /// <summary>Maximum attempts for Redis publish commands. Set to 1 to disable publish retries.</summary>
+    /// <summary>
+    /// Maximum attempts for Redis publish commands, and for the dead-letter copy of a job that was
+    /// acknowledged before it ran (early ACK), which is all that is left of such a job. Set to 1 to disable
+    /// the retries of both.
+    /// </summary>
     public int PublishMaxAttempts { get; set; } = 3;
 
     /// <summary>Initial delay before retrying a failed publish command.</summary>

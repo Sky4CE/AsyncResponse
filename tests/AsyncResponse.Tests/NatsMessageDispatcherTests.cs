@@ -932,18 +932,21 @@ public class NatsMessageDispatcherTests
     {
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logger = new RecordingThrowingLogger<NatsMessageDispatcherTests>();
         var subscriber = new NatsSubscriberOptions().UseAckAfterEnqueue(
             backgroundWorkerCount: 1,
             backgroundQueueCapacity: 4,
             backgroundDrainTimeout: TimeSpan.FromMilliseconds(50));
-        var dispatcher = CreateDispatcher(async (_, _) => { started.TrySetResult(); await gate.Task; }, subscriber);
+        var dispatcher = CreateDispatcher(async (_, _) => { started.TrySetResult(); await gate.Task; }, subscriber, logger: logger);
 
         var rec = new RecordingDelivery();
         await dispatcher.HandleAsync(rec.Create("payload", numDelivered: 1), CancellationToken.None);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(2)); // worker is blocked in the handler
 
-        // Drain cannot complete within the timeout; DisposeAsync must still return (not hang).
-        await dispatcher.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        // Drain cannot complete within the timeout; DisposeAsync must still return (not hang), and say
+        // that a handler was left running: its message is ACKed, so nothing will deliver it again.
+        await dispatcher.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, logger.CountEntries(Microsoft.Extensions.Logging.LogLevel.Warning, "did not drain within"));
 
         gate.TrySetResult();
     }

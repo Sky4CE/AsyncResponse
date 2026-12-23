@@ -3,9 +3,11 @@ using Microsoft.Data.SqlClient;
 namespace AsyncResponse.Internal;
 
 /// <summary>
-/// Classifies SQL Server errors worth retrying. <see cref="SqlException"/> exposes no public
-/// transient flag, so this mirrors the error numbers Microsoft's own retry guidance and the
-/// SqlClient configurable-retry defaults treat as transient, plus severity ≥ 20 (broken connection).
+/// Classifies SQL Server errors worth retrying: those that say the server cannot take the statement
+/// now, not that the statement is wrong. <see cref="SqlException"/> exposes no public transient flag,
+/// so this mirrors the error numbers Microsoft's own retry guidance and the SqlClient
+/// configurable-retry defaults treat as transient, and adds those of a server that starts, stops or
+/// fails over, severity 17 (out of a resource) and severity ≥ 20 (broken connection).
 /// Source-linked into the SQL Server channel and transport packages (separate packages cannot share
 /// compiled code), so both retry the same set: a number curated in one copy and not the other would
 /// make the same fault permanent on one side of the same deployment.
@@ -19,10 +21,20 @@ internal static class SqlServerTransientFaults
         64,    // connection lost during login
         121,   // transport semaphore timeout
         233,   // no process on the other end of the pipe
+        701,   // out of memory (severity 17 or 19, by version)
+        921,   // database not recovered yet
+        922,   // database being recovered
+        952,   // database in transition
+        976,   // availability replica that takes no queries
+        978,   // secondary replica open for read-only intent only
+        983,   // availability replica that is changing its role
+        988,   // availability group without a quorum
         997,   // overlapped I/O in progress
         1204,  // lock resources exhausted
         1205,  // deadlock victim
         1222,  // lock request timeout
+        3906,  // read-only database: a former primary, reached before its name has moved
+        3960,  // snapshot update conflict, rolled back with the request to retry
         4060,  // database unavailable
         4221,  // readable secondary timeout
         10053, // transport-level connection abort
@@ -30,6 +42,11 @@ internal static class SqlServerTransientFaults
         10060, // network unreachable / connect timeout
         10928, // Azure SQL resource limit reached
         10929, // Azure SQL minimum guarantee exceeded
+        17142, // server paused, no new connections
+        17187, // server not ready for connections yet
+        17188, // server shutting down
+        17197, // login timed out on a busy server
+        18401, // server in script upgrade mode
         40143, // Azure SQL connection failure
         40197, // Azure SQL service processing error
         40501, // Azure SQL service busy
@@ -101,17 +118,26 @@ internal static class SqlServerTransientFaults
 
     private static readonly TimeSpan PoolTimeoutTolerance = TimeSpan.FromMilliseconds(100);
 
+    /// <summary>
+    /// Every error the server sent counts, by its number and by its severity:
+    /// <see cref="SqlException.Number"/> and <see cref="SqlException.Class"/> are the first one's
+    /// alone, and a server that shuts down announces it (6005) before the error that ends the session.
+    /// </summary>
     public static bool IsTransient(SqlException exception)
     {
-        if (exception.Class >= 20)
-            return true;
-
         foreach (SqlError error in exception.Errors)
         {
-            if (TransientErrorNumbers.Contains(error.Number))
+            if (error.Class is OutOfResources or >= ConnectionBroken || TransientErrorNumbers.Contains(error.Number))
                 return true;
         }
 
-        return TransientErrorNumbers.Contains(exception.Number);
+        return false;
     }
+
+    // Severity 17: the statement ran the server out of locks, memory, disk or log space, or into a
+    // limit its administrator set. It was rolled back, and the next one may fit (Npgsql calls
+    // PostgreSQL's class 53 transient for the same reason).
+    private const byte OutOfResources = 17;
+
+    private const byte ConnectionBroken = 20;
 }

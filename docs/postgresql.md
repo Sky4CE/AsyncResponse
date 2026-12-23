@@ -24,14 +24,19 @@ are reached without monopolizing other correlations.
 
 Active waiters write rows to `asyncresponse_channel_subscribers`; one channel-level loop snapshots
 the registrations still active locally and extends only those rows, with one statement per
-heartbeat interval. A publisher first checks for live subscribers; if none exist, it routes directly
-to lost-subscriber recovery. Otherwise it inserts a message row and waits for delivery confirmation:
+heartbeat interval. A publisher first checks for live subscribers. If none exist, it routes to
+lost-subscriber recovery, unless waits are registered for the id and none of them has a recovery
+callback: it then stores the response for `MessageRetention`, for a waiter that is alive but cut off
+from the database. Otherwise it inserts a message row and waits for delivery confirmation:
 
 1. Same-process delivery completes an in-memory confirmation immediately.
 2. Cross-process delivery sets `acked_at` (plus `acked_seq`, drawn from the message table's own
    sequence, `{message_table}_ack_seq`), which the publisher polls as a fallback.
-3. If no waiter confirms before `DeliveryConfirmationTimeout`, the publisher atomically sets
-   `recovery_claimed = true` while `acked_at IS NULL` and dispatches the persisted recovery callback.
+3. If no waiter confirms before `DeliveryConfirmationTimeout` and a registration of the id has a
+   recovery callback, the publisher atomically sets `recovery_claimed = true` while `acked_at IS NULL`
+   and dispatches the persisted recovery callback. Without a callback nobody else can take the
+   response, so it stays stored and its waiter takes it when it is ready, for example once a slow
+   `Until` predicate has finished with an earlier message.
 
 That last claim is the race guard: a slow live waiter and the recovery callback cannot both own the
 same response. Row expiries and delivery watermarks use the database clock, so app-side
@@ -72,14 +77,16 @@ The transport uses one queue table, `asyncresponse_transport_messages`, with a l
 Subscribers claim work with `FOR UPDATE SKIP LOCKED`, increment `attempts`, and set a row-local
 `lock_id`/`locked_until`. `AckAfterHandlerCompletes` deletes the row after the handler succeeds and
 releases it for redelivery on failure. Both settlements are fenced on `lock_id`, so they are
-idempotent, and a transient fault on one is retried (up to 4 attempts, none started past a third of
-`LockTimeout`) — a single lost round trip no longer leaves a completed job leased until a subscriber
-runs it again. A release while the subscriber is stopping is not retried; the lease lapses to the
-same effect. `AckAfterEnqueue` deletes the row after it enters a bounded
+idempotent, and a transient fault on one is retried until `LockTimeout` has passed (a third of it
+once the host is stopping), so an outage shorter than the lease does not make a finished job run
+again. A try that gets no answer is given up after a quarter of `LockTimeout`, the later ones after
+half, and repeated on another connection. A release while the subscriber is stopping is not retried;
+the lease lapses to the same effect. `AckAfterEnqueue` deletes the row after it enters a bounded
 background queue; if the handler later fails, the original row is already acknowledged, so the
-dispatcher writes a dead-letter row and invokes `OnBackgroundFailure`. Publishes are idempotent: the
-caller-supplied id is inserted with `ON CONFLICT (id) DO NOTHING`, so a retried publish never
-enqueues the same job twice.
+dispatcher writes a dead-letter row and invokes `OnBackgroundFailure`. A publish that is retried
+because its reply was lost keeps its id (`ON CONFLICT (id) DO NOTHING`), so it adds no second row
+while the first is still in the queue. If a subscriber has already finished that job and deleted its
+row, the retry inserts it again and the job runs again: delivery is at least once.
 
 A publish of an immediately claimable row sends `NOTIFY` on `NotificationChannel` (default
 `asyncresponse_transport_notify`) with the queue name as payload, waking that queue's subscribers
@@ -101,7 +108,11 @@ Both packages can create their schema, tables, and indexes on startup (`AutoCrea
 the default). Channel, transport, and the PostgreSQL durable-flow store take the same
 transaction-scoped advisory lock for the configured schema before DDL runs, because
 `CREATE ... IF NOT EXISTS` can still race through the system catalogs when several processes start
-together. The startup DDL of all three runs under the same bounds:
+together. The channel looks its objects up in the catalog first, without a lock, and when none is
+missing, which is the ordinary start, it runs no DDL and never asks for the advisory lock: a large
+fleet can start at once, and a role without the right to create can run the channel (see
+[Rights of the runtime role](#rights-of-the-runtime-role)). The startup DDL of all three runs under
+the same bounds:
 
 - Every DDL transaction starts with `SET LOCAL lock_timeout = '5s'`, before it takes the advisory
   lock, so neither the advisory lock nor a table lock is waited for longer than 5 s.
@@ -191,6 +202,63 @@ What verification requires of them:
   of which the statement above gets by default.
 - **Permanent relations**, not `UNLOGGED` or temporary, and a deterministic collation on
   `correlation_id` (see [Operational notes](#operational-notes)).
+
+### Rights of the runtime role
+
+Once its objects exist, the channel needs only data rights (names shown for the defaults):
+
+```sql
+GRANT USAGE ON SCHEMA public TO app_user;
+GRANT SELECT, INSERT, UPDATE, DELETE
+    ON public.asyncresponse_channel_messages,
+       public.asyncresponse_channel_subscribers,
+       public.asyncresponse_recovery_state
+    TO app_user;
+GRANT USAGE ON SEQUENCE public.asyncresponse_channel_messages_ack_seq TO app_user;
+```
+
+`LISTEN` and `NOTIFY` take no right. That is enough with `AutoCreateSchema = true` too, as long as
+there is nothing left to create. The first start, and an upgrade that adds something
+([Upgrading a manually managed schema](#upgrading-a-manually-managed-schema) lists what), need
+`CREATE` on the schema, `CREATE` on the database if the schema itself does not exist yet, and
+ownership of a table that gets a new column or index. A start that lacks one of these rights fails
+naming what is missing; a forgotten `GRANT` on a table is PostgreSQL's own `permission denied for
+table …`.
+
+### Creating the transport table yourself
+
+With `AutoCreateSchema = false` the transport needs this table and its indexes (names shown for the
+defaults):
+
+```sql
+CREATE TABLE public.asyncresponse_transport_messages (
+    id uuid PRIMARY KEY,
+    queue text NOT NULL,
+    payload_json text NOT NULL,
+    headers_json text NOT NULL DEFAULT '{}',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    available_at timestamptz NOT NULL DEFAULT now(),
+    locked_until timestamptz NULL,
+    lock_id uuid NULL,
+    attempts integer NOT NULL DEFAULT 0,
+    dead_letter_reason text NULL
+);
+CREATE INDEX asyncresponse_transport_messages_ready_idx
+    ON public.asyncresponse_transport_messages (queue, available_at, created_at);
+CREATE INDEX asyncresponse_transport_messages_created_idx
+    ON public.asyncresponse_transport_messages (created_at);
+```
+
+The rules for columns, defaults, indexes and permanent relations are those of the channel's tables
+above. The indexes are looked up by name, `{message_table}_ready_idx` and
+`{message_table}_created_idx`. Without the second one the transport's operations fail and name the
+statement that creates it; without the first they work, and a warning says that claims get slower as
+the backlog grows.
+
+The role the application connects with needs `USAGE` on the schema and `SELECT`, `INSERT`, `UPDATE`
+and `DELETE` on the table, nothing else. That is enough with `AutoCreateSchema = true` as well once
+the table and both indexes are there: the transport reads the catalog first and runs no DDL when
+nothing is missing.
 
 ### Upgrading a manually managed schema
 
@@ -383,17 +451,20 @@ Recommended Npgsql connection-string settings:
   to wait for live delivery. Rows no longer in the process's active snapshot are allowed to expire
   even if cleanup deletion failed. A round renews up to 1,000 rows per statement, and each statement
   may take half of the time between the interval and the timeout (10 s on defaults, never less than
-  1 s), so one that hangs on a dead connection ends while the rows are still valid. After a round cut
-  short that way the limit doubles, within the time the rows have left, so a slow database still
-  gets the renewal through. A failed round is retried on a short backoff (at most 1 s, never later
-  than the interval); the first failure of a run logs a warning, later ones at most one per interval.
+  1 s), so one that hangs on a dead connection ends while the rows are still valid. After a statement
+  cut short that way the limit doubles, within the time the rows have left, so a slow database still
+  gets the renewal through. A statement that fails does not stop the round, so the rows behind it are
+  renewed all the same. A failed round is retried on a short backoff (at most 1 s, never later than
+  the interval); the first failure of a run logs a warning, later ones at most one per interval.
   A publish from the waiter's own process treats its live local subscription as live even while the
   row has lapsed.
 - **Forward cursor.** Normal scans keep a forward `created_at, id` cursor per local subscription
   group. Caught-up polls revisit only the last database-clock tick, so a same-timestamp message with
-  a lower random id is still picked up. New subscriptions reset the cursor to apply each waiter's
-  own watermark (one that ends does not); acknowledged messages remain eligible for legitimate
-  cross-process fan-out.
+  a lower random id is still picked up. A new subscription moves the cursor back to one second before
+  its own start, because its own watermark decides what it can be given (one that ends moves
+  nothing); acknowledged messages remain eligible for legitimate cross-process fan-out. A scan
+  starts reading at the cursor, so a caught-up poll costs the same however many messages the
+  correlation id has kept.
 - **Late-commit lookback.** `created_at` is stamped when a response's INSERT runs, not when it
   commits, so a response can become visible *behind* a cursor that already read a later row. For a
   while after the cursor moves (twice the window), a pass revisits a lookback window behind it —
@@ -408,12 +479,17 @@ Recommended Npgsql connection-string settings:
   poll intervals to the discovery of late commits; it is linear in retained rows. Size waiter
   timeouts and `MessageRetention` accordingly. The interval, the lookback window, and seen-message
   aging run on the real monotonic clock, never on an injected `TimeProvider`.
-- **Read time limit.** One loop looks for the responses of every waiter in the process, so its reads
-  have a time limit of their own: half of `DeliveryConfirmationTimeout` (2.5 s on defaults), doubled
-  for a correlation id each time one of its reads runs into it, at most to 16 times that half. A read
-  past the limit is cancelled and counts as a transient failure of that id, so a dead pooled
-  connection does not hold up every other waiter until the command timeout (30 s). With a
-  `DeliveryConfirmationTimeout` below 2 s the limit is 30 s.
+- **Read time limit.** One loop looks for the responses of every waiter in the process, so no single
+  read may hold it up. It waits at most half of `DeliveryConfirmationTimeout` (2.5 s on defaults) for
+  a page of one id's new responses, counts a longer read as a transient failure of that id, and goes
+  on with the other ids. The read itself goes on without the loop, for the whole
+  `DeliveryConfirmationTimeout` in all, and the id's next pass takes its rows, so a page that is
+  merely slow (large envelopes, an overloaded database) still arrives. That limit doubles for a
+  correlation id each time one of its reads runs into it, at most 16 times. A read that stays silent
+  for three quarters of `DeliveryConfirmationTimeout` is repeated beside it on another connection, so
+  a dead pooled connection does not cost the command timeout (30 s). Reads of retained history and of
+  acknowledged envelopes, which no publisher waits for, are cut off at the same limits and repeated.
+  With a `DeliveryConfirmationTimeout` below 2 s the loop waits up to 30 s for any read.
 - **Paging and backpressure.** `PendingMessageBatchSize` (default 64) sets the page size; a
   correlation gets at most 16 forward pages plus one reconciliation page per pass before yielding.
   Delivery is serialized per correlation id on a bounded (1,024-item) executor that the sweep admits
@@ -421,29 +497,60 @@ Recommended Npgsql connection-string settings:
   under a progress flood), the rest of that id's rows stay unclaimed in order and only that id is
   rescanned after one poll interval, while every other id keeps delivering. The same-process fast
   path also never parks the publisher: at capacity it leaves the stored row to the sweep. A failed
-  delivery claim rewinds the cursor to its row at once; the payload bodies of acknowledged and
-  recovery-claimed rows are hydrated only when a waiter needs them.
+  delivery claim rewinds the cursor to its row at once, and a claim without an answer for half of
+  `DeliveryConfirmationTimeout` is repeated beside it on another connection. The payload bodies of
+  acknowledged and recovery-claimed rows are hydrated only when a waiter needs them.
 - **Confirmation budget.** Keep `DeliveryConfirmationTimeout` long enough for the slowest expected
-  live delivery, but short enough that a truly lost subscriber routes to recovery promptly. A
-  transient fault in the confirmation poll reads as "not yet delivered", and the recovery claim at
-  its deadline is retried on the publish retry policy (the response row is already stored). While
-  `LISTEN` is down the poll tick is the only cross-process wake, so a `ListenerPollInterval` above
-  half of `DeliveryConfirmationTimeout` logs a warning when the channel is constructed: in that
-  state a response can reach its publisher's deadline before a sweep visits it, and is then claimed
-  for recovery while its waiter is live.
+  live delivery, a busy `Until` predicate included, but short enough that a truly lost subscriber
+  routes to recovery promptly. It takes responses away only from waits with a recovery callback; the
+  others keep theirs. A transient fault in the confirmation poll reads as "not yet delivered", and
+  the recovery claim at its deadline is retried on the publish retry policy (the response row is
+  already stored). While `LISTEN` is down the poll tick is the only cross-process wake, so a
+  `ListenerPollInterval` above half of `DeliveryConfirmationTimeout` logs a warning when the channel
+  is constructed: in that state a response can reach its publisher's deadline before a sweep visits
+  it, and is then claimed for recovery while its waiter is live.
 - **Stopping the host.** A delivery claim already sent when the channel is disposed is allowed to
-  finish, for up to `DisposalDrainTimeout`, and the waiter receives its response. If that claim fails
-  or does not finish, nobody knows whether the database applied it, so the waiter faults with
+  finish, for up to `DisposalDrainTimeout`, and the waiter receives its response. If that claim
+  fails or does not finish, nobody knows whether the database applied it, so the waiter faults with
   `AsyncResponseIndeterminateDeliveryException` instead of being cancelled: a durable flow then
-  restarts the step rather than waiting for a response that may already be consumed. A claim not sent
-  yet, because it is still waiting for a connection, has taken nothing: its waiter is cancelled like
-  any other, and the response goes to recovery.
+  restarts the step rather than waiting for a response that may already be consumed. So does a
+  waiter that ends, by a stop, its timeout or its disposal, after a claim whose reply was lost,
+  unless a later claim has found out what became of it. A claim not sent yet, because it is still
+  waiting for a connection, has taken nothing: its waiter is cancelled like any other, and the
+  response goes to recovery.
 - **Database outages.** When a response cannot be published because the database is unreachable or
   failing over, the ingress retries for a few seconds and then leaves the message to the transport,
   which delivers it again or dead-letters it by its own policy. The waiter is not failed with the
-  database's error. An error that retrying cannot fix, such as an envelope the database refuses, is
-  still sent to the waiter as the response's failure. A direct `SetResponse` caller gets the driver's
-  own exception either way.
+  database's error. That covers every failed connection attempt, whatever its reason, and a server
+  that cannot take the write at the moment: one that is read-only because it is no longer the primary
+  (25006), one that cuts the statement short (`statement_timeout`, `transaction_timeout`), and a
+  pooler that lost its server (08P01). An error that retrying cannot fix, such as an envelope the
+  database refuses, is still sent to the waiter as the response's failure. A direct `SetResponse`
+  caller gets the driver's own exception either way.
+- **After an outage.** A waiter's row expires when no heartbeat reaches the database for
+  `SubscriberHeartbeatTimeout`, and a publisher can be back before the waiter has renewed it. After
+  an outage long enough to cost waiters their rows, a publisher that counts no waiter therefore does
+  not run a recovery callback right away. For `SubscriberHeartbeatTimeout` less
+  `SubscriberHeartbeatInterval` (20 s on defaults) after the database has answered its process
+  again, the publish fails with `RecoveryStateUnconfirmedException`, and the transport delivers the
+  response again: to the waiter, once its row is back, or to the callback after that. A response
+  transport on the same database only starts to deliver when the database is back, and its default
+  budget (5 attempts, 5 s apart) outlasts the 20 s, unless it has spent some as the outage began;
+  one on another server spends attempts during the outage as well. Outages in quick succession share
+  one such period, so a database that keeps going away does not put callbacks off for ever. The
+  publisher only knows about outages its own process has run into: one that made no store call while
+  the database was away runs the callback at once. A process that has ever had a waiter keeps watch
+  through its `LISTEN` connection. When that fails, the channel asks the database with an ordinary
+  query, and the answer to that one counts, so a `LISTEN` that never works (see *LISTEN liveness*)
+  is no outage. A publish whose stored response has disappeared before a waiter took it, as a
+  failover to a replica without the latest commits can do, fails the same way instead of counting as
+  delivered.
+- **Failover.** With several hosts in the connection string the channel connects to the primary,
+  whatever `Target Session Attributes` says: every operation of the channel depends on writes, and
+  `LISTEN` works nowhere else. With one name that moves to the new primary, connections opened before
+  it moved stay pooled; when a write is refused as read-only the channel clears the data source's
+  pool, at most once every 10 s, and the next attempt goes where the name leads by then. That is the
+  application's own pool when it shares the data source.
 - **Ambient transactions.** The channel's statements never join an ambient `System.Transactions`
   transaction (`TransactionScope`): the shared data source's `Enlist` setting is left alone, and
   each channel connection is opened with the ambient transaction suppressed. Every channel
@@ -453,15 +560,25 @@ Recommended Npgsql connection-string settings:
   that commits later. So a response published inside a scope is stored and delivered at once and is
   **not** undone if the scope rolls back; publish it after the commit when it must depend on the
   outcome. The channel's background loops never run in the context of the request that created the
-  first waiter (its `Activity`, log scope or transaction). The transport's publish does follow the
-  data source's `Enlist` setting, so a job published inside a scope commits with it. The two pieces
-  of work that ride on a publish stay out of the caller's transaction: the dead-letter prune (a
-  failed one would abort that transaction), which starts in the background once the transaction has
-  ended, and the startup DDL (rolled back with the caller, it would take the table away from a store
-  that believes it exists).
+  first waiter (its `Activity`, log scope or transaction).
+- **Publishing in a transaction.** The transport's publish does follow the data source's `Enlist`
+  setting, so a job published inside a `TransactionScope` commits or rolls back with the scope. This
+  works only while the scope has one connection: use the same data source for your own statements,
+  and close your connection before you publish, so that Npgsql hands the publish the connection you
+  used. With two the commit is a two-phase one, which PostgreSQL refuses for a transaction that has
+  sent a `NOTIFY`, as every immediate publish does; the scope then ends with a
+  `TransactionAbortedException` and nothing is stored. Inside a scope a publish is tried once,
+  whatever `PublishMaxAttempts` says. If it fails, let the scope roll back and repeat your whole
+  unit of work: after a failed statement PostgreSQL accepts no other in that transaction and answers
+  its commit with a rollback, which Npgsql does not report. The two pieces of work that ride on a
+  publish stay out of the caller's transaction: the dead-letter prune (a failed one would abort that
+  transaction), which starts in the background once the transaction has ended, and the startup DDL
+  (rolled back with the caller, it would take the table away from a store that believes it exists).
 - **Dead-letter retention.** Set the transport's `DeadLetterRetention` if operators do not inspect
   dead-letter rows indefinitely. The prune runs after a publish at most once a minute per process,
   in batches of 1,000 drained for up to 2 s, and never fails the publish it follows. The channel's
-  expired-row prunes use the same bounded loop, throttled by `PruneInterval`.
+  expired-row prunes use the same bounded loop, throttled by `PruneInterval`. They ride on publishes,
+  registrations and recovery lookups, remove the expired rows of every correlation id, and skip rows
+  another session holds instead of waiting for them.
 - **Monitoring.** Watch table size, dead-letter count, connection usage, and lock waits from your
   database tooling. AsyncResponse reports library metrics, not database-native queue depth.

@@ -1,14 +1,12 @@
+using AsyncResponse.Internal;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using StackExchange.Redis;
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 
 namespace AsyncResponse.Channels.Redis;
@@ -38,6 +36,10 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     private readonly ILogger<RedisAsyncResponseChannel> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly RedisEndPointOutages _endPointOutages;
+    private readonly byte[]? _channelPrefix;
+
+    // Of PUBSUB NUMSUB, which goes out with every publish.
+    private readonly RedisRefusal _countRefusal;
 
     private readonly SerialExecutorRegistry _executors;
 
@@ -61,6 +63,8 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         _options = options.Value;
         _options.Validate();
         _keys = new RedisKeySchema(_options.KeyPrefix);
+        _channelPrefix = ChannelPrefixOf(multiplexer);
+        _countRefusal = new RedisRefusal(_timeProvider);
         _logger = logger;
         _lostSubscriberDispatcher = new LostSubscriberCallbackDispatcher(scopeFactory, propagation, logger, _timeProvider);
         _executors = new SerialExecutorRegistry(logger, timeProvider: _timeProvider);
@@ -98,16 +102,108 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
             TaskScheduler.Default);
     }
 
-    // Per channel name: how many waiters in this process hold its pub/sub subscription (counted
-    // from just before SubscribeAsync to their cleanup), and whether a failed subscribe may have
-    // left an unread queue registered in the multiplexer meanwhile. Locked, because the last
+    // Per channel name: what this process holds of its pub/sub subscription. Locked, because the last
     // holder's channel-wide unsubscribe must not interleave with a sibling's subscribe.
-    private readonly Dictionary<string, (int Holders, bool Orphaned)> _pubSubHolders = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PubSubHold> _pubSubHolds = new(StringComparer.Ordinal);
 
-    private void AcquirePubSub(string channelName)
+    /// <summary>A waiter, as far as its pub/sub subscription is concerned.</summary>
+    private interface IPubSubHolder
     {
-        lock (_pubSubHolders)
-            CollectionsMarshal.GetValueRefOrAddDefault(_pubSubHolders, channelName, out _).Holders++;
+        /// <summary>Its subscription, or <c>null</c> until SubscribeAsync has returned one.</summary>
+        IRedisChannelSubscription? Subscription { get; }
+    }
+
+    /// <summary>A channel that waiters of this process are subscribed to. Written under the lock on <see cref="_pubSubHolds"/>.</summary>
+    private sealed class PubSubHold
+    {
+        /// <summary>The waiters, each from just before its SubscribeAsync to its cleanup.</summary>
+        public List<IPubSubHolder> Holders { get; } = new(1);
+
+        /// <summary>Whether a failed subscribe may have left an unread queue registered in the multiplexer.</summary>
+        public bool Orphaned { get; set; }
+
+        /// <summary>
+        /// When a probe first found nobody subscribed, on the channel's clock. <c>null</c> again as soon as one
+        /// sees a subscriber, a waiter gets a message, or the pub/sub connection is back.
+        /// </summary>
+        public long? MissingSince { get; set; }
+
+        /// <summary>
+        /// Whether the return of the connection has taken <see cref="MissingSince"/> back since something was last
+        /// seen of a waiter. It does so only once: a client that is refused whenever it subscribes again would
+        /// otherwise be waited for as long as its connection keeps breaking.
+        /// </summary>
+        public bool ReconnectCounted { get; set; }
+    }
+
+    private PubSubHold AcquirePubSub(string channelName, IPubSubHolder holder)
+    {
+        lock (_pubSubHolds)
+        {
+            ref var hold = ref CollectionsMarshal.GetValueRefOrAddDefault(_pubSubHolds, channelName, out _);
+            hold ??= new PubSubHold();
+            hold.Holders.Add(holder);
+            return hold;
+        }
+    }
+
+    /// <summary>
+    /// Whether the channel has a waiter in this process that is there and will be reachable again, although
+    /// Redis reports nobody. Pub/sub has a connection of its own, which Redis closes alone when its output
+    /// buffer is full; the zero came over the command connection, which noticed nothing. The client
+    /// subscribes again by itself, and until then the waiter is not lost.
+    /// <para>
+    /// It is, once the application has ended the subscription on the client it shares with the library. And it
+    /// is when it has been missing for <see cref="RestoredEndPointGrace"/> (<see cref="PubSubHold.MissingSince"/>):
+    /// a client that is refused when it subscribes again (an ACL has changed) does not repeat it, and nothing
+    /// tells. Otherwise its responses would be held up until the wait's own timeout, which can be days.
+    /// </para>
+    /// </summary>
+    private bool OwnWaiterWillBeBack(string channelName)
+    {
+        lock (_pubSubHolds)
+        {
+            if (!_pubSubHolds.TryGetValue(channelName, out var hold)
+                || hold.Holders.TrueForAll(static holder => holder.Subscription is { HasEnded: true }))
+            {
+                return false;
+            }
+
+            var now = _timeProvider.GetTimestamp();
+            return _timeProvider.GetElapsedTime(hold.MissingSince ??= now, now) < RestoredEndPointGrace;
+        }
+    }
+
+    /// <summary>Notes that the channel has a subscriber after all.</summary>
+    private void SubscriberSeen(string channelName)
+    {
+        lock (_pubSubHolds)
+        {
+            if (_pubSubHolds.TryGetValue(channelName, out var hold))
+            {
+                hold.MissingSince = null;
+                hold.ReconnectCounted = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The pub/sub connection is back, and the client has just asked for every subscription again. A waiter that
+    /// was missing before has its whole grace if it is missing another time.
+    /// </summary>
+    private void PubSubRestored()
+    {
+        lock (_pubSubHolds)
+        {
+            foreach (var hold in _pubSubHolds.Values)
+            {
+                if (hold.MissingSince is null || hold.ReconnectCounted)
+                    continue;
+
+                hold.MissingSince = null;
+                hold.ReconnectCounted = true;
+            }
+        }
     }
 
     /// <summary>
@@ -120,24 +216,19 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     /// remembered for that last holder. Every other release disposes the waiter's own queue, as
     /// before.
     /// </summary>
-    private Task ReleasePubSubAsync(RedisChannel channel, string channelName, IRedisChannelSubscription? own)
+    private Task ReleasePubSubAsync(RedisChannel channel, string channelName, IPubSubHolder holder)
     {
-        lock (_pubSubHolders)
+        var own = holder.Subscription;
+        lock (_pubSubHolds)
         {
-            ref var state = ref CollectionsMarshal.GetValueRefOrNullRef(_pubSubHolders, channelName);
-            if (!Unsafe.IsNullRef(ref state))
+            if (_pubSubHolds.TryGetValue(channelName, out var hold) && hold.Holders.Remove(holder))
             {
-                var orphaned = state.Orphaned || own is null;
-                if (--state.Holders <= 0)
+                hold.Orphaned |= own is null;
+                if (hold.Holders.Count == 0)
                 {
-                    _pubSubHolders.Remove(channelName);
-                    if (orphaned)
+                    _pubSubHolds.Remove(channelName);
+                    if (hold.Orphaned)
                         return _channelSubscriber.UnsubscribeAllAsync(channel);
-                }
-                else if (own is null)
-                {
-                    state.Orphaned = true;
-                    return Task.CompletedTask;
                 }
             }
         }
@@ -273,8 +364,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
             subscription.ExecutorRegistered = true;
             // Held from BEFORE the subscribe: a failed SubscribeAsync still leaves its queue
             // registered in the multiplexer, and only the release in cleanup can remove it.
-            AcquirePubSub(channelName);
-            subscription.PubSubHeld = true;
+            subscription.PubSubHold = AcquirePubSub(channelName, subscription);
             subscription.Subscription = await _channelSubscriber.SubscribeAsync(channel, subscription.HandleMessageAsync).ConfigureAwait(false);
             if (subscription.CleanupStarted)
             {
@@ -459,7 +549,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     /// dispatch and cleanup key the executor registry with it instead of re-rendering the
     /// <see cref="RedisChannel"/> per message.
     /// </summary>
-    private sealed class RedisSubscription<T> where T : IAsyncResponsePayload
+    private sealed class RedisSubscription<T> : IPubSubHolder where T : IAsyncResponsePayload
     {
         private readonly RedisAsyncResponseChannel _owner;
         private readonly string _correlationId;
@@ -516,8 +606,8 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         public IRedisChannelSubscription? Subscription { get; set; }
         public bool ExecutorRegistered { get; set; }
 
-        /// <summary>Whether this waiter counts as a holder of the channel's pub/sub subscription (see <see cref="ReleasePubSubAsync"/>).</summary>
-        public bool PubSubHeld { get; set; }
+        /// <summary>The hold on the channel's pub/sub subscription that this waiter has a part in (see <see cref="ReleasePubSubAsync"/>).</summary>
+        public PubSubHold? PubSubHold { get; set; }
 
         /// <summary>
         /// Registers the timeout callback on the (not yet armed) token; the creator registers it
@@ -596,6 +686,11 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         /// </summary>
         public Task HandleMessageAsync(RedisChannel messageChannel, RedisValue messageValue)
         {
+            // The subscription works, whatever a probe has made of it. Rarely anything to take back, so the
+            // lock is only taken then.
+            if (PubSubHold is { MissingSince: not null } or { ReconnectCounted: true })
+                _owner.SubscriberSeen(ChannelName);
+
             // The registry coordinates create/enqueue/retire under one lock, so the message is never
             // enqueued onto an executor that is concurrently being torn down (no lost messages) and a
             // correlation-id reused mid-drain never produces two live executors for one channel.
@@ -989,7 +1084,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 // a TaskScheduler.UnobservedTaskException nobody logged. Keyed on the hold,
                 // not on a subscription in hand: a failed SubscribeAsync hands none back yet
                 // leaves its queue registered, and the release is what removes it.
-                if (PubSubHeld)
+                if (PubSubHold is not null)
                     await ReleasePubSubQuietlyAsync().WaitAsync(_owner._options.DisposalDrainTimeout).ConfigureAwait(false);
             }
             catch (TimeoutException)
@@ -1010,7 +1105,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         {
             try
             {
-                await _owner.ReleasePubSubAsync(_channel, ChannelName, Subscription).ConfigureAwait(false);
+                await _owner.ReleasePubSubAsync(_channel, ChannelName, this).ConfigureAwait(false);
                 SafeLog.Try(
                     (_owner._logger, ChannelName),
                     static s => s._logger.LogDebug("Released the pub/sub subscription for channel {Channel}.", s.ChannelName));
@@ -1079,6 +1174,170 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         }
     }
 
+    /// <summary>
+    /// Sends the envelope, the ordinary way or straight to one node, and returns how many waiters it reached.
+    /// <para>
+    /// PUBLISH counts whoever gets the message, clients that listen by pattern included: a Redis GUI, a
+    /// traffic bridge, somebody's <c>PSUBSCRIBE *</c>. Taken for a waiter, one of them switched recovery off
+    /// for every response whose waiter was gone. So the clients subscribed to the channel itself are
+    /// counted too (PUBSUB NUMSUB). The question goes out just ahead of the message, on the same
+    /// connection: it costs no round trip, and it has to be first, because a waiter that the message
+    /// completes may have unsubscribed by the time the reply is here.
+    /// </para>
+    /// <para>
+    /// If nobody was subscribed and somebody was reached all the same, the nodes say whether clients listen
+    /// by pattern. If none do, the count has just missed a waiter that subscribed in between. If some may, the
+    /// answer is 0, and the response goes the way of any other that reached nobody, with the same second look
+    /// at the waiter.
+    /// </para>
+    /// <para>
+    /// If the count did not get through, a waiter may have been reached or not. That is so above all when the
+    /// connection is down: there is nobody to ask, but the client takes the PUBLISH and sends it once it is
+    /// back. Unless nobody listens by pattern, this throws <see cref="RecoveryStateUnconfirmedException"/>, and
+    /// the next delivery counts again. Where Redis refuses to count at all, PUBLISH has the last word.
+    /// </para>
+    /// </summary>
+    private async Task<long> PublishAsync(string correlationId, RedisChannel channel, string json, IServer? straightTo = null)
+    {
+        var counted = CountWaitersAsync(channel, straightTo);
+
+        long reached;
+        try
+        {
+            // Straight to a node, the channel goes in as a RedisChannel, so a configured ChannelPrefix is
+            // applied as SUBSCRIBE and PUBLISH apply it.
+            reached = straightTo is null
+                ? await _subscriber.PublishAsync(channel, json).ConfigureAwait(false)
+                : (long?)await straightTo.ExecuteAsync("PUBLISH", channel, json).ConfigureAwait(false) ?? 0L;
+        }
+        catch (Exception ex) when (MarkOutage(ex))
+        {
+            throw;
+        }
+
+        if (reached == 0 || counted is null)
+            return reached;
+
+        var waiters = await counted.ConfigureAwait(false);
+        if (waiters > 0 || (waiters is null && _countRefusal.Holds) || await NobodyListensByPatternAsync().ConfigureAwait(false))
+            return reached;
+
+        if (waiters is null)
+        {
+            throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
+                $"The waiters for correlationId '{correlationId}' could not be counted while the response was published: Redis was out of " +
+                "reach, or did not answer PUBSUB NUMSUB. Somebody received the message, but it may only have been a client that listens by " +
+                "pattern (PSUBSCRIBE). Recovery registrations were left intact; retry the publish."));
+        }
+
+        SafeLog.Try(
+            (_logger, channel),
+            static s =>
+            {
+                if (s._logger.IsEnabled(LogLevel.Debug))
+                    s._logger.LogDebug("A message on channel {Channel} reached only clients that listen by pattern (PSUBSCRIBE); they do not count as waiters.", s.channel.ToString()!);
+            });
+        return 0L;
+    }
+
+    /// <summary>
+    /// Asks the node that the PUBLISH goes to how many clients are subscribed to the channel by its name. The
+    /// result is <c>null</c> when the question does not get through; the task is, when it is no use asking.
+    /// </summary>
+    private Task<long?>? CountWaitersAsync(RedisChannel channel, IServer? straightTo)
+    {
+        if (_countRefusal.Holds)
+            return null;
+
+        try
+        {
+            var node = straightTo ?? FindPublishNode(channel);
+            return node is null ? null : ReadSubscriberCountAsync(node.EndPoint, node, channel);
+        }
+        catch (InvalidOperationException)
+        {
+            // What the client says when it has no connected server for the channel.
+            return _noAnswer;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static readonly Task<long?> _noAnswer = Task.FromResult<long?>(null);
+
+    /// <summary>
+    /// The node an ordinary PUBLISH goes to, by the client's own choice: the one this process is subscribed
+    /// to the channel on, otherwise the owner of the channel's slot (outside a cluster, the primary).
+    /// </summary>
+    private IServer? FindPublishNode(RedisChannel channel)
+    {
+        if (_subscriber.SubscribedEndpoint(channel) is { } subscribedOn && FindServer(subscribedOn) is { } server)
+            return server;
+
+        RedisKey routedBy = (byte[]?)channel;
+        return _multiplexer.GetServer(_channelPrefix is null ? routedBy : routedBy.Prepend(_channelPrefix));
+    }
+
+    /// <summary>
+    /// The ChannelPrefix the client is configured with. It puts it in front of every channel it sends, and
+    /// computes the slot from the whole name.
+    /// </summary>
+    private static byte[]? ChannelPrefixOf(IConnectionMultiplexer multiplexer)
+    {
+        try
+        {
+            return multiplexer.Configuration is { Length: > 0 } configuration
+                ? (byte[]?)ConfigurationOptions.Parse(configuration, ignoreUnknown: true).ChannelPrefix
+                : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Whether every connected node says that nobody listens by pattern there. All of them, because the PUBLISH
+    /// need not have run where the waiters were counted: while the owner of a slot is out of reach, the client
+    /// picks a node anew for each command. One that does not answer may have such clients.
+    /// </summary>
+    private async Task<bool> NobodyListensByPatternAsync()
+    {
+        var answers = new List<Task<bool>>();
+        try
+        {
+            foreach (var endPoint in _multiplexer.GetEndPoints())
+            {
+                var node = _multiplexer.GetServer(endPoint);
+                if (node.IsConnected)
+                    answers.Add(NobodyListensByPatternAsync(node));
+            }
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+
+        return answers.Count > 0 && Array.TrueForAll(await Task.WhenAll(answers).ConfigureAwait(false), static nobody => nobody);
+    }
+
+    private async Task<bool> NobodyListensByPatternAsync(IServer node)
+    {
+        try
+        {
+            return await node.SubscriptionPatternCountAsync().ConfigureAwait(false) == 0;
+        }
+        catch (Exception ex)
+        {
+            SafeLog.Try(
+                (_logger, ex, node),
+                static s => s._logger.LogDebug(s.ex, "Failed to read the number of pattern subscriptions from {EndPoint}.", s.node.EndPoint));
+            return false;
+        }
+    }
+
     // Intentionally duplicated with SetRawResponseJsonCore: this publish method is a latency hot
     // path, and earlier shared helper/delegate refactors regressed throughput in benchmarks.
     // Keep the typed Redis path inline unless a benchmark run proves a refactor is free.
@@ -1103,16 +1362,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 Payload = response
             };
             var json = AsyncResponseEnvelopeJson.Serialize(envelope);
-            long numSubscribers;
-            try
-            {
-                numSubscribers = await _subscriber.PublishAsync(channel, json).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (MarkOutage(ex))
-            {
-                throw;
-            }
-
+            var numSubscribers = await PublishAsync(correlationId, channel, json).ConfigureAwait(false);
             activity?.SetTag("asyncresponse.subscribers", numSubscribers);
 
             if (numSubscribers == 0)
@@ -1222,17 +1472,8 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         var channel = _keys.Channel(correlationId);
         try
         {
-            var json = SerializeRawSuccessEnvelope(responseJson);
-            long numSubscribers;
-            try
-            {
-                numSubscribers = await _subscriber.PublishAsync(channel, json).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (MarkOutage(ex))
-            {
-                throw;
-            }
-
+            var json = AsyncResponseEnvelopeJson.SerializeRawSuccess(responseJson);
+            var numSubscribers = await PublishAsync(correlationId, channel, json).ConfigureAwait(false);
             activity?.SetTag("asyncresponse.subscribers", numSubscribers);
 
             if (numSubscribers == 0)
@@ -1351,16 +1592,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 Payload = null
             };
             var json = AsyncResponseEnvelopeJson.Serialize(envelope);
-            long numSubscribers;
-            try
-            {
-                numSubscribers = await _subscriber.PublishAsync(channel, json).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (MarkOutage(ex))
-            {
-                throw;
-            }
-
+            var numSubscribers = await PublishAsync(correlationId, channel, json).ConfigureAwait(false);
             activity?.SetTag("asyncresponse.subscribers", numSubscribers);
 
             if (numSubscribers == 0)
@@ -1511,6 +1743,10 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         // two, and losing only that one says nothing about the node.
         if (e.ConnectionType == ConnectionType.Interactive && e.EndPoint is { } endPoint)
             _endPointOutages.Observe(endPoint, FindServer(endPoint), _timeProvider.GetTimestamp(), failed);
+
+        // Its return does say something about the waiters of this process.
+        if (e.ConnectionType == ConnectionType.Subscription && !failed)
+            PubSubRestored();
     }
 
     /// <summary>The endpoint's server, or <c>null</c> when the multiplexer does not define it (any more). Never throws.</summary>
@@ -1544,7 +1780,19 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     /// with a subscriber, is not treated as a possible owner.
     /// </remarks>
     public async ValueTask<long> CountActiveSubscribersAsync(string correlationId, CancellationToken cancellationToken = default)
-        => (await ProbeSubscribersAsync(correlationId, cancellationToken).ConfigureAwait(false)).Subscribers;
+    {
+        try
+        {
+            return (await ProbeSubscribersAsync(correlationId, cancellationToken).ConfigureAwait(false)).Subscribers;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            SafeLog.Try(
+                (_logger, ex),
+                static s => s._logger.LogDebug(s.ex, "Redis subscriber liveness probe failed; whether a waiter is live stays unknown."));
+            return -1L;
+        }
+    }
 
     /// <summary>
     /// The probe behind <see cref="CountActiveSubscribersAsync"/>. With a count above zero it also
@@ -1646,6 +1894,8 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         // snapshot-race re-check's unknown-liveness contract.
         if (reporting is not null)
         {
+            SubscriberSeen(channel.ToString()!);
+
             // One node is enough in a cluster, where the bus carries the message to all the others.
             if (clusterAnswered)
                 return (subscribers, reporting.GetRange(0, 1));
@@ -1654,6 +1904,9 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         }
 
         if (!primaryAnswered || holderFailed)
+            return (-1L, null);
+
+        if (OwnWaiterWillBeBack(channel.ToString()!))
             return (-1L, null);
 
         // A node this process saw go down moments ago may have been carrying the waiter's
@@ -1724,6 +1977,9 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         }
         catch (Exception ex)
         {
+            if (RedisReplies.IsRefusal(ex))
+                _countRefusal.Note();
+
             SafeLog.Try(() => _logger.LogDebug(ex, "Failed to read subscriber count for channel {Channel} from {EndPoint}.", channel.ToString()!, server.EndPoint));
             return null;
         }
@@ -1750,14 +2006,24 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         /// </summary>
         public async ValueTask<bool> HasLiveSubscriberAsync()
         {
-            (var subscribers, _republishTo) = await _owner.ProbeSubscribersAsync(_correlationId, _cancellationToken).ConfigureAwait(false);
+            long subscribers;
+            try
+            {
+                (subscribers, _republishTo) = await _owner.ProbeSubscribersAsync(_correlationId, _cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !_cancellationToken.IsCancellationRequested)
+            {
+                // The probe's own failure says nothing about the response either.
+                throw new RecoveryStateUnconfirmedException(_correlationId, ex);
+            }
+
             if (subscribers < 0)
             {
                 throw new RecoveryStateUnconfirmedException(_correlationId, new InvalidOperationException(
                     $"Redis subscriber liveness for correlationId '{_correlationId}' could not be probed: a node that may hold the waiter's " +
                     "subscription is unreachable, did not answer PUBSUB NUMSUB, or was unreachable moments ago (each client re-subscribes " +
-                    "on its own schedule), so the zero from the nodes that did answer is not proof that no waiter is live. Recovery " +
-                    "registrations were left intact; retry the publish."));
+                    "on its own schedule), or this process has a waiter whose subscription Redis does not know at the moment. So the zero " +
+                    "from the nodes that did answer is not proof that no waiter is live. Recovery registrations were left intact; retry the publish."));
             }
 
             return subscribers > 0;
@@ -1784,56 +2050,25 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         /// </summary>
         public async ValueTask<long> RepublishAsync(RedisChannel channel, string json)
         {
-            try
-            {
-                if (_republishTo is null)
-                    return await _owner._subscriber.PublishAsync(channel, json).ConfigureAwait(false);
+            if (_republishTo is null)
+                return await _owner.PublishAsync(_correlationId, channel, json).ConfigureAwait(false);
 
-                var reached = 0L;
-                foreach (var node in _republishTo)
-                {
-                    // The channel goes in as a RedisChannel, so a configured ChannelPrefix is applied
-                    // as SUBSCRIBE and PUBLISH apply it.
-                    var reply = await node.ExecuteAsync("PUBLISH", channel, json).ConfigureAwait(false);
-                    reached += (long?)reply ?? 0L;
-                }
+            var reached = 0L;
+            foreach (var node in _republishTo)
+                reached += await _owner.PublishAsync(_correlationId, channel, json, node).ConfigureAwait(false);
 
-                return reached;
-            }
-            catch (Exception ex) when (MarkOutage(ex))
-            {
-                throw;
-            }
+            return reached;
         }
     }
 
     /// <summary>
-    /// Marks an exception which says that Redis itself is out of reach, so that the ingress hands the
-    /// response back to the transport instead of failing its waiter (see <see cref="ChannelOutage"/>).
-    /// Always <c>false</c>, for a filter that catches nothing. It goes around the channel's own
-    /// commands only, never around a whole publish: a recovery callback that runs inside one can fail
-    /// with the same types for reasons of its own.
+    /// Marks an exception which says that Redis itself is out of reach, or answers that it cannot serve
+    /// anybody for the moment, so that the ingress hands the response back to the transport instead of
+    /// failing its waiter (see <see cref="ChannelOutage"/>). Always <c>false</c>, for a filter that catches
+    /// nothing. It goes around the channel's own commands only, never around a whole publish: a recovery
+    /// callback that runs inside one can fail with the same types for reasons of its own.
     /// </summary>
     internal static bool MarkOutage(Exception exception)
-        => exception is (RedisConnectionException or RedisTimeoutException) && ChannelOutage.Mark(exception);
-
-    private static string SerializeRawSuccessEnvelope(string payloadJson)
-    {
-        JsonSafety.ThrowIfClearlyNotJson(payloadJson);
-
-        var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            writer.WriteNumber("SchemaVersion", AsyncResponseEnvelopeSchema.Current);
-            writer.WriteBoolean("Success", true);
-            writer.WritePropertyName("Payload");
-            writer.WriteRawValue(payloadJson);
-            writer.WriteNull("ExceptionMessage");
-            writer.WriteNull("ExceptionStackTrace");
-            writer.WriteEndObject();
-        }
-
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
-    }
+        => (exception is RedisConnectionException or RedisTimeoutException || RedisReplies.IsTransient(exception))
+            && ChannelOutage.Mark(exception);
 }

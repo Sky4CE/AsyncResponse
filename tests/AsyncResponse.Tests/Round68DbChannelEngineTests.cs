@@ -364,9 +364,14 @@ public sealed partial class DbChannelSharedCoverageTests
                 answered.TrySetResult();
             }
 
-            // The next pass is answered, and the id's reads are back on the plain limit.
-            await PassOverAsync(harness, "corr").WaitAsync(HangGuard);
-            Assert.Equal(0, LapsedReads(harness, "corr"));
+            // Once a pass is answered, the id's reads are back on the plain limit. A page read goes on without
+            // the loop, and passes that find it still under way leave it to it.
+            using var guard = new CancellationTokenSource(HangGuard);
+            while (LapsedReads(harness, "corr") != 0)
+            {
+                await Task.Delay(5, guard.Token);
+                await PassOverAsync(harness, "corr").WaitAsync(HangGuard);
+            }
         }
 
         /// <summary>

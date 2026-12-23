@@ -54,6 +54,17 @@ internal static class AzureServiceBusOptionsValidator
             throw new InvalidOperationException($"{optionPath}.{nameof(AzureServiceBusSubscriberOptions.MaxDeliveryAttempts)} cannot be negative.");
         if (subscriberOptions.PrefetchCount < 0)
             throw new InvalidOperationException($"{optionPath}.{nameof(AzureServiceBusSubscriberOptions.PrefetchCount)} cannot be negative.");
+
+        // The failed message waits under its own lock, and no Service Bus lock lasts longer than
+        // LockDuration's 5-minute maximum. The entity's real one is not known here; at run time the
+        // wait ends before it does.
+        if (subscriberOptions.RedeliveryDelay < TimeSpan.Zero || subscriberOptions.RedeliveryDelay >= MaxLockDuration)
+        {
+            throw new InvalidOperationException(
+                $"{optionPath}.{nameof(AzureServiceBusSubscriberOptions.RedeliveryDelay)} ({subscriberOptions.RedeliveryDelay}) must be at least zero and shorter than " +
+                $"{MaxLockDuration.TotalMinutes:0} minutes, the maximum Service Bus LockDuration: a failed message waits for its retry under its lock.");
+        }
+
         if (subscriberOptions.LockRenewalInterval is { } lockRenewalInterval)
         {
             AsyncResponseChannelOptions.EnsureTimerBacked(lockRenewalInterval, optionPath, nameof(AzureServiceBusSubscriberOptions.LockRenewalInterval));
@@ -74,10 +85,11 @@ internal static class AzureServiceBusOptionsValidator
             case AzureServiceBusAckMode.AckAfterHandlerCompletes:
                 // ShutdownTimeout is spent at shutdown even without a background drain (SQS
                 // parity, and what this option's own XML doc and transport-semantics.md promise
-                // is validated): the lock-renewal join on the final batch (the hand-back of its
-                // unstarted messages overlaps it), then the receiver close, run SEQUENTIALLY on
-                // the stop path, so with renewal on the budget must fit two of them; with renewal
-                // off the hand-back and the close share one. Returning here without summing
+                // is validated): settling the message in hand and then the lock-renewal join on its
+                // batch (the hand-back of the unstarted messages overlaps it) share one; abandoning
+                // the messages that wait for their retry and then the receiver close share another.
+                // They run SEQUENTIALLY on the stop path, so with renewal on the budget must fit
+                // two; with renewal off all of them share one. Returning here without summing
                 // anything let a raised ShutdownTimeout overrun the host's stop budget,
                 // force-terminating mid-close and redelivering handled-but-uncompleted messages
                 // whose locks then lapsed.
@@ -87,7 +99,7 @@ internal static class AzureServiceBusOptionsValidator
                         "Azure Service Bus",
                         $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.HostShutdownTimeout)}",
                         transportOptions.HostShutdownTimeout,
-                        ($"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.ShutdownTimeout)} (lock-renewal join)", transportOptions.ShutdownTimeout),
+                        ($"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.ShutdownTimeout)} (last settlement and lock-renewal join)", transportOptions.ShutdownTimeout),
                         ($"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.ShutdownTimeout)} (receiver close)", transportOptions.ShutdownTimeout));
                 }
                 else
@@ -119,8 +131,9 @@ internal static class AzureServiceBusOptionsValidator
                 AsyncResponseChannelOptions.EnsureTimerBacked(subscriberOptions.BackgroundDrainTimeout, optionPath, nameof(AzureServiceBusSubscriberOptions.BackgroundDrainTimeout));
 
                 // Service Bus spends the background drain plus one ShutdownTimeout at shutdown —
-                // shared by the hand-back of a batch's unstarted messages and the receiver close
-                // after it (there is no renewal task in early ACK); both must fit the host budget.
+                // shared by a Complete still in flight, the hand-back of a batch's unstarted messages
+                // and the receiver close after it (there is no renewal task in early ACK); both must
+                // fit the host budget.
                 // The worker and response subscribers are two hosted services that the host stops
                 // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK both stop
                 // paths are summed (Kafka/RabbitMQ parity): each validated alone let the second

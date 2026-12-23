@@ -1781,10 +1781,9 @@ public sealed class PostgreSqlDirectIntegrationTests(DataBatchFixture fixture) :
         // bound but the 30 s command timeout — the key the transport held through its hour-bounded
         // rewrite — and the next operation queued for it again. lock_timeout now comes first in the
         // transaction and bounds the advisory wait too: the attempt fails fast (55P03) and latches.
+        // Nothing has been created yet: a start on a complete schema does not ask for the key.
         await WithDataSourceAsync("chan_key", async (schema, dataSource) =>
         {
-            await new PostgreSqlChannelSql(dataSource, Options.Create(ChannelOptions(schema))).EnsureCreatedAsync();
-
             await using var holder = await dataSource.OpenConnectionAsync();
             await using var transaction = await holder.BeginTransactionAsync();
             await using (var key = holder.CreateCommand())

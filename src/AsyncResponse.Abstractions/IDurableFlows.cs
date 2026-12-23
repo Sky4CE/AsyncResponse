@@ -37,10 +37,18 @@ public interface IDurableFlows
     /// (<see cref="FlowStateTooLargeException"/>, <see cref="ArgumentException"/>; the job fails
     /// the same way and is dead-lettered by the worker transport).
     /// </para>
+    /// <para>
+    /// Inside an ambient transaction (a <c>TransactionScope</c>) only the start job is written: it commits or
+    /// rolls back with the caller's own writes on a transport that joins the transaction. A failed publish is
+    /// not repeated, and the ledger does not exist until a worker has received the job. A start that turns out
+    /// to be bound to different work only then is dropped by the worker, with an error in its log.
+    /// </para>
     /// </summary>
     /// <typeparam name="TFlow">The flow class; must be registered in DI and resolvable by its persisted type name.</typeparam>
     /// <typeparam name="TInput">The flow input, persisted as JSON with the flow state.</typeparam>
     /// <exception cref="ArgumentException">
+    /// <typeparamref name="TInput"/> is a value tuple or holds one, whose items JSON does not store; use a
+    /// record with named properties. Or
     /// <paramref name="flowId"/> is empty or whitespace, or not portable across the stores: longer
     /// than 400 UTF-16 code units or the portable UTF-8 byte budget, ill-formed UTF-16, containing
     /// <c>/</c>, <c>\</c>, <c>?</c>, <c>#</c> or control characters, or beginning or ending with a space.
@@ -48,7 +56,8 @@ public interface IDurableFlows
     /// </exception>
     /// <exception cref="InvalidOperationException"><paramref name="flowId"/> already belongs to different work.</exception>
     /// <exception cref="DurableFlowNotDispatchedException">
-    /// The start job could not be published to the worker transport, even after retries. Nothing
+    /// The start job could not be published to the worker transport, even after retries (or at the first
+    /// attempt, inside an ambient transaction). Nothing
     /// was persisted — the publish is the start's commit point (the job carries the initial ledger
     /// and its execution creates the run), so no orphaned <see cref="FlowRunStatus.Running"/> ledger
     /// is left behind. <see cref="DurableFlowNotDispatchedException.FlowId"/> carries the id the

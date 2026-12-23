@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using System.Globalization;
@@ -11,14 +12,15 @@ internal interface IRabbitMqConnectionFactory
 }
 
 internal sealed class RabbitMqConnectionFactoryAdapter(
-    RabbitMqAsyncResponseOptions options) : IRabbitMqConnectionFactory
+    RabbitMqAsyncResponseOptions options,
+    ILogger? logger = null) : IRabbitMqConnectionFactory
 {
     /// <summary>Creates the requested resource.</summary>
     public async Task<IRabbitMqConnection> CreateConnectionAsync(CancellationToken cancellationToken = default)
     {
         var factory = CreateFactory(options);
         var connection = await factory.CreateConnectionAsync(cancellationToken).ConfigureAwait(false);
-        return new RabbitMqConnectionAdapter(connection, options.BrokerConsumerTimeout);
+        return new RabbitMqConnectionAdapter(connection, options.BrokerConsumerTimeout, logger);
     }
 
     private static ConnectionFactory CreateFactory(RabbitMqAsyncResponseOptions options)
@@ -52,6 +54,10 @@ internal interface IRabbitMqConnection : IAsyncDisposable
 {
     /// <summary>False while the connection is down — with automatic recovery enabled, also for as long as the client is still reconnecting it.</summary>
     bool IsOpen { get; }
+
+    /// <summary>Whether the broker blocks the connection because of an alarm. It does that to publishing connections only.</summary>
+    RabbitMqBlock Block => RabbitMqBlock.Never;
+
     Task<IRabbitMqChannel> CreateChannelAsync(bool publisherConfirmations = false, CancellationToken cancellationToken = default);
     Task CloseAsync(TimeSpan timeout, CancellationToken cancellationToken = default);
 
@@ -65,21 +71,66 @@ internal interface IRabbitMqConnection : IAsyncDisposable
     Task AbortAsync();
 }
 
-internal sealed class RabbitMqConnectionAdapter(IConnection inner, TimeSpan? brokerConsumerTimeout = null) : IRabbitMqConnection
+internal sealed class RabbitMqConnectionAdapter : IRabbitMqConnection
 {
-    public bool IsOpen => inner.IsOpen;
+    private readonly IConnection _inner;
+    private readonly TimeSpan? _brokerConsumerTimeout;
+
+    /// <param name="inner">The client's connection.</param>
+    /// <param name="brokerConsumerTimeout"><see cref="RabbitMqAsyncResponseOptions.BrokerConsumerTimeout"/>.</param>
+    /// <param name="logger">
+    /// Told when the broker blocks the connection and when it unblocks it. Nothing else would say why nothing is
+    /// published meanwhile: the connection stays open.
+    /// </param>
+    public RabbitMqConnectionAdapter(IConnection inner, TimeSpan? brokerConsumerTimeout = null, ILogger? logger = null)
+    {
+        _inner = inner;
+        _brokerConsumerTimeout = brokerConsumerTimeout;
+
+        inner.ConnectionBlockedAsync += (_, args) =>
+        {
+            Block.Begin();
+            if (logger is not null)
+            {
+                SafeLog.Try(() => logger.LogWarning(
+                    "RabbitMQ blocked a connection this process publishes on, because of a resource alarm ({Reason}). Until the alarm ends, jobs are held back here, each publish for at most PublishTimeout. Free memory or disk space on the broker.",
+                    args.Reason));
+            }
+
+            return Task.CompletedTask;
+        };
+        inner.ConnectionUnblockedAsync += (_, _) =>
+        {
+            Block.End();
+            if (logger is not null)
+                SafeLog.Try(() => logger.LogInformation("RabbitMQ unblocked the connection: it takes publishes again."));
+            return Task.CompletedTask;
+        };
+
+        // Nobody says "unblocked" for a connection that is gone, and the client may bring this one back.
+        inner.ConnectionShutdownAsync += (_, _) =>
+        {
+            Block.End();
+            return Task.CompletedTask;
+        };
+    }
+
+    public bool IsOpen => _inner.IsOpen;
+
+    /// <inheritdoc/>
+    public RabbitMqBlock Block { get; } = new();
 
     /// <summary>Creates the requested resource.</summary>
     public async Task<IRabbitMqChannel> CreateChannelAsync(bool publisherConfirmations = false, CancellationToken cancellationToken = default)
     {
         // Enabling publisher confirmations with tracking makes BasicPublishAsync await the broker
         // acknowledgement and throw on a nack or an unroutable (mandatory) return, so a worker job is
-        // never silently lost. Consumer channels pass false and keep the lighter default behavior.
+        // never silently lost. Consumer channels publish nothing: they pass false and keep the lighter default.
         var options = publisherConfirmations
             ? new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true)
             : null;
-        var channel = await inner.CreateChannelAsync(options, cancellationToken).ConfigureAwait(false);
-        return new RabbitMqChannelAdapter(channel, MayCancelForConsumerTimeout(inner.ServerProperties) ? brokerConsumerTimeout : null);
+        var channel = await _inner.CreateChannelAsync(options, cancellationToken).ConfigureAwait(false);
+        return new RabbitMqChannelAdapter(channel, MayCancelForConsumerTimeout(_inner.ServerProperties) ? _brokerConsumerTimeout : null);
     }
 
     /// <summary>
@@ -102,14 +153,14 @@ internal sealed class RabbitMqConnectionAdapter(IConnection inner, TimeSpan? bro
 
     /// <summary>Runs the CloseAsync operation.</summary>
     public Task CloseAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
-        => inner.CloseAsync(200, "AsyncResponse shutdown", timeout, abort: false, cancellationToken);
+        => _inner.CloseAsync(200, "AsyncResponse shutdown", timeout, abort: false, cancellationToken);
 
     /// <summary>Runs the AbortAsync operation.</summary>
     public Task AbortAsync()
-        => inner.CloseAsync(200, "AsyncResponse shutdown", TimeSpan.Zero, abort: true, CancellationToken.None);
+        => _inner.CloseAsync(200, "AsyncResponse shutdown", TimeSpan.Zero, abort: true, CancellationToken.None);
 
     /// <summary>Releases resources held by this instance.</summary>
-    public ValueTask DisposeAsync() => inner.DisposeAsync();
+    public ValueTask DisposeAsync() => _inner.DisposeAsync();
 }
 
 /// <summary>
@@ -247,7 +298,8 @@ internal static class RabbitMqBoundedClose
         }
     }
 
-    private static void Observe(Task task)
+    /// <summary>Keeps the fault of a task nobody waits for any more from being reported as unobserved.</summary>
+    internal static void Observe(Task task)
         => _ = task.ContinueWith(
             static abandoned => _ = abandoned.Exception,
             CancellationToken.None,
@@ -322,7 +374,10 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerCon
                 // A copy: the client takes the body's memory back when this callback returns, which
                 // is before the handler has read it.
                 args.Body.ToArray(),
-                pump.Revoked));
+                pump.Revoked)
+            {
+                Source = pump
+            });
             return Task.CompletedTask;
         };
 
@@ -358,8 +413,9 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerCon
                 // The queue was deleted, or its node went down. The broker redelivers nothing from a
                 // deleted queue: what was received exists only here, and dropped here it is lost. All
                 // of it runs and settles on this channel first, and only then may the subscriber give
-                // the channel up and consume again.
-                pump.Complete();
+                // the channel up and consume again. Should the channel die before that, the rest still
+                // runs, beside the next consumer.
+                pump.CompleteWithOnlyCopies();
                 _ = pump.Completion.ContinueWith(
                     static (_, ended) => ((TaskCompletionSource<string>)ended!).TrySetResult("the broker canceled the consumer (basic.cancel): its queue was deleted, or the queue's node went down"),
                     terminated,
@@ -452,7 +508,8 @@ internal sealed record RabbitMqConsumer(string ConsumerTag, Task<string> Termina
 /// One delivery. <see cref="RabbitMqDelivery.Body"/> is the delivery's own memory, safe to keep after
 /// its handler returned. <see cref="RabbitMqDelivery.CancellationToken"/> is cancelled once the broker
 /// has taken the consumer's unacknowledged deliveries back: its channel died, or the consumer was
-/// cancelled for holding one past the broker's <c>consumer_timeout</c>.
+/// cancelled for holding one past the broker's <c>consumer_timeout</c>. Never for one whose queue has been
+/// deleted (<see cref="IsOnlyCopy"/>).
 /// </summary>
 internal sealed record RabbitMqDelivery(
     string ConsumerTag,
@@ -462,4 +519,23 @@ internal sealed record RabbitMqDelivery(
     string RoutingKey,
     IReadOnlyBasicProperties BasicProperties,
     ReadOnlyMemory<byte> Body,
-    CancellationToken CancellationToken);
+    CancellationToken CancellationToken)
+{
+    /// <summary>The consumer that received it.</summary>
+    public RabbitMqDeliveryPump? Source { get; init; }
+
+    /// <summary>
+    /// Set while only an alarm keeps the delivery from the park queue: the failure it is parked for. When its turn
+    /// comes again it is parked and not run.
+    /// </summary>
+    public Exception? ToBeParkedFor { get; set; }
+
+    /// <summary>The copy that went out before the broker blocked the connection, if one did. It is not confirmed yet.</summary>
+    public Task? SentCopy { get; set; }
+
+    /// <summary>
+    /// Its queue has been deleted under the consumer, so the broker has no copy left to deliver again: dropped
+    /// or requeued, the message is lost. Can turn true at any time while the delivery is here.
+    /// </summary>
+    public bool IsOnlyCopy => Source?.HoldsOnlyCopies == true;
+}

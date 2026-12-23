@@ -13,7 +13,8 @@ public static class PostgreSqlAsyncResponseChannelServiceCollectionExtensions
     /// <see cref="IAsyncResponsePublisher"/>, <see cref="IAsyncResponseSubscriber"/>, and
     /// <see cref="IRecoverableAsyncResponseSubscriber"/> — together with the durable PostgreSQL
     /// recovery-state store. The host must register a shared <see cref="Npgsql.NpgsqlDataSource"/>
-    /// singleton, typically from the application's existing PostgreSQL connection string.
+    /// singleton, typically from the application's existing PostgreSQL connection string. One with
+    /// several hosts is used on its primary.
     /// </summary>
     public static AsyncResponseRegistrationBuilder WithPostgreSqlChannel(
         this AsyncResponseRegistrationBuilder builder,

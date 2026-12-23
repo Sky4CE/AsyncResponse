@@ -843,14 +843,23 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
 
     private abstract class SubscriptionBase
     {
+        // The dispatch gate: free, held, or held with others in line for it (_line is not empty).
+        private const int GateFree = 0;
+        private const int GateHeld = 1;
+        private const int GateContended = 2;
+
+        /// <summary>Stands in <see cref="_ended"/> for a wait that was over before anybody waited for that.</summary>
+        private static readonly TaskCompletionSource EndedUnobserved = CompletedSource();
+
         private readonly InMemoryAsyncResponseChannel _owner;
         private readonly Activity? _activity;
         private readonly object _cleanupSync = new();
-        private SemaphoreSlim? _dispatchWaiters;
+        private LinkedList<Place>? _line;
+        private WorkersInLine? _workers;
+        private TaskCompletionSource? _ended;
         private ITimer? _timeoutTimer;
         private Task? _cleanupTask;
-        private int _dispatching;
-        private int _dispatchWaiterCount;
+        private int _gate;
         private int _terminal;
         private int _cleanupStarted;
 
@@ -961,30 +970,34 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         }
 
         /// <summary>
-        /// Serializes every signal for one waiter. The uncontended path uses only an interlocked
-        /// owner bit; the semaphore is created lazily if concurrent publishers actually contend.
+        /// Serializes every signal for one waiter, in the order in which they arrive. The uncontended
+        /// path uses only the interlocked gate; the line behind it is created lazily if concurrent
+        /// publishers actually contend.
         /// <para>
-        /// <paramref name="cancellationToken"/> bounds the CALLER's wait, never the gate: a
-        /// publisher still queued for the gate leaves the queue (its signal is not dispatched),
-        /// and one whose signal is already running stops awaiting it while the gate stays held
-        /// until that dispatch finishes. The permit loop tolerates a waiter that leaves: its
-        /// count is decremented in the finally, and a permit released for it is consumed by the
-        /// next waiter's CAS retry.
+        /// The gate goes from its holder straight to the first in line and is never free in between.
+        /// Freed first, it could be taken by a dispose or a timeout that arrived after a response
+        /// already in line: that response was dropped, although its publish reported success.
+        /// </para>
+        /// <para>
+        /// The CALLER waits until its signal is through, until the wait is over, or until
+        /// <paramref name="cancellationToken"/> fires; the gate knows none of these limits. A signal
+        /// still in line is given up then, and one that is running keeps the gate until it is done.
+        /// The end of the wait has to count because the signal runs the application's completion
+        /// predicate: one that never returned held its publisher for good, and with it whatever that
+        /// serves — the subscriber that reads every response, or the only worker of the in-memory
+        /// transport.
         /// </para>
         /// </summary>
         protected Task DispatchSerialAsync<TState>(
             TState state,
             Func<SubscriptionBase, TState, Task> dispatch,
             CancellationToken cancellationToken = default)
-        {
-            if (Interlocked.CompareExchange(ref _dispatching, 1, 0) != 0)
-                return WaitAndDispatchAsync(this, state, dispatch, cancellationToken);
+            => TryEnterGate()
+                ? DispatchHoldingGate(state, dispatch, cancellationToken)
+                : WaitAndDispatchAsync(this, state, dispatch, cancellationToken);
 
-            return DispatchHoldingGate(state, dispatch, cancellationToken);
-        }
-
-        // Runs the dispatch under the already-acquired gate and releases the gate when the
-        // dispatch finishes, whoever is still awaiting it.
+        // Runs the dispatch under the already-acquired gate and leaves the gate when the dispatch
+        // finishes, whoever is still awaiting it.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private Task DispatchHoldingGate<TState>(
             TState state,
@@ -998,18 +1011,17 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             }
             catch
             {
-                ReleaseDispatch();
+                LeaveGate();
                 throw;
             }
 
             if (task.IsCompletedSuccessfully)
             {
-                ReleaseDispatch();
+                LeaveGate();
                 return task;
             }
 
-            var released = ReleaseAfterDispatchAsync(this, task);
-            return cancellationToken.CanBeCanceled ? released.WaitAsync(cancellationToken) : released;
+            return AwaitDispatchAsync(LeaveGateAfterAsync(this, task), Ended, cancellationToken);
         }
 
         private static async Task WaitAndDispatchAsync<TState>(
@@ -1018,24 +1030,47 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             Func<SubscriptionBase, TState, Task> dispatch,
             CancellationToken cancellationToken)
         {
-            Interlocked.Increment(ref subscription._dispatchWaiterCount);
-            try
+            if (subscription.JoinLine() is { } place)
             {
-                var waiters = LazyInitializer.EnsureInitialized(
-                    ref subscription._dispatchWaiters,
-                    static () => new SemaphoreSlim(0));
-                while (Interlocked.CompareExchange(ref subscription._dispatching, 1, 0) != 0)
-                    await waiters.WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                Interlocked.Decrement(ref subscription._dispatchWaiterCount);
+                try
+                {
+                    var turn = Task.WhenAny(place.Value.Task, subscription.Ended);
+
+                    // Another wait's predicate stands here for everyone who waits for it in turn. Once one of
+                    // them is a worker, this place holds up a worker, too. Not before: the job of the predicate
+                    // ahead would go to the overflow without need, and past its bound be refused.
+                    if (InMemoryWorkerTransport.InJobScope.Predicate is { } publishing
+                        && await Task.WhenAny(turn, publishing.WorkerWaits).WaitAsync(cancellationToken).ConfigureAwait(false) != turn)
+                    {
+                        subscription.CountAsWorkers(place);
+                    }
+
+                    await turn.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Reported as not dispatched, so a turn that came in the same instant is passed on.
+                    if (!subscription.LeaveLine(place))
+                        subscription.LeaveGate();
+                    throw;
+                }
+
+                // Still in line: the wait is over, and nobody is left to dispatch to.
+                if (subscription.LeaveLine(place))
+                    return;
             }
 
             await subscription.DispatchHoldingGate(state, dispatch, cancellationToken).ConfigureAwait(false);
         }
 
-        private static async Task ReleaseAfterDispatchAsync(SubscriptionBase subscription, Task task)
+        private static async Task AwaitDispatchAsync(Task dispatched, Task ended, CancellationToken cancellationToken)
+        {
+            var first = await Task.WhenAny(dispatched, ended).WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (ReferenceEquals(first, dispatched))
+                await dispatched.ConfigureAwait(false);
+        }
+
+        private static async Task LeaveGateAfterAsync(SubscriptionBase subscription, Task task)
         {
             try
             {
@@ -1043,20 +1078,201 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             }
             finally
             {
-                subscription.ReleaseDispatch();
+                subscription.LeaveGate();
             }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ReleaseDispatch()
+        private bool TryEnterGate()
+            => Interlocked.CompareExchange(ref _gate, GateHeld, GateFree) == GateFree;
+
+        /// <summary>A place in line for the gate, completed when its turn has come.</summary>
+        private sealed class Place(bool isWorkers) : TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
         {
-            // Full fence, not Volatile.Write: the release-store/acquire-load pair below is a
-            // StoreLoad sequence, which x86-64 (and ARM) may reorder — the waiter-count read
-            // could execute before the flag store drains, miss a waiter that parked in between,
-            // and skip the Release, leaving _dispatching == 0 with a parked waiter and no permit.
-            Interlocked.Exchange(ref _dispatching, 0);
-            if (Volatile.Read(ref _dispatchWaiterCount) > 0)
-                Volatile.Read(ref _dispatchWaiters)?.Release();
+            /// <summary>
+            /// Whether a worker is held up until this turn: the signal comes from a running job, or from a
+            /// predicate that a worker waits for.
+            /// </summary>
+            public bool IsWorkers { get; set; } = isWorkers;
+        }
+
+        /// <summary>
+        /// Whether workers stand in line, for the predicate that holds them up to ask. An object of its own,
+        /// because the predicate's flow keeps it: a delayed job that it enqueues, or a wait that it arms, would
+        /// otherwise keep this wait and its payload in memory.
+        /// </summary>
+        private sealed class WorkersInLine : InMemoryWorkerTransport.IPredicateFlow
+        {
+            private readonly object _sync = new();
+            private int _count;
+            private TaskCompletionSource? _came;
+
+            /// <inheritdoc />
+            public Task WorkerWaits
+            {
+                get
+                {
+                    lock (_sync)
+                    {
+                        return _count > 0
+                            ? Task.CompletedTask
+                            : (_came ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                    }
+                }
+            }
+
+            public void Add()
+            {
+                lock (_sync)
+                {
+                    _count++;
+                    _came?.TrySetResult();
+                    _came = null;
+                }
+            }
+
+            public void Remove()
+            {
+                lock (_sync)
+                    _count--;
+            }
+        }
+
+        /// <summary>
+        /// A predicate that publishes to another wait runs the predicate of that one as well, and whoever
+        /// waits for the one waits for both.
+        /// </summary>
+        private sealed class NestedPredicate(InMemoryWorkerTransport.IPredicateFlow inner, InMemoryWorkerTransport.IPredicateFlow outer)
+            : InMemoryWorkerTransport.IPredicateFlow
+        {
+            /// <inheritdoc />
+            public Task WorkerWaits => Task.WhenAny(inner.WorkerWaits, outer.WorkerWaits);
+        }
+
+        private WorkersInLine Workers => LazyInitializer.EnsureInitialized(ref _workers, static () => new WorkersInLine());
+
+        /// <summary>
+        /// Marks the flow a completion predicate is about to run on, inside the wait's own context, with what
+        /// the publisher's flow is. A job the predicate enqueues must not wait for room in the queue when that
+        /// flow is the worker that would have to make it, nor when a worker waits for the predicate. The latter
+        /// may turn out only while the predicate runs, so the transport is told whom to ask.
+        /// </summary>
+        /// <param name="insideJob">Whether the publisher's flow is a worker's.</param>
+        /// <param name="publishing">The predicate of another wait that is publishing, if it is one.</param>
+        protected void MarkPredicate(bool insideJob, InMemoryWorkerTransport.IPredicateFlow? publishing)
+        {
+            if (insideJob)
+                InMemoryWorkerTransport.InJobScope.StayActive();
+            else
+                InMemoryWorkerTransport.InJobScope.EnterPredicate(publishing is null ? Workers : new NestedPredicate(Workers, publishing));
+        }
+
+        /// <summary>Takes the last place in line for the gate; <c>null</c> when it was free after all and is the caller's now.</summary>
+        private LinkedListNode<Place>? JoinLine()
+        {
+            var line = LazyInitializer.EnsureInitialized(ref _line, static () => new LinkedList<Place>());
+            lock (line)
+            {
+                while (!TryEnterGate())
+                {
+                    // Tells the holder to hand over, unless it left between the two looks.
+                    if (Interlocked.CompareExchange(ref _gate, GateContended, GateHeld) != GateFree)
+                    {
+                        var place = line.AddLast(new Place(InMemoryWorkerTransport.InJobScope.IsActive));
+                        if (place.Value.IsWorkers)
+                            Workers.Add();
+                        return place;
+                    }
+                }
+
+                return null;
+            }
+        }
+
+        /// <summary>Gives up a place in line; <c>false</c> when its turn had come already, and the gate is the caller's.</summary>
+        private bool LeaveLine(LinkedListNode<Place> place)
+        {
+            var line = _line!;
+            lock (line)
+            {
+                if (place.List is null)
+                    return false;
+
+                TakeOut(place);
+                if (line.Count == 0)
+                    Volatile.Write(ref _gate, GateHeld);
+                return true;
+            }
+        }
+
+        /// <summary>Counts a place as a worker's from now on, unless its turn has come.</summary>
+        private void CountAsWorkers(LinkedListNode<Place> place)
+        {
+            lock (_line!)
+            {
+                if (place.List is null)
+                    return;
+
+                place.Value.IsWorkers = true;
+                Workers.Add();
+            }
+        }
+
+        private void TakeOut(LinkedListNode<Place> place)
+        {
+            place.List!.Remove(place);
+            if (place.Value.IsWorkers)
+                Workers.Remove();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void LeaveGate()
+        {
+            if (Interlocked.CompareExchange(ref _gate, GateFree, GateHeld) != GateHeld)
+                HandGateOver();
+        }
+
+        private void HandGateOver()
+        {
+            // Under the lock the gate is this caller's to set: only its holder can free it, and the
+            // two states of a held gate change under the same lock.
+            var line = _line!;
+            LinkedListNode<Place>? next;
+            lock (line)
+            {
+                next = line.First;
+                if (next is not null)
+                    TakeOut(next);
+                Volatile.Write(ref _gate, next is null ? GateFree : line.Count == 0 ? GateHeld : GateContended);
+            }
+
+            next?.Value.SetResult();
+        }
+
+        /// <summary>
+        /// Completes once the wait is over, whatever ended it, and its cleanup is through: a publisher
+        /// that returns then finds the registration and the subscription gone, as after its own delivery.
+        /// </summary>
+        private Task Ended
+        {
+            get
+            {
+                if (Volatile.Read(ref _ended) is { } known)
+                    return known.Task;
+
+                var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                return (Interlocked.CompareExchange(ref _ended, created, null) ?? created).Task;
+            }
+        }
+
+        private void MarkEnded()
+            => Interlocked.CompareExchange(ref _ended, EndedUnobserved, null)?.TrySetResult();
+
+        private static TaskCompletionSource CompletedSource()
+        {
+            var source = new TaskCompletionSource();
+            source.SetResult();
+            return source;
         }
 
         /// <summary>Runs subscription, recovery-state, timeout, and activity cleanup once.</summary>
@@ -1188,10 +1404,17 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             }
             finally
             {
-                _owner.RemoveSubscription(CorrelationId, Id);
-                if (Volatile.Read(ref _timeoutTimer) is { } timer)
-                    await timer.DisposeAsync().ConfigureAwait(false);
-                AsyncResponseDiagnostics.StopActivity(_activity);
+                try
+                {
+                    _owner.RemoveSubscription(CorrelationId, Id);
+                    if (Volatile.Read(ref _timeoutTimer) is { } timer)
+                        await timer.DisposeAsync().ConfigureAwait(false);
+                    AsyncResponseDiagnostics.StopActivity(_activity);
+                }
+                finally
+                {
+                    MarkEnded();
+                }
             }
         }
 
@@ -1228,6 +1451,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                 await timer.DisposeAsync().ConfigureAwait(false);
 
             AsyncResponseDiagnostics.StopActivity(_activity);
+            MarkEnded();
         }
 
         /// <summary>The concrete waiter task, for judging how the wait ended.</summary>
@@ -1390,11 +1614,13 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                 return DispatchResponseCoreAsync(response, wireBytes);
 
             Task? dispatch = null;
+            var insideJob = InMemoryWorkerTransport.InJobScope.IsActive;
+            var publishing = InMemoryWorkerTransport.InJobScope.Predicate;
             ExecutionContext.Run(
                 _capturedContext,
                 _ =>
                 {
-                    EnterWaitContext();
+                    EnterWaitContext(insideJob, publishing);
                     dispatch = DispatchResponseCoreAsync(response, wireBytes);
                 },
                 null);
@@ -1417,11 +1643,13 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                 return DispatchRawJsonResponseCoreAsync(response);
 
             Task? dispatch = null;
+            var insideJob = InMemoryWorkerTransport.InJobScope.IsActive;
+            var publishing = InMemoryWorkerTransport.InJobScope.Predicate;
             ExecutionContext.Run(
                 _capturedContext,
                 _ =>
                 {
-                    EnterWaitContext();
+                    EnterWaitContext(insideJob, publishing);
                     dispatch = DispatchRawJsonResponseCoreAsync(response);
                 },
                 null);
@@ -1432,7 +1660,11 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         // the captured context holds the caller's ambient id, so a job the predicate enqueues would
         // otherwise be stamped with that one, or with none. Set inside the Run above and never
         // reset, because Run puts the publisher's context back when it returns.
-        private void EnterWaitContext() => AsyncResponseContext.SetCorrelationId(CorrelationId);
+        private void EnterWaitContext(bool insideJob, InMemoryWorkerTransport.IPredicateFlow? publishing)
+        {
+            AsyncResponseContext.SetCorrelationId(CorrelationId);
+            MarkPredicate(insideJob, publishing);
+        }
 
         private Task DispatchResponseCoreAsync(object? response, byte[]? wireBytes)
         {

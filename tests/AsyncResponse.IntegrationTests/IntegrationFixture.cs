@@ -1,6 +1,8 @@
 using Aspire.Hosting;
+using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Testing;
 using AsyncResponse.Conformance;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace AsyncResponse.IntegrationTests;
@@ -58,6 +60,8 @@ public abstract class IntegrationFixture : IAsyncLifetime
     public HttpClient NatsEarlyAckClient { get; private protected set; } = null!;
     /// <summary>StackExchange.Redis configuration for the fixture's Redis (used by Direct-style tests).</summary>
     public string RedisConnectionString { get; private protected set; } = null!;
+    /// <summary>host:port of the one-node Redis Cluster, when the batch declared it. It has neither password nor TLS.</summary>
+    public string RedisClusterEndPoint { get; private protected set; } = null!;
     /// <summary>NATS URL for the fixture's JetStream-enabled NATS server (used by Direct-style tests).</summary>
     public string NatsConnectionString { get; private protected set; } = null!;
     public HttpClient PostgreSqlClient { get; private protected set; } = null!;
@@ -175,26 +179,61 @@ public abstract class IntegrationFixture : IAsyncLifetime
 
     /// <summary>
     /// Waits for each sample app's <c>/alive</c> probe, then hands back a client per app and resets
-    /// its test state. Waiting for an app the batch did not declare hangs until the startup timeout,
-    /// so the names here must match what the AppHost's branch for this batch actually added.
+    /// its test state. The names must match what the AppHost's branch for this batch actually added.
+    /// <para>
+    /// CI retries a batch whose fixture failed, because a starved runner does that to containers. The
+    /// apps are the product: one that crashes, hangs or answers 500 is a real failure, so the exception
+    /// names it (<see cref="AppFailure"/>), and only it — the containers it depends on come first.
+    /// </para>
     /// </summary>
     private protected async Task<HttpClient[]> WireAppsAsync(params string[] names)
     {
+        var resources = App.Services.GetRequiredService<DistributedApplicationModel>().Resources;
         foreach (var name in names)
-            await App.ResourceNotifications.WaitForResourceHealthyAsync(name).WaitAsync(StartupTimeout);
+        {
+            var app = resources.SingleOrDefault(resource => resource.Name == name)
+                ?? throw new InvalidOperationException($"The AppHost declares no app '{name}' for batch '{Batch}'.");
+            foreach (var dependency in app.Annotations.OfType<WaitAnnotation>().Where(wait => wait.WaitType == WaitType.WaitUntilHealthy))
+                await App.ResourceNotifications.WaitForResourceHealthyAsync(dependency.Resource.Name).WaitAsync(StartupTimeout);
+
+            await OfAppAsync(name, "did not start", App.ResourceNotifications.WaitForResourceHealthyAsync(name));
+        }
 
         var clients = names.Select(name => App.CreateHttpClient(name)).ToArray();
-        foreach (var client in clients)
-            await ResetTestStateAsync(client).WaitAsync(StartupTimeout);
+        for (var i = 0; i < clients.Length; i++)
+            await OfAppAsync(names[i], "refused /test/reset", ResetTestStateAsync(clients[i]));
 
         return clients;
     }
+
+    private static async Task OfAppAsync(string name, string whatHappened, Task step)
+    {
+        try
+        {
+            await step.WaitAsync(StartupTimeout);
+        }
+        catch (Exception ex)
+        {
+            throw AppFailure(name, whatHappened, ex);
+        }
+    }
+
+    /// <summary>
+    /// The failure of a sample app. <c>scripts/ci-retryable-failure.sh</c> reads this text in the job's
+    /// log and takes it for a real failure, unless the app's own output says that its port was taken.
+    /// </summary>
+    internal static InvalidOperationException AppFailure(string name, string whatHappened, Exception cause)
+        => new($"SUT app '{name}' {whatHappened}: {cause.Message}", cause);
 
     private protected async Task WireRedisConnectionStringAsync()
         // AddRedis is a full Aspire resource, so ask it for its connection string (it may carry a
         // password) rather than composing one from the endpoint.
         => RedisConnectionString = await App.GetConnectionStringAsync("redis")
             ?? throw new InvalidOperationException("The Aspire 'redis' resource reported no connection string.");
+
+    // An address, not "localhost": the node announces it, and the client compares what it is told with what it dialled.
+    private protected void WireRedisClusterEndPoint()
+        => RedisClusterEndPoint = $"127.0.0.1:{App.GetEndpoint("redis-cluster", "redis").Port}";
 
     private protected void WireNatsConnectionString()
     {

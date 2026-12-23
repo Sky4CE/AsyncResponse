@@ -212,6 +212,54 @@ public static class AsyncResponseTypeResolution
     }
 
     /// <summary>
+    /// Takes a persisted name apart far enough to judge what resolving it would BUILD. A plain name
+    /// builds nothing: <c>true</c>, and no <paramref name="definitionName"/>. A generic type with its
+    /// arguments builds that instantiation, which the runtime then keeps for good: <c>true</c>, with
+    /// the name of its definition, which can be looked up first. <c>false</c> for an array, which is
+    /// no payload and no service, and for brackets that do not close.
+    /// </summary>
+    internal static bool TryGetGenericDefinitionName(string fullName, out string? definitionName)
+    {
+        definitionName = null;
+        var open = fullName.IndexOf('[');
+        if (open < 0)
+            return true;
+
+        // `[]`, `[,]`, `[*]`: an array rank directly on the named type.
+        if (open + 1 >= fullName.Length || fullName[open + 1] is ']' or ',' or '*')
+            return false;
+
+        // The generic argument list: find its matching close (the callers hold the name to the
+        // resolution limits first, so this single pass is bounded).
+        var depth = 0;
+        var close = -1;
+        for (var index = open; index < fullName.Length; index++)
+        {
+            if (fullName[index] == '[')
+            {
+                depth++;
+            }
+            else if (fullName[index] == ']' && --depth == 0)
+            {
+                close = index;
+                break;
+            }
+        }
+
+        if (close < 0)
+            return false;
+
+        // What may follow is only the outer assembly qualifier, kept so the definition resolves from
+        // the same assembly the full name names; another bracket is an array of the instantiation.
+        var rest = fullName.AsSpan(close + 1);
+        if (rest.TrimStart().StartsWith("[", StringComparison.Ordinal))
+            return false;
+
+        definitionName = string.Concat(fullName.AsSpan(0, open), rest);
+        return true;
+    }
+
+    /// <summary>
     /// A persisted type name as it may appear in a log line or an exception message. Within the
     /// resolution limits it is the whole name — so an ordinary name reads exactly as before — with
     /// control characters and unpaired surrogates escaped; past them it is a short escaped excerpt

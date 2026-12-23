@@ -1,3 +1,4 @@
+using AsyncResponse.Internal;
 using StackExchange.Redis;
 
 namespace AsyncResponse.Transports.Redis;
@@ -93,6 +94,23 @@ internal interface IRedisStreamDatabase
         => StreamAddAsync(stream, values, maxLength: null, useApproximateMaxLength: false, cancellationToken);
 
     /// <summary>
+    /// <see cref="StreamAddAsync"/> with the identity of <see cref="StreamAddOnceAsync"/>: an attempt that
+    /// finds the marker of an earlier one appends nothing and returns <see cref="RedisValue.Null"/>. For an
+    /// entry that is written again after a failure and must not be there twice, in a stream whose oldest
+    /// entries make room. Carries a non-idempotent pass-through default so out-of-package fakes keep
+    /// compiling.
+    /// </summary>
+    Task<RedisValue> StreamAddTrimmedOnceAsync(
+        RedisKey stream,
+        RedisKey dedupKey,
+        TimeSpan dedupTtl,
+        NameValueEntry[] values,
+        long? maxLength,
+        bool useApproximateMaxLength,
+        CancellationToken cancellationToken)
+        => StreamAddAsync(stream, values, maxLength, useApproximateMaxLength, cancellationToken);
+
+    /// <summary>
     /// Settles a worker entry for good: XACK and XDEL in one server-side step, so a settled job
     /// leaves the stream at once and the worker stream holds only unsettled work (NATS
     /// work-queue retention parity) — <see cref="StreamAddOnceAsync"/>'s capacity counts entries,
@@ -181,6 +199,25 @@ internal sealed class RedisStreamDatabaseAdapter(IDatabase _database, TimeSpan _
         end
         local command = {KEYS[1], '*'}
         for i = 5, #ARGV do table.insert(command, ARGV[i]) end
+        local id = redis.call('XADD', unpack(command))
+        redis.call('SET', KEYS[2], id, 'PX', ARGV[1])
+        return id
+        """;
+
+    // The marker and its order as above. ARGV: [1] marker TTL (ms), [2] MAXLEN or '' (not trimmed),
+    // [3] '~' or '=', [4..] the entry's field/value pairs.
+    internal const string AppendTrimmedOnceScript = """
+        if redis.call('EXISTS', KEYS[2]) == 1 then
+            return false
+        end
+        local command = {KEYS[1]}
+        if ARGV[2] ~= '' then
+            table.insert(command, 'MAXLEN')
+            table.insert(command, ARGV[3])
+            table.insert(command, ARGV[2])
+        end
+        table.insert(command, '*')
+        for i = 4, #ARGV do table.insert(command, ARGV[i]) end
         local id = redis.call('XADD', unpack(command))
         redis.call('SET', KEYS[2], id, 'PX', ARGV[1])
         return id
@@ -310,6 +347,33 @@ internal sealed class RedisStreamDatabaseAdapter(IDatabase _database, TimeSpan _
         }
 
         return RedisValue.Null;
+    }
+
+    /// <summary>Runs the StreamAddTrimmedOnceAsync operation.</summary>
+    public async Task<RedisValue> StreamAddTrimmedOnceAsync(
+        RedisKey stream,
+        RedisKey dedupKey,
+        TimeSpan dedupTtl,
+        NameValueEntry[] values,
+        long? maxLength,
+        bool useApproximateMaxLength,
+        CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(dedupTtl, TimeSpan.Zero);
+        var args = new RedisValue[3 + values.Length * 2];
+        args[0] = checked((long)Math.Ceiling(dedupTtl.TotalMilliseconds));
+        args[1] = ToInt32MaxLength(maxLength) is { } limit ? limit : RedisValue.EmptyString;
+        args[2] = useApproximateMaxLength ? "~" : "=";
+        for (var i = 0; i < values.Length; i++)
+        {
+            args[3 + i * 2] = values[i].Name;
+            args[4 + i * 2] = values[i].Value;
+        }
+
+        return (RedisValue)await WithCancellation(
+            static (database, s) => database.ScriptEvaluateAsync(AppendTrimmedOnceScript, [s.stream, s.dedupKey], s.args),
+            (stream, dedupKey, args),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Whether <paramref name="exception"/> is the append script's full-stream refusal.</summary>
@@ -499,10 +563,19 @@ internal static class RedisTransportRetry
         => AsyncResponseRetry.ExecuteAsync(action, IsTransient, maxAttempts, baseDelay, maxDelay, cancellationToken);
 
     /// <summary>
+    /// How long a dedup marker has to live: longer than the whole retry window — attempts × (operation
+    /// timeout + longest backoff) — so that a late retry still finds it. Twice that, then it is garbage
+    /// and expires. About 66 s at the defaults.
+    /// </summary>
+    public static TimeSpan DedupTtl(RedisAsyncResponseTransportOptions options)
+        => TimeSpan.FromTicks((options.OperationTimeout + options.PublishRetryMaxDelay).Ticks * Math.Max(1, options.PublishMaxAttempts) * 2);
+
+    /// <summary>
     /// Whether a failed publish is worth retrying. Besides lost connections and timeouts, that is
     /// the server errors a cluster in transition answers with — TRYAGAIN (the idempotent append is
     /// a two-key script, refused while its slot migrates with only one key moved), CLUSTERDOWN,
-    /// LOADING, MASTERDOWN and READONLY (a failover in progress): the server raises them BEFORE
+    /// LOADING, MASTERDOWN and READONLY (a failover in progress) — and BUSY, while somebody's script
+    /// blocks the server: it raises them BEFORE
     /// running anything, and the append is keyed by its dedup marker, so a retry cannot apply it
     /// twice. Read as permanent, every publish in a migration or failover window failed at once.
     /// The append script's full-stream refusal is retried too (NATS parity: JetStream answers a
@@ -514,13 +587,6 @@ internal static class RedisTransportRetry
         => exception is RedisConnectionException
             or RedisTimeoutException
             or TimeoutException
-            or RedisServerException
-            {
-                Kind: RedisErrorKind.TryAgain
-                    or RedisErrorKind.ClusterDown
-                    or RedisErrorKind.Loading
-                    or RedisErrorKind.MasterDown
-                    or RedisErrorKind.ReadOnly
-            }
+            || RedisReplies.IsTransient(exception)
             || exception is RedisServerException server && RedisStreamDatabaseAdapter.IsStreamFull(server);
 }

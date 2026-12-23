@@ -41,6 +41,7 @@ public sealed class Round65FlowExecTests
         await using var harness = await StartHarnessAsync<BestEffortFlow>();
         var run = await harness.StartFlowAsync<BestEffortFlow, LateInput>(new LateInput(1), "r65-best-effort-restart");
         var cid = await run.WaitForAwaitingStepAsync("lineage");
+        var firstRegistration = await RegistrationAsync(harness, cid);
 
         // A redeploy while the step waits: the first incarnation's recovery registration survives.
         await harness.Engine.SimulateRestartAsync();
@@ -53,7 +54,7 @@ public sealed class Round65FlowExecTests
         var mid = await run.GetStateAsync();
         Assert.True(mid!.Steps!["lineage"].Faulted);
         Assert.Equal(cid, mid.Steps["lineage"].PendingCorrelationId);
-        Assert.NotEmpty(await harness.Engine.Services.GetRequiredService<IRecoveryStateStore>().GetAllAsync(cid));
+        await PutBackAsync(harness, firstRegistration);
 
         // The remote job fails late, 45 minutes in.
         await harness.Engine.PublishExceptionAsync(new InvalidOperationException("DAG failed late"), cid);
@@ -119,6 +120,7 @@ public sealed class Round65FlowExecTests
         });
         var run = await harness.StartFlowAsync<StrictFlow, LateInput>(new LateInput(2), "r65-strict-backoff");
         var cid = await run.WaitForAwaitingStepAsync("lineage");
+        var firstRegistration = await RegistrationAsync(harness, cid);
         await harness.Engine.SimulateRestartAsync();
         await run.ResumeAsync();
         Assert.Equal(cid, await run.WaitForAwaitingStepAsync("lineage"));
@@ -133,6 +135,7 @@ public sealed class Round65FlowExecTests
         var faulted = await run.GetStateAsync();
         Assert.Equal(FlowRunStatus.Running, faulted!.Status);
         Assert.Equal(cid, faulted.Steps!["lineage"].PendingCorrelationId);
+        await PutBackAsync(harness, firstRegistration);
 
         await harness.Engine.PublishExceptionAsync(new InvalidOperationException("DAG failed late"), cid);
         Assert.Equal(FlowRunStatus.Running, (await run.GetStateAsync())!.Status);
@@ -149,6 +152,16 @@ public sealed class Round65FlowExecTests
         Assert.Equal(FlowRunStatus.Succeeded, await run.WaitForFinishedAsync());
         Assert.Equal(2, StrictFlow.Triggers(run.FlowId));
     }
+
+    private static async Task<RecoveryState> RegistrationAsync(FlowTestHarness harness, string correlationId)
+        => Assert.Single(await harness.Engine.Services.GetRequiredService<IRecoveryStateStore>().GetAllAsync(correlationId));
+
+    /// <summary>
+    /// Puts a dead process's registration back. The execution that takes the wait up again clears it
+    /// away, but only as well as it can: these tests are about a run where it could not.
+    /// </summary>
+    private static Task PutBackAsync(FlowTestHarness harness, RecoveryState registration)
+        => harness.Engine.Services.GetRequiredService<IRecoveryStateStore>().SaveAsync(registration.CorrelationId!, registration, TimeSpan.FromDays(1));
 
     /// <summary>
     /// The executor's two lost-subscriber targets, directly. A late RESPONSE for a step that

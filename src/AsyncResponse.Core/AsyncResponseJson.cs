@@ -222,7 +222,8 @@ internal static class AsyncResponseJson
                     ? $"No JSON metadata is available for '{type}'. This app runs without reflection-based " +
                       "System.Text.Json (trimmed/Native AOT), so payload types must be registered at startup: " +
                       $"declare [JsonSerializable(typeof({type.Name}))] on a JsonSerializerContext and call " +
-                      $"{RegisterResolverCall}(YourContext.Default)."
+                      $"{RegisterResolverCall}(YourContext.Default) before the host starts. A registration made after " +
+                      "the type was first used has no effect."
                     : $"No JSON metadata is available for '{type}' — the inner exception says why. {ReflectionEnabledAdvice}",
                 ex);
             guidance.Data[RegistrationGuidanceMarker] = true;
@@ -304,9 +305,10 @@ internal static class AsyncResponseJson
 
     /// <summary>
     /// Library wire types first (their contract is fixed and must not be overridden), then
-    /// user-registered resolvers, then the reflection fallback when available. Consulting the
-    /// live registration snapshot per lookup lets startup-time registration order be forgiving;
-    /// results are cached per options instance by the serializer itself.
+    /// user-registered resolvers, then the reflection fallback when available. The registrations are
+    /// read per lookup, so a resolver may be registered after the library was first used, but not
+    /// after a type of its own was: the serializer caches the answer for each type per options
+    /// instance, and "none" is an answer too.
     /// </summary>
     private sealed class ChainResolver : IJsonTypeInfoResolver
     {

@@ -34,6 +34,8 @@
        channels it can reach (the container-backed channels here; in-memory over there). -->
   <ItemGroup>
     <Compile Include="..\Shared\ChannelConformanceSuite.cs" Link="Shared\ChannelConformanceSuite.cs" />
+    <!-- A TCP relay that can drop, refuse or silence connections: outages for tests that use a real client library. -->
+    <Compile Include="..\Shared\FaultProxy.cs" Link="Shared\FaultProxy.cs" />
   </ItemGroup>
 
   <!-- The provider cross product (channel x transport x durable-flow store). ProviderMatrix.cs

@@ -52,6 +52,12 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     private readonly Task[]? _backgroundWorkers;
     private readonly CancellationTokenSource? _backgroundCts;
 
+    // The already-ACKed jobs that the background workers have taken from the queue and are not done with, and
+    // those of them that would be lost with the process: the handler still runs, or its failure is not on
+    // record yet. The rest are only being reported to OnBackgroundFailure.
+    private int _inHand;
+    private int _withoutRecord;
+
     protected DbMessageDispatcherBase(
         Func<DbTransportDelivery, CancellationToken, Task> handler,
         DbTransportOptions options,
@@ -173,7 +179,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     s.Self._providerName,
                     s.Delivery.Queue,
                     s.Self._role));
-                await NakSwallowingFailureAsync(delivery).ConfigureAwait(false);
+                await NakSwallowingFailureAsync(delivery, cancellationToken).ConfigureAwait(false);
             }
 
             return;
@@ -243,7 +249,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            await HandleFailureAsync(delivery, ex).ConfigureAwait(false);
+            await HandleFailureAsync(delivery, ex, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -255,7 +261,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         // logged; the claim's lease lapses on its own and at-least-once redelivery applies.
         try
         {
-            await SettleAsync(delivery, nakDelay: null).ConfigureAwait(false);
+            await SettleAsync(delivery, nakDelay: null, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -608,7 +614,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         // lease lapses and at-least-once redelivery applies.
         try
         {
-            await SettleAsync(delivery, nakDelay: null).ConfigureAwait(false);
+            await SettleAsync(delivery, nakDelay: null, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -640,9 +646,11 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     /// </summary>
     protected virtual bool IsTransientSettlementFault(Exception exception) => exception is TimeoutException;
 
-    private const int SettlementMaxAttempts = 4;
     private static readonly TimeSpan SettlementRetryBaseDelay = TimeSpan.FromMilliseconds(50);
-    private static readonly TimeSpan SettlementRetryMaxDelay = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan SettlementRetryMaxDelay = TimeSpan.FromSeconds(1);
+
+    // How long a settlement may fail before a Warning says so. A blip is over by then.
+    private static readonly TimeSpan SettlementQuietTime = TimeSpan.FromSeconds(5);
 
     /// <summary>
     /// ACKs (<paramref name="nakDelay"/> null) or NAKs the claim, retrying a transient fault.
@@ -654,10 +662,17 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     /// peer) claimed and ran it again. Retrying is safe because both statements are fenced on
     /// <c>lock_id</c> and idempotent: a retry after a commit whose reply was lost, or after a peer
     /// re-claimed the row, matches nothing. Each attempt opens a fresh connection (the stores rent
-    /// one per statement). Bounded twice: at most <see cref="SettlementMaxAttempts"/> attempts, and
-    /// no retry is started once the elapsed time plus its backoff would pass a third of
-    /// <c>LockTimeout</c> — a healthy heartbeat leaves at least two thirds of the lease when the
-    /// handler ends, so the retries run while this subscriber still owns the row.
+    /// one per statement).
+    /// </para>
+    /// <para>
+    /// It goes on for one <c>LockTimeout</c>. The lease ends that long after its last renewal, which was
+    /// before the handler ended, so it is over by then. Given up earlier, over a failover of some seconds,
+    /// a finished job runs again, and after an early ACK beside itself. Trying on past the end of the lease
+    /// does no harm: the row keeps this claim's <c>lock_id</c> until somebody else takes it. Nothing is
+    /// claimed meanwhile, but a database that cannot be reached has nothing to give either. Once the
+    /// subscriber or the host is stopping it is a third of that, since the services that stop after this
+    /// one need the rest of the host's stop budget; a try that gets no answer is not waited for any longer
+    /// either (see <see cref="WaitForSettlementAsync"/>).
     /// </para>
     /// <para>
     /// Not used for <see cref="NakWhileStoppingAsync"/>: a release that fails while stopping only
@@ -665,30 +680,47 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     /// would spend the host's stop budget on that.
     /// </para>
     /// </summary>
-    private async Task SettleAsync(DbTransportDelivery delivery, TimeSpan? nakDelay)
+    private async Task SettleAsync(DbTransportDelivery delivery, TimeSpan? nakDelay, CancellationToken stopping)
     {
-        var budget = TimeSpan.FromTicks(_options.LockTimeout.Ticks / 3);
         var started = _timeProvider.GetTimestamp();
+        var said = false;
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                if (nakDelay is { } delay)
-                    await delivery.NakAsync(delay).ConfigureAwait(false);
-                else
-                    await delivery.AckAsync().ConfigureAwait(false);
+                await WaitForSettlementAsync(
+                    nakDelay is { } delay ? delivery.NakAsync(delay) : delivery.AckAsync(), started, stopping).ConfigureAwait(false);
                 return;
             }
-            catch (Exception ex) when (attempt < SettlementMaxAttempts)
+            catch (Exception ex)
             {
                 // Classified in the body, not the filter (AsyncResponseRetry's rule): a fault
                 // inside an exception filter is swallowed and reads as "not transient".
                 if (!IsTransientSettlementFault(ex))
                     throw;
 
+                var budget = stopping.IsCancellationRequested || _hostStopping.IsCancellationRequested
+                    ? SettlementStopBudget
+                    : _options.LockTimeout;
                 var wait = AsyncResponseRetry.Backoff(attempt, SettlementRetryBaseDelay, SettlementRetryMaxDelay);
-                if (_timeProvider.GetElapsedTime(started) + wait >= budget)
+                var failing = _timeProvider.GetElapsedTime(started);
+                if (failing + wait >= budget)
                     throw;
+
+                if (!said && failing >= SettlementQuietTime)
+                {
+                    said = true;
+                    SafeLog.Try((Self: this, Delivery: delivery, Error: ex, Failing: failing, Budget: budget, Nak: nakDelay is not null), static s => s.Self._logger.LogWarning(
+                        s.Error,
+                        "{Settlement} of {Provider} message {MessageId} on queue {Queue} ({Role}) has been failing for {Elapsed}. It is repeated for up to {Budget} in all, and this subscriber claims nothing meanwhile.",
+                        s.Nak ? "The release" : "The ACK",
+                        s.Self._providerName,
+                        s.Delivery.Id,
+                        s.Delivery.Queue,
+                        s.Self._role,
+                        s.Failing,
+                        s.Budget));
+                }
 
                 SafeLog.Try((Self: this, Delivery: delivery, Error: ex, Attempt: attempt, Nak: nakDelay is not null), static s => s.Self._logger.LogDebug(
                     s.Error,
@@ -702,6 +734,41 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 await Task.Delay(wait, _timeProvider).ConfigureAwait(false);
             }
         }
+    }
+
+    /// <summary>What a settlement gets in all, counted from its first try, once the subscriber or the host is stopping.</summary>
+    private TimeSpan SettlementStopBudget => TimeSpan.FromTicks(_options.LockTimeout.Ticks / 3);
+
+    /// <summary>
+    /// Waits for one try of a settlement. The store ends it at a limit of its own, which knows nothing of a
+    /// stop. So from the moment the subscriber or the host is stopping, which may be in the middle of the
+    /// try, it is waited for only until <see cref="SettlementStopBudget"/> is used up. It is left running
+    /// then, and may still get through while the rest of the host stops.
+    /// </summary>
+    private async Task WaitForSettlementAsync(ValueTask settlement, long started, CancellationToken stopping)
+    {
+        if (settlement.IsCompleted)
+        {
+            await settlement.ConfigureAwait(false);
+            return;
+        }
+
+        var pending = settlement.AsTask();
+        using (var stop = CancellationTokenSource.CreateLinkedTokenSource(stopping, _hostStopping))
+            await pending.WaitAsync(stop.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (pending.IsCompleted)
+        {
+            await pending.ConfigureAwait(false);
+            return;
+        }
+
+        var left = SettlementStopBudget - _timeProvider.GetElapsedTime(started);
+        await BoundedCall.RunAsync(
+            _ => pending,
+            left > TimeSpan.Zero ? left : TimeSpan.Zero,
+            "The settlement by a stopping subscriber",
+            CancellationToken.None,
+            _timeProvider).ConfigureAwait(false);
     }
 
     // Releases a delivery this subscriber will not start because it is stopping (its own stop, the
@@ -733,6 +800,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         // failure is dead-lettered and surfaced below.
         await foreach (var delivery in _backgroundQueue!.Reader.ReadAllAsync().ConfigureAwait(false))
         {
+            // Both are counted down on every path below: each arm contains its own failures.
+            Interlocked.Increment(ref _inHand);
+            Interlocked.Increment(ref _withoutRecord);
+
             // Once the drain budget has lapsed, STOP executing (Redis/Pub-Sub parity). The token
             // below cannot stop the real handler — it is `_ingress.HandleWorkerMessageAsync(payload)`,
             // whose target takes no CancellationToken — so past the budget the loop kept starting
@@ -744,6 +815,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             if (cancellationToken.IsCancellationRequested)
             {
                 await RouteUnstartedAsync(delivery, DrainLapsed(), DrainLapsedReason).ConfigureAwait(false);
+                Interlocked.Decrement(ref _inHand);
                 continue;
             }
 
@@ -755,6 +827,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             try
             {
                 await ExecuteHandlerAsync(delivery, cancellationToken).ConfigureAwait(false);
+                Interlocked.Decrement(ref _withoutRecord);
             }
             catch (DurableFlowInterruptedException ex)
             {
@@ -794,6 +867,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     }
                 });
 
+                Interlocked.Decrement(ref _withoutRecord);
                 await InvokeBackgroundFailureAsync(delivery, ex).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -822,8 +896,11 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     }
                 });
 
+                Interlocked.Decrement(ref _withoutRecord);
                 await InvokeBackgroundFailureAsync(delivery, ex).ConfigureAwait(false);
             }
+
+            Interlocked.Decrement(ref _inHand);
         }
     }
 
@@ -836,6 +913,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     private async Task RouteUnstartedAsync(DbTransportDelivery delivery, OperationCanceledException notStarted, string why)
     {
         await BuryUnstartedAsync(delivery, notStarted, why, CancellationToken.None).ConfigureAwait(false);
+        Interlocked.Decrement(ref _withoutRecord);
         await InvokeBackgroundFailureAsync(delivery, notStarted).ConfigureAwait(false);
     }
 
@@ -897,7 +975,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         return buried && _options.DeadLetterEnabled;
     }
 
-    private async Task HandleFailureAsync(DbTransportDelivery delivery, Exception exception)
+    private async Task HandleFailureAsync(DbTransportDelivery delivery, Exception exception, CancellationToken stopping)
     {
         var maxAttempts = _subscriberOptions.MaxDeliveryAttempts;
         if (maxAttempts > 0 && delivery.Attempt >= maxAttempts)
@@ -943,7 +1021,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     s.Self._providerName,
                     s.Delivery.Queue,
                     s.Self._role));
-                await NakSwallowingFailureAsync(delivery).ConfigureAwait(false);
+                await NakSwallowingFailureAsync(delivery, stopping).ConfigureAwait(false);
             }
         }
         else
@@ -955,7 +1033,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 s.Delivery.Queue,
                 s.Self._role,
                 s.Delivery.Attempt));
-            await NakSwallowingFailureAsync(delivery).ConfigureAwait(false);
+            await NakSwallowingFailureAsync(delivery, stopping).ConfigureAwait(false);
         }
     }
 
@@ -997,11 +1075,11 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     // dispose the dispatcher mid-flight and dead-letter unrelated already-ACKed background work on
     // the way down. Swallow and log; the claim's lease lapses on its own and at-least-once
     // redelivery applies either way.
-    private async Task NakSwallowingFailureAsync(DbTransportDelivery delivery)
+    private async Task NakSwallowingFailureAsync(DbTransportDelivery delivery, CancellationToken stopping)
     {
         try
         {
-            await SettleAsync(delivery, _subscriberOptions.RedeliveryDelay).ConfigureAwait(false);
+            await SettleAsync(delivery, _subscriberOptions.RedeliveryDelay, stopping).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1068,23 +1146,27 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             await _backgroundCts!.CancelAsync().ConfigureAwait(false);
             // Each line of this drain claims a dead-letter copy only when one is written: with
             // DeadLetterEnabled = false the entries are only reported (RouteUnstartedAsync parity).
-            SafeLog.Try((Self: this, Budget: drainBudget), static s =>
+            SafeLog.Try((Self: this, Budget: drainBudget, Pending: _backgroundQueue.Reader.Count, Running: Volatile.Read(ref _inHand)), static s =>
             {
                 if (s.Self._options.DeadLetterEnabled)
                 {
                     s.Self._logger.LogWarning(
-                        "{Provider} background handlers for {Role} did not drain within {Timeout}; dead-lettering the entries still queued.",
+                        "{Provider} background handlers for {Role} did not drain within {Timeout}. Pending={PendingCount}, Running={RunningCount}. Dead-lettering the entries still queued; already-ACKed work that is still running may be interrupted by host shutdown.",
                         s.Self._providerName,
                         s.Self._role,
-                        s.Budget);
+                        s.Budget,
+                        s.Pending,
+                        s.Running);
                 }
                 else
                 {
                     s.Self._logger.LogWarning(
-                        "{Provider} background handlers for {Role} did not drain within {Timeout}; reporting the entries still queued to OnBackgroundFailure without a dead-letter copy (DeadLetterEnabled is false).",
+                        "{Provider} background handlers for {Role} did not drain within {Timeout}. Pending={PendingCount}, Running={RunningCount}. Reporting the entries still queued to OnBackgroundFailure without a dead-letter copy (DeadLetterEnabled is false); already-ACKed work that is still running may be interrupted by host shutdown.",
                         s.Self._providerName,
                         s.Self._role,
-                        s.Budget);
+                        s.Budget,
+                        s.Pending,
+                        s.Running);
                 }
             });
         }
@@ -1128,6 +1210,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
 
         LogUnrecorded(unrecorded + _backgroundQueue.Reader.Count, routingReserve);
+        LogStillRunning(Volatile.Read(ref _withoutRecord));
 
         // Workers still running hold the source's token, so it is disposed only once they have all
         // finished: at once when they have, otherwise off the shutdown path.
@@ -1247,6 +1330,25 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     }
 
     /// <summary>
+    /// The one Error for the already-ACKed jobs that outlive the stop. They run on for as long as the
+    /// process does, and what has not finished by then is gone: the row was deleted at enqueue, and no copy
+    /// is written beside a handler that may yet succeed. A job whose handler has failed is not among them:
+    /// its copy exists, or a line of its own says that there is none.
+    /// </summary>
+    private void LogStillRunning(int count)
+    {
+        if (count == 0)
+            return;
+
+        SafeLog.Try((Self: this, Count: count), static s => s.Self._logger.LogError(
+            "{Provider} dispatcher for {Role} stops with {Count} already-ACKed message(s) still being handled. Each is lost if the process exits before it is done: the early ACK deleted its {Unit}, and no dead-letter copy is written while the handler runs.",
+            s.Self._providerName,
+            s.Self._role,
+            s.Count,
+            s.Self._unitNoun));
+    }
+
+    /// <summary>
     /// Routes (dead-letter, then OnBackgroundFailure) every entry still queued when all background
     /// workers had finished before the drain budget lapsed, at least one of them by faulting;
     /// bounded by <paramref name="budget"/> like the rest of the drain. What the budget does not cover
@@ -1335,6 +1437,26 @@ internal static class DbCorrelationIdExtractor
 }
 
 /// <summary>
+/// The time limits of the calls that settle one claim: its ACK, its release. The first gets a quarter of
+/// the lease, so that a connection which has died without a word costs only a part of it; those after it
+/// half, for a server that answers, but slowly. At least 5 s, since a short lease says nothing about how
+/// long a busy server needs, and at most the 30 s of the SQL drivers' command timeout. The dispatcher
+/// repeats a call that is given up (see <c>DbMessageDispatcherBase.SettleAsync</c>), and <c>lock_id</c>
+/// makes the repetition harmless.
+/// </summary>
+internal sealed class DbSettlementLimits(TimeSpan lockTimeout)
+{
+    private int _calls;
+
+    /// <summary>The limit of the next call.</summary>
+    public TimeSpan Next()
+        => TimeSpan.FromTicks(Math.Clamp(
+            lockTimeout.Ticks / (Interlocked.Increment(ref _calls) == 1 ? 4 : 2),
+            5 * TimeSpan.TicksPerSecond,
+            30 * TimeSpan.TicksPerSecond));
+}
+
+/// <summary>
 /// The dead-letter retention prune every database transport runs after a publish: throttled to
 /// once per <see cref="Throttle"/> per store on the monotonic clock, drained in bounded batches
 /// under a budget, and guarded so it can never fail the publish it follows. The three stores had
@@ -1347,8 +1469,8 @@ internal static class DbCorrelationIdExtractor
 /// once that transaction has ended. As a part of the transaction, a failed delete would do harm that
 /// swallowing it does not undo (see <see cref="DbAmbientTransaction"/>). And on a session of its own
 /// it could wait for the locks the transaction holds until the caller ends it, while the caller waits
-/// for the publish: on SQL Server the publish's own insert is enough, as it locks the next key of the
-/// index, which may be that of a dead letter the prune deletes.
+/// for the publish: a dead letter the caller has touched, or on SQL Server an index key that its
+/// SERIALIZABLE reads have locked.
 /// </para>
 /// </summary>
 internal static class DbDeadLetterPrune
@@ -1458,6 +1580,56 @@ internal readonly struct DbAmbientTransaction
                 // throws. It is still the caller's scope.
                 return new DbAmbientTransaction(exists: true, transaction: null);
             }
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="open"/>, which opens a connection, so that the connection joins this
+    /// transaction even when the code has left the caller's thread since; just runs it when there is none.
+    /// <para>
+    /// Both drivers enlist a connection in the transaction that is ambient when its open begins. In a
+    /// scope without async flow that is the caller's only up to the first <c>await</c>: a publish that
+    /// had to wait for the startup DDL goes on where nothing is ambient, and its row would be committed
+    /// whatever becomes of the caller's transaction.
+    /// </para>
+    /// </summary>
+    public Task<TConnection> OpenJoinedAsync<TSource, TConnection>(
+        TSource source,
+        Func<TSource, CancellationToken, Task<TConnection>> open,
+        CancellationToken cancellationToken)
+    {
+        if (!Exists)
+            return open(source, cancellationToken);
+
+        // Still where the caller's scope is ambient. One that is complete already the driver refuses itself.
+        var here = Current;
+        if (here.Exists && (here._transaction is null || here._transaction.Equals(_transaction)))
+            return open(source, cancellationToken);
+
+        return _transaction is { } transaction
+            ? OpenInScopeOfAsync(transaction, source, open, cancellationToken)
+            : Task.FromException<TConnection>(new InvalidOperationException(
+                "The caller's TransactionScope was complete before this publish began, so the publish can no longer be part of it."));
+    }
+
+    private static async Task<TConnection> OpenInScopeOfAsync<TSource, TConnection>(
+        System.Transactions.Transaction transaction,
+        TSource source,
+        Func<TSource, CancellationToken, Task<TConnection>> open,
+        CancellationToken cancellationToken)
+    {
+        using var scope = new System.Transactions.TransactionScope(
+            transaction,
+            System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
+        try
+        {
+            return await open(source, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            // After a failed open too: a scope that is left incomplete rolls the whole transaction back,
+            // and that is for the caller to decide.
+            scope.Complete();
         }
     }
 

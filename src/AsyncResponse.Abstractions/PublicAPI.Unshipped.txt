@@ -389,6 +389,8 @@ AsyncResponse.FlowStateTooLargeException.MaxStateBytes.get -> long
 AsyncResponse.DurableFlowLeaseContendedException
 AsyncResponse.DurableFlowLeaseContendedException.DurableFlowLeaseContendedException(string! flowId, string! reason) -> void
 AsyncResponse.DurableFlowLeaseContendedException.FlowId.get -> string!
+AsyncResponse.DurableFlowLeaseContendedException.IsHeldByOwnJob.get -> bool
+AsyncResponse.DurableFlowLeaseContendedException.IsHeldByOwnJob.init -> void
 AsyncResponse.DurableFlowLeaseContendedException.Reason.get -> string!
 AsyncResponse.FlowLeaseObservation
 AsyncResponse.FlowLeaseObservation.ExpiresAtUtc.get -> System.DateTime?

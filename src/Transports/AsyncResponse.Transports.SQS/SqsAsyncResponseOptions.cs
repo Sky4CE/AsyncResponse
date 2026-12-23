@@ -166,8 +166,10 @@ public sealed class SqsAsyncResponseOptions
     /// subscriber stops); handing a batch's never-started messages back (visibility released to
     /// zero), which runs alongside that join — and on the renewal-free path too, so it is spent at
     /// stop with renewal off as well; and a failed message's retry-delay update waiting out a
-    /// renewal still in flight. Each completes in milliseconds when healthy; when one does not, it
-    /// is abandoned anyway, so keep this short — at shutdown one <c>ShutdownTimeout</c> counts
+    /// renewal still in flight. Once the subscriber is stopping, settling the message in hand (its
+    /// delete, or its retry delay) is bounded as well and shares one <c>ShutdownTimeout</c> with the
+    /// hand-back. Each completes in milliseconds when healthy; a call that does not is left running
+    /// and no longer waited for, so keep this short — at shutdown one <c>ShutdownTimeout</c> counts
     /// against the host's budget in either ack mode (see <see cref="HostShutdownTimeout"/>).
     /// Default: <c>5s</c>.
     /// </summary>

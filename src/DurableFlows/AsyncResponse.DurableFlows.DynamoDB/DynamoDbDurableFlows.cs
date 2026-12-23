@@ -4,6 +4,7 @@ using AsyncResponse;
 using AsyncResponse.DurableFlows.DynamoDB;
 using AsyncResponse.DurableFlows.Internal;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Globalization;
 
@@ -30,10 +31,11 @@ namespace Microsoft.Extensions.DependencyInjection
             builder.Services.TryAddSingleton(provider =>
             {
                 var options = provider.GetRequiredService<IOptions<DynamoDbDurableFlowOptions>>();
+                var logger = provider.GetService<ILogger<DynamoDbFlowStateStore>>();
                 var shared = provider.GetService<IAmazonDynamoDB>();
                 return shared is not null
-                    ? new DynamoDbFlowStateStore(shared, options)
-                    : new DynamoDbFlowStateStore(new AmazonDynamoDBClient(DynamoDbFlowStateStore.CreateClientConfig()), options, ownsClient: true);
+                    ? new DynamoDbFlowStateStore(shared, options) { Logger = logger }
+                    : new DynamoDbFlowStateStore(new AmazonDynamoDBClient(DynamoDbFlowStateStore.CreateClientConfig()), options, ownsClient: true) { Logger = logger };
             });
             return builder.WithDurableFlows<DynamoDbFlowStateStore, DynamoDbDurableFlowOptions>(configure);
         }
@@ -60,9 +62,9 @@ public sealed class DynamoDbDurableFlowOptions : DurableFlowOptions, IFlowStateS
 
     /// <summary>
     /// Enables DynamoDB TTL on the expiry attribute when auto-creating the table. With
-    /// <see cref="AutoCreateTable"/> off, the store still verifies at startup that the
-    /// operator-provisioned table has TTL enabled on the expiry attribute regardless of this
-    /// flag — TTL is the store's only cleanup mechanism.
+    /// <see cref="AutoCreateTable"/> off, the store still verifies, when the host starts and again
+    /// at first use, that the operator-provisioned table has TTL enabled on the expiry attribute
+    /// regardless of this flag — TTL is the store's only cleanup mechanism.
     /// </summary>
     public bool EnableTimeToLive { get; set; } = true;
 
@@ -106,7 +108,7 @@ public sealed class DynamoDbDurableFlowOptions : DurableFlowOptions, IFlowStateS
 }
 
 /// <summary>DynamoDB implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class DynamoDbFlowStateStore : IFlowStateStore, IDisposable
+public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IDisposable
 {
     internal const string FlowIdAttribute = "flow_id";
     internal const string StateJsonAttribute = "state_json";
@@ -123,9 +125,18 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IDisposable
 
     private readonly IAmazonDynamoDB _client;
     private readonly DynamoDbDurableFlowOptions _options;
-    private readonly SemaphoreSlim _ensureGate = new(1, 1);
+    private readonly FirstUseGate _firstUse = new();
     private readonly bool _ownsClient;
     private volatile bool _created;
+
+    /// <summary>Optional; the registration sets it. Receives the warning about a table that could not be read while the host started.</summary>
+    internal ILogger<DynamoDbFlowStateStore>? Logger { get; init; }
+
+    /// <summary>
+    /// The clock of the waits at first use and at host start (test seam). Expiry and lease
+    /// comparisons do not use it; see the time-authority note above.
+    /// </summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     public DynamoDbFlowStateStore(IAmazonDynamoDB client, IOptions<DynamoDbDurableFlowOptions> options, bool ownsClient = false)
     {
@@ -234,6 +245,9 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IDisposable
         }
         catch (ConditionalCheckFailedException)
         {
+            // Also the answer when the SDK sent a create again whose first answer was lost (see
+            // IsThisCheckpoint). Harmless here: every caller then loads the ledger, finds its own
+            // start in it, and goes on as if it had just created it.
             return false;
         }
     }
@@ -248,6 +262,7 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IDisposable
     {
         DurableFlowStoreShared.ValidateUpdate(flowId, state, expectedRevision, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "DynamoDB");
+        var revision = state.Revision;
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
         var now = DateTimeOffset.UtcNow;
@@ -264,7 +279,7 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IDisposable
             [":expires"] = new() { N = UnixSecondsCeiling(DurableFlowStoreShared.AddSaturating(now, ttl)) },
             [":updated"] = new() { N = UnixSeconds(now) },
             [":expected_revision"] = new() { N = expectedRevision.ToString(CultureInfo.InvariantCulture) },
-            [":new_revision"] = new() { N = state.Revision.ToString(CultureInfo.InvariantCulture) },
+            [":new_revision"] = new() { N = revision.ToString(CultureInfo.InvariantCulture) },
             [":now"] = new() { N = UnixSeconds(now) }
         };
         var condition = "#revision = :expected_revision AND #expires > :now";
@@ -286,15 +301,41 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IDisposable
                 UpdateExpression = "SET #state = :state, #expires = :expires, #updated = :updated, #revision = :new_revision",
                 ConditionExpression = condition,
                 ExpressionAttributeNames = names,
-                ExpressionAttributeValues = values
+                ExpressionAttributeValues = values,
+                // Asks for the item only where the condition fails, and that costs no read capacity.
+                ReturnValuesOnConditionCheckFailure = ReturnValuesOnConditionCheckFailure.ALL_OLD
             }, cancellationToken).ConfigureAwait(false);
             return true;
         }
-        catch (ConditionalCheckFailedException)
+        catch (ConditionalCheckFailedException refused)
         {
-            return false;
+            return IsThisCheckpoint(refused.Item, stateJson, revision, leaseId);
         }
     }
+
+    /// <summary>
+    /// Whether the item a checkpoint's condition failed on is that very checkpoint. The SDK sends a
+    /// request again when its answer was lost, without knowing whether the service had applied it, and
+    /// the copy of an applied checkpoint fails its own condition: the revision has moved, by its own
+    /// doing. Answered as a lost race it ended the execution, and after the checkpoint that marks a step
+    /// as waiting that meant before the step's request was sent: the next execution waited the whole
+    /// step timeout for an answer nobody had been asked for.
+    /// <para>
+    /// The JSON carries the revision and the time stamp of its own write, so an equal one is this
+    /// write. The lease has to be this execution's still: once another worker holds it, that worker
+    /// runs the flow on from this checkpoint. A caller that offers the ledger the item already holds
+    /// gets the same answer; the store cannot tell the two apart, and what it was asked for is stored.
+    /// </para>
+    /// </summary>
+    private static bool IsThisCheckpoint(Dictionary<string, AttributeValue>? item, string stateJson, long revision, string? leaseId)
+        => item is not null
+           && item.TryGetValue(RevisionAttribute, out var storedRevision)
+           && long.TryParse(storedRevision.N, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
+           && value == revision
+           && item.TryGetValue(StateJsonAttribute, out var storedJson)
+           && string.Equals(storedJson.S, stateJson, StringComparison.Ordinal)
+           && (leaseId is null
+               || (item.TryGetValue(LeaseIdAttribute, out var owner) && string.Equals(owner.S, leaseId, StringComparison.Ordinal)));
 
     public Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
         => UpdateLeaseAsync(flowId, leaseId, leaseDuration, acquire: true, cancellationToken);
@@ -394,165 +435,225 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IDisposable
         return response.Attributes is { Count: > 0 };
     }
 
-    private async Task EnsureCreatedAsync(CancellationToken cancellationToken)
+    private Task EnsureCreatedAsync(CancellationToken cancellationToken)
+        => _created ? Task.CompletedTask : _firstUse.RunAsync(() => _created, ProvisionAsync, cancellationToken);
+
+    private async Task ProvisionAsync(CancellationToken cancellationToken)
     {
-        if (_created)
-            return;
-
-        await _ensureGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        var table = await DescribeTableAsync(cancellationToken).ConfigureAwait(false);
+        if (table is null)
         {
-            if (_created)
-                return;
+            if (!_options.AutoCreateTable)
+                throw new InvalidOperationException(MissingTable());
 
-            TableDescription? table = null;
             try
             {
-                var described = await _client.DescribeTableAsync(_options.TableName, cancellationToken).ConfigureAwait(false);
-                table = described.Table;
+                await _client.CreateTableAsync(new CreateTableRequest
+                {
+                    TableName = _options.TableName,
+                    BillingMode = BillingMode.PAY_PER_REQUEST,
+                    AttributeDefinitions =
+                    [
+                        new AttributeDefinition(FlowIdAttribute, ScalarAttributeType.S)
+                    ],
+                    KeySchema =
+                    [
+                        new KeySchemaElement(FlowIdAttribute, KeyType.HASH)
+                    ]
+                }, cancellationToken).ConfigureAwait(false);
             }
-            catch (ResourceNotFoundException)
+            catch (ResourceInUseException)
             {
+                // Another process won the create race; fall through and wait for ACTIVE.
             }
 
-            if (table is null)
-            {
-                if (!_options.AutoCreateTable)
-                    throw new InvalidOperationException(
-                        $"DynamoDB table '{_options.TableName}' does not exist and {nameof(DynamoDbDurableFlowOptions.AutoCreateTable)} is disabled.");
+            table = await WaitForTableActiveAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else if (table.TableStatus != TableStatus.ACTIVE)
+        {
+            table = await WaitForTableActiveAsync(cancellationToken).ConfigureAwait(false);
+        }
 
+        if (FindKeyDefect(table) is { } keyDefect)
+            throw new InvalidOperationException(keyDefect);
+
+        if (VerifiesTimeToLive)
+        {
+            // Check the TTL status instead of blind-enabling: UpdateTimeToLive throws when TTL
+            // is already enabled, and relying on a swallowed exception per provisioning is noise.
+            var timeToLive = await DescribeTimeToLiveAsync(cancellationToken).ConfigureAwait(false);
+            if (FindTimeToLiveDefect(timeToLive) is { } timeToLiveDefect)
+                throw new InvalidOperationException(timeToLiveDefect);
+
+            if (!IsEnabledOrEnabling(timeToLive))
+            {
                 try
                 {
-                    await _client.CreateTableAsync(new CreateTableRequest
+                    await _client.UpdateTimeToLiveAsync(new UpdateTimeToLiveRequest
                     {
                         TableName = _options.TableName,
-                        BillingMode = BillingMode.PAY_PER_REQUEST,
-                        AttributeDefinitions =
-                        [
-                            new AttributeDefinition(FlowIdAttribute, ScalarAttributeType.S)
-                        ],
-                        KeySchema =
-                        [
-                            new KeySchemaElement(FlowIdAttribute, KeyType.HASH)
-                        ]
+                        TimeToLiveSpecification = new TimeToLiveSpecification
+                        {
+                            AttributeName = _options.TimeToLiveAttributeName,
+                            Enabled = true
+                        }
                     }, cancellationToken).ConfigureAwait(false);
                 }
-                catch (ResourceInUseException)
+                catch (AmazonDynamoDBException ex) when (string.Equals(ex.ErrorCode, "ValidationException", StringComparison.Ordinal))
                 {
-                    // Another process won the create race; fall through and wait for ACTIVE.
-                }
-
-                table = await WaitForTableActiveAsync(cancellationToken).ConfigureAwait(false);
-            }
-            else if (table.TableStatus != TableStatus.ACTIVE)
-            {
-                table = await WaitForTableActiveAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            ValidateTableSchema(table);
-
-            // Verification runs for every operator-provisioned table, not only when
-            // EnableTimeToLive is set: the flag governs ENABLING (an auto-create concern, as its
-            // doc says), but TTL is this store's only cleanup mechanism (no application-side
-            // pruning exists), so an operator who provisioned the table and turned the flag off
-            // was thereby turning off the check that their table actually has TTL — and it grew
-            // without bound with no error and no log line.
-            if (_options.EnableTimeToLive || !_options.AutoCreateTable)
-            {
-                // Check the TTL status instead of blind-enabling: UpdateTimeToLive throws when TTL
-                // is already enabled, and relying on a swallowed exception per provisioning is noise.
-                var ttlStatus = await _client.DescribeTimeToLiveAsync(new DescribeTimeToLiveRequest
-                {
-                    TableName = _options.TableName
-                }, cancellationToken).ConfigureAwait(false);
-
-                var description = ttlStatus.TimeToLiveDescription;
-                var status = description?.TimeToLiveStatus;
-                if ((status == TimeToLiveStatus.ENABLED || status == TimeToLiveStatus.ENABLING)
-                    && !string.Equals(description?.AttributeName, _options.TimeToLiveAttributeName, StringComparison.Ordinal))
-                {
-                    throw new InvalidOperationException(
-                        $"DynamoDB table '{_options.TableName}' has TTL configured on attribute '{description?.AttributeName}', " +
-                        $"but '{_options.TimeToLiveAttributeName}' is required.");
-                }
-
-                if (status != TimeToLiveStatus.ENABLED && status != TimeToLiveStatus.ENABLING)
-                {
-                    if (!_options.AutoCreateTable)
-                    {
-                        throw new InvalidOperationException(
-                            $"DynamoDB table '{_options.TableName}' does not have TTL enabled on " +
-                            $"'{_options.TimeToLiveAttributeName}'. Enable it in infrastructure before using the table.");
-                    }
-
-                    try
-                    {
-                        await _client.UpdateTimeToLiveAsync(new UpdateTimeToLiveRequest
-                        {
-                            TableName = _options.TableName,
-                            TimeToLiveSpecification = new TimeToLiveSpecification
-                            {
-                                AttributeName = _options.TimeToLiveAttributeName,
-                                Enabled = true
-                            }
-                        }, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (AmazonDynamoDBException ex) when (string.Equals(ex.ErrorCode, "ValidationException", StringComparison.Ordinal))
-                    {
-                        // Accept only the one safe race: another process enabled the expected TTL
-                        // attribute between our describe and update. Do not swallow unrelated
-                        // validation failures.
-                        var raced = await _client.DescribeTimeToLiveAsync(new DescribeTimeToLiveRequest
-                        {
-                            TableName = _options.TableName
-                        }, cancellationToken).ConfigureAwait(false);
-                        var racedDescription = raced.TimeToLiveDescription;
-                        if ((racedDescription?.TimeToLiveStatus != TimeToLiveStatus.ENABLED
-                                && racedDescription?.TimeToLiveStatus != TimeToLiveStatus.ENABLING)
-                            || !string.Equals(racedDescription.AttributeName, _options.TimeToLiveAttributeName, StringComparison.Ordinal))
-                        {
-                            throw;
-                        }
-                    }
+                    // Accept only the one safe race: another process enabled the expected TTL
+                    // attribute between our describe and update. Do not swallow unrelated
+                    // validation failures.
+                    var raced = await DescribeTimeToLiveAsync(cancellationToken).ConfigureAwait(false);
+                    if (!IsEnabledOrEnabling(raced) || FindTimeToLiveDefect(raced) is not null)
+                        throw;
                 }
             }
-
-            _created = true;
         }
-        finally
+
+        _created = true;
+    }
+
+    /// <summary>
+    /// The host-start half of <see cref="ProvisionAsync"/>'s refusals. The flow starter publishes
+    /// first and tolerates store faults after the publish, so on a table the store refuses every start
+    /// was accepted, and its job then failed in the workers until it was dead-lettered. Asked here, the
+    /// refusal fails the start, where a deploy sees it.
+    /// <para>
+    /// It only reads: whatever first use would create or enable is left to it. And only a refusal
+    /// throws; a table that cannot be read within <see cref="StartupProbeBudget"/> is logged and
+    /// verified by the store's first operation instead.
+    /// </para>
+    /// </summary>
+    async Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
+    {
+        string? refusal;
+        try
         {
-            _ensureGate.Release();
+            refusal = await BoundedCall.RunAsync<string?>(
+                FindTableDefectAsync,
+                StartupProbeBudget,
+                "The read of the DynamoDB durable-flow table",
+                cancellationToken,
+                Clock).ConfigureAwait(false);
         }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            SafeLog.Try((Logger, Error: ex, Table: _options.TableName), static state => state.Logger?.LogWarning(
+                state.Error,
+                "The DynamoDB durable-flow store could not read its table '{Table}' while the host started; the table is verified by the store's first operation instead.",
+                state.Table));
+            return;
+        }
+
+        if (refusal is not null)
+            throw new InvalidOperationException(refusal);
+    }
+
+    /// <summary>Longest the host start waits for the look at the table before leaving it to the first operation.</summary>
+    internal static readonly TimeSpan StartupProbeBudget = TimeSpan.FromSeconds(10);
+
+    /// <summary>Why the store refuses its deployed table, or <c>null</c>. Reads only.</summary>
+    private async Task<string?> FindTableDefectAsync(CancellationToken cancellationToken)
+    {
+        var table = await DescribeTableAsync(cancellationToken).ConfigureAwait(false);
+        if (table is null)
+            return _options.AutoCreateTable ? null : MissingTable();
+
+        if (FindKeyDefect(table) is { } defect)
+            return defect;
+
+        // Whoever is creating the table can only enable TTL once it is active; first use waits for that.
+        if (!VerifiesTimeToLive || table.TableStatus == TableStatus.CREATING)
+            return null;
+
+        return FindTimeToLiveDefect(await DescribeTimeToLiveAsync(cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>The table as the control plane sees it, or <c>null</c> when it knows none.</summary>
+    private async Task<TableDescription?> DescribeTableAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var described = await _client.DescribeTableAsync(_options.TableName, cancellationToken).ConfigureAwait(false);
+            return described.Table;
+        }
+        catch (ResourceNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private async Task<TimeToLiveDescription?> DescribeTimeToLiveAsync(CancellationToken cancellationToken)
+    {
+        var described = await _client.DescribeTimeToLiveAsync(new DescribeTimeToLiveRequest
+        {
+            TableName = _options.TableName
+        }, cancellationToken).ConfigureAwait(false);
+        return described.TimeToLiveDescription;
     }
 
     private async Task<TableDescription> WaitForTableActiveAsync(CancellationToken cancellationToken)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(30);
+        var startedAt = Clock.GetTimestamp();
         while (true)
         {
-            var response = await _client.DescribeTableAsync(_options.TableName, cancellationToken).ConfigureAwait(false);
-            if (response.Table.TableStatus == TableStatus.ACTIVE)
-                return response.Table;
-            if (DateTime.UtcNow >= deadline)
-                throw new TimeoutException($"DynamoDB table '{_options.TableName}' did not become ACTIVE within 30 seconds.");
+            // "Not found" is "not active yet" here. DescribeTable is eventually consistent, and AWS
+            // documents that it may not know a table for the first seconds after its creation.
+            var table = await DescribeTableAsync(cancellationToken).ConfigureAwait(false);
+            if (table is not null && table.TableStatus == TableStatus.ACTIVE)
+                return table;
+            if (Clock.GetElapsedTime(startedAt) >= TableActiveBudget)
+                throw new TimeoutException($"DynamoDB table '{_options.TableName}' did not become ACTIVE within {TableActiveBudget.TotalSeconds:0} seconds.");
 
-            await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken).ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromMilliseconds(250), Clock, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private void ValidateTableSchema(TableDescription table)
+    /// <summary>How long first use waits for a table to become active.</summary>
+    internal static readonly TimeSpan TableActiveBudget = TimeSpan.FromSeconds(30);
+
+    private string MissingTable()
+        => $"DynamoDB table '{_options.TableName}' does not exist and {nameof(DynamoDbDurableFlowOptions.AutoCreateTable)} is disabled.";
+
+    private string? FindKeyDefect(TableDescription table)
     {
         var hashKey = table.KeySchema?.SingleOrDefault(key => key.KeyType == KeyType.HASH);
         var keyDefinition = table.AttributeDefinitions?
             .SingleOrDefault(attribute => string.Equals(attribute.AttributeName, FlowIdAttribute, StringComparison.Ordinal));
-        if (table.KeySchema?.Count != 1
+        return table.KeySchema?.Count != 1
             || !string.Equals(hashKey?.AttributeName, FlowIdAttribute, StringComparison.Ordinal)
-            || keyDefinition?.AttributeType != ScalarAttributeType.S)
-        {
-            throw new InvalidOperationException(
-                $"DynamoDB table '{_options.TableName}' must use one string partition key named '{FlowIdAttribute}' and no sort key.");
-        }
+            || keyDefinition?.AttributeType != ScalarAttributeType.S
+                ? $"DynamoDB table '{_options.TableName}' must use one string partition key named '{FlowIdAttribute}' and no sort key."
+                : null;
     }
+
+    // Verified for every operator-provisioned table, not only when EnableTimeToLive is set: the flag
+    // governs ENABLING (an auto-create concern, as its doc says), but TTL is this store's only
+    // cleanup mechanism (no application-side pruning exists), so an operator who provisioned the
+    // table and turned the flag off was thereby turning off the check that their table actually has
+    // TTL — and it grew without bound with no error and no log line.
+    private bool VerifiesTimeToLive => _options.EnableTimeToLive || !_options.AutoCreateTable;
+
+    private string? FindTimeToLiveDefect(TimeToLiveDescription? timeToLive)
+    {
+        if (!IsEnabledOrEnabling(timeToLive))
+        {
+            // With auto-creation on, first use enables it.
+            return _options.AutoCreateTable
+                ? null
+                : $"DynamoDB table '{_options.TableName}' does not have TTL enabled on " +
+                  $"'{_options.TimeToLiveAttributeName}'. Enable it in infrastructure before using the table.";
+        }
+
+        return string.Equals(timeToLive!.AttributeName, _options.TimeToLiveAttributeName, StringComparison.Ordinal)
+            ? null
+            : $"DynamoDB table '{_options.TableName}' has TTL configured on attribute '{timeToLive.AttributeName}', " +
+              $"but '{_options.TimeToLiveAttributeName}' is required.";
+    }
+
+    private static bool IsEnabledOrEnabling(TimeToLiveDescription? timeToLive)
+        => timeToLive?.TimeToLiveStatus == TimeToLiveStatus.ENABLED || timeToLive?.TimeToLiveStatus == TimeToLiveStatus.ENABLING;
 
     private async Task<bool> UpdateLeaseAsync(
         string flowId,
@@ -623,7 +724,7 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IDisposable
     /// <summary>Disposes the DynamoDB client when the store created (and therefore owns) it.</summary>
     public void Dispose()
     {
-        _ensureGate.Dispose();
+        _firstUse.Dispose();
         if (_ownsClient)
             _client.Dispose();
     }

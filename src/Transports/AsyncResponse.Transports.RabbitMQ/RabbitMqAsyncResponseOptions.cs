@@ -7,6 +7,12 @@ public sealed class RabbitMqAsyncResponseOptions
 {
     public const string TransportName = "rabbitmq";
 
+    /// <summary>The default of <see cref="WorkerExchange"/>, <see cref="WorkerQueue"/> and <see cref="WorkerRoutingKey"/>.</summary>
+    internal const string DefaultWorkerName = "asyncresponse.worker";
+
+    /// <summary>The default of <see cref="ResponseExchange"/>, <see cref="ResponseQueue"/> and <see cref="ResponseRoutingKey"/>.</summary>
+    internal const string DefaultResponseName = "asyncresponse.response";
+
     /// <summary>
     /// AMQP connection string. When set, it wins over the individual host/user/password settings.
     /// Default local RabbitMQ: <c>amqp://guest:guest@localhost:5672/</c>. An <c>amqps://</c> string
@@ -55,26 +61,38 @@ public sealed class RabbitMqAsyncResponseOptions
     /// <summary>Declares exchanges, queues, and bindings from this package before publish/consume. Default: <c>true</c>.</summary>
     public bool DeclareTopology { get; set; } = true;
 
-    /// <summary>RabbitMQ direct exchange used to publish worker jobs.</summary>
-    public string WorkerExchange { get; set; } = "asyncresponse.worker";
+    /// <summary>
+    /// RabbitMQ direct exchange used to publish worker jobs. The exchange, <see cref="WorkerRoutingKey"/> and
+    /// <see cref="WorkerQueue"/> together belong to one deployment: a direct exchange copies a message to every
+    /// queue bound with its routing key, so two deployments on one virtual host that differ in the queue name
+    /// only both run every job, and two that share the queue take each other's jobs. The same holds for
+    /// <see cref="ResponseExchange"/>, <see cref="ResponseRoutingKey"/> and <see cref="ResponseQueue"/>.
+    /// </summary>
+    public string WorkerExchange { get; set; } = DefaultWorkerName;
 
-    /// <summary>Durable queue consumed by the worker subscriber hosted service.</summary>
-    public string WorkerQueue { get; set; } = "asyncresponse.worker";
+    /// <summary>
+    /// Durable queue consumed by the worker subscriber hosted service. A name of its own does not separate two
+    /// deployments; see <see cref="WorkerExchange"/>.
+    /// </summary>
+    public string WorkerQueue { get; set; } = DefaultWorkerName;
 
     /// <summary>Routing key used to bind and publish worker jobs.</summary>
-    public string WorkerRoutingKey { get; set; } = "asyncresponse.worker";
+    public string WorkerRoutingKey { get; set; } = DefaultWorkerName;
 
     /// <summary>Worker queue handling options.</summary>
     public RabbitMqSubscriberOptions WorkerSubscriber { get; } = new();
 
     /// <summary>RabbitMQ direct exchange remote systems publish response messages to.</summary>
-    public string ResponseExchange { get; set; } = "asyncresponse.response";
+    public string ResponseExchange { get; set; } = DefaultResponseName;
 
-    /// <summary>Durable queue consumed by the response-ingress hosted service.</summary>
-    public string ResponseQueue { get; set; } = "asyncresponse.response";
+    /// <summary>
+    /// Durable queue consumed by the response-ingress hosted service. A name of its own does not separate two
+    /// deployments; see <see cref="WorkerExchange"/>.
+    /// </summary>
+    public string ResponseQueue { get; set; } = DefaultResponseName;
 
     /// <summary>Routing key used to bind and publish response messages.</summary>
-    public string ResponseRoutingKey { get; set; } = "asyncresponse.response";
+    public string ResponseRoutingKey { get; set; } = DefaultResponseName;
 
     /// <summary>Response queue handling options.</summary>
     public RabbitMqSubscriberOptions ResponseSubscriber { get; } = new();
@@ -103,7 +121,9 @@ public sealed class RabbitMqAsyncResponseOptions
     /// <summary>
     /// Optional queue that receives only the messages the delivery cap parks (see
     /// <see cref="RabbitMqSubscriberOptions.MaxDeliveryAttempts"/>): a capped message that has already ridden
-    /// the dead-letter cycle is published here through the default exchange and ACKed. Declared durable and
+    /// the dead-letter cycle is published here through the default exchange and ACKed. The user therefore needs
+    /// the <c>write</c> permission on <c>amq.default</c>, the default exchange's name in RabbitMQ's permissions,
+    /// here as well as for a park in <see cref="DeadLetterQueue"/>. Declared durable and
     /// deliberately <em>unbound</em> when <see cref="DeclareTopology"/> is enabled — with or without a
     /// <see cref="DeadLetterExchange"/> — so, unlike <see cref="DeadLetterQueue"/>, it never collects the
     /// retry hops of a TTL-retry cycle. When null, capped messages are parked in <see cref="DeadLetterQueue"/>.
@@ -148,6 +168,17 @@ public sealed class RabbitMqAsyncResponseOptions
 
     /// <summary>Maximum delay after repeated subscriber loop failures.</summary>
     public TimeSpan SubscriberRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The longest a publish may take: connecting, declaring the topology, sending, and the wait for the
+    /// broker's confirm together. Past it the publish ends with a <see cref="TimeoutException"/> that says
+    /// whether the job was not sent, or may have been accepted all the same: then a retry can run it twice.
+    /// During a memory or disk alarm RabbitMQ stops reading from the connections that publish and takes what was
+    /// written there when the alarm ends, so publishes are held back until then, each for at most this long. A
+    /// capped message's park and an early-ACK dead-letter copy keep to the same limit while the host runs. Must
+    /// be positive and at most the .NET timer ceiling. Default: <c>30s</c>.
+    /// </summary>
+    public TimeSpan PublishTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Bounds what a stop waits for from the broker: a subscriber's consumer cancel, then its channel

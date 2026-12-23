@@ -15,9 +15,11 @@
     <!-- Warnings are errors in CI so the bar can't regress; local builds stay warning-tolerant for
          work-in-progress. NuGet-audit advisories (NU19xx) are deliberately excluded: a newly
          disclosed CVE in a dependency should surface and be handled (via Dependabot), not break
-         every unrelated PR's build. -->
+         every unrelated PR's build. Nor should an audit that could not run: NU1900 is an advisory
+         feed that does not answer, NU1905 a source that has none, and as errors they fail the
+         restore of every CI job and of a release until the feed is back. -->
     <TreatWarningsAsErrors Condition="'$(CI)' == 'true'">true</TreatWarningsAsErrors>
-    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1901;NU1902;NU1903;NU1904</WarningsNotAsErrors>
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1900;NU1901;NU1902;NU1903;NU1904;NU1905</WarningsNotAsErrors>
 
     <PackageIcon>icon.png</PackageIcon>
 

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace AsyncResponse;
@@ -149,7 +150,8 @@ internal static class FlowStateConcurrency
         ILogger logger,
         TimeProvider? timeProvider = null,
         CancellationToken cancellationToken = default,
-        string? jobTag = null)
+        string? jobTag = null,
+        IServiceScopeFactory? renewalScopes = null)
     {
         ValidateOptions(options);
 
@@ -181,7 +183,7 @@ internal static class FlowStateConcurrency
         // records the pre-call anchor, and starts the renewal loop (whose first Task.Delay faults
         // the loop task, never the constructor). Were that ever to change, lease expiry is the
         // backstop for the persisted row.
-        return new FlowExecutionLease(store, flowId, leaseId, options, logger, clock, acquiredAt);
+        return new FlowExecutionLease(store, flowId, leaseId, options, logger, clock, acquiredAt, renewalScopes);
     }
 
     public static async Task<bool> MutateAsync(
@@ -275,6 +277,8 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     private readonly DurableFlowOptions _options;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
+    // Where each renewal gets a store of its own from; null when _store may be called at any time.
+    private readonly IServiceScopeFactory? _renewalScopes;
     private readonly CancellationTokenSource _stop = new();
     private readonly CancellationTokenSource _lost = new();
     private readonly Task _deadline;
@@ -362,6 +366,12 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     /// instance was handed. Omitted only by callers that construct a lease without an acquire round
     /// trip (tests), where "now" is exact.
     /// </param>
+    /// <param name="renewalScopes">
+    /// Given for a store that is not a singleton: each renewal then resolves one from a scope of its own.
+    /// The renewal runs on a timer, beside the flow's code, and a scoped store may share its <c>DbContext</c>
+    /// or connection with that code. Used at the same time, a context refuses the second caller: the lease ran
+    /// out under a step that was only busy, and the step ran again.
+    /// </param>
     public FlowExecutionLease(
         IFlowStateStore store,
         string flowId,
@@ -369,9 +379,11 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
         DurableFlowOptions options,
         ILogger logger,
         TimeProvider? timeProvider = null,
-        LeaseTermStart? acquiredAt = null)
+        LeaseTermStart? acquiredAt = null,
+        IServiceScopeFactory? renewalScopes = null)
     {
         _store = store;
+        _renewalScopes = renewalScopes;
         _flowId = flowId;
         _leaseId = leaseId;
         _options = options;
@@ -814,11 +826,9 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
                 // extends anything.
                 var renewedAt = LeaseTermStart.Now(_timeProvider);
 
-                if (!await _store.TryRenewLeaseAsync(
-                        _flowId,
-                        _leaseId,
-                        _options.ExecutionLeaseDuration,
-                        stop).ConfigureAwait(false))
+                // Not cancelled by a park's pause, only by the end of the execution: a store goes on with a
+                // request its caller has given up on (see PauseRenewalAsync).
+                if (!await RenewAsync(_endedToken).ConfigureAwait(false))
                 {
                     MarkLost();
                     return;
@@ -863,6 +873,17 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
                     return;
             }
         }
+    }
+
+    /// <summary>One renewal, through a store of its own when the execution's may be busy (see the constructor).</summary>
+    private async Task<bool> RenewAsync(CancellationToken cancellationToken)
+    {
+        if (_renewalScopes is null)
+            return await _store.TryRenewLeaseAsync(_flowId, _leaseId, _options.ExecutionLeaseDuration, cancellationToken).ConfigureAwait(false);
+
+        await using var scope = new FlowServiceScope(_renewalScopes, _flowId, _logger);
+        return await scope.ServiceProvider.GetRequiredService<IFlowStateStore>()
+            .TryRenewLeaseAsync(_flowId, _leaseId, _options.ExecutionLeaseDuration, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -944,13 +965,14 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     /// its checkpoint and BEFORE it publishes the wake-up: that wake-up judges the lease it finds
     /// by whether it changes (<see cref="FlowLeaseContention"/>), and a renewal landing after its
     /// first look reads as a live holder executing a different job — proof enough to acknowledge
-    /// it as a duplicate, although it is the park's own continuation. The deadline watcher keeps
-    /// running. Bounded like disposal.
+    /// it as a duplicate, although it is the park's own continuation. That is also why the call in flight is
+    /// left to finish rather than cancelled: cancelling it ends the wait here, not the request the server may
+    /// already be working on. The deadline watcher keeps running. Bounded like disposal.
     /// </summary>
     /// <returns>
     /// <c>false</c> when the renewal did not stop within <see cref="DisposeJoinLimit"/> — a store
-    /// call that ignores its cancellation token is still in flight and may yet land, so the caller
-    /// must not publish anything that judges this lease by whether it changes.
+    /// call is still in flight and may yet land, so the caller must not publish anything that judges this
+    /// lease by whether it changes.
     /// </returns>
     internal async Task<bool> PauseRenewalAsync()
     {

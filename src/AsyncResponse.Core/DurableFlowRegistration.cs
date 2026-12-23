@@ -7,7 +7,8 @@ namespace AsyncResponse;
 /// resolves, its input deserializes through typed JSON metadata, and <c>ExecuteAsync</c> is a
 /// direct delegate call — no type-name scans, no <c>MakeGenericType</c>, no
 /// <c>MethodInfo.Invoke</c> — which is what lets registered flows run under trimming/Native AOT.
-/// Unregistered flows keep the historical reflection-based resolution.
+/// Unregistered flows, and runs with an input type nobody registered, keep the historical
+/// reflection-based resolution (<see cref="ReflectedFlowContract"/>).
 /// </summary>
 internal sealed class DurableFlowRegistration
 {
@@ -16,8 +17,8 @@ internal sealed class DurableFlowRegistration
 
     /// <summary>
     /// The TInput full name, formatted exactly as <see cref="FlowState.InputTypeName"/> is stamped
-    /// at start (<c>typeof(TInput).FullName</c>), so the executor can reject a persisted run whose
-    /// input type no longer matches this registration instead of silently deserializing it.
+    /// at start (<c>typeof(TInput).FullName</c>). A registration serves the runs of this input type only: a
+    /// class may accept several, and another one's JSON must not be read as this one's.
     /// </summary>
     public required string InputTypeFullName { get; init; }
 

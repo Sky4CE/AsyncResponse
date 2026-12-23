@@ -41,14 +41,22 @@ on:
 permissions:
   contents: write
 
+# Of the pushes that wait, only the newest runs: it contains the older ones. A manual run has a group
+# of its own and is never dropped.
 concurrency:
-  group: benchmark-publish
+  group: loadtest-${{ github.event_name == 'push' && github.ref || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   loadtest:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # `queue: max`, as in the benchmarks workflow and the coverage job of ci.yml: without it, the second
+    # one to wait cancels the first, and an evicted coverage job leaves the CI run "cancelled".
+    concurrency:
+      group: benchmark-publish
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -66,7 +74,8 @@ jobs:
       # NATS + PostgreSQL + SQL Server + Kafka + MongoDB (single-node replica set) sample SUTs via
       # Aspire, drives them with NBomber, and emits github-action-benchmark JSON. Exits non-zero
       # (failing the job) when more than 5% of all requests fail, more than 75% of one scenario's
-      # do, or a scenario completes no request at all (--max-fail-rate, --max-scenario-fail-rate).
+      # do, or more than 10% of one scenario's never finish (--max-fail-rate, --max-scenario-fail-rate,
+      # --max-unfinished-rate).
       - name: Run NBomber load test
         env:
           LOADTEST_PROFILE: ${{ github.event.inputs.profile || 'broad' }}

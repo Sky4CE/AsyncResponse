@@ -204,7 +204,7 @@ public sealed class MongoDbSubscriberServiceTests
         await subscriber.StartAsync(CancellationToken.None);
         try
         {
-            await fixture.ClaimAttempted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await fixture.ClaimAttempted.Task.WaitAsync(TimeSpan.FromSeconds(30));
         }
         finally
         {
@@ -238,7 +238,7 @@ public sealed class MongoDbSubscriberServiceTests
 
         var subscriber = fixture.WorkerSubscriber();
         await subscriber.StartAsync(CancellationToken.None);
-        await reopened.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await reopened.Task.WaitAsync(TimeSpan.FromSeconds(30));
         await subscriber.StopAsync(CancellationToken.None);
     }
 
@@ -268,8 +268,10 @@ public sealed class MongoDbSubscriberServiceTests
         var subscriber = fixture.WorkerSubscriber();
         await subscriber.StartAsync(CancellationToken.None);
 
-        // Let the first (empty) claim pass parks the loop on the wait, then publish and wake it.
-        await fixture.ClaimAttempted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        // The first claim finds the queue empty, and so does the one that an opened stream asks for. After them
+        // the loop is parked, and only the notification can bring it back.
+        await cursor.Read.WaitAsync(TimeSpan.FromSeconds(30));
+        await fixture.WaitForClaimsAsync(2);
         fixture.QueueDocuments(new MongoTransportMessageDocument
         {
             Id = Guid.NewGuid(),
@@ -291,7 +293,8 @@ public sealed class MongoDbSubscriberServiceTests
         var subscriber = fixture.WorkerSubscriber();
         await subscriber.StartAsync(CancellationToken.None);
         await fixture.ClaimAttempted.Task.WaitAsync(TimeSpan.FromSeconds(30));
-        await subscriber.StopAsync(CancellationToken.None);
+        await subscriber.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30)); // far below the poll delay
+        Assert.True(subscriber.ExecuteTask!.IsCompletedSuccessfully); // StopAsync does not report a fault
     }
 
     /// <summary>
@@ -313,12 +316,14 @@ public sealed class MongoDbSubscriberServiceTests
     /// <summary>
     /// A wake loop that will not come back stops being waited on after
     /// <see cref="MongoDbAsyncResponseTransportOptions.ShutdownTimeout"/>, so shutdown cannot hang on it.
+    /// Its wait for the stream ends with the stop; what can still take long is closing the cursor, for which
+    /// the driver allows itself 10 s on a connection that does not answer.
     /// </summary>
     [Fact]
     public async Task ChangeStreamWake_IsAbandonedWhenItOutlastsTheShutdownTimeout()
     {
         var fixture = new Fixture(useChangeStreamWake: true);
-        var cursor = new FakeChangeStreamCursor(ignoreCancellation: true);
+        var cursor = new FakeChangeStreamCursor(hangsInDispose: true);
         fixture.Messages
             .Setup(collection => collection.WatchAsync(
                 It.IsAny<PipelineDefinition<ChangeStreamDocument<MongoTransportMessageDocument>, ChangeStreamDocument<MongoTransportMessageDocument>>>(),
@@ -326,34 +331,42 @@ public sealed class MongoDbSubscriberServiceTests
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync(cursor);
 
+        // The first claim says nothing about the stream: the wake loop opens it on its own time.
         var subscriber = fixture.WorkerSubscriber();
         await subscriber.StartAsync(CancellationToken.None);
-        await fixture.ClaimAttempted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await cursor.Read.WaitAsync(TimeSpan.FromSeconds(30));
 
-        // Returns despite the wake loop still being parked: the wait timed out and was swallowed.
-        await subscriber.StopAsync(CancellationToken.None);
+        // Returns although the wake loop cannot have ended, since it ends by closing the cursor and that hangs
+        // until the release below: the wait timed out and was swallowed.
+        await subscriber.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20));
+        await cursor.Closing.WaitAsync(TimeSpan.FromSeconds(30));
         cursor.Release();
     }
 
-    /// <summary>A change stream that simply ends leaves the wake loop to return normally.</summary>
+    /// <summary>A change stream that simply ends is closed, and the wake loop opens the next one.</summary>
     [Fact]
     public async Task ChangeStreamWake_ReturnsWhenTheStreamEnds()
     {
         var fixture = new Fixture(useChangeStreamWake: true);
         var cursor = new FakeChangeStreamCursor();
+        var next = new FakeChangeStreamCursor();
         fixture.Messages
-            .Setup(collection => collection.WatchAsync(
+            .SetupSequence(collection => collection.WatchAsync(
                 It.IsAny<PipelineDefinition<ChangeStreamDocument<MongoTransportMessageDocument>, ChangeStreamDocument<MongoTransportMessageDocument>>>(),
                 It.IsAny<ChangeStreamOptions>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(cursor);
+            .ReturnsAsync(cursor)
+            .ReturnsAsync(next);
 
         var subscriber = fixture.WorkerSubscriber();
         await subscriber.StartAsync(CancellationToken.None);
-        await fixture.ClaimAttempted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await cursor.Read.WaitAsync(TimeSpan.FromSeconds(30));
         cursor.EndStream();
+        await next.Read.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(cursor.Closing.IsCompleted);
 
         await subscriber.StopAsync(CancellationToken.None);
+        Assert.True(subscriber.ExecuteTask!.IsCompletedSuccessfully);
     }
 
     /// <summary>The server's "not a replica set" rejection, as the driver surfaces it.</summary>
@@ -450,13 +463,26 @@ public sealed class MongoDbSubscriberServiceTests
         public Mock<IAsyncResponseIngress> Ingress { get; } = new();
         public CollectingLogger Logger { get; } = new();
 
-        /// <summary>Completes once the loop has reached the store, so a test can act after the first sweep.</summary>
+        /// <summary>
+        /// Completes once the claim loop has reached the store, so a test can act after the first sweep. The wake
+        /// loop runs beside it: for the stream there is <see cref="FakeChangeStreamCursor.Read"/>.
+        /// </summary>
         public TaskCompletionSource ClaimAttempted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private int _claims;
 
         /// <summary>How many claims (<c>findOneAndUpdate</c> calls) the loop has issued.</summary>
         public int Claims => Volatile.Read(ref _claims);
+
+        public async Task WaitForClaimsAsync(int count)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (Claims < count)
+            {
+                Assert.True(DateTime.UtcNow < deadline, $"Only {Claims} of {count} claims were made.");
+                await Task.Delay(5);
+            }
+        }
 
         /// <summary>How many queued documents no claim has taken yet.</summary>
         public int Pending
@@ -482,15 +508,24 @@ public sealed class MongoDbSubscriberServiceTests
 
     /// <summary>
     /// A change-stream cursor driven by the test: <see cref="Notify"/> yields a batch,
-    /// <see cref="EndStream"/> ends it, and <c>ignoreCancellation</c> models a stream that will not
-    /// come back when asked to stop.
+    /// <see cref="EndStream"/> ends it, and <c>hangsInDispose</c> models a stream that will not
+    /// be closed until <see cref="Release"/>.
     /// </summary>
-    private sealed class FakeChangeStreamCursor(bool ignoreCancellation = false)
+    private sealed class FakeChangeStreamCursor(bool hangsInDispose = false)
         : IChangeStreamCursor<ChangeStreamDocument<MongoTransportMessageDocument>>
     {
         private readonly SemaphoreSlim _batches = new(0);
+        private readonly ManualResetEventSlim _released = new();
+        private readonly TaskCompletionSource _read = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _closing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private volatile bool _disposed;
         private volatile bool _ended;
+
+        /// <summary>Completes once the wake loop asks this stream for a batch.</summary>
+        public Task Read => _read.Task;
+
+        /// <summary>Completes once the wake loop begins to close this stream.</summary>
+        public Task Closing => _closing.Task;
 
         public IEnumerable<ChangeStreamDocument<MongoTransportMessageDocument>> Current { get; private set; } = [];
 
@@ -503,12 +538,13 @@ public sealed class MongoDbSubscriberServiceTests
             _batches.Release();
         }
 
-        /// <summary>Unparks an ignore-cancellation cursor so the test process can settle.</summary>
-        public void Release() => _batches.Release();
+        /// <summary>Lets a hanging <see cref="Dispose"/> return so the test process can settle.</summary>
+        public void Release() => _released.Set();
 
         public async Task<bool> MoveNextAsync(CancellationToken cancellationToken = default)
         {
-            await _batches.WaitAsync(ignoreCancellation ? CancellationToken.None : cancellationToken).ConfigureAwait(false);
+            _read.TrySetResult();
+            await _batches.WaitAsync(cancellationToken).ConfigureAwait(false);
             if (_disposed || _ended)
                 return false;
 
@@ -531,6 +567,9 @@ public sealed class MongoDbSubscriberServiceTests
         {
             _disposed = true;
             _batches.Release();
+            _closing.TrySetResult();
+            if (hangsInDispose)
+                _released.Wait(TimeSpan.FromSeconds(30));
         }
     }
 

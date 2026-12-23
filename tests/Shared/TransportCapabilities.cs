@@ -96,6 +96,14 @@ public sealed record TransportCapabilities
     /// </summary>
     public bool DurableWhileConsumerIsDown { get; init; }
 
+    /// <summary>
+    /// A publish inside the caller's <see cref="System.Transactions.TransactionScope"/> is part of that
+    /// transaction: committed with it, gone with it. Npgsql and SqlClient enlist the connection the
+    /// publish opens, and the Service Bus client enlists the send. For every other transport the job is
+    /// out as soon as the publish returns, whatever the caller's transaction does next.
+    /// </summary>
+    public bool JoinsCallersTransaction { get; init; }
+
     /// <summary>The capability set for one transport.</summary>
     public static TransportCapabilities For(MatrixTransport transport) => transport switch
     {
@@ -124,7 +132,8 @@ public sealed record TransportCapabilities
                 DurableWhileConsumerIsDown = true,
                 // The database queues gate claims on an available_at column; the log/stream brokers
                 // (Redis streams, NATS JetStream, Kafka) have no per-message visibility delay.
-                NativeDelayedDelivery = transport is MatrixTransport.PostgreSql or MatrixTransport.SqlServer or MatrixTransport.MongoDb
+                NativeDelayedDelivery = transport is MatrixTransport.PostgreSql or MatrixTransport.SqlServer or MatrixTransport.MongoDb,
+                JoinsCallersTransaction = transport is MatrixTransport.PostgreSql or MatrixTransport.SqlServer
             },
 
         // RabbitMQ bounds redelivery in the library but dead-letters through a dead-letter exchange
@@ -152,7 +161,8 @@ public sealed record TransportCapabilities
             ReplyTarget = true,
             DurableWhileConsumerIsDown = true,
             // Broker-scheduled messages (ScheduledEnqueueTime).
-            NativeDelayedDelivery = true
+            NativeDelayedDelivery = true,
+            JoinsCallersTransaction = true
         },
 
         // SQS and Pub/Sub own redelivery entirely — visibility timeout plus redrive policy, and ack

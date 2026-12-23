@@ -39,6 +39,8 @@ AsyncResponse.Transports.AzureServiceBus.AzureServiceBusAsyncResponseOptions.Wor
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusAsyncResponseOptions.WorkerQueue.set -> void
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusAsyncResponseOptions.WorkerSubscriber.get -> AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions!
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext
+AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext.ApplicationProperties.get -> System.Collections.Generic.IReadOnlyDictionary<string!, object?>!
+AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext.Body.get -> string!
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext.CorrelationId.get -> string?
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext.Exception.get -> System.Exception!
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext.MessageId.get -> string!
@@ -68,6 +70,8 @@ AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.OnBack
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.OnBackgroundFailure.set -> void
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.PrefetchCount.get -> int
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.PrefetchCount.set -> void
+AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.RedeliveryDelay.get -> System.TimeSpan
+AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.RedeliveryDelay.set -> void
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.UseAckAfterEnqueue(int backgroundWorkerCount, int backgroundQueueCapacity, System.TimeSpan? backgroundDrainTimeout = null) -> AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions!
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusWorkerTransport
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusWorkerTransport.AzureServiceBusWorkerTransport(Microsoft.Extensions.Options.IOptions<AsyncResponse.Transports.AzureServiceBus.AzureServiceBusAsyncResponseOptions!>! options) -> void

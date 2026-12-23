@@ -36,24 +36,19 @@ public sealed class OracleCosmosStoreContractTests(OracleCosmosBatchFixture fixt
         var table = NewIdentifier("DF_ORACLE", 18).ToUpperInvariant();
         try
         {
-            var store = new OracleFlowStateStore(
+            OracleFlowStateStore Open() => new(
                 Options.Create(new OracleDurableFlowOptions
                 {
                     ConnectionString = connectionString,
                     TableName = table
                 }));
+            var store = Open();
 
-            await AssertStoreContractAsync(store);
+            await AssertStoreContractAsync(store, openAnother: Open);
 
             // A second process can provision against an already-created schema. Oracle reports
             // both CREATE statements as "already exists"; the store must treat that as success.
-            var secondStore = new OracleFlowStateStore(
-                Options.Create(new OracleDurableFlowOptions
-                {
-                    ConnectionString = connectionString,
-                    TableName = table
-                }));
-            Assert.Null(await secondStore.LoadAsync($"missing-{Guid.NewGuid():N}"));
+            Assert.Null(await Open().LoadAsync($"missing-{Guid.NewGuid():N}"));
 
             var mismatchedRevisionFlowId = $"revision-{Guid.NewGuid():N}";
             Assert.True(await store.TryCreateAsync(
@@ -465,7 +460,7 @@ public sealed class OracleCosmosStoreContractTests(OracleCosmosBatchFixture fixt
         await WaitForCosmosAsync(client);
         try
         {
-            var store = new CosmosFlowStateStore(
+            CosmosFlowStateStore Open() => new(
                 client,
                 Options.Create(new CosmosDurableFlowOptions
                 {
@@ -474,7 +469,7 @@ public sealed class OracleCosmosStoreContractTests(OracleCosmosBatchFixture fixt
                     ContainerName = "flow_state"
                 }));
 
-            await AssertStoreContractAsync(store);
+            await AssertStoreContractAsync(Open(), openAnother: Open);
 
             await client.GetDatabase(databaseName).CreateContainerAsync(
                 new ContainerProperties("flow_state_without_ttl", "/flowId"));

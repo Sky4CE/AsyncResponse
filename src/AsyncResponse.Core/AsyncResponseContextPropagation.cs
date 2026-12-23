@@ -10,6 +10,8 @@ namespace AsyncResponse;
 /// </summary>
 internal sealed class AsyncResponseContextPropagation
 {
+    private static readonly string FlowExecutorName = typeof(IDurableFlowExecutor).FullName!;
+
     private readonly IReadOnlyList<IAsyncResponseContextPropagator> _propagators;
     private readonly ILogger? _logger;
 
@@ -47,6 +49,37 @@ internal sealed class AsyncResponseContextPropagation
 
         return carrier.Detach();
     }
+
+    /// <summary>
+    /// Restores the context <paramref name="job"/> brought along, for its handler to run under. Not for a job
+    /// of the flow engine, which takes it only to find the run (see <see cref="FlowJobContext"/>).
+    /// </summary>
+    public IDisposable RestoreFor(WorkerJobEnvelope job)
+        => IsFlowJob(job.Call) ? NullScope.Instance : Restore(job.Context);
+
+    /// <summary>
+    /// Restores the context of the worker job that is executing, if it is a job for the run
+    /// <paramref name="flowId"/>. Any other call for a run keeps the context it was made in: one made by
+    /// application code, or a recovery callback that another run's job happens to dispatch.
+    /// </summary>
+    public FlowJobContext EnterFlowJob(string flowId)
+    {
+        if (_propagators.Count == 0 || WorkerJobScope.Current is not { Context.Count: > 0 } job || !IsJobFor(job, flowId))
+            return default;
+
+        // Captured first: this is where RunOutsideAsync goes back to.
+        var outside = ExecutionContext.Capture();
+        return new FlowJobContext(Restore(job.Context), outside);
+    }
+
+    // The flow id is the first argument of every method of the executor. A job off the wire has it as a JSON element.
+    private static bool IsJobFor(WorkerJobEnvelope job, string flowId)
+        => IsFlowJob(job.Call)
+            && job.Call.Params is [{ Value: { } id }, ..]
+            && string.Equals(id.ToString(), flowId, StringComparison.Ordinal);
+
+    private static bool IsFlowJob(ReflectionCallDto call)
+        => string.Equals(call.ServiceInterfaceFullName, FlowExecutorName, StringComparison.Ordinal);
 
     /// <summary>
     /// Restores ambient context from <paramref name="carrier"/> for the lifetime of the returned
@@ -320,4 +353,37 @@ internal sealed class AsyncResponseContextPropagation
 
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
+}
+
+/// <summary>
+/// The context a worker job brought along for a run of the flow engine, ambient while the run is looked up and
+/// its lease is held.
+/// <para>
+/// A store may choose its database by the propagated tenant, and the ledger that names the run's own tenant
+/// is in that database, so the job's context is all there is to find it by. The run must not execute under it,
+/// though. A wake-up is published by whoever happens to cause it: an operator's resume, a webhook whose
+/// response is recovered, a finished child. A run started without a tenant went on under theirs, and
+/// passed it on to its next wake-ups and its child flows. A propagator can only restore a context, not
+/// clear one, so <see cref="RunOutsideAsync"/> goes back to the execution context from before.
+/// </para>
+/// <para>
+/// The scope stays open until the lease is released: the renewals run beside the flow under the execution context
+/// they were started in, and a propagator may empty what it has restored when its scope ends.
+/// </para>
+/// </summary>
+internal readonly struct FlowJobContext(IDisposable? restored, ExecutionContext? outside) : IDisposable
+{
+    /// <summary>Runs <paramref name="work"/> as if the job had brought no context along.</summary>
+    public Task RunOutsideAsync(Func<Task> work)
+    {
+        if (outside is null)
+            return work();
+
+        Task? running = null;
+        ExecutionContext.Run(outside, _ => running = work(), null);
+        return running!;
+    }
+
+    /// <summary>Ends the job's context.</summary>
+    public void Dispose() => restored?.Dispose();
 }

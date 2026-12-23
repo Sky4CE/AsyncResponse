@@ -61,7 +61,10 @@ public sealed class NatsAsyncResponseTransportOptions
     /// startup: every subscriber attempt fails with an error naming the stream or consumer, logged
     /// as a warning and retried with backoff, and nothing is consumed until it is fixed. A consumer
     /// whose ack wait differs from <see cref="AckWait"/> is used as it is — the in-progress
-    /// heartbeat renews at a third of the shorter of the two — and the drift is logged once.
+    /// heartbeat renews at a third of the shorter of the two — and the drift is logged once. A
+    /// consumer is created with a filter for this transport's subject (for responses also those of the
+    /// <see cref="ReplyTargets"/> that the stream captures); an existing one without a filter is used,
+    /// and logged once when its stream carries other subjects, whose messages it takes too.
     /// </summary>
     public bool CreateStreams { get; set; } = true;
 

@@ -18,7 +18,8 @@ internal sealed record KafkaDelivery(
     long Offset,
     string Payload,
     string? CorrelationId,
-    IReadOnlyList<KafkaTransportHeader> Headers);
+    IReadOnlyList<KafkaTransportHeader> Headers,
+    string? Key = null);
 
 /// <summary>
 /// A malformed message's dead-letter publish failed for good under early ACK, so it is neither
@@ -115,6 +116,17 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
     private readonly WorkerIntakeGate? _intakeGate;
 
     /// <summary>
+    /// Creates the subscriber's topics, the dead-letter topic among them; null when that is not this
+    /// package's job (<see cref="KafkaAsyncResponseTransportOptions.CreateTopics"/>).
+    /// </summary>
+    private readonly Func<CancellationToken, Task>? _createTopics;
+
+    private readonly ChannelRefusals _refusals;
+
+    /// <summary>Whether the subscriber's own stop has begun (<see cref="BeginStop"/>).</summary>
+    private volatile bool _stopping;
+
+    /// <summary>
     /// The <c>max.poll.interval.ms</c> the consumer actually runs with (after
     /// <see cref="KafkaAsyncResponseTransportOptions.ConfigureConsumer"/>), which bounds every
     /// dead-letter produce.
@@ -132,7 +144,10 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
         string topic,
         string consumerGroup,
         KafkaSubscriberRole role,
-        WorkerIntakeGate? intakeGate)
+        WorkerIntakeGate? intakeGate,
+        Func<CancellationToken, Task>? createTopics = null,
+        TimeProvider? clock = null,
+        ChannelRefusals? refusals = null)
     {
         _handler = handler;
         _consumer = consumer;
@@ -145,6 +160,9 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
         _consumerGroup = consumerGroup;
         _role = role;
         _intakeGate = intakeGate;
+        _createTopics = createTopics;
+        Clock = clock ?? TimeProvider.System;
+        _refusals = refusals ?? new ChannelRefusals(Clock);
         _maxPollInterval = KafkaConsumerClientFactory.ResolveMaxPollInterval(transportOptions, role, subscriberOptions);
     }
 
@@ -155,13 +173,38 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
 
     protected int MaxDeliveryAttempts => _subscriberOptions.MaxDeliveryAttempts;
 
+    /// <summary>The longest the poll thread may stay away from the consumer, as the brokers see it.</summary>
+    protected TimeSpan MaxPollInterval => _maxPollInterval;
+
+    /// <summary>The clock of the bounded waits (a test seam).</summary>
+    protected TimeProvider Clock { get; }
+
     /// <summary>
-    /// True once host stop has begun for a WORKER subscriber (see <see cref="WorkerIntakeGate"/>):
-    /// the poll loop pauses the assignment and takes nothing new — a message it still consumes is
-    /// left unsettled — and nothing received but not yet started is started. Never true for the
-    /// response role, or without a registered host lifetime.
+    /// Trips once the time for the subscriber's stop is over: the host's shutdown budget is spent, or the
+    /// rest of it belongs to the worker subscriber's drain, or the subscriber is being disposed.
     /// </summary>
-    public bool IntakeClosed => _intakeGate?.IsClosed == true;
+    protected CancellationToken HostGaveUp { get; private set; }
+
+    /// <summary>
+    /// True once nothing new is taken: host stop has begun for a WORKER subscriber (see
+    /// <see cref="WorkerIntakeGate"/>), or the subscriber's own stop has, in either role. The poll loop
+    /// then pauses the assignment and leaves a message it still consumes unsettled, and nothing
+    /// received but not yet started is started.
+    /// </summary>
+    public bool IntakeClosed => _stopping || _intakeGate?.IsClosed == true;
+
+    /// <summary>
+    /// The subscriber's own stop has begun: nothing new is taken any more, and the poll loop goes on only
+    /// until <see cref="CanLeaveGroup"/>. Poll thread; every call after the first does nothing.
+    /// </summary>
+    public virtual void BeginStop(CancellationToken hostGaveUp)
+    {
+        if (_stopping)
+            return;
+
+        HostGaveUp = hostGaveUp;
+        _stopping = true;
+    }
 
     /// <summary>
     /// Points the dispatcher at the consumer of the subscriber attempt that is about to poll;
@@ -178,7 +221,15 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
     private sealed class ConsumerAttachment(KafkaMessageDispatcher owner, IKafkaConsumerClient consumer) : IDisposable
     {
         public void Dispose()
-            => Interlocked.CompareExchange(ref owner._consumer, null, consumer);
+        {
+            owner.OnConsumerDetached();
+            Interlocked.CompareExchange(ref owner._consumer, null, consumer);
+        }
+    }
+
+    /// <summary>The attempt that polled the attached consumer has ended; the poll loop is over.</summary>
+    protected virtual void OnConsumerDetached()
+    {
     }
 
     /// <summary>Creates the configured dispatcher.</summary>
@@ -192,7 +243,11 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
         string topic,
         string consumerGroup,
         KafkaSubscriberRole role,
-        WorkerIntakeGate? intakeGate = null)
+        WorkerIntakeGate? intakeGate = null,
+        Func<CancellationToken, Task>? createTopics = null,
+        TimeProvider? clock = null,
+        ReleasedKafkaHandlers? released = null,
+        ChannelRefusals? refusals = null)
     {
         ValidateOptions(transportOptions, subscriberOptions, role);
 
@@ -208,7 +263,10 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
                 topic,
                 consumerGroup,
                 role,
-                intakeGate);
+                intakeGate,
+                createTopics,
+                clock,
+                refusals);
         }
 
         return new AwaitingKafkaMessageDispatcher(
@@ -222,7 +280,11 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
             topic,
             consumerGroup,
             role,
-            intakeGate);
+            intakeGate,
+            createTopics,
+            clock,
+            released,
+            refusals);
     }
 
     /// <summary>Validates the supplied options.</summary>
@@ -302,8 +364,9 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
 
                 AsyncResponseChannelOptions.EnsureTimerBacked(subscriberOptions.BackgroundDrainTimeout, optionPath, nameof(KafkaSubscriberOptions.BackgroundDrainTimeout));
 
-                // Kafka subscribers spend only the background drain at shutdown; the poll loop
-                // stops with the host token and the consumer close is not separately bounded.
+                // The drain is all a Kafka subscriber's stop spends: it begins with the stop itself, and
+                // the poll under way and the consumer's close run beside it, not in front of it (see
+                // KafkaSubscriberService.ExecuteAsync). The close is not separately bounded.
                 // The worker and response subscribers are two hosted services that the host stops
                 // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK their
                 // drains are summed (NATS/Redis/PostgreSQL/SQL Server/MongoDB parity): each drain
@@ -398,15 +461,14 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
     public virtual bool HasDetachedWork => false;
 
     /// <summary>
-    /// Whether the poll loop should leave the consumer group before the subscriber's own stop: host
-    /// stop has begun (<see cref="IntakeClosed"/>) and there is no handler left worth staying for —
-    /// none is detached, or only ones whose partition has gone to another member (finished or not).
-    /// A partition has exactly one owner, so the jobs of this member's partitions wait for as long as
-    /// it stays. Default: never — the queued dispatcher's consumer closes only after the stop has
-    /// drained the queue, because a close can wait out an unreachable broker, and in front of the
-    /// drain it would cost the queued, already-committed jobs their dead-letter copies and reports.
+    /// Whether the poll loop should end and leave the consumer group now. A partition has exactly one
+    /// owner, so the jobs of this member's partitions wait for as long as it stays. Default: as soon as
+    /// the subscriber's own stop has begun. For the queued dispatcher that is right because its messages
+    /// are committed when they are enqueued: its drain does not need the consumer, and does not wait for
+    /// the close, which can wait out an unreachable broker. The awaiting dispatcher decides by its
+    /// running handlers, which can be earlier or later than that.
     /// </summary>
-    public virtual bool CanLeaveGroup => false;
+    public virtual bool CanLeaveGroup => _stopping;
 
     /// <summary>
     /// Whether the dispatcher can accept more deliveries right now. Awaiting dispatchers always can
@@ -419,15 +481,24 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
     /// </summary>
     public virtual bool CanAcceptMore => !IntakeClosed;
 
+    /// <summary>
+    /// Whether a paused assignment may fetch again. Stricter than <see cref="CanAcceptMore"/> where a
+    /// pause taken again at once would cost more than it gains (see
+    /// <see cref="QueuedKafkaMessageDispatcher"/>).
+    /// </summary>
+    public virtual bool CanResume => CanAcceptMore;
+
+    /// <summary>
+    /// Asked before the poll loop pauses the assignment of a dispatcher that cannot accept more: waits a
+    /// moment for that to pass, and returns whether it has. Blocks the poll thread.
+    /// </summary>
+    public virtual bool WaitForRoom(CancellationToken subscriberCancellationToken) => false;
+
     /// <summary>Releases resources held by this instance.</summary>
     public virtual ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
-    /// <summary>Runs the ExecuteHandlerAsync operation.</summary>
-    protected async Task ExecuteHandlerAsync(
-        KafkaDelivery delivery,
-        int attempt,
-        CancellationToken cancellationToken,
-        bool logFailures = true)
+    /// <summary>Runs the handler once, under a span of its own. Logging a failure is up to the caller, who knows whether it counts.</summary>
+    protected async Task ExecuteHandlerAsync(KafkaDelivery delivery, int attempt, CancellationToken cancellationToken)
     {
         var activity = AsyncResponseDiagnostics.StartActivity(
             "asyncresponse.kafka.receive",
@@ -451,27 +522,248 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
         catch (Exception ex)
         {
             // A stop is not a handler failure: neither this subscriber's own cancellation nor the
-            // flow engine's host-stop hand-back belongs in an error log.
-            // Nor, for the same reason, an error span (RabbitMQ parity).
-            var stopped = ex is DurableFlowInterruptedException
-                || (ex is OperationCanceledException && cancellationToken.IsCancellationRequested);
-            if (logFailures && !stopped)
-            {
-                // Guarded: a throwing logging provider replaced the handler's exception here, and
-                // the caller's filters then misjudged the outcome (a hand-back retried or buried).
-                SafeLog.Try((Logger, Error: ex, Delivery: delivery, Attempt: attempt), static state => state.Logger.LogError(
-                    state.Error,
-                    "Kafka message handling failed for {Topic}[{Partition}]@{Offset} (attempt {Attempt}).",
-                    state.Delivery.Topic,
-                    state.Delivery.Partition,
-                    state.Delivery.Offset,
-                    state.Attempt));
-            }
-
-            if (!stopped)
+            // flow engine's host-stop hand-back marks the span as an error (RabbitMQ parity). Nor does
+            // a wake-up whose flow is still running on another replica.
+            if (ex is not DurableFlowInterruptedException
+                && !(ex is OperationCanceledException && cancellationToken.IsCancellationRequested)
+                && !IsFlowRunningElsewhere(ex))
                 AsyncResponseDiagnostics.SetError(activity, ex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Whether a durable flow's wake-up was turned away because the flow is still running on another
+    /// replica, driven by this very message. The new owner of a partition meets this after a rebalance
+    /// while the old one is still busy with the job. It is no failed attempt and must not count as one:
+    /// the message is the last copy of the run's wake-up, and once <see cref="MaxDeliveryAttempts"/> such
+    /// looks had buried it, nothing resumed the run if that replica died.
+    /// </summary>
+    private static bool IsFlowRunningElsewhere(Exception exception)
+        => exception is DurableFlowLeaseContendedException { IsHeldByOwnJob: true };
+
+    /// <summary>
+    /// How long a response is kept without counting its attempts while the channel cannot tell who is to
+    /// get it, from the first such answer on. A channel answers that way for a while after an outage: for
+    /// 90 seconds once its connection, or a node, is back, and up to 3 minutes on a Redis Cluster that
+    /// has lost a node for good. A response that is still refused after this time has a problem that
+    /// waiting does not solve. Nor does the subscriber wait longer than this for all of its responses
+    /// together (<see cref="ChannelRefusals"/>).
+    /// </summary>
+    internal static readonly TimeSpan UnconfirmedResponseWait = TimeSpan.FromMinutes(4);
+
+    /// <summary>The pause between two looks at such a response. The ingress has tried for a second or two in each.</summary>
+    internal static readonly TimeSpan UnconfirmedResponsePause = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// How long such a response may stay at the head of its partition, or hold a background worker, before
+    /// it is put back to the end of the partition (<see cref="PutBackIfDueAsync"/>). About what all its
+    /// attempts take otherwise, so that a short interruption writes nothing to the topic. Also the least
+    /// time between two copies of one response, which comes up again at once in an idle partition.
+    /// </summary>
+    internal static readonly TimeSpan UnconfirmedResponseStay = TimeSpan.FromSeconds(10);
+
+    /// <summary>What one message's handler has met so far that did not count as a failed attempt (<see cref="IsTooEarly"/>).</summary>
+    protected struct EarlyLooks
+    {
+        /// <summary>How often the durable flow it wakes was still running on another replica.</summary>
+        public int FlowRunning;
+
+        /// <summary>Set once the channel could not tell who is to get the response.</summary>
+        public RefusedResponse? Refused;
+    }
+
+    /// <summary>
+    /// A response that the channel has refused since <paramref name="since"/>, here or on the replica that
+    /// put it back. It stays for <paramref name="stay"/> from <paramref name="seenAt"/> on.
+    /// </summary>
+    protected sealed class RefusedResponse(DateTimeOffset since, long seenAt, TimeSpan stay)
+    {
+        public DateTimeOffset Since { get; } = since;
+        public long SeenAt { get; set; } = seenAt;
+        public TimeSpan Stay { get; set; } = stay;
+
+        /// <summary>Set once it could not be put back, which is logged then.</summary>
+        public bool PutBackFailed { get; set; }
+
+        /// <summary>Set once it never can be: no right to write to the topic, or the record is too large.</summary>
+        public bool CannotBePutBack { get; set; }
+    }
+
+    /// <summary>
+    /// Whether nothing is wrong with the message and only its time has not come, so that the attempt must
+    /// not count. Two cases. A wake-up whose flow is still running on another replica
+    /// (<see cref="IsFlowRunningElsewhere"/>), for as long as that lasts. And a response whose channel
+    /// asks to come back later (<see cref="RecoveryStateUnconfirmedException"/>), for
+    /// <see cref="UnconfirmedResponseWait"/>: the few seconds that all attempts together take would be over
+    /// long before it can tell, and a dead-lettered response reaches neither its waiter nor its recovery
+    /// callback. Only on the response subscriber: a worker job that ends that way has published a response
+    /// itself, and repeating it repeats whatever else it does.
+    /// </summary>
+    protected bool IsTooEarly(Exception exception, KafkaDelivery delivery, KafkaPutBackHeader? putBack, ref EarlyLooks looks)
+    {
+        if (IsFlowRunningElsewhere(exception))
+        {
+            looks.FlowRunning++;
+            return true;
+        }
+
+        if (_role is not KafkaSubscriberRole.ResponseIngress || exception is not RecoveryStateUnconfirmedException)
+            return false;
+
+        var refusingFor = _refusals.Note();
+        var now = Clock.GetUtcNow();
+        var isNew = looks.Refused is null && putBack is null;
+
+        // The time in a header is another replica's, whose clock may be ahead: never later than now, so
+        // that it always runs out. A response that is new here does not stay when others have already found
+        // out that this is no short interruption.
+        looks.Refused ??= putBack is { } copy
+            ? new RefusedResponse(copy.RefusedSince < now ? copy.RefusedSince : now, Clock.GetTimestamp(), LeftOf(UnconfirmedResponseStay, copy.PutBackAt))
+            : new RefusedResponse(now, Clock.GetTimestamp(), UnconfirmedResponseStay - refusingFor);
+
+        if (refusingFor >= UnconfirmedResponseWait || now - looks.Refused.Since >= UnconfirmedResponseWait)
+            return false;
+
+        if (isNew)
+        {
+            SafeLog.Try((Logger, Error: exception, Delivery: delivery), static state => state.Logger.LogWarning(
+                state.Error,
+                "The channel cannot tell yet who is to get the response in Kafka message {Topic}[{Partition}]@{Offset}, as for a while after an outage. It is tried again for up to {Limit} without counting a failed attempt, after {Stay} from the end of its partition, so that the responses behind it get their turn.",
+                state.Delivery.Topic,
+                state.Delivery.Partition,
+                state.Delivery.Offset,
+                UnconfirmedResponseWait,
+                UnconfirmedResponseStay));
+        }
+
+        return true;
+    }
+
+    /// <summary>The header of a response that was put back to the end of its partition; null for every other message.</summary>
+    protected KafkaPutBackHeader? ReadPutBack(KafkaDelivery delivery)
+        => _role is KafkaSubscriberRole.ResponseIngress ? KafkaPutBackHeader.Read(delivery.Headers) : null;
+
+    /// <summary>Whether the message is another consumer group's copy of a response that this group has had itself. It is settled unhandled.</summary>
+    protected bool IsForAnotherGroup(KafkaPutBackHeader? putBack)
+        => putBack is { } copy && !string.Equals(copy.ConsumerGroup, _consumerGroup, StringComparison.Ordinal);
+
+    /// <summary>In an idle partition a copy comes up again as soon as it is written: waits until its next look is due.</summary>
+    protected Task WaitForNextLookAsync(KafkaPutBackHeader? putBack, CancellationToken cancellationToken)
+        => putBack is { } copy && LeftOf(UnconfirmedResponsePause, copy.PutBackAt) is var wait && wait > TimeSpan.Zero
+            ? Task.Delay(wait, Clock, cancellationToken)
+            : Task.CompletedTask;
+
+    /// <summary>What is left of a time that began when a header says: never more than all of it, since the header has another replica's clock.</summary>
+    private TimeSpan LeftOf(TimeSpan time, DateTimeOffset began)
+    {
+        var passed = Clock.GetUtcNow() - began;
+        return passed > TimeSpan.Zero ? time - passed : time;
+    }
+
+    /// <summary>The handler has succeeded: a response that had been refused before shows that the channel can tell again.</summary>
+    protected void NoteHandled(KafkaPutBackHeader? putBack, EarlyLooks looks)
+    {
+        if (putBack is not null || looks.Refused is not null)
+            _refusals.End();
+    }
+
+    /// <summary>
+    /// Puts a refused response back to the end of its partition once its stay is over: writes it to the topic
+    /// once more, so that the ones behind it get their turn. True when that is done; this message is then settled
+    /// like a handled one. Otherwise it is kept, and tried here again.
+    /// <para>
+    /// To its own partition, by number: the key need not lead there, because the responder may use another
+    /// partitioner or no key at all, and the responses of one correlation id belong into one partition. The
+    /// copy still comes after those that are behind this one now. If the answer to the produce is lost, or
+    /// this message's offset is not committed, the response is in the topic twice (at least once, as
+    /// everywhere). The stop does not cut the produce off for that reason.
+    /// </para>
+    /// </summary>
+    protected async Task<bool> PutBackIfDueAsync(KafkaDelivery delivery, RefusedResponse? refused, int attempts)
+    {
+        if (refused is null || refused.CannotBePutBack)
+            return false;
+
+        // At a stop, an early-ACK response is due at once: it is committed, and a live replica can take it
+        // over. (In the other mode the stop hands the message back, and this is not asked.)
+        if (!IntakeClosed && Clock.GetElapsedTime(refused.SeenAt) < refused.Stay)
+            return false;
+
+        var headers = new List<KafkaTransportHeader>(delivery.Headers.Count + 1);
+        foreach (var header in delivery.Headers)
+        {
+            if (header.Key != KafkaPutBackHeader.Key)
+                headers.Add(header);
+        }
+
+        headers.Add(new KafkaPutBackHeader(refused.Since, Clock.GetUtcNow(), attempts, _consumerGroup).ToHeader());
+        using var bound = new CancellationTokenSource(UnconfirmedResponseStay);
+        try
+        {
+            var copy = await KafkaTransportRetry.ExecuteAsync(
+                token => _producer.PublishAsync(delivery.Topic, delivery.Key, Encoding.UTF8.GetBytes(delivery.Payload), headers, token, delivery.Partition),
+                TransportOptions.PublishMaxAttempts,
+                TransportOptions.PublishRetryBaseDelay,
+                TransportOptions.PublishRetryMaxDelay,
+                bound.Token).ConfigureAwait(false);
+            SafeLog.Try((Logger, Delivery: delivery, Copy: copy), static state => state.Logger.LogDebug(
+                "The refused response in Kafka message {Topic}[{Partition}]@{Offset} was put back to the end of its partition, as @{CopyOffset}.",
+                state.Delivery.Topic,
+                state.Delivery.Partition,
+                state.Delivery.Offset,
+                state.Copy.Offset));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (!refused.PutBackFailed)
+            {
+                SafeLog.Try((Logger, Error: ex, Delivery: delivery), static state => state.Logger.LogWarning(
+                    state.Error,
+                    "The refused response in Kafka message {Topic}[{Partition}]@{Offset} could not be put back to the end of its partition. It is kept where it is, and the responses behind it wait with it. Check that this application may write to {ResponseTopic}.",
+                    state.Delivery.Topic,
+                    state.Delivery.Partition,
+                    state.Delivery.Offset,
+                    state.Delivery.Topic));
+            }
+
+            // Not asked again where the answer stays the same: every refused produce makes the idempotent
+            // producer start over, and it is shared with the worker jobs and the dead-letter copies.
+            refused.PutBackFailed = true;
+            refused.CannotBePutBack = ex is Confluent.Kafka.KafkaException && !KafkaTransportRetry.IsTransient(ex);
+            refused.SeenAt = Clock.GetTimestamp();
+            refused.Stay = UnconfirmedResponseStay;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The pause before the next look at a message that is <see cref="IsTooEarly"/>. A look at a running flow
+    /// waits out a lease window inside the engine, so logging each one is not often.
+    /// </summary>
+    protected async Task WaitToLookAgainAsync(KafkaDelivery delivery, Exception exception, EarlyLooks looks, CancellationToken cancellationToken)
+    {
+        var delay = UnconfirmedResponsePause;
+        if (IsFlowRunningElsewhere(exception))
+        {
+            delay = RetryBackoff(looks.FlowRunning);
+            SafeLog.Try((Logger, Delivery: delivery, Delay: delay), static state => state.Logger.LogInformation(
+                "The durable flow that Kafka message {Topic}[{Partition}]@{Offset} wakes is still running on another replica, on this same message. The message is kept and tried again in {RetryDelay}; this does not count as a failed attempt.",
+                state.Delivery.Topic,
+                state.Delivery.Partition,
+                state.Delivery.Offset,
+                state.Delay));
+        }
+        else if (looks.Refused is { CannotBePutBack: false } refused)
+        {
+            // The last look before it may be put back comes just when its stay is over.
+            var left = refused.Stay - Clock.GetElapsedTime(refused.SeenAt);
+            if (left > TimeSpan.Zero && left < delay)
+                delay = left;
+        }
+
+        await Task.Delay(delay, Clock, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -571,16 +863,34 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
     {
         LogUnprocessable(message, failure);
 
-        // Settlement ignores the stopping token, as every sibling settlement path does: a shutdown
-        // landing between the dead-letter publish and the offset store would abort the publish
-        // mid-flight and leave the poison message neither buried nor committed. A burial that
+        // A stop does not cut the burial off, as it cuts off no settlement: abandoned between the
+        // dead-letter publish and the offset store, the message is buried a second time by whoever
+        // consumes it next. But this one holds the poll thread, and with it the stop, so once the stop
+        // has begun it gets only what the drain budget keeps for burials. A burial that
         // fails for good FAULTS the poll loop (see KafkaDeadLetterPublishFailedException): an
         // earlier round swallowed it and left the offset unstored, which looked safe but was not —
         // the next settlement on the same partition committed past this message. The restart loop
         // it replaces is bounded by the supervisor's backoff and is the at-least-once outcome.
+        using var bound = new CancellationTokenSource();
+        using var atStop = cancellationToken.UnsafeRegister(
+            static state =>
+            {
+                var (bound, reserve) = ((CancellationTokenSource, TimeSpan))state!;
+                bound.CancelAfter(reserve);
+            },
+            (bound, BurialReserve(_subscriberOptions.BackgroundDrainTimeout)));
         try
         {
-            await DeadLetterUnprocessableAsync(message, failure, CancellationToken.None).ConfigureAwait(false);
+            await DeadLetterUnprocessableAsync(message, failure, bound.Token).ConfigureAwait(false);
+        }
+        catch (Exception) when (bound.IsCancellationRequested)
+        {
+            SafeLog.Try((Logger, Message: message), static state => state.Logger.LogInformation(
+                "The host is stopping, so unprocessable Kafka message {Topic}[{Partition}]@{Offset} is no longer waited for in its dead-letter topic; its offset is left unstored, and its partition's next owner buries it.",
+                state.Message.Topic,
+                state.Message.Partition,
+                state.Message.Offset));
+            throw;
         }
         catch (Exception deadLetterException)
         {
@@ -600,6 +910,12 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
         // to the dead-letter topic, and the restart dead-lettered it a second time.
         StoreOffsetAfterSettlement(message.Topic, message.Partition, message.Offset);
     }
+
+    /// <summary>
+    /// The part of an early-ACK stop's drain budget that is kept for burying messages, a quarter of it
+    /// (<see cref="QueuedKafkaMessageDispatcher"/> spends the rest on its handlers).
+    /// </summary>
+    protected static TimeSpan BurialReserve(TimeSpan drainTimeout) => TimeSpan.FromTicks(drainTimeout.Ticks / 4);
 
     /// <summary>
     /// Reports a message that could not be turned into a delivery. Claims a dead-letter copy only
@@ -794,7 +1110,9 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
         var headers = new List<KafkaTransportHeader>(originalHeaders.Count + BurialHeaderKeys.Count);
         foreach (var header in originalHeaders)
         {
-            if (!replayedBurial || !BurialHeaderKeys.Contains(header.Key))
+            // Without the mark of a response that was put back: replayed one day, it is a new one, for every
+            // group that reads the topic.
+            if (header.Key != KafkaPutBackHeader.Key && (!replayedBurial || !BurialHeaderKeys.Contains(header.Key)))
                 headers.Add(header);
         }
 
@@ -863,7 +1181,32 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
         Task<KafkaPublishResult>? unconfirmed = null;
         try
         {
-            await KafkaTransportRetry.ExecuteAsync(
+            try
+            {
+                // Without a retry for a missing topic: the produce has waited for it, and it does not
+                // appear before it is created.
+                await ProduceAsync(retryMissingTopic: _createTopics is null).ConfigureAwait(false);
+            }
+            // Somebody has deleted the topic since the subscriber started, to empty it perhaps. The
+            // producer does not let the broker create a topic, so nobody else brings it back: the
+            // message's partition would stay stalled, or under early ACK the copy be lost.
+            catch (Exception ex) when (_createTopics is not null && KafkaTransportRetry.IsMissingTopic(ex))
+            {
+                await _createTopics(pollBudget.Token).ConfigureAwait(false);
+                await Task.Delay(KafkaTransportRetry.TopicDiscoveryDelay, pollBudget.Token).ConfigureAwait(false);
+                await ProduceAsync(retryMissingTopic: true).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException canceled) when (unconfirmed is { } pending)
+        {
+            ReportLateDeadLetterOutcome(pending, sourceTopic, partition, offset, deadLetterTopic);
+            throw new KafkaDeadLetterUnconfirmedException(sourceTopic, partition, offset, deadLetterTopic, canceled);
+        }
+
+        return true;
+
+        Task ProduceAsync(bool retryMissingTopic)
+            => KafkaTransportRetry.ExecuteAsync(
                 async token =>
                 {
                     // Never hand librdkafka a record once the bound has lapsed: untokened, it would
@@ -883,15 +1226,8 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
                 TransportOptions.PublishMaxAttempts,
                 TransportOptions.PublishRetryBaseDelay,
                 TransportOptions.PublishRetryMaxDelay,
-                pollBudget.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException canceled) when (unconfirmed is { } pending)
-        {
-            ReportLateDeadLetterOutcome(pending, sourceTopic, partition, offset, deadLetterTopic);
-            throw new KafkaDeadLetterUnconfirmedException(sourceTopic, partition, offset, deadLetterTopic, canceled);
-        }
-
-        return true;
+                pollBudget.Token,
+                retryMissingTopic);
     }
 
     /// <summary>
@@ -1033,9 +1369,12 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
 /// resume partitions themselves. The poll loop calls <see cref="SettleCompleted"/> every tick,
 /// which observes finished handlers exactly as the inline path would — success stores the offset,
 /// cancellation leaves it unstored for redelivery — then starts the next message held for the
-/// partition, or resumes it. Disposal (the poll loop has exited by then) waits for the remaining
-/// detached handlers and settles each as it finishes, before the consumer's close commits, so
-/// finished work is not redelivered by a routine stop.
+/// partition, or resumes it. A stop goes on like that, with the assignment paused and nothing new
+/// started, until the last handler that still owns its partition has settled
+/// (<see cref="CanLeaveGroup"/>): the member keeps its place in the group's rebalances meanwhile, and
+/// the consumer's close commits what was finished, so a routine stop does not redeliver it. A handler
+/// whose partition has gone to another member does not keep this one in the group, but the subscriber's
+/// stop waits for it all the same (<see cref="ReleasedKafkaHandlers"/>).
 /// </para>
 /// <para>
 /// A message that cannot be dead-lettered stalls its own partition and nothing else (see
@@ -1049,9 +1388,20 @@ internal abstract class KafkaMessageDispatcher : IAsyncDisposable
 /// </summary>
 internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
 {
+    /// <summary>
+    /// How long a stopping member stays for a handler of which it is not settled whether its partition is
+    /// its own again: from the partition's return, for the first message that tells; and for one that has
+    /// finished, also for the end of a rebalance that is still under way. Neither need ever come: the
+    /// member that had the partition in between may have finished everything in it, and no broker may be
+    /// there to end the rebalance. Never counted from the stop, because a rebalance can begin at any time
+    /// during it. Giving up costs at most a second run of that handler's message.
+    /// </summary>
+    internal static readonly TimeSpan UndecidedPartitionWait = TimeSpan.FromSeconds(5);
+
     private readonly TimeSpan _detachAfter;
     private readonly TimeSpan _faultDrainTimeout;
     private readonly string _topic;
+    private readonly ReleasedKafkaHandlers _released;
 
     // Poll-thread-only: the loop is the sole caller of Accept/SettleCompleted, and DisposeAsync
     // runs after it has exited. No lock.
@@ -1077,12 +1427,17 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
         string topic,
         string consumerGroup,
         KafkaSubscriberRole role,
-        WorkerIntakeGate? intakeGate = null)
-        : base(handler, consumer, producer, transportOptions, subscriberOptions, logger, topic, consumerGroup, role, intakeGate)
+        WorkerIntakeGate? intakeGate = null,
+        Func<CancellationToken, Task>? createTopics = null,
+        TimeProvider? clock = null,
+        ReleasedKafkaHandlers? released = null,
+        ChannelRefusals? refusals = null)
+        : base(handler, consumer, producer, transportOptions, subscriberOptions, logger, topic, consumerGroup, role, intakeGate, createTopics, clock, refusals)
     {
         _detachAfter = subscriberOptions.DetachHandlerAfter;
         _faultDrainTimeout = subscriberOptions.FaultDrainTimeout;
         _topic = topic;
+        _released = released ?? new ReleasedKafkaHandlers(logger);
     }
 
     /// <summary>Partitions whose handler is currently detached (test observability).</summary>
@@ -1090,12 +1445,68 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
 
     public override bool HasDetachedWork => _detached.Count > 0;
 
-    public override bool CanLeaveGroup => IntakeClosed && _detached.Values.All(HasMovedAway);
+    /// <summary>
+    /// Once nothing new is taken, as soon as no handler is left worth staying for. That is ahead of the
+    /// subscriber's own stop when there is none, and can be long after it began while one still runs;
+    /// the host ends that wait when it no longer waits itself. As of the last <see cref="SettleCompleted"/>.
+    /// </summary>
+    public override bool CanLeaveGroup
+        => IntakeClosed && (HostGaveUp.IsCancellationRequested || !_detached.Values.Any(IsWorthStayingFor));
+
+    /// <summary>
+    /// A handler is worth staying for while its offset can still be stored from here, or may yet turn out
+    /// to be. One that still runs is worth the whole of a rebalance: this member holds up nobody's
+    /// partition meanwhile, and the stop waits for the handler in any case. Judged by what the last tick
+    /// noted, so that a handler which ends just now gets its time from the next one on.
+    /// </summary>
+    private bool IsWorthStayingFor(DetachedPartition work) => work.Situation switch
+    {
+        { Whereabouts: Whereabouts.Here } => true,
+        { Whereabouts: Whereabouts.Elsewhere } => false,
+        { Whereabouts: Whereabouts.InRebalance, Ended: false } => true,
+        _ => Clock.GetElapsedTime(work.SituationSince) < UndecidedPartitionWait
+    };
+
+    /// <summary>Where a handler's partition is, seen from this member.</summary>
+    private enum Whereabouts
+    {
+        /// <summary>Still, or again, the handler's own: its offset can be stored.</summary>
+        Here,
+
+        /// <summary>A rebalance took it, and the assignment that ends that rebalance has not arrived.</summary>
+        InRebalance,
+
+        /// <summary>Assigned to this member again, but nothing yet tells whether another one has committed past the handler's message.</summary>
+        Back,
+
+        /// <summary>
+        /// Another member has it. The offset could then be stored from here only if a later rebalance
+        /// brought the partition back, which is not worth staying in the group for.
+        /// </summary>
+        Elsewhere
+    }
+
+    private Whereabouts WhereaboutsOf(DetachedPartition work)
+        => !IsOrphaned(work) ? Whereabouts.Here
+            : Consumer.IsRebalancing ? Whereabouts.InRebalance
+            : Consumer.HasMovedAway(work.Delivery.Topic, work.Delivery.Partition) ? Whereabouts.Elsewhere
+            : Whereabouts.Back;
+
+    /// <summary>Notes when a handler's situation last changed: <see cref="UndecidedPartitionWait"/> counts from there.</summary>
+    private void NoteSituation(DetachedPartition work)
+    {
+        var situation = (WhereaboutsOf(work), Consumer.GetAssignmentGeneration(work.Delivery.Topic, work.Delivery.Partition), work.Settlement.IsCompleted);
+        if (situation == work.Situation)
+            return;
+
+        work.Situation = situation;
+        work.SituationSince = Clock.GetTimestamp();
+    }
 
     /// <summary>Handles the delivered message inline through to the offset store (the unit-test and inline-path contract).</summary>
     public override async Task HandleAsync(KafkaDelivery delivery, CancellationToken subscriberCancellationToken)
     {
-        await SettleAsync(delivery, subscriberCancellationToken).ConfigureAwait(false);
+        await SettleAsync(delivery, new MessageClaim(), subscriberCancellationToken).ConfigureAwait(false);
         StoreOffsetAfterSettlement(delivery);
     }
 
@@ -1110,8 +1521,9 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
 
         // Started on the pool, not inline: the inline wait below is a real bound on the poll
         // thread's gap even for a handler whose synchronous prefix is long.
-        var settlement = Task.Run(() => SettleAsync(delivery, subscriberCancellationToken), CancellationToken.None);
-        SettleInlineOrDetach(delivery, settlement, subscriberCancellationToken);
+        var claim = new MessageClaim();
+        var settlement = Task.Run(() => SettleAsync(delivery, claim, subscriberCancellationToken), CancellationToken.None);
+        SettleInlineOrDetach(delivery, settlement, claim, subscriberCancellationToken);
     }
 
     /// <summary>
@@ -1119,7 +1531,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
     /// burial — and settles it in place; one still running when the inline budget is spent is
     /// detached, with its partition paused, and the poll thread goes back to polling.
     /// </summary>
-    private void SettleInlineOrDetach(KafkaDelivery delivery, Task settlement, CancellationToken subscriberCancellationToken)
+    private void SettleInlineOrDetach(KafkaDelivery delivery, Task settlement, MessageClaim claim, CancellationToken subscriberCancellationToken)
     {
         if (WaitInline(settlement))
         {
@@ -1143,7 +1555,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
         // Consume, which the poll thread has not called since.
         var generation = Consumer.GetAssignmentGeneration(delivery.Topic, delivery.Partition);
         PausePartition(delivery.Partition);
-        _detached[delivery.Partition] = new DetachedPartition(delivery, settlement, subscriberCancellationToken, generation);
+        _detached[delivery.Partition] = new DetachedPartition(delivery, settlement, claim, subscriberCancellationToken, generation);
         SafeLog.Try((Logger, Delivery: delivery, DetachAfter: _detachAfter), static state => state.Logger.LogDebug(
             "Kafka handler for {Topic}[{Partition}]@{Offset} is still running after {DetachAfter}; detached it and paused the partition while polling continues.",
             state.Delivery.Topic,
@@ -1178,8 +1590,9 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
         // or would be in _detached), so its turn has come. Buried like a handler runs — inline
         // while that is quick, detached past the budget — so a dead-letter topic that does not
         // answer holds up this partition and not the poll thread.
-        var burial = Task.Run(() => BuryUnprocessableAsync(message, failure, subscriberCancellationToken), CancellationToken.None);
-        SettleInlineOrDetach(StandInFor(message), burial, subscriberCancellationToken);
+        var claim = new MessageClaim();
+        var burial = Task.Run(() => BuryUnprocessableAsync(message, failure, claim, subscriberCancellationToken), CancellationToken.None);
+        SettleInlineOrDetach(StandInFor(message), burial, claim, subscriberCancellationToken);
     }
 
     /// <summary>
@@ -1242,7 +1655,8 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
     /// stored (that would rewind the group), and it runs on unobserved by the consumer, however long
     /// it still takes. One AT OR BEFORE it means nobody moved past it — an eager rebalance revokes
     /// every partition and typically hands most straight back — so the handler is re-adopted into
-    /// the current assignment.
+    /// the current assignment, unless it has given its message up while another member had the
+    /// partition (<see cref="MessageClaim"/>): then the copy that has just arrived is run instead.
     /// </summary>
     private bool StillOwnsPartition(DetachedPartition inFlight, long offset)
     {
@@ -1251,10 +1665,11 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
         if (generation == inFlight.Generation)
             return true;
 
-        if (offset > inFlight.Delivery.Offset)
+        var committedPast = offset > inFlight.Delivery.Offset;
+        if (committedPast || !inFlight.Claim.TryTakeBack())
         {
             _detached.Remove(partition);
-            ObserveOrphaned(inFlight, committedPast: true);
+            ObserveOrphaned(inFlight, committedPast);
             return false;
         }
 
@@ -1271,15 +1686,6 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
     /// <summary>Whether the partition was revoked (or lost) since <paramref name="work"/> detached.</summary>
     private bool IsOrphaned(DetachedPartition work)
         => Consumer.GetAssignmentGeneration(work.Delivery.Topic, work.Delivery.Partition) != work.Generation;
-
-    /// <summary>
-    /// Whether <paramref name="work"/>'s partition has gone to another member. Its offset can then be
-    /// stored from here only if a later rebalance brings the partition back, which is not worth
-    /// staying in the group for. Not so for a partition that was handed back, or may still be by the
-    /// rebalance under way: its first message decides (<see cref="StillOwnsPartition"/>).
-    /// </summary>
-    private bool HasMovedAway(DetachedPartition work)
-        => IsOrphaned(work) && Consumer.HasMovedAway(work.Delivery.Topic, work.Delivery.Partition);
 
     /// <summary>
     /// Ends a settlement that was stopped rather than finished: the offset stays unstored, the
@@ -1308,8 +1714,11 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
         List<int>? finished = null;
         foreach (var (partition, work) in _detached)
         {
+            NoteSituation(work);
             if (work.Settlement.IsCompleted)
                 (finished ??= []).Add(partition);
+            else if (work.Situation.Whereabouts is Whereabouts.Elsewhere)
+                work.Claim.PartitionLeft();
         }
 
         if (finished is null)
@@ -1401,8 +1810,9 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
             if (next.Delivery is { } delivery)
             {
                 var generation = Consumer.GetAssignmentGeneration(delivery.Topic, delivery.Partition);
-                var settlement = Task.Run(() => SettleAsync(delivery, subscriberCancellationToken), CancellationToken.None);
-                _detached[partition] = new DetachedPartition(delivery, settlement, subscriberCancellationToken, generation) { Held = held.Count > 0 ? held : null };
+                var claim = new MessageClaim();
+                var settlement = Task.Run(() => SettleAsync(delivery, claim, subscriberCancellationToken), CancellationToken.None);
+                _detached[partition] = new DetachedPartition(delivery, settlement, claim, subscriberCancellationToken, generation) { Held = held.Count > 0 ? held : null };
                 return;
             }
 
@@ -1414,8 +1824,9 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
             var message = next.Message!;
             var failure = next.Failure!;
             var burialGeneration = Consumer.GetAssignmentGeneration(message.Topic, message.Partition);
-            var burial = Task.Run(() => BuryUnprocessableAsync(message, failure, subscriberCancellationToken), CancellationToken.None);
-            _detached[partition] = new DetachedPartition(StandInFor(message), burial, subscriberCancellationToken, burialGeneration) { Held = held.Count > 0 ? held : null };
+            var burialClaim = new MessageClaim();
+            var burial = Task.Run(() => BuryUnprocessableAsync(message, failure, burialClaim, subscriberCancellationToken), CancellationToken.None);
+            _detached[partition] = new DetachedPartition(StandInFor(message), burial, burialClaim, subscriberCancellationToken, burialGeneration) { Held = held.Count > 0 ? held : null };
             return;
         }
 
@@ -1433,12 +1844,13 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
         => new(message.Topic, message.Partition, message.Offset, string.Empty, null, message.Headers);
 
     /// <summary>
-    /// The poll loop has exited (a stop, or a fault). Detached handlers run on — the handler takes
-    /// no cancellation token the ingress would honor — so wait for them and settle each exactly as the
-    /// poll thread would have: an offset stored here is committed by the consumer close that
-    /// follows, and finished work is not redelivered by a routine stop. Unbounded, as the inline
-    /// path was (the host's shutdown budget bounds the stop as a whole). Messages still held behind
-    /// a detached handler are dropped unstarted: their offsets are unstored, so they redeliver.
+    /// The poll loop has exited. After a stop it left only once no handler was worth staying for, so
+    /// there is nothing to wait for here. When a poll failed while the stop was waiting, the handlers
+    /// still run — the handler takes no cancellation token the ingress would honor — and each is
+    /// settled exactly as the poll thread would have: an offset stored here is committed by the
+    /// consumer close that follows. That wait ends when the host no longer waits for the stop. Messages
+    /// still held behind a detached handler are dropped unstarted: their offsets are unstored, so they
+    /// redeliver.
     /// </summary>
     public override async ValueTask DisposeAsync()
     {
@@ -1447,7 +1859,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
 
         // A handler whose partition was revoked is not waited for (see SettleAfterLoopExitAsync).
         var waitedFor = _detached.Values.Count(work => !IsOrphaned(work));
-        if (waitedFor > 0)
+        if (waitedFor > 0 && !HostGaveUp.IsCancellationRequested)
         {
             SafeLog.Try((Logger, WaitedFor: waitedFor, Topic: _topic), static state => state.Logger.LogInformation(
                 "Waiting for {Count} detached Kafka handler(s) on {Topic} to settle before the consumer closes.",
@@ -1470,9 +1882,32 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
                 await SettleAfterLoopExitAsync(work).ConfigureAwait(false);
             }
 
-            if (_detached.Count > 0)
-                await Task.WhenAny(_detached.Values.Select(static work => work.Settlement)).ConfigureAwait(false);
+            if (_detached.Count == 0)
+                return;
+
+            try
+            {
+                await Task.WhenAny(_detached.Values.Select(static work => work.Settlement)).WaitAsync(HostGaveUp).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                AbandonRunningHandlers();
+                return;
+            }
         }
+    }
+
+    /// <summary>
+    /// The host no longer waits for the stop, so the process is about to end. The consumer closes now:
+    /// left to that end, it would keep its partitions for a whole session time-out more.
+    /// </summary>
+    private void AbandonRunningHandlers()
+    {
+        foreach (var work in _detached.Values)
+            ObserveOutcome(work, "Abandoned", "after its subscriber had stopped waiting for it", "its offset was never stored, so the partition's next owner redelivers the message");
+
+        _detached.Clear();
+        _released.Abandon();
     }
 
     /// <summary>
@@ -1532,7 +1967,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
                 state.Delivery.Partition,
                 state.Delivery.Offset,
                 state.FaultDrainTimeout));
-            ObserveAbandoned(work);
+            ObserveOutcome(work, "Abandoned", "after the consumer it was consumed on was rebuilt", "its offset was never stored, so the message redelivers on the rebuilt consumer");
         }
     }
 
@@ -1546,7 +1981,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
         if (IsOrphaned(work))
         {
             // Its partition was revoked while it ran: there is no offset of ours to store, so the
-            // stop does not wait for it either.
+            // consumer's close does not wait for it. The subscriber's stop does, after that.
             ObserveOrphaned(work);
             return;
         }
@@ -1604,30 +2039,33 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
             }
         });
 
-        ObserveAbandoned(work, revoked: true, committedPast);
+        ObserveOutcome(
+            work,
+            "Orphaned",
+            "after a rebalance revoked its partition",
+            committedPast
+                ? "the group had already committed past the message, so it is not redelivered"
+                : "its offset was never stored, so the partition's current owner redelivers the message");
     }
 
     /// <summary>
-    /// Logs the eventual outcome of a handler the fault teardown abandoned (or whose partition a
-    /// rebalance revoked, <paramref name="revoked"/>). It never touches the consumer — the one it
-    /// was consumed on is closed by then, or no longer holds its assignment — so the outcome is
-    /// informational: the message has already been handed back to the group for redelivery —
-    /// unless <paramref name="committedPast"/>, when the group has already committed past it.
+    /// Logs the eventual outcome of a handler this member no longer settles: a rebalance took its
+    /// partition, or it outlived the time a fault or the host gave it. It never touches the consumer,
+    /// which is closed by then or no longer holds the partition, so the outcome is informational. It is
+    /// not run again here either, nor its message dead-lettered: that is up to whoever gets the
+    /// message next (<see cref="MessageClaim"/>). The run under way is still waited for by the
+    /// subscriber's stop.
     /// </summary>
-    private void ObserveAbandoned(DetachedPartition work, bool revoked = false, bool committedPast = false)
-        => _ = work.Settlement.ContinueWith(
+    private void ObserveOutcome(DetachedPartition work, string kind, string where, string redelivery)
+    {
+        work.Claim.Forfeit();
+        if (!work.Settlement.IsCompleted)
+            _released.Add(work.Settlement, work.Delivery, redelivery);
+
+        _ = work.Settlement.ContinueWith(
             static (settlement, state) =>
             {
-                var (logger, delivery, revoked, committedPast) = ((ILogger, KafkaDelivery, bool, bool))state!;
-                var kind = revoked ? "Orphaned" : "Abandoned";
-                var where = revoked
-                    ? "after a rebalance revoked its partition"
-                    : "after the consumer it was consumed on was rebuilt";
-                var redelivery = committedPast
-                    ? "the group had already committed past the message, so it is not redelivered"
-                    : revoked
-                        ? "its offset was never stored, so the partition's current owner redelivers the message"
-                        : "its offset was never stored, so the message redelivers on the rebuilt consumer";
+                var (logger, delivery, kind, where, redelivery) = ((ILogger, KafkaDelivery, string, string, string))state!;
                 var failure = settlement.Exception?.GetBaseException(); // observed whatever the logger does
                 try
                 {
@@ -1671,21 +2109,30 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
                     // The logger is what is failing (SafeLog's rule); the continuation must not fault.
                 }
             },
-            (Logger, work.Delivery, revoked, committedPast),
+            (Logger, work.Delivery, kind, where, redelivery),
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
+    }
 
     /// <summary>
     /// Runs the handler with the in-process retry ladder and, at the delivery cap, the dead-letter
     /// burial — everything but the offset store, which the poll thread performs once this returns.
     /// Returns when the message is settled (handled, or buried — however long the burial takes, see
     /// <see cref="BuryUntilWrittenAsync"/>); throws on cancellation (offset not stored: redelivered
-    /// after restart or rebalance).
+    /// after restart or rebalance), and when the message is no longer this member's to settle
+    /// (<paramref name="claim"/>).
     /// </summary>
-    private async Task SettleAsync(KafkaDelivery delivery, CancellationToken subscriberCancellationToken)
+    private async Task SettleAsync(KafkaDelivery delivery, MessageClaim claim, CancellationToken subscriberCancellationToken)
     {
-        var attempt = 0;
+        var putBack = ReadPutBack(delivery);
+        if (IsForAnotherGroup(putBack))
+            return;
+
+        await WaitForNextLookAsync(putBack, subscriberCancellationToken).ConfigureAwait(false);
+        claim.ThrowIfGivenUp();
+        var attempt = putBack?.Attempts ?? 0;
+        var looks = default(EarlyLooks);
         while (true)
         {
             attempt++;
@@ -1705,6 +2152,32 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
             }
             catch (Exception ex)
             {
+                var early = IsTooEarly(ex, delivery, putBack, ref looks);
+                if (!early)
+                {
+                    SafeLog.Try((Logger, Error: ex, Delivery: delivery, Attempt: attempt), static state => state.Logger.LogError(
+                        state.Error,
+                        "Kafka message handling failed for {Topic}[{Partition}]@{Offset} (attempt {Attempt}).",
+                        state.Delivery.Topic,
+                        state.Delivery.Partition,
+                        state.Delivery.Offset,
+                        state.Attempt));
+                }
+
+                claim.ThrowIfGivenUp();
+                if (early)
+                {
+                    attempt--;
+                    if (!subscriberCancellationToken.IsCancellationRequested
+                        && await PutBackIfDueAsync(delivery, looks.Refused, attempt).ConfigureAwait(false))
+                        return;
+
+                    // The partition stays with the message meanwhile, as it would behind the handler itself.
+                    await WaitToLookAgainAsync(delivery, ex, looks, subscriberCancellationToken).ConfigureAwait(false);
+                    claim.ThrowIfGivenUp();
+                    continue;
+                }
+
                 if (ReachedDeliveryAttempts(attempt))
                 {
                     // Claims a copy only where one is written: with dead-lettering disabled the
@@ -1732,7 +2205,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
                                 state.MaxDeliveryAttempts);
                         }
                     });
-                    await BuryAtCapAsync(delivery, ex, attempt, subscriberCancellationToken).ConfigureAwait(false);
+                    await BuryAtCapAsync(delivery, ex, attempt, claim, subscriberCancellationToken).ConfigureAwait(false);
                     return;
                 }
 
@@ -1741,6 +2214,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
                 // consumer groups — and only that partition: past DetachHandlerAfter the ladder
                 // runs detached from the poll thread.
                 await Task.Delay(RetryBackoff(attempt), subscriberCancellationToken).ConfigureAwait(false);
+                claim.ThrowIfGivenUp();
                 continue;
             }
 
@@ -1748,6 +2222,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
             // sibling transport): a StoreOffset failure after a successful handler — routine when a
             // rebalance revoked the partition mid-handler — must not be misread as a handler
             // failure that re-runs, or dead-letters, work that already succeeded.
+            NoteHandled(putBack, looks);
             return;
         }
     }
@@ -1757,16 +2232,17 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
     /// failure and the attempt count the handler ended with and does not run the handler again: one
     /// with side effects must not repeat them because the dead-letter topic is misconfigured.
     /// </summary>
-    private Task BuryAtCapAsync(KafkaDelivery delivery, Exception handlerFailure, int attempts, CancellationToken subscriberCancellationToken)
+    private Task BuryAtCapAsync(KafkaDelivery delivery, Exception handlerFailure, int attempts, MessageClaim claim, CancellationToken subscriberCancellationToken)
         => BuryUntilWrittenAsync(
             stop => DeadLetterAsync(delivery, handlerFailure, "handler_failed_max_attempts", attempts, stop),
             delivery.Topic,
             delivery.Partition,
             delivery.Offset,
+            claim,
             subscriberCancellationToken);
 
     /// <summary>The burial of a message that could not be turned into a delivery; the poll thread stores its offset once this returns.</summary>
-    private Task BuryUnprocessableAsync(KafkaIncomingMessage message, Exception failure, CancellationToken subscriberCancellationToken)
+    private Task BuryUnprocessableAsync(KafkaIncomingMessage message, Exception failure, MessageClaim claim, CancellationToken subscriberCancellationToken)
     {
         LogUnprocessable(message, failure);
         return BuryUntilWrittenAsync(
@@ -1774,6 +2250,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
             message.Topic,
             message.Partition,
             message.Offset,
+            claim,
             subscriberCancellationToken);
     }
 
@@ -1786,14 +2263,15 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
     /// stays detached: paused, this offset unstored, later messages held. That is confined to the
     /// one partition, and loud: every failed attempt is an Error naming the remedy, paced by the
     /// subscriber's retry backoff. The stop ends it, as does the teardown after a fault; the offset
-    /// is unstored, so the message redelivers. A partition revoked meanwhile keeps its burial going
-    /// here, so once the dead-letter topic is back it can hold this copy beside the new owner's.
+    /// is unstored, so the message redelivers. So does another member getting the partition: it buries
+    /// the message itself, and only an attempt under way at that moment can leave a second copy.
     /// </summary>
     private async Task BuryUntilWrittenAsync(
         Func<CancellationToken, Task<bool>> bury,
         string topic,
         int partition,
         long offset,
+        MessageClaim claim,
         CancellationToken subscriberCancellationToken)
     {
         for (var failures = 1; ; failures++)
@@ -1809,6 +2287,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
             catch (Exception ex)
             {
                 subscriberCancellationToken.ThrowIfCancellationRequested();
+                claim.ThrowIfGivenUp();
 
                 var retryDelay = AsyncResponseRetry.Backoff(failures, TransportOptions.SubscriberRetryBaseDelay, TransportOptions.SubscriberRetryMaxDelay);
                 SafeLog.Try((Logger, Error: ex, Topic: topic, Partition: partition, Offset: offset, RetryDelay: retryDelay), static state => state.Logger.LogError(
@@ -1820,6 +2299,7 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
                     state.RetryDelay,
                     KafkaDeadLetterPublishFailedException.StallRemedy(state.Error)));
                 await Task.Delay(retryDelay, subscriberCancellationToken).ConfigureAwait(false);
+                claim.ThrowIfGivenUp();
             }
         }
     }
@@ -1882,10 +2362,11 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
         }
     }
 
-    private sealed class DetachedPartition(KafkaDelivery delivery, Task settlement, CancellationToken subscriberCancellationToken, long generation)
+    private sealed class DetachedPartition(KafkaDelivery delivery, Task settlement, MessageClaim claim, CancellationToken subscriberCancellationToken, long generation)
     {
         public KafkaDelivery Delivery { get; } = delivery;
         public Task Settlement { get; } = settlement;
+        public MessageClaim Claim { get; } = claim;
         public CancellationToken SubscriberCancellationToken { get; } = subscriberCancellationToken;
 
         /// <summary>
@@ -1895,8 +2376,52 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
         /// </summary>
         public long Generation { get; set; } = generation;
 
+        /// <summary>What the last tick saw of the handler and its partition, and since when it is so (<see cref="NoteSituation"/>).</summary>
+        public (Whereabouts Whereabouts, long Generation, bool Ended) Situation { get; set; }
+        public long SituationSince { get; set; }
+
         /// <summary>Messages consumed for the partition while its handler was detached, in order.</summary>
         public Queue<HeldMessage>? Held { get; set; }
+    }
+
+    /// <summary>
+    /// Whether a message is still this member's to settle. The poll thread learns from the group that it
+    /// is not; the handler's own task asks before it runs the handler again or buries the message. Once
+    /// another member has the partition, that one runs the message, and anything more here is a second
+    /// run of a finished job, or a dead-letter copy of one. A revoke alone decides nothing, because the
+    /// eager protocol revokes every partition in every rebalance and gives most of them straight back.
+    /// </summary>
+    private sealed class MessageClaim
+    {
+        private const int Held = 0;
+
+        /// <summary>Another member has the partition. It may still come back, with this message or before it.</summary>
+        private const int PartitionAway = 1;
+
+        /// <summary>For good: the group is past the message, or the handler's task has stopped trying.</summary>
+        private const int Lost = 2;
+
+        private int _state;
+
+        public void PartitionLeft() => Interlocked.CompareExchange(ref _state, PartitionAway, Held);
+
+        /// <summary>
+        /// The partition is back, and nobody has committed past the message. False when that comes too
+        /// late for the handler.
+        /// </summary>
+        public bool TryTakeBack() => Interlocked.CompareExchange(ref _state, Held, PartitionAway) != Lost;
+
+        public void Forfeit() => Volatile.Write(ref _state, Lost);
+
+        /// <summary>
+        /// Asked by the handler's task at every point where it would go on. It goes on only while the
+        /// message is held, and otherwise ends for good.
+        /// </summary>
+        public void ThrowIfGivenUp()
+        {
+            if (Interlocked.CompareExchange(ref _state, Lost, PartitionAway) != Held)
+                throw new OperationCanceledException("The message is not this consumer's to settle any more: another one gets it, or has finished it.");
+        }
     }
 
     /// <summary>
@@ -1913,17 +2438,40 @@ internal sealed class AwaitingKafkaMessageDispatcher : KafkaMessageDispatcher
     }
 }
 
+/// <summary>
+/// ACK-after-enqueue mode. A message goes into a bounded queue, its offset is stored, and background
+/// workers run it. The poll thread never waits for a worker with a message in hand: the poll loop asks
+/// for one only while there is room, and pauses the assignment otherwise.
+/// <para>
+/// A pause is expensive. The client throws away what it has fetched for the paused partitions, up to
+/// its whole prefetch buffer, and once resumed it can take a second to fetch again. Paused at every
+/// full queue and resumed at the first free slot, a replica with short jobs received hundreds of
+/// times what it handled and mostly waited for the next message. So a full queue is first given a
+/// moment to free a slot (<see cref="WaitForRoom"/>), which with short jobs it does, and a pause once
+/// taken lasts until half the queue is free (<see cref="CanResume"/>).
+/// </para>
+/// </summary>
 internal sealed class QueuedKafkaMessageDispatcher : KafkaMessageDispatcher
 {
     private readonly Channel<KafkaDelivery> _queue;
     private readonly Task[] _workers;
     private readonly CancellationTokenSource _drainCancellation = new();
     private readonly TimeSpan _drainTimeout;
+    private readonly TimeSpan _roomWait;
     private readonly int _capacity;
     private readonly string _topic;
+    private readonly Lazy<Task> _drain;
     private int _pendingCount;
     private int _runningCount;
-    private int _disposeStarted;
+
+    /// <summary>
+    /// Messages the client handed out although the assignment was paused: a poll that runs a rebalance
+    /// can return the first message of a partition gained in it, which no pause covered yet. They wait
+    /// here for their turn, uncommitted, while the poll loop goes on; no more than one per rebalance,
+    /// because the next poll is paused again. Each is kept with its partition's assignment generation,
+    /// since it is this consumer's to run only as long as that assignment lasts. Poll thread only.
+    /// </summary>
+    private readonly Queue<(KafkaDelivery Delivery, long Generation)> _aside = new();
 
     /// <summary>Runs the QueuedKafkaMessageDispatcher operation.</summary>
     public QueuedKafkaMessageDispatcher(
@@ -1936,11 +2484,20 @@ internal sealed class QueuedKafkaMessageDispatcher : KafkaMessageDispatcher
         string topic,
         string consumerGroup,
         KafkaSubscriberRole role,
-        WorkerIntakeGate? intakeGate = null)
-        : base(handler, consumer, producer, transportOptions, subscriberOptions, logger, topic, consumerGroup, role, intakeGate)
+        WorkerIntakeGate? intakeGate = null,
+        Func<CancellationToken, Task>? createTopics = null,
+        TimeProvider? clock = null,
+        ChannelRefusals? refusals = null)
+        : base(handler, consumer, producer, transportOptions, subscriberOptions, logger, topic, consumerGroup, role, intakeGate, createTopics, clock, refusals)
     {
         _topic = topic;
         _drainTimeout = subscriberOptions.BackgroundDrainTimeout;
+        _drain = new Lazy<Task>(DrainAsync);
+
+        // Startup holds this option to half of max.poll.interval.ms only in the other mode, where it is
+        // the wait for a handler. A longer one is accepted here, so it is cut to that instead.
+        var longestWait = (MaxPollInterval / 2) - subscriberOptions.PollTimeout;
+        _roomWait = subscriberOptions.DetachHandlerAfter < longestWait ? subscriberOptions.DetachHandlerAfter : longestWait;
         _capacity = subscriberOptions.BackgroundQueueCapacity;
         _queue = Channel.CreateBounded<KafkaDelivery>(new BoundedChannelOptions(subscriberOptions.BackgroundQueueCapacity)
         {
@@ -1967,7 +2524,67 @@ internal sealed class QueuedKafkaMessageDispatcher : KafkaMessageDispatcher
     internal int PendingCount => Volatile.Read(ref _pendingCount);
     internal int RunningCount => Volatile.Read(ref _runningCount);
 
-    public override bool CanAcceptMore => !IntakeClosed && Volatile.Read(ref _pendingCount) < _capacity;
+    public override bool CanAcceptMore => !IntakeClosed && _aside.Count == 0 && _queue.Reader.Count < _capacity;
+
+    public override bool CanResume => CanAcceptMore && _queue.Reader.Count <= _capacity / 2;
+
+    /// <inheritdoc />
+    public override bool WaitForRoom(CancellationToken subscriberCancellationToken)
+    {
+        if (IntakeClosed || _aside.Count > 0 || _roomWait <= TimeSpan.Zero)
+            return false;
+
+        try
+        {
+            var room = _queue.Writer.WaitToWriteAsync(subscriberCancellationToken).AsTask();
+            return room.Wait(_roomWait, subscriberCancellationToken) && room.Result;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or AggregateException)
+        {
+            return false; // the stop
+        }
+    }
+
+    /// <inheritdoc />
+    public override void Accept(KafkaDelivery delivery, CancellationToken subscriberCancellationToken)
+    {
+        if (_aside.Count == 0 && TryEnqueue(delivery))
+            return;
+
+        _aside.Enqueue((delivery, Consumer.GetAssignmentGeneration(delivery.Topic, delivery.Partition)));
+        SafeLog.Try((Logger, Delivery: delivery), static state => state.Logger.LogDebug(
+            "Kafka message {Topic}[{Partition}]@{Offset} arrived while the background queue was full; it waits for a free slot, and its offset is not stored before that.",
+            state.Delivery.Topic,
+            state.Delivery.Partition,
+            state.Delivery.Offset));
+    }
+
+    /// <summary>Poll-thread tick: hands the messages set aside to the queue, in order, as far as there is room.</summary>
+    public override void SettleCompleted()
+    {
+        while (_aside.TryPeek(out var next))
+        {
+            var (delivery, generation) = next;
+            if (Consumer.GetAssignmentGeneration(delivery.Topic, delivery.Partition) != generation)
+            {
+                // A rebalance has taken the partition. Nothing of this message was stored, so whoever has
+                // the partition now, this consumer included, consumes it again.
+                _aside.Dequeue();
+                continue;
+            }
+
+            if (IntakeClosed || !TryEnqueue(delivery))
+                return;
+
+            _aside.Dequeue();
+        }
+    }
+
+    /// <summary>
+    /// A message still set aside is not stored, so the partition's next owner, or the rebuilt consumer,
+    /// gets it.
+    /// </summary>
+    protected override void OnConsumerDetached() => _aside.Clear();
 
     // The queue and its workers belong to the hosted service, not to one supervised attempt: the
     // workers never touch the consumer (only the poll thread's enqueue stores an offset, through
@@ -1983,31 +2600,52 @@ internal sealed class QueuedKafkaMessageDispatcher : KafkaMessageDispatcher
     /// </summary>
     public override ValueTask TeardownAfterFaultAsync() => ValueTask.CompletedTask;
 
-    /// <summary>Handles the delivered message.</summary>
+    /// <summary>
+    /// Enqueues the delivered message, waiting for a free slot (the unit-test contract; the poll loop
+    /// uses <see cref="Accept"/>, which never waits).
+    /// </summary>
     public override async Task HandleAsync(
         KafkaDelivery delivery,
         CancellationToken subscriberCancellationToken)
     {
+        if (TryEnqueue(delivery))
+            return;
+
+        Interlocked.Increment(ref _pendingCount);
+        try
+        {
+            await _queue.Writer.WriteAsync(delivery, subscriberCancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _pendingCount);
+            throw;
+        }
+
+        StoreOffsetAfterEnqueue(delivery);
+    }
+
+    /// <summary>
+    /// Hands the message to a background worker and stores its offset. False when there is no room, or
+    /// the stop has closed the queue; nothing has happened then.
+    /// </summary>
+    private bool TryEnqueue(KafkaDelivery delivery)
+    {
         Interlocked.Increment(ref _pendingCount);
         if (!_queue.Writer.TryWrite(delivery))
         {
-            // The subscriber pauses partition fetching while CanAcceptMore is false, so this wait
-            // only covers the race between its capacity check and this write. Unlike Redis there is
-            // no pending-entry list to defer to: the message is already consumed, so it must be
-            // enqueued before the loop may continue.
-            try
-            {
-                await _queue.Writer.WriteAsync(delivery, subscriberCancellationToken).ConfigureAwait(false);
-            }
-            catch
-            {
-                Interlocked.Decrement(ref _pendingCount);
-                throw;
-            }
+            Interlocked.Decrement(ref _pendingCount);
+            return false;
         }
 
         // The message now belongs to a background worker, which decrements _pendingCount when it
         // dequeues. Do not touch the counter again here, even if the offset store below fails.
+        StoreOffsetAfterEnqueue(delivery);
+        return true;
+    }
+
+    private void StoreOffsetAfterEnqueue(KafkaDelivery delivery)
+    {
         try
         {
             StoreOffset(delivery);
@@ -2034,12 +2672,14 @@ internal sealed class QueuedKafkaMessageDispatcher : KafkaMessageDispatcher
         }
     }
 
-    /// <summary>Releases resources held by this instance.</summary>
-    public override async ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
-            return;
+    /// <summary>
+    /// The stop's drain. It is started by the stop signal and awaited by whoever disposes the dispatcher
+    /// after that; both get the same one.
+    /// </summary>
+    public override ValueTask DisposeAsync() => new(_drain.Value);
 
+    private async Task DrainAsync()
+    {
         SafeLog.Try(() => Logger.LogInformation(
             "Draining Kafka ACK-after-enqueue dispatcher for {Topic}. Pending={PendingCount}, Running={RunningCount}.",
             _topic,
@@ -2055,7 +2695,7 @@ internal sealed class QueuedKafkaMessageDispatcher : KafkaMessageDispatcher
         // inside a long handler nothing ran it before this method returned, and the committed
         // entries still queued raced the host disposing the shared producer and the process
         // exiting: no dead-letter copy, no OnBackgroundFailure, no per-message log.
-        var routingReserve = TimeSpan.FromTicks(_drainTimeout.Ticks / 4);
+        var routingReserve = BurialReserve(_drainTimeout);
         var drainBudget = _drainTimeout - routingReserve;
         try
         {
@@ -2353,17 +2993,20 @@ internal sealed class QueuedKafkaMessageDispatcher : KafkaMessageDispatcher
 
     private async Task ExecuteWithRetryAsync(KafkaDelivery delivery)
     {
-        var attempt = 0;
+        var putBack = ReadPutBack(delivery);
+        if (IsForAnotherGroup(putBack))
+            return;
+
+        await WaitForNextLookAsync(putBack, _drainCancellation.Token).ConfigureAwait(false);
+        var attempt = putBack?.Attempts ?? 0;
+        var looks = default(EarlyLooks);
         while (true)
         {
             attempt++;
             try
             {
-                await ExecuteHandlerAsync(
-                    delivery,
-                    attempt,
-                    _drainCancellation.Token,
-                    logFailures: false).ConfigureAwait(false);
+                await ExecuteHandlerAsync(delivery, attempt, _drainCancellation.Token).ConfigureAwait(false);
+                NoteHandled(putBack, looks);
                 return;
             }
             // A flow's hand-back is never a lapse, even once the drain has lapsed:
@@ -2425,6 +3068,16 @@ internal sealed class QueuedKafkaMessageDispatcher : KafkaMessageDispatcher
 
                     await NotifyBackgroundFailureAsync(delivery, ex).ConfigureAwait(false);
                     return;
+                }
+
+                if (IsTooEarly(ex, delivery, putBack, ref looks))
+                {
+                    attempt--;
+                    if (await PutBackIfDueAsync(delivery, looks.Refused, attempt).ConfigureAwait(false))
+                        return;
+
+                    await WaitToLookAgainAsync(delivery, ex, looks, _drainCancellation.Token).ConfigureAwait(false);
+                    continue;
                 }
 
                 if (MaxDeliveryAttempts <= 0 || ReachedDeliveryAttempts(attempt))

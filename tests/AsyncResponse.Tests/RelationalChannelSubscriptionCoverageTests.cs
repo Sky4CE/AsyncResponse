@@ -320,17 +320,14 @@ public sealed class RelationalChannelSubscriptionCoverageTests
         await Assert.ThrowsAnyAsync<Exception>(() => sql.CountActiveSubscribersAsync("corr", CancellationToken.None));
         await Assert.ThrowsAnyAsync<Exception>(() => sql.SaveRecoveryStateAsync("corr", new RecoveryState { RegistrationId = Guid.NewGuid(), CorrelationId = "corr" }, TimeSpan.FromMinutes(1), CancellationToken.None));
 
-        // The batch statements themselves still fail against the unreachable server...
-        var recoveryBatch = typeof(SqlServerChannelSql).GetMethod("PruneExpiredRecoveryBatchAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        await Assert.ThrowsAnyAsync<Exception>(() => (Task)recoveryBatch.Invoke(sql, [null, CancellationToken.None])!);
-
+        // The batch statement itself still fails against the unreachable server...
         var tableBatch = typeof(SqlServerChannelSql).GetMethod("PruneExpiredBatchAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         await Assert.ThrowsAnyAsync<Exception>(() => (Task)tableBatch.Invoke(sql, [sql.MessageTable, CancellationToken.None])!);
 
-        // ...but the opportunistic prunes that wrap them swallow the failure (see the prune facts in
+        // ...but the opportunistic prunes that wrap it swallow the failure (see the prune facts in
         // OpportunisticPruneTests): they ride on publishes, registrations, and probes.
         var pruneRecovery = typeof(SqlServerChannelSql).GetMethod("PruneExpiredRecoveryAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        await (Task)pruneRecovery.Invoke(sql, [null, CancellationToken.None])!;
+        await (Task)pruneRecovery.Invoke(sql, [CancellationToken.None])!;
 
         var pruneMessages = typeof(SqlServerChannelSql).GetMethod("PruneExpiredMessagesAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         await (Task)pruneMessages.Invoke(sql, [CancellationToken.None])!;

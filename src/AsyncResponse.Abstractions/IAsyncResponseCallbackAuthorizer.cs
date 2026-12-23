@@ -19,6 +19,11 @@ public interface IAsyncResponseCallbackAuthorizer
     /// <summary>
     /// Returns <c>true</c> if a callback may invoke <paramref name="methodName"/> on the service
     /// identified by <paramref name="serviceInterfaceFullName"/>; <c>false</c> to reject it.
+    /// <para>
+    /// Asked about the name as the message spells it. When that resolves to a type with another full
+    /// name (the message appends the assembly, or a registered resolver answers an old name), it is
+    /// asked again about that full name, and the callback runs only if both answers are <c>true</c>.
+    /// </para>
     /// </summary>
     bool IsAllowed(string serviceInterfaceFullName, string methodName);
 }

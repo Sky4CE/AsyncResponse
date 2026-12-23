@@ -113,7 +113,8 @@ internal sealed class PostgreSqlAsyncResponseChannel : DbAsyncResponseChannelBas
                     {
                         listeningSince = Stopwatch.GetTimestamp();
                         OnWakeListenerEstablished();
-                    }).ConfigureAwait(false);
+                    },
+                    () => WakeListenerAnswered(cancellationToken)).ConfigureAwait(false);
                 failures = 0;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -123,6 +124,8 @@ internal sealed class PostgreSqlAsyncResponseChannel : DbAsyncResponseChannelBas
             catch (Exception ex)
             {
                 _listening = false;
+                if (PostgreSqlChannelSql.IsTransient(ex))
+                    CheckStore(cancellationToken);
                 // A LISTEN that stayed up a healthy run ends the failure run (see
                 // _wakeListenerHealthyRun). The listen method returns only on shutdown (every
                 // failure throws), so the reset after it never runs.

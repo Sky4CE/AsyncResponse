@@ -22,6 +22,7 @@ using NATS.Client.Core;
 using NATS.Client.JetStream;
 using Npgsql;
 using System.Collections.Concurrent;
+using System.Transactions;
 using Xunit;
 
 namespace AsyncResponse.Conformance;
@@ -83,8 +84,8 @@ public abstract class TransportConformanceSuite
         Assert.Equal(11, observed.Token);
         Assert.Equal(correlationId, observed.CorrelationId);
 
-        // Exactly once in the absence of failure: a transport that redelivers a successfully handled
-        // job is the duplicate-execution bug every settlement design exists to prevent.
+        // Not twice: one publish put one job on the queue, and one delivery went to one consumer. (An
+        // unsettled job comes back much later; Contract_EveryFinishedJobIsSettled waits for that.)
         await Task.Delay(TimeSpan.FromSeconds(2));
         Assert.Equal(1, probe.CallCount);
     }
@@ -166,12 +167,19 @@ public abstract class TransportConformanceSuite
     }
 
     [Fact]
-    public async Task Contract_DelayedDeliveryCapability_MatchesTheTransportImplementation()
+    public async Task Contract_DelayedDeliveryAndReplyTargetCapabilities_MatchTheTransportImplementation()
     {
         // The capability table is a description of the library, not a wish (see
         // TransportCapabilities): both directions are asserted so a transport that gains or loses
-        // IDelayedWorkerTransport cannot silently disagree with the facts that skip on it.
+        // IDelayedWorkerTransport cannot silently disagree with the facts that skip on it. The other
+        // capabilities are asserted by the facts that use them.
         await using var harness = await CreateHarnessAsync(startSubscribers: false);
+        var replyTargets = harness.Provider.GetService<IAsyncResponseReplyTargetProvider>();
+        if (Capabilities.ReplyTarget)
+            Assert.False(string.IsNullOrWhiteSpace(replyTargets?.GetReplyTarget().Address), $"{Transport} names no address a remote system could answer to.");
+        else
+            Assert.Null(replyTargets);
+
         var delayed = harness.Provider.GetRequiredService<IWorkerTransport>() as IDelayedWorkerTransport;
 
         if (Capabilities.NativeDelayedDelivery)
@@ -438,16 +446,27 @@ public abstract class TransportConformanceSuite
     }
 
     [Fact]
-    public async Task Contract_ShutdownWithAnInFlightJob_SettlesIt_SoAPeerNeverReceivesItAgain()
+    public async Task Contract_EveryFinishedJobIsSettled_SoAPeerNeverReceivesItAgain()
     {
-        // The drain fact above proves the handler FINISHED during shutdown, not that its settlement
-        // landed — and it runs early-ACK wherever the transport has the mode, where the message is
-        // settled before the handler even starts. So the ack-after-handler stop path (settling on a
-        // channel or consumer that is closing underneath) never ran in the contract at all; round
-        // 43's RabbitMQ ACK-on-a-closed-channel and Pub/Sub SDK hand-back both lived there. Here the
-        // holder acks after its handler, is stopped mid-handler, drains, and is gone; a peer then
-        // starts on the same queue and must never receive the drained job. A lost settlement hands
-        // it back, and the peer runs it a second time.
+        // No fact above shows that a job which finished was also settled. A broker hands an unsettled
+        // delivery out again only once its lock or ack deadline has run out, or its owner has gone: 30
+        // to 60 seconds on the defaults, long after a two-second look for duplicates. So here hosts
+        // finish jobs and go away, and a peer then waits out that time on the same queue. The wait is
+        // most of this fact's run time, so one serves all three ways a job can finish:
+        //
+        // 1. early ACK, settled before its handler starts;
+        // 2. ack after the handler, in ordinary operation;
+        // 3. ack after the handler, while the host stops. The drain fact above proves the handler
+        //    FINISHED during shutdown, not that its settlement landed — and it runs early-ACK wherever
+        //    the transport has the mode. So the stop path (settling on a channel or consumer that is
+        //    closing underneath) never ran in the contract at all; round 43's RabbitMQ
+        //    ACK-on-a-closed-channel and Pub/Sub SDK hand-back both lived there. The holder is stopped
+        //    mid-handler, drains, and is gone. A lost settlement hands the job back, and the peer runs
+        //    it a second time.
+        int[] earlyAcked = [1, 2, 3, 4, 5];
+        int[] handled = [11, 12, 13, 14, 15];
+        const int drained = 23;
+        const int peers = 24;
         var horizon = TimeSpan.FromSeconds(5);
         var tuning = new MatrixTransportTuning
         {
@@ -457,10 +476,15 @@ public abstract class TransportConformanceSuite
         };
         var names = new MatrixNames(Cell, Guid.NewGuid().ToString("N"));
 
-        // teardownNamespaces: false — the peer below consumes from whatever the holder leaves behind.
+        // teardownNamespaces: false — the hosts after these consume from whatever they leave behind.
+        if (Capabilities.EarlyAck)
+        {
+            await using var earlyAcker = await CreateHarnessAsync(tuning with { EarlyAck = true }, sharedNames: names, teardownNamespaces: false);
+            await FinishAsync(earlyAcker, earlyAcked);
+        }
+
         var holder = await CreateHarnessAsync(tuning, sharedNames: names, teardownNamespaces: false);
         var holderProbe = holder.Provider.GetRequiredService<TransportProbe>();
-        holderProbe.Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Read now: the holder's provider is disposed with it. The peer must lease the same pair.
         var holderServiceBusQueue = Transport == MatrixTransport.AzureServiceBus
@@ -480,7 +504,10 @@ public abstract class TransportConformanceSuite
         Task? workerStop = null;
         try
         {
-            await EnqueueAsync(holder, names.NewCorrelationId("settle"), token: 23);
+            await FinishAsync(holder, handled);
+
+            holderProbe.Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await EnqueueAsync(holder, names.NewCorrelationId("settle"), drained);
             await ExpectAsync(holderProbe.GateReached.Task, holder, "the in-flight job to reach its hold");
 
             workerStop = worker.StopAsync(workerStopBudget.Token);
@@ -496,7 +523,7 @@ public abstract class TransportConformanceSuite
             // Never leave a gated subscriber alive in the collection process, even when an assertion
             // above failed: release its handler, and stop the whole holder (a second stop of the
             // worker is a no-op).
-            holderProbe.Gate.TrySetResult();
+            holderProbe.Gate?.TrySetResult();
             try
             {
                 if (workerStop is not null)
@@ -527,15 +554,38 @@ public abstract class TransportConformanceSuite
         }
 
         // Prove the peer consumes the shared queue, or "it received nothing" would prove nothing.
-        await EnqueueAsync(peer, names.NewCorrelationId("peer"), token: 24);
-        await EventuallyAsync(() => peerProbe.Calls.Any(call => call.Token == 24), "the peer consumes the shared queue", peer);
+        await EnqueueAsync(peer, names.NewCorrelationId("peer"), peers);
+        await EventuallyAsync(() => peerProbe.Calls.Any(call => call.Token == peers), "the peer consumes the shared queue", peer);
 
         // Then wait out the window in which an unsettled delivery would reappear (at least 2 s
         // more). Monotonic: a wall-clock step or a stall between two reads made the delay negative.
         var remaining = UnsettledRedeliveryWindow(horizon) - System.Diagnostics.Stopwatch.GetElapsedTime(holderStoppedAt);
         await Task.Delay(remaining > TimeSpan.FromSeconds(2) ? remaining : TimeSpan.FromSeconds(2));
 
-        Assert.DoesNotContain(peerProbe.Calls, call => call.Token == 23);
+        // What the early-ACK host left unsettled may have come to the holder already.
+        var again = holderProbe.Calls.Where(call => earlyAcked.Contains(call.Token))
+            .Concat(peerProbe.Calls.Where(call => call.Token != peers))
+            .Select(call => call.Token)
+            .Order()
+            .ToArray();
+        Assert.True(
+            again.Length == 0,
+            $"{Transport}: finished jobs were delivered to another host: {string.Join(", ", again)}. Settled early were " +
+            $"{string.Join(", ", earlyAcked)}, after the handler {string.Join(", ", handled)}, by the stop {drained}.");
+    }
+
+    /// <summary>
+    /// Runs one job per token to success and leaves the host idle for a moment, so that settling them is
+    /// ordinary operation and not the work of the stop that follows.
+    /// </summary>
+    private async Task FinishAsync(MatrixHarness harness, int[] tokens)
+    {
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+        foreach (var token in tokens)
+            await EnqueueAsync(harness, harness.Names.NewCorrelationId($"job{token}"), token);
+
+        await EventuallyAsync(() => probe.SuccessCount >= tokens.Length, $"the jobs {string.Join(", ", tokens)} succeed", harness);
+        await Task.Delay(TimeSpan.FromSeconds(1));
     }
 
     /// <summary>
@@ -695,6 +745,76 @@ public abstract class TransportConformanceSuite
         }
     }
 
+    // ----- g. The publisher's transaction -----
+    //
+    // An application that publishes a job next to its own database writes does both in one
+    // TransactionScope and expects one outcome. Whether it gets that depends on the transport, and the
+    // job itself must be outside the transaction on every one of them.
+
+    [Fact]
+    public async Task Contract_ARolledBackTransaction_TakesItsJobWithIt_WhereTheTransportCanJoin()
+    {
+        await using var harness = await CreateHarnessAsync();
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+
+        // Disposed without Complete: rolled back.
+        using (new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+            await EnqueueAsync(harness, harness.Names.NewCorrelationId("rolledback"), token: 41);
+
+        if (!Capabilities.JoinsCallersTransaction)
+        {
+            // Pinned rather than skipped: an application has to know, before it publishes next to its
+            // own writes, that these transports do not take the job back.
+            Assert.Equal(41, (await ExpectAsync(probe.FirstCall.Task, harness, "the job of the rolled-back transaction")).Token);
+            return;
+        }
+
+        // A later job runs, so the queue is being consumed, and the rolled-back one is not in it.
+        await EnqueueAsync(harness, harness.Names.NewCorrelationId("after"), token: 42);
+        await EventuallyAsync(() => probe.Calls.Any(call => call.Token == 42), "the job published after the rollback executes", harness);
+        await Task.Delay(TimeSpan.FromSeconds(2));
+        Assert.Equal([42], probe.Calls.Select(call => call.Token));
+    }
+
+    [Fact]
+    public async Task Contract_ACommittedTransaction_LeavesExactlyOneJob()
+    {
+        await using var harness = await CreateHarnessAsync();
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+
+        using (var scope = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await EnqueueAsync(harness, harness.Names.NewCorrelationId("committed"), token: 43);
+            scope.Complete();
+        }
+
+        Assert.Equal(43, (await ExpectAsync(probe.FirstCall.Task, harness, "the job of the committed transaction")).Token);
+        await Task.Delay(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, probe.CallCount);
+    }
+
+    [Fact]
+    public async Task Contract_AJobNeverRunsInsideItsPublishersTransaction()
+    {
+        await using var harness = await CreateHarnessAsync();
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+
+        using (var scope = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await EnqueueAsync(harness, harness.Names.NewCorrelationId("ambient"), token: 44);
+
+            // Where the job is out at once it runs while the transaction is still open. Work that joined
+            // it would vanish with a rollback, although the job had reported success.
+            if (!Capabilities.JoinsCallersTransaction)
+                await ExpectAsync(probe.FirstCall.Task, harness, "the job published inside an open transaction");
+            scope.Complete();
+        }
+
+        var observed = await ExpectAsync(probe.FirstCall.Task, harness, "the job of the committed transaction");
+        Assert.Equal(44, observed.Token);
+        Assert.False(observed.InTransaction, $"{Transport}: the job ran inside its publisher's transaction.");
+    }
+
     // ----- Harness -----
 
     private async Task<MatrixHarness> CreateHarnessAsync(
@@ -795,7 +915,7 @@ public abstract class TransportConformanceSuite
 }
 
 /// <summary>What one worker invocation observed. Compared against what the publisher set.</summary>
-public sealed record TransportCall(int Token, string? CorrelationId, string? Tenant);
+public sealed record TransportCall(int Token, string? CorrelationId, string? Tenant, bool InTransaction = false);
 
 /// <summary>Records worker invocations and can be told to fail the next N of them.</summary>
 public sealed class TransportProbe
@@ -877,7 +997,7 @@ public sealed class TransportWorkerService(TransportProbe probe, IAsyncResponseP
 
         // Record before responding: the response is what unblocks the waiter, so publishing first
         // would let a fact observe completion before the call was visible to the probe.
-        probe.Record(new TransportCall(token, correlationId, TransportTenantContext.Current));
+        probe.Record(new TransportCall(token, correlationId, TransportTenantContext.Current, InTransaction()));
         await probe.HoldAtGateAsync();
 
         // A missing correlation id is itself a contract failure, recorded above; throwing here would
@@ -891,6 +1011,19 @@ public sealed class TransportWorkerService(TransportProbe probe, IAsyncResponseP
     {
         probe.RecordLarge(payload);
         return Task.CompletedTask;
+    }
+
+    private static bool InTransaction()
+    {
+        try
+        {
+            return Transaction.Current is not null;
+        }
+        catch (InvalidOperationException)
+        {
+            // The scope was completed meanwhile, but it is still the publisher's that is current here.
+            return true;
+        }
     }
 }
 

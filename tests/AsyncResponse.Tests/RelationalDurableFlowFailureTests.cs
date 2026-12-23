@@ -98,9 +98,12 @@ public sealed class RelationalDurableFlowFailureTests
             ConnectionString = "User Id=flows;Password=unused;Data Source=127.0.0.1:1/XEPDB1"
         }));
         var storeType = typeof(OracleFlowStateStore);
-        var gate = Assert.IsType<SemaphoreSlim>(storeType
+        var firstUse = storeType
             .GetField("_ensureGate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-            .GetValue(store));
+            .GetValue(store)!;
+        var gate = Assert.IsType<SemaphoreSlim>(firstUse.GetType()
+            .GetField("_gate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(firstUse));
         var createdField = storeType.GetField(
             "_created",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;

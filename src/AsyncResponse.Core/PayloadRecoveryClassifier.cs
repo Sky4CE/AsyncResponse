@@ -30,6 +30,16 @@ internal readonly record struct RecoveryClassification(RecoveryAction? Action, o
     /// dispatcher reports as such.
     /// </summary>
     public bool TypeUnresolved { get; init; }
+
+    /// <summary>
+    /// What reading the payload as the registered type threw, or that type's own
+    /// <see cref="IAsyncResponsePayload.OnRecovery"/> (<see cref="FaultInVerdict"/>). The dispatcher
+    /// logs it and hands it on: it is the only trace of why the response was not understood.
+    /// </summary>
+    public Exception? Fault { get; init; }
+
+    /// <summary>Whether <see cref="Fault"/> came from asking the payload, not from reading it.</summary>
+    public bool FaultInVerdict { get; init; }
 }
 
 /// <summary>
@@ -75,6 +85,9 @@ internal static class PayloadRecoveryClassifier
         PayloadTypes.Clear();
     }
 
+    /// <summary>The body was a JSON null; a live waiter faults with the same words.</summary>
+    private const string NullPayload = "Response payload materialized to null.";
+
     /// <summary>
     /// Attempts to classify <paramref name="payload"/> for the lost-subscriber path: which route it
     /// takes, and the materialized instance the route's callback must receive.
@@ -89,12 +102,16 @@ internal static class PayloadRecoveryClassifier
     /// </param>
     public static RecoveryClassification Classify(object? payload, string? payloadTypeFullName)
     {
+        IAsyncResponsePayload? materialized = null;
         try
         {
-            if (payload is null || string.IsNullOrWhiteSpace(payloadTypeFullName))
+            if (string.IsNullOrWhiteSpace(payloadTypeFullName))
             {
                 return new RecoveryClassification(null, null);
             }
+
+            if (payload is null)
+                throw new InvalidDataException(NullPayload);
 
             // Wire-only: classification never consults a live CLR instance. A non-JSON payload
             // here means no wire representation exists for it (the dispatcher's serialization
@@ -118,17 +135,17 @@ internal static class PayloadRecoveryClassifier
                 return new RecoveryClassification(null, null) { TypeUnresolved = true };
             }
 
-            return payload.ConvertTo(registeredType) is IAsyncResponsePayload materialized
-                ? new RecoveryClassification(materialized.OnRecovery(), materialized)
-                : new RecoveryClassification(null, null);
+            materialized = payload.ConvertTo(registeredType) as IAsyncResponsePayload
+                ?? throw new InvalidDataException(NullPayload);
+            return new RecoveryClassification(materialized.OnRecovery(), materialized);
         }
-        catch
+        catch (Exception ex)
         {
             // A payload that cannot be materialized as the registered type (or whose classifier
             // throws) carries no usable domain state; treat it conservatively as "do not resume".
             // The failure route then carries the raw payload, exactly as before materialization
-            // existed, and the diagnostics on the resolution path surface the cause.
-            return new RecoveryClassification(null, null);
+            // existed, and the exception, which says why.
+            return new RecoveryClassification(null, null) { Fault = ex, FaultInVerdict = materialized is not null };
         }
     }
 
@@ -244,42 +261,12 @@ internal static class PayloadRecoveryClassifier
                         "is statically referenced by it; a trimmed-away definition reads as not loaded.")]
     private static bool MayNamePayloadType(string payloadTypeFullName)
     {
-        var open = payloadTypeFullName.IndexOf('[');
-        if (open < 0)
+        if (!AsyncResponseTypeResolution.TryGetGenericDefinitionName(payloadTypeFullName, out var definitionName))
+            return false;
+        if (definitionName is null)
             return true;
 
-        // `[]`, `[,]`, `[*]`: an array rank directly on the named type.
-        if (open + 1 >= payloadTypeFullName.Length || payloadTypeFullName[open + 1] is ']' or ',' or '*')
-            return false;
-
-        // The generic argument list: find its matching close (the name is within the resolution
-        // limits by now, so this single pass is bounded).
-        var depth = 0;
-        var close = -1;
-        for (var index = open; index < payloadTypeFullName.Length; index++)
-        {
-            if (payloadTypeFullName[index] == '[')
-            {
-                depth++;
-            }
-            else if (payloadTypeFullName[index] == ']' && --depth == 0)
-            {
-                close = index;
-                break;
-            }
-        }
-
-        if (close < 0)
-            return false;
-
-        // An array of the instantiation (`Box`1[[…]][]`) is no payload either; what may follow
-        // is only the outer assembly qualifier, kept so the definition resolves from the same
-        // assembly the full name names.
-        var rest = payloadTypeFullName.AsSpan(close + 1);
-        if (rest.TrimStart().StartsWith("[", StringComparison.Ordinal))
-            return false;
-
-        var definition = AsyncResponseTypeResolution.ResolveLoaded(string.Concat(payloadTypeFullName.AsSpan(0, open), rest));
+        var definition = AsyncResponseTypeResolution.ResolveLoaded(definitionName);
         return definition is null || typeof(IAsyncResponsePayload).IsAssignableFrom(definition);
     }
 }

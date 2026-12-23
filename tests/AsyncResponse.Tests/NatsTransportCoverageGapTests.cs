@@ -163,18 +163,20 @@ public sealed class NatsTransportCoverageGapTests
     }
 
     /// <summary>
-    /// The reserve's dead-letter publish hangs until the reserve lapses, so its entry has no copy
-    /// (Error) and the entry behind it is left queued. A worker that comes free afterwards does not
-    /// run that entry: it buries and reports it (with the delivery's identity).
+    /// The reserve writes one dead-letter copy, and the next publish hangs until the reserve lapses, so
+    /// that entry has no copy (Error) and the entry behind it is left queued. A worker that comes free
+    /// afterwards does not run that entry: it buries and reports it (with the delivery's identity).
     /// </summary>
     [Fact]
     public async Task EarlyAck_ReserveLapsingWithEntriesStillQueued_AFreedWorkerRoutesThemWithoutRunningThem()
     {
+        var reserveCopies = 0;
         var jetStream = new MinimalJetStream
         {
-            // The reserve passes its own token: hang until it lapses. A worker's routing passes
-            // CancellationToken.None and is served at once.
-            PublishGate = static token => token.CanBeCanceled ? Task.Delay(Timeout.InfiniteTimeSpan, token) : Task.CompletedTask
+            // The reserve passes its own token: hang until it lapses, from the second copy on. (Copies that
+            // fail from the start get only half of it.) A worker's routing passes CancellationToken.None
+            // and is served at once.
+            PublishGate = token => token.CanBeCanceled && Interlocked.Increment(ref reserveCopies) > 1 ? Task.Delay(Timeout.InfiniteTimeSpan, token) : Task.CompletedTask
         };
         var logger = new RecordingThrowingLogger<NatsTransportCoverageGapTests>();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -206,13 +208,14 @@ public sealed class NatsTransportCoverageGapTests
         {
             await dispatcher.HandleAsync(new RecordingDelivery().Create("p1", numDelivered: 1), CancellationToken.None);
             await started.Task.WaitAsync(HangGuard);
+            await dispatcher.HandleAsync(new RecordingDelivery().Create("written", numDelivered: 1), CancellationToken.None);
             await dispatcher.HandleAsync(new RecordingDelivery().Create("p2", numDelivered: 1), CancellationToken.None);
             await dispatcher.HandleAsync(new RecordingDelivery().Create("p3", numDelivered: 2, headers: headers), CancellationToken.None);
 
             await dispatcher.DisposeAsync().AsTask().WaitAsync(HangGuard);
 
             Assert.True(logger.HasEntry(LogLevel.Error, "its dead-letter copy could not be written"));
-            Assert.Empty(jetStream.Published);
+            Assert.Equal("written", Assert.Single(jetStream.Published).Payload);
         }
         finally
         {

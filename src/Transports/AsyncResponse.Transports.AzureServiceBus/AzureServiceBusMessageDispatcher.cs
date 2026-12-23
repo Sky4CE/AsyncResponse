@@ -207,6 +207,8 @@ internal abstract class AzureServiceBusMessageDispatcher : IAsyncDisposable
                 delivery.SequenceNumber,
                 delivery.MessageId,
                 delivery.CorrelationId ?? TryReadApplicationCorrelationId(delivery),
+                delivery.Body,
+                delivery.ApplicationProperties,
                 exception);
             await callback(context).ConfigureAwait(false);
         }
@@ -308,6 +310,8 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
                 return AzureServiceBusDispatchOutcome.Processed;
             }
 
+            // The receive loop hands in a delivery that is abandoned only once its RedeliveryDelay is
+            // over (AzureServiceBusRetryHold), so this returns before the abandon goes out.
             try
             {
                 await delivery.AbandonAsync().ConfigureAwait(false);
@@ -472,7 +476,7 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
                 (Logger, ex, delivery.MessageId, _queueName),
                 static state => state.Logger.LogError(
                     state.ex,
-                    "Failed to complete Azure Service Bus message {MessageId} for {Queue} after enqueue; it is being processed but Service Bus will redeliver it after the lock expires.",
+                    "Failed to complete Azure Service Bus message {MessageId} for {Queue} after enqueue; it is being processed, and Service Bus redelivers it after the lock expires unless the call took effect after all.",
                     state.MessageId,
                     state._queueName));
         }

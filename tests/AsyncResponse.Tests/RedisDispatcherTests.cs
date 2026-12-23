@@ -413,7 +413,7 @@ public class RedisDispatcherTests
         Assert.IsType<DurableFlowInterruptedException>(failure.Exception);
         Assert.Empty(database.Adds);
         Assert.True(logger.HasEntry(LogLevel.Error, "no dead-letter destination is configured"));
-        Assert.False(logger.HasEntry(LogLevel.Warning, "Dead-lettering a copy"));
+        Assert.False(logger.HasEntry(LogLevel.Warning, "Dead-lettered a copy"));
         Assert.True(dispatcher.HandBackSignalled);
     }
 
@@ -972,7 +972,13 @@ public class RedisDispatcherTests
         await using var dispatcher = RedisMessageDispatcher.Create(
             (_, _) => throw new InvalidOperationException("background boom"),
             database,
-            new RedisAsyncResponseTransportOptions { DeadLetterStream = "dead" },
+            new RedisAsyncResponseTransportOptions
+            {
+                DeadLetterStream = "dead",
+                PublishMaxAttempts = 3,
+                PublishRetryBaseDelay = TimeSpan.FromMilliseconds(1),
+                PublishRetryMaxDelay = TimeSpan.FromMilliseconds(5)
+            },
             options,
             NullLogger.Instance,
             "worker-stream",
@@ -981,8 +987,9 @@ public class RedisDispatcherTests
 
         await dispatcher.HandleAsync(Delivery("1-0", attempt: 1), CancellationToken.None);
 
-        await failureReported.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        await WaitUntilAsync(() => database.AddAttempts == 1);
+        // Redis will not deliver the job again, so a lost connection does not end it at the first attempt.
+        await failureReported.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(3, database.AddAttempts);
     }
 
     [Fact]

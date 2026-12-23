@@ -3,7 +3,16 @@ using StackExchange.Redis;
 namespace AsyncResponse.Channels.Redis;
 
 /// <summary>A live pub/sub subscription; disposing it unsubscribes.</summary>
-internal interface IRedisChannelSubscription : IAsyncDisposable;
+internal interface IRedisChannelSubscription : IAsyncDisposable
+{
+    /// <summary>
+    /// Whether somebody has ended the subscription on the client that the application shares with the library:
+    /// with <c>UnsubscribeAll</c>, or with <c>Unsubscribe</c> for the channel. The client never subscribes to it
+    /// again, whereas it restores by itself what a lost connection has interrupted. Carries a default so
+    /// out-of-package fakes keep compiling.
+    /// </summary>
+    bool HasEnded => false;
+}
 
 /// <summary>
 /// Async-capable subscribe seam over StackExchange.Redis pub/sub. The channel consumes this instead
@@ -69,6 +78,9 @@ internal sealed class RedisChannelMessageQueueSubscriber(ISubscriber _subscriber
 
     private sealed class Subscription(ChannelMessageQueue _queue) : IRedisChannelSubscription
     {
+        /// <summary>The client completes the queue when the subscription is ended, never when a connection is lost.</summary>
+        public bool HasEnded => _queue.Completion.IsCompleted;
+
         /// <summary>Releases resources held by this instance.</summary>
         public ValueTask DisposeAsync() => new(_queue.UnsubscribeAsync());
     }

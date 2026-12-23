@@ -18,16 +18,16 @@ public sealed class MongoDbTransportCoverageTests
     [Fact]
     public async Task WorkerTransport_PublishesCorrelatedAndUncorrelatedJobs_AndReportsFailures()
     {
-        var upserts = new List<(UpdateDefinition<MongoTransportMessageDocument> Update, UpdateOptions Options)>();
+        var upserts = new List<(UpdateDefinition<MongoTransportMessageDocument> Update, FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument> Options)>();
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .Callback((FilterDefinition<MongoTransportMessageDocument> _, UpdateDefinition<MongoTransportMessageDocument> update, UpdateOptions updateOptions, CancellationToken _) => upserts.Add((update, updateOptions)))
-            .ReturnsAsync(new UpdateResult.Acknowledged(0, 0, BsonNull.Value));
+            .Callback((FilterDefinition<MongoTransportMessageDocument> _, UpdateDefinition<MongoTransportMessageDocument> update, FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument> writeOptions, CancellationToken _) => upserts.Add((update, writeOptions)))
+            .ReturnsAsync((BsonDocument)null!);
         var options = Options.Create(new MongoDbAsyncResponseTransportOptions
         {
             AutoCreateIndexes = false,
@@ -59,10 +59,10 @@ public sealed class MongoDbTransportCoverageTests
             set["available_at"]["$ifNull"].AsBsonArray));
 
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("publish failed"));
 
@@ -160,13 +160,13 @@ public sealed class MongoDbTransportCoverageTests
         var upserts = 0;
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .Callback(() => upserts++)
-            .ReturnsAsync(new UpdateResult.Acknowledged(0, 0, BsonNull.Value));
+            .ReturnsAsync((BsonDocument)null!);
         collection.FindsReturning(Guid.NewGuid());
         collection
             .Setup(c => c.DeleteManyAsync(
@@ -190,6 +190,19 @@ public sealed class MongoDbTransportCoverageTests
             c => c.DeleteManyAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<DeleteOptions>(), It.IsAny<CancellationToken>()),
             Times.Once);
         Assert.Contains(logger.Entries, entry => entry.Exception is TimeoutException);
+    }
+
+    /// <summary>Regression (round 69): the second call threw, because the store's lifetime was disposed by then.</summary>
+    [Fact]
+    public void AStoreThatIsDisposedTwice_IsDisposedOnce()
+    {
+        var store = new MongoDbTransportStore(
+            Database(new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning().Object).Object,
+            Options.Create(new MongoDbAsyncResponseTransportOptions()));
+
+        store.Dispose();
+
+        store.Dispose();
     }
 
     /// <summary>
@@ -278,13 +291,13 @@ public sealed class MongoDbTransportCoverageTests
         var upserts = 0;
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .Callback(() => upserts++)
-            .ThrowsAsync(MongoReplicationTimeouts.Write());
+            .ThrowsAsync(MongoReplicationTimeouts.Command());
         var logger = new CollectingLogger();
         var options = Options.Create(new MongoDbAsyncResponseTransportOptions
         {
@@ -312,12 +325,12 @@ public sealed class MongoDbTransportCoverageTests
     {
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .ThrowsAsync(MongoReplicationTimeouts.Write());
+            .ThrowsAsync(MongoReplicationTimeouts.Command());
         collection
             .Setup(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new DeleteResult.Acknowledged(1));
@@ -502,7 +515,7 @@ public sealed class MongoDbTransportCoverageTests
         using (var disabledStore = CreateStore(collection.Object, disabledOptions, claims.Object))
         {
             var delivery = Assert.IsType<MongoDbTransportDelivery>(
-                await disabledStore.TryClaimAsync("worker", TimeSpan.FromSeconds(1), CancellationToken.None));
+                await disabledStore.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None));
             Assert.True(await delivery.DeadLetterAsync(new InvalidOperationException("ignored"), true, CancellationToken.None));
         }
         collection.Verify(
@@ -510,16 +523,16 @@ public sealed class MongoDbTransportCoverageTests
             Times.Once);
 
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("dlq unavailable"));
         var enabledOptions = Options.Create(new MongoDbAsyncResponseTransportOptions { AutoCreateIndexes = false });
         using var enabledStore = CreateStore(collection.Object, enabledOptions, claims.Object);
         var enabledDelivery = Assert.IsType<MongoDbTransportDelivery>(
-            await enabledStore.TryClaimAsync("worker", TimeSpan.FromSeconds(1), CancellationToken.None));
+            await enabledStore.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None));
 
         Assert.False(await enabledDelivery.DeadLetterAsync(
             new InvalidOperationException("poison"),
@@ -555,12 +568,12 @@ public sealed class MongoDbTransportCoverageTests
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => message.ToBsonDocument());
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new UpdateResult.Acknowledged(0, 1, BsonNull.Value));
+            .ReturnsAsync((BsonDocument)null!);
         collection
             .Setup(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()))
             .Callback((FilterDefinition<MongoTransportMessageDocument> filter, CancellationToken _)
@@ -571,7 +584,7 @@ public sealed class MongoDbTransportCoverageTests
         var options = Options.Create(new MongoDbAsyncResponseTransportOptions { AutoCreateIndexes = false });
         using var store = CreateStore(collection.Object, options, claims.Object);
         var delivery = Assert.IsType<MongoDbTransportDelivery>(
-            await store.TryClaimAsync("worker", TimeSpan.FromSeconds(1), CancellationToken.None));
+            await store.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None));
 
         Assert.False(await delivery.DeadLetterAsync(new InvalidOperationException("poison"), true, CancellationToken.None));
 
@@ -768,10 +781,10 @@ public sealed class MongoDbTransportCoverageTests
     {
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("dead-letter copy too large"));
         var claims = new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning();
@@ -813,10 +826,10 @@ public sealed class MongoDbTransportCoverageTests
         };
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("dlq unavailable"));
         var claims = new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning();
@@ -834,7 +847,7 @@ public sealed class MongoDbTransportCoverageTests
             claims.Object,
             logger.For<MongoDbTransportStore>());
         var delivery = Assert.IsType<MongoDbTransportDelivery>(
-            await store.TryClaimAsync("worker", TimeSpan.FromSeconds(1), CancellationToken.None));
+            await store.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None));
 
         Assert.False(await delivery.DeadLetterAsync(new InvalidOperationException("poison"), true, CancellationToken.None));
     }

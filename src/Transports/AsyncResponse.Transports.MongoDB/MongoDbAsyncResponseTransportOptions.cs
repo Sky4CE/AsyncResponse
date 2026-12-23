@@ -63,7 +63,11 @@ public sealed class MongoDbAsyncResponseTransportOptions
     /// </summary>
     public TimeSpan? DeadLetterRetention { get; set; }
 
-    /// <summary>How long a claimed document remains locked before another subscriber may retry it.</summary>
+    /// <summary>
+    /// How long a claimed document remains locked before another subscriber may retry it. It also sets how
+    /// long the server may take for a claim (this long, within 5 s and 5 min), and for how long an ACK or a
+    /// release that does not get through is repeated.
+    /// </summary>
     public TimeSpan LockTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>The logical reply target name used by <c>WithReplyTarget()</c>. Default: <c>default</c>.</summary>

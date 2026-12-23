@@ -621,7 +621,8 @@ public class Round65BrokersTests
             string? key,
             byte[] payload,
             IReadOnlyList<KafkaTransportHeader> headers,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            int? partition = null)
         {
             var report = new TaskCompletionSource<KafkaPublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (cancellationToken.CanBeCanceled)

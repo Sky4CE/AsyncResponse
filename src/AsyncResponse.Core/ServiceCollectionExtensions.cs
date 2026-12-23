@@ -145,6 +145,7 @@ public static class AsyncResponseCoreServiceCollectionExtensions
     /// flow executor prefers over reflection-based type-name resolution. Registration is optional
     /// on JIT deployments (unregistered flows resolve reflectively as before) and required for
     /// flows executed in trimmed/Native AOT apps, where persisted type names cannot root code.
+    /// The route is for this input type only: register a class that accepts several once for each.
     /// </summary>
     /// <typeparam name="TFlow">The flow class; its full name is the persisted <see cref="FlowState.FlowTypeName"/>.</typeparam>
     /// <typeparam name="TInput">The flow input type, persisted as JSON with the flow state.</typeparam>
@@ -263,6 +264,7 @@ public static class AsyncResponseCoreServiceCollectionExtensions
             Name = name,
             CronExpression = cron,
             Options = options,
+            InputType = typeof(TInput),
             StartOccurrenceAsync = (flows, flowId, occurrence, cancellationToken) =>
                 flows.StartAsync<TFlow, TInput>(input(occurrence), flowId, cancellationToken)
         });
@@ -273,7 +275,8 @@ public static class AsyncResponseCoreServiceCollectionExtensions
                 ?? throw new InvalidOperationException(AsyncResponseStartupValidator.NoDurableFlowStoreGuidance),
             provider.GetServices<ScheduledFlowRegistration>(),
             provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<ScheduledFlowService>>(),
-            provider.GetService<TimeProvider>())));
+            provider.GetService<TimeProvider>(),
+            provider.GetService<DurableFlowOptions>())));
         return builder;
     }
 
@@ -316,12 +319,15 @@ public static class AsyncResponseCoreServiceCollectionExtensions
             provider.GetService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>(),
             provider.GetService<TimeProvider>(),
             provider.GetServices<IDurableFlowExecutionObserver>(),
+            provider.GetServices<AsyncResponseTransportMarker>().LastOrDefault()?.HostShutdownTimeout,
+            provider.GetServices<AsyncResponseTransportMarker>().LastOrDefault()?.WorkerHandlerStopWait,
             provider.GetService<IWorkerTransport>(),
             // The registered channel's declared default waiter timeout (the startup validator
             // enforces exactly one channel); null when the channel does not declare one.
             provider.GetServices<AsyncResponseChannelMarker>()
                 .Select(marker => marker.EffectiveDefaultWaitTimeout)
-                .LastOrDefault(timeout => timeout is not null)));
+                .LastOrDefault(timeout => timeout is not null),
+            provider.GetServices<AsyncResponseDurableFlowStoreMarker>().LastOrDefault()?.IsSingleton ?? false));
         services.TryAddSingleton<IDurableFlows>(provider => new DurableFlowService(
             provider.GetRequiredService<IServiceScopeFactory>(),
             provider.GetRequiredService<IAsyncResponseBuilder>(),

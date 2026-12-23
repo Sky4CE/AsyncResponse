@@ -47,7 +47,8 @@ public static class KafkaAsyncResponseTransportServiceCollectionExtensions
 
         services.TryAddSingleton(provider => new KafkaWorkerTransport(
             provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>(),
-            provider.GetRequiredService<IKafkaProducerClient>()));
+            provider.GetRequiredService<IKafkaProducerClient>(),
+            provider.GetRequiredService<IKafkaAdminClient>()));
         services.Replace(ServiceDescriptor.Singleton<IWorkerTransport>(provider =>
             provider.GetRequiredService<KafkaWorkerTransport>()));
         services.Replace(ServiceDescriptor.Singleton<IAsyncResponseReplyTargetProvider, KafkaReplyTargetProvider>());
@@ -58,6 +59,10 @@ public static class KafkaAsyncResponseTransportServiceCollectionExtensions
             var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<KafkaAsyncResponseTransportOptions>>().Value;
             return new AsyncResponseTransportMarker("Kafka")
             {
+                HostShutdownTimeout = options.HostShutdownTimeout,
+                WorkerHandlerStopWait = options.WorkerSubscriber.AckMode == KafkaAckMode.AckAfterEnqueue
+                    ? options.WorkerSubscriber.BackgroundDrainTimeout
+                    : null,
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == KafkaAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(KafkaAsyncResponseTransportOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == KafkaAckMode.AckAfterEnqueue,

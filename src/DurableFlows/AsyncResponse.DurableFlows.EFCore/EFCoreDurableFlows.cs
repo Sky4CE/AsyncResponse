@@ -1,9 +1,11 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using AsyncResponse;
 using AsyncResponse.DurableFlows.EFCore;
 using AsyncResponse.DurableFlows.Internal;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
@@ -113,6 +115,51 @@ public class DurableFlowStateRecord
     public DateTime? LeaseExpiresAtUtc { get; set; }
 }
 
+/// <summary>What the store needs to know of the column the application mapped the ledger to.</summary>
+internal static class LedgerColumnRules
+{
+    /// <summary>
+    /// How many characters a column of <paramref name="storeType"/> holds at most, as its type says
+    /// (<c>nvarchar(256)</c>, <c>character varying(256)</c>, <c>NVARCHAR2(2000)</c>, MySQL's <c>text</c>), or
+    /// <c>null</c> when it says nothing of the kind (<c>nvarchar(max)</c>, <c>longtext</c>, <c>NCLOB</c>).
+    /// <para>
+    /// The column's type decides, not the length the model gives the property: EF Core keeps that length also
+    /// where the provider had to fall back to an unlimited type, or the application named one, and such a
+    /// column holds every ledger. What cannot be told is no limit: to refuse a deployment that works is worse
+    /// than to miss one that does not. SQLite takes a length and enforces none. Nor does a column count that
+    /// holds <see cref="RoomyColumn"/>: the engine logs a warning for a ledger of that size.
+    /// </para>
+    /// </summary>
+    internal static long? LedgerColumnLimit(string? providerName, string? storeType)
+    {
+        if (storeType is null || IsProvider("Sqlite"))
+            return null;
+
+        // MySQL has names for a length. Elsewhere "text" stands for none.
+        if (IsProvider("MySql"))
+        {
+            if (storeType.Equals("tinytext", StringComparison.OrdinalIgnoreCase))
+                return byte.MaxValue;
+            if (storeType.Equals("text", StringComparison.OrdinalIgnoreCase))
+                return ushort.MaxValue;
+        }
+
+        var length = storeType.AsSpan(storeType.IndexOf('(') + 1).TrimStart();
+        var digits = 0;
+        while (digits < length.Length && char.IsAsciiDigit(length[digits]))
+            digits++;
+
+        // A unit behind the number, as in Db2's CLOB(10M), makes it another one.
+        var standsAlone = digits < length.Length && length[digits] is ')' or ',' or ' ';
+        return standsAlone && long.TryParse(length[..digits], NumberStyles.None, CultureInfo.InvariantCulture, out var limit) && limit < RoomyColumn ? limit : null;
+
+        bool IsProvider(string name) => providerName is not null && providerName.Contains(name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The default of <see cref="DurableFlowOptions.LedgerSizeWarningBytes"/>. PostgreSQL alone lets a type declare that much.</summary>
+    private const long RoomyColumn = 512 * 1024;
+}
+
 /// <summary>
 /// What a provider needs from the <c>flow_id</c> collation, when it needs anything at all. Kept
 /// apart from the store so the rules are one table rather than a chain of conditions inside a
@@ -128,7 +175,7 @@ internal static class FlowIdCollationRules
     /// </summary>
     internal static CaseFoldingProviderRules? CaseFoldingProvider(string? providerName) => providerName switch
     {
-        not null when providerName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase) => new(
+        not null when IsSqlServer(providerName) => new(
             "SQL Server",
             nameof(AsyncResponseFlowIdCollations.SqlServer),
             AsyncResponseFlowIdCollations.SqlServer,
@@ -146,6 +193,9 @@ internal static class FlowIdCollationRules
                 && c.EndsWith("_bin", StringComparison.OrdinalIgnoreCase)),
         _ => null
     };
+
+    internal static bool IsSqlServer(string? providerName)
+        => providerName is not null && providerName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>One provider's answer to "which collations compare byte-wise, and what to suggest".</summary>
     internal sealed record CaseFoldingProviderRules(
@@ -286,6 +336,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     public async Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
         await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
 
         var now = DateTime.UtcNow;
@@ -317,6 +368,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     {
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "EF Core");
+        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
         await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
         var db = lease.Context;
 
@@ -409,6 +461,8 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     {
         DurableFlowStoreShared.ValidateUpdate(flowId, state, expectedRevision, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "EF Core");
+        var revision = state.Revision;
+        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
         await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
         var now = DateTime.UtcNow;
         var expiresAtUtc = DurableFlowStoreShared.AddSaturating(now, ttl);
@@ -421,9 +475,30 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 .SetProperty(r => r.StateJson, stateJson)
                 .SetProperty(r => r.ExpiresAtUtc, expiresAtUtc)
                 .SetProperty(r => r.UpdatedAtUtc, now)
-                .SetProperty(r => r.Revision, state.Revision), cancellationToken)
+                .SetProperty(r => r.Revision, revision), cancellationToken)
             .ConfigureAwait(false);
-        return RowCount(updated, "checkpoint") > 0;
+        if (RowCount(updated, "checkpoint") > 0)
+            return true;
+
+        // A strategy that retries (EnableRetryOnFailure) sends the statement again when its answer was lost,
+        // without knowing whether the server had applied it, and the copy of an applied checkpoint matches
+        // no row: the revision has moved, by its own doing. Answered as a lost race that ended the execution,
+        // and after the checkpoint that marks a step as waiting that meant before the step's request was
+        // sent: the next execution waited the whole step timeout for an answer nobody had been asked for.
+        return lease.Context.Database.CreateExecutionStrategy().RetriesOnFailure
+            && await IsStoredAsync(lease.Context, flowId, stateJson, revision, leaseId, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Whether the ledger is the very checkpoint this call has sent (see <see cref="DurableFlowStoreShared.IsThisCheckpoint"/>).</summary>
+    private static async Task<bool> IsStoredAsync(TContext db, string flowId, string stateJson, long revision, string? leaseId, CancellationToken cancellationToken)
+    {
+        var stored = await Records(db)
+            .AsNoTracking()
+            .Where(r => r.FlowId == flowId)
+            .Select(r => new CheckpointRow(r.StateJson, r.Revision, r.LeaseId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return stored is not null && DurableFlowStoreShared.IsThisCheckpoint(stored.StateJson, stored.Revision, stored.LeaseId, stateJson, revision, leaseId);
     }
 
     public Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
@@ -434,6 +509,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
 
     public async Task ReleaseLeaseAsync(string flowId, string leaseId, CancellationToken cancellationToken = default)
     {
+        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
         await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
         await Records(lease.Context)
             .Where(r => r.FlowId == flowId && r.LeaseId == leaseId)
@@ -447,6 +523,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     public async Task<FlowLeaseObservation?> ObserveLeaseAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
         await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
 
         // The two lease columns exactly as stored — deliberately no comparison with `now`, unlike
@@ -471,6 +548,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
         await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
 
         var deleted = await Records(lease.Context)
@@ -545,6 +623,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     {
         DurableFlowStoreShared.ValidateLeaseArgs(flowId, leaseId, leaseDuration);
 
+        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
         await using var contextLease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
         var now = DateTime.UtcNow;
         var leaseExpiresAtUtc = DurableFlowStoreShared.AddSaturating(now, leaseDuration);
@@ -565,7 +644,9 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     /// Leases a context for one operation: an <see cref="IDbContextFactory{TContext}"/>-created
     /// context when a factory is registered, otherwise the scoped <typeparamref name="TContext"/>
     /// owned by a fresh scope. Never caches a context — <see cref="DbContext"/> is not thread-safe
-    /// and this store is a singleton used by parallel flow executions.
+    /// and this store is a singleton used by parallel flow executions. The operation leaves the caller's
+    /// ambient transaction first (<see cref="DurableFlowStoreShared.LeaveAmbientTransaction"/>) and stays
+    /// out to its end: EF Core looks at it at every command, not only when the connection opens.
     /// </summary>
     private ValueTask<ContextLease> LeaseContextAsync(CancellationToken cancellationToken)
         => LeaseContextAsync(checkMapping: true, cancellationToken);
@@ -582,9 +663,14 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 : scope.ServiceProvider.GetRequiredService<TContext>();
             try
             {
+                var holdsConnection = false;
                 if (checkMapping)
+                {
                     EnsureMapped(context);
-                return new ContextLease(context, scope, ownsContext);
+                    holdsConnection = await SetReadCommittedAsync(context, cancellationToken).ConfigureAwait(false);
+                }
+
+                return new ContextLease(context, scope, ownsContext, holdsConnection);
             }
             catch
             {
@@ -598,6 +684,41 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
             await scope.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// On SQL Server, puts the operation's connection at READ COMMITTED. A pooled session keeps the
+    /// isolation level its last user set, and this store shares the application's pool: at SNAPSHOT a
+    /// checkpoint that meets the run's own lease renewal fails with an update conflict (error 3960), and
+    /// the finished step runs again; at READ UNCOMMITTED a load can answer with a checkpoint that never
+    /// commits. EF Core writes the statements here, so the level takes a round trip of its own, and the
+    /// connection stays open from it to the end of the operation. It is the first statement on a
+    /// connection that may have died in the pool, which a raw command does not retry: the application's
+    /// execution strategy has to be asked for.
+    /// </summary>
+    /// <returns>Whether the context's connection was opened, and is the lease's to close.</returns>
+    private static async ValueTask<bool> SetReadCommittedAsync(TContext context, CancellationToken cancellationToken)
+    {
+        if (!FlowIdCollationRules.IsSqlServer(context.Database.ProviderName))
+            return false;
+
+        await context.Database.CreateExecutionStrategy().ExecuteAsync(
+            context.Database,
+            static async (database, token) =>
+            {
+                await database.OpenConnectionAsync(token).ConfigureAwait(false);
+                try
+                {
+                    await database.ExecuteSqlRawAsync("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;", token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    await database.CloseConnectionAsync().ConfigureAwait(false);
+                    throw;
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+        return true;
     }
 
     /// <summary>
@@ -683,6 +804,22 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 "in OnModelCreating and add a migration for the durable-flow state table.";
         }
 
+        // A ledger grows with every step. A length on its column (a model-wide string convention reaches
+        // it like any other property, and some providers limit a plain string by themselves) lets small
+        // runs through and fails the first larger checkpoint after its step's side effect, at every
+        // delivery. A budget at or under the limit refuses such a ledger by name before it is written.
+        var storeType = (entity.FindProperty(nameof(DurableFlowStateRecord.StateJson))?.FindTypeMapping() as RelationalTypeMapping)?.StoreType;
+        if (LedgerColumnRules.LedgerColumnLimit(context.Database.ProviderName, storeType) is { } limit && !(_options.MaxStateBytes <= limit))
+        {
+            return $"'{typeof(TContext).Name}' maps {nameof(DurableFlowStateRecord)}.{nameof(DurableFlowStateRecord.StateJson)} to " +
+                $"{storeType}, which ends at {limit} characters. The ledger grows with every step of a flow, so the first checkpoint " +
+                "past that length would fail after its step has run, at every delivery. Call modelBuilder.Entity<" +
+                $"{nameof(DurableFlowStateRecord)}>().Property(record => record.{nameof(DurableFlowStateRecord.StateJson)}).HasMaxLength(-1) after " +
+                $"{nameof(EFCoreDurableFlowModelBuilderExtensions.ConfigureAsyncResponseDurableFlows)}() — or HasColumnType(…) with an unlimited " +
+                "type where the provider's own default is limited, such as NCLOB on Oracle — and add a migration. To keep the column as it is, " +
+                $"set {nameof(EFCoreDurableFlowOptions)}.{nameof(EFCoreDurableFlowOptions.MaxStateBytes)} to {limit} or less.";
+        }
+
         // The flow_id column is a KEY the engine compares ordinally. This package owns no DDL, so
         // it cannot pin the collation itself — but it can refuse to run against a mapping that
         // leaves it to a provider whose default folds case. On SQL Server and MySQL that default
@@ -731,18 +868,24 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     {
         private readonly AsyncServiceScope _scope;
         private readonly bool _ownsContext;
+        private readonly bool _holdsConnection;
 
-        public ContextLease(TContext context, AsyncServiceScope scope, bool ownsContext)
+        public ContextLease(TContext context, AsyncServiceScope scope, bool ownsContext, bool holdsConnection)
         {
             Context = context;
             _scope = scope;
             _ownsContext = ownsContext;
+            _holdsConnection = holdsConnection;
         }
 
         public TContext Context { get; }
 
         public async ValueTask DisposeAsync()
         {
+            // Closed by hand, not left to the context: a pooled one goes back with its count of open calls.
+            if (_holdsConnection)
+                await Context.Database.CloseConnectionAsync().ConfigureAwait(false);
+
             // Factory-created contexts are not owned by the scope; scoped ones are disposed with it.
             if (_ownsContext)
                 await Context.DisposeAsync().ConfigureAwait(false);
@@ -755,6 +898,9 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     /// off the anonymous-type Expression.New overload that Native AOT trim analysis rejects.
     /// </summary>
     private sealed record StateRow(string StateJson, long Revision);
+
+    /// <summary>What <see cref="IsStoredAsync"/> compares; named for the same AOT reason as <see cref="StateRow"/>.</summary>
+    private sealed record CheckpointRow(string StateJson, long Revision, string? LeaseId);
 
     /// <summary>Lease-column projection for <see cref="ObserveLeaseAsync"/>; named for the same AOT reason as <see cref="StateRow"/>.</summary>
     private sealed record LeaseRow(string? LeaseId, DateTime? LeaseExpiresAtUtc);

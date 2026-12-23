@@ -123,7 +123,8 @@ internal sealed class MongoDbAsyncResponseChannel : DbAsyncResponseChannelBase
                     {
                         openedAt = Stopwatch.GetTimestamp();
                         OnWakeListenerEstablished();
-                    }).ConfigureAwait(false);
+                    },
+                    () => WakeListenerAnswered(cancellationToken)).ConfigureAwait(false);
                 // The stream ended (an invalidate event): no wake until the next open.
                 _watching = false;
                 failures = 0;
@@ -150,6 +151,8 @@ internal sealed class MongoDbAsyncResponseChannel : DbAsyncResponseChannelBase
             catch (Exception ex)
             {
                 _watching = false;
+                if (MongoDbChannelStore.IsTransient(ex))
+                    CheckStore(cancellationToken);
                 // A stream that stayed open a healthy run ends the failure run, so it reconnects
                 // on the first backoff step (see _wakeListenerHealthyRun).
                 if (openedAt is { } since && Stopwatch.GetElapsedTime(since) >= _wakeListenerHealthyRun)

@@ -15,6 +15,29 @@ internal sealed class NatsSubjectSchema(string _subjectPrefix)
     /// <summary>The response subject a waiter subscribes to and a publisher requests on.</summary>
     public string ResponseSubject(string correlationId) => $"{_subjectPrefix}.response.{Encode(correlationId)}";
 
+    /// <summary>Stands for every response subject: they differ in the last token only.</summary>
+    public string AnyResponseSubject => $"{_subjectPrefix}.response.*";
+
+    /// <summary>
+    /// Whether <paramref name="captured"/>, a subject of a stream's configuration, covers everything
+    /// <paramref name="subject"/> stands for. In both, <c>*</c> stands for exactly one token; a
+    /// trailing <c>&gt;</c> stands for one or more.
+    /// </summary>
+    public static bool Captures(string captured, string subject)
+    {
+        var capturedTokens = captured.Split('.');
+        var tokens = subject.Split('.');
+        for (var i = 0; i < capturedTokens.Length; i++)
+        {
+            if (capturedTokens[i] == ">")
+                return i < tokens.Length;
+            if (i >= tokens.Length || (capturedTokens[i] != "*" && capturedTokens[i] != tokens[i]))
+                return false;
+        }
+
+        return capturedTokens.Length == tokens.Length;
+    }
+
     /// <summary>The Key-Value key under which a correlation id's recovery state is stored.</summary>
     public static string RecoveryKey(string correlationId) => Encode(correlationId);
 

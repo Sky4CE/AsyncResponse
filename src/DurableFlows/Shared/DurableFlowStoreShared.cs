@@ -1,6 +1,7 @@
 using System.Data.Common;
 using System.Diagnostics;
 using System.Text;
+using System.Transactions;
 using Microsoft.Extensions.Logging;
 
 namespace AsyncResponse.DurableFlows.Internal;
@@ -393,7 +394,46 @@ internal static class DurableFlowStoreShared
     }
 
     /// <summary>
-    /// Opens a fresh provider connection, disposing it when open fails — an ADO.NET connection
+    /// Hides the caller's ambient <see cref="Transaction"/> from the rest of the calling method, its
+    /// asynchronous calls included, until the result is disposed; <c>null</c> when there is none.
+    /// <para>
+    /// A ledger is the engine's own record, never part of a transaction the application has open around
+    /// a flow call. Database clients enlist a connection in the ambient transaction when it OPENS, and
+    /// from then on each side decides about the other's work. A statement of the store that fails there
+    /// (a lost create race, a prune whose failure is swallowed) aborts the caller's transaction on
+    /// PostgreSQL, which answers the COMMIT with a rollback that Npgsql reports to nobody. A caller that
+    /// rolls back takes away the table the store has just created and latched. Oracle's DDL commits the
+    /// caller's open work. And the locks of a mere load stay until the scope ends, in front of the run's
+    /// own checkpoints.
+    /// </para>
+    /// <para>
+    /// Hold it in a <c>using</c> of the method that opens the connection: what is hidden is tied to that
+    /// method's execution context. The caller's own view never changes, not even that of a scope without
+    /// async flow, which is current on the caller's thread only.
+    /// </para>
+    /// </summary>
+    public static TransactionScope? LeaveAmbientTransaction()
+    {
+        bool ambient;
+        try
+        {
+            ambient = Transaction.Current is not null;
+        }
+        catch (InvalidOperationException)
+        {
+            // The caller's scope is complete but not disposed yet, a state in which reading Current
+            // throws. It is still the caller's scope.
+            ambient = true;
+        }
+
+        return ambient
+            ? new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled)
+            : null;
+    }
+
+    /// <summary>
+    /// Opens a fresh provider connection outside the caller's transaction (see
+    /// <see cref="LeaveAmbientTransaction"/>), disposing it when open fails — an ADO.NET connection
     /// that failed to open still holds its allocation until disposed, and the caller never
     /// receives it.
     /// </summary>
@@ -402,6 +442,7 @@ internal static class DurableFlowStoreShared
         CancellationToken cancellationToken)
         where TConnection : DbConnection, new()
     {
+        using var outside = LeaveAmbientTransaction();
         var connection = new TConnection { ConnectionString = connectionString };
         try
         {
@@ -414,6 +455,66 @@ internal static class DurableFlowStoreShared
             throw;
         }
     }
+
+    /// <summary>
+    /// Whether a stored ledger is the very checkpoint a call has sent, for a call that cannot tell from its
+    /// own answer: a retrying client sent it twice and the second copy matched no row, or no answer came.
+    /// The JSON carries the revision and the time stamp of its own write, so an equal one is that write. The
+    /// lease has to be the caller's still: once another worker holds it, that worker runs the flow on from
+    /// this checkpoint.
+    /// </summary>
+    public static bool IsThisCheckpoint(string storedJson, long storedRevision, string? storedLeaseId, string stateJson, long revision, string? leaseId)
+        => storedRevision == revision
+            && (leaseId is null || string.Equals(storedLeaseId, leaseId, StringComparison.Ordinal))
+            && string.Equals(storedJson, stateJson, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The host-start half of a relational store's table check (see
+    /// <see cref="IFlowStateStoreStartupProbe"/>): runs <paramref name="check"/>, which reads the
+    /// catalog and runs no DDL, and lets only the store's own refusal of what it found through.
+    /// Refused by the first operation alone, a wrong table let every flow start return an id for a job
+    /// that could only end in the dead-letter queue.
+    /// <para>
+    /// A server that cannot be asked keeps no host from starting. <paramref name="limit"/> bounds the
+    /// WAIT, and the check runs on a thread of its own: some clients resolve a name, connect or wait
+    /// for a locked file synchronously, and one that ignores its token is left behind at the limit.
+    /// </para>
+    /// </summary>
+    public static async Task CheckTableAtHostStartAsync(
+        Func<CancellationToken, Task> check,
+        TimeSpan limit,
+        string providerName,
+        ILogger? logger,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await BoundedCall.RunAsync(
+                token => Task.Run(() => check(token), CancellationToken.None),
+                limit,
+                $"The {providerName} durable-flow store's table check at host start",
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!IsTableRefusal(ex, providerName))
+        {
+            // A cancelled start is a cancellation, whatever the client made of the token.
+            cancellationToken.ThrowIfCancellationRequested();
+            SafeLog.Try((Logger: logger, Error: ex, Provider: providerName), static state => state.Logger?.LogWarning(
+                state.Error,
+                "The {Provider} durable-flow store could not check its table while the host started; the table is checked by the store's first operation instead.",
+                state.Provider));
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="exception"/> is a store's refusal of the table it found, not a failure to
+    /// look at it. The type does not tell: SqlClient throws an <see cref="InvalidOperationException"/>
+    /// for an exhausted pool, and every client for a connection that broke between two commands. The
+    /// refusals, the source-linked verifiers' included, all name the component they speak for first.
+    /// </summary>
+    internal static bool IsTableRefusal(Exception exception, string providerName)
+        => exception is InvalidOperationException
+            && exception.Message.StartsWith($"The {providerName} durable-flow ", StringComparison.Ordinal);
 
     public static void ValidateIdentifier(string? value, string optionName, string providerName, int identifierCap = 0)
     {

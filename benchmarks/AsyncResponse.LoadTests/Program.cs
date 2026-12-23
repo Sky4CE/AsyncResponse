@@ -40,9 +40,9 @@ using NBomber.CSharp;
 //   dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- --gh-json loadtest
 //
 // The process exits non-zero when the overall failure rate exceeds --max-fail-rate (default 5%),
-// any single scenario exceeds --max-scenario-fail-rate (default 75%), or a scenario completes no
-// request at all. A handful of transient failures under load (emulator hiccups, ack-after-process
-// backpressure) do not fail the job.
+// any single scenario exceeds --max-scenario-fail-rate (default 75%), or a scenario leaves more than
+// --max-unfinished-rate (default 10%) of the requests offered to it without an answer. A handful of
+// transient failures under load (emulator hiccups, ack-after-process backpressure) do not fail the job.
 var rate = GetInt("--rate", 20);
 var duration = TimeSpan.FromSeconds(GetInt("--duration", 30));
 var warmup = TimeSpan.FromSeconds(GetInt("--warmup", 5));
@@ -51,6 +51,9 @@ var warmup = TimeSpan.FromSeconds(GetInt("--warmup", 5));
 // ceiling that separates a genuinely broken transport from one merely saturated under load.
 var maxFailRate = GetDouble("--max-fail-rate", 0.05);
 var maxScenarioFailRate = GetDouble("--max-scenario-fail-rate", 0.75);
+// Requests that were offered and had neither succeeded nor failed when the run ended. A green run leaves
+// none, so the margin is for the last seconds of a slow runner, not for a transport that hangs.
+var maxUnfinishedRate = GetDouble("--max-unfinished-rate", 0.10);
 var profile = (GetString("--profile") ?? "broad").Trim().ToLowerInvariant();
 var scenarioFilter = GetString("--scenario");
 var existingUrl = GetString("--url");
@@ -509,7 +512,8 @@ try
 
     Console.WriteLine(
         $"Load-test failure summary: {failTotal}/{okTotal + failTotal} requests failed " +
-        $"({overallFailRate:P2}); gate = overall <= {maxFailRate:P0} and every scenario <= {maxScenarioFailRate:P0}.");
+        $"({overallFailRate:P2}); gate = overall <= {maxFailRate:P0}, every scenario <= {maxScenarioFailRate:P0}, " +
+        $"and at most {maxUnfinishedRate:P0} of a scenario's requests unfinished.");
     foreach (var s in nodeStats.ScenarioStats
                  .Where(s => s.Fail.Request.Count > 0)
                  .OrderByDescending(s => s.Fail.Request.Count))
@@ -529,22 +533,23 @@ try
         .Select(s => s.ScenarioName)
         .ToArray();
 
-    // A scenario without a single completed request is a transport that hung, not one that passed.
     // NBomber drops the iterations still in flight when the run ends — they count neither as ok nor
-    // as failed — so a dead transport read as 0/0, a 0 % failure rate, and the job went green.
-    var silentScenarios = nodeStats.ScenarioStats
-        .Where(s => s.Ok.Request.Count + s.Fail.Request.Count == 0)
-        .Select(s => s.ScenarioName)
+    // as failed — so a transport that hung read as a 0 % failure rate over whatever it had answered
+    // before, nothing at all included, and the job went green. What was offered is known: compare.
+    var offered = (long)(rate * duration.TotalSeconds);
+    var unfinishedScenarios = nodeStats.ScenarioStats
+        .Select(s => (Name: s.ScenarioName, Completed: (long)s.Ok.Request.Count + s.Fail.Request.Count))
+        .Where(s => s.Completed == 0 || offered - s.Completed > offered * maxUnfinishedRate)
         .ToArray();
 
     if (overallBreached)
         Console.WriteLine($"FAIL: overall failure rate {overallFailRate:P2} exceeds {maxFailRate:P0}.");
     foreach (var name in breachedScenarios)
         Console.WriteLine($"FAIL: scenario '{name}' exceeds the {maxScenarioFailRate:P0} per-scenario ceiling.");
-    foreach (var name in silentScenarios)
-        Console.WriteLine($"FAIL: scenario '{name}' completed no request at all; its transport hung or never took the load.");
+    foreach (var (name, completed) in unfinishedScenarios)
+        Console.WriteLine($"FAIL: scenario '{name}' finished {completed} of the {offered} requests offered to it; its transport hung or never took the load.");
 
-    gateBreached = overallBreached || breachedScenarios.Length > 0 || silentScenarios.Length > 0;
+    gateBreached = overallBreached || breachedScenarios.Length > 0 || unfinishedScenarios.Length > 0;
     if (!gateBreached && failTotal > 0)
         Console.WriteLine("All failures were within tolerance; load test passes.");
 

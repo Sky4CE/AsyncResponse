@@ -27,6 +27,14 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
     /// response subjects only, while recovery registrations are keyed by correlation id alone in
     /// the bucket. Treat it as a deployment-wide contract: publishers and subscribers must agree on
     /// it.
+    /// <para>
+    /// Nothing but the channel's waiters may listen on <c>{SubjectPrefix}.response.&gt;</c>: NATS then
+    /// never reports "no responders", and a response whose waiter is gone passes for a delivered one
+    /// instead of being recovered. A JetStream stream that captures these subjects (<c>orders.&gt;</c>
+    /// next to the prefix <c>orders</c>) keeps the host from starting. A plain subscriber
+    /// (<c>nats sub "&gt;"</c>, an audit service) cannot be detected; a warning names each response that
+    /// nobody acknowledged.
+    /// </para>
     /// </summary>
     public string SubjectPrefix { get; set; } = DefaultSubjectPrefix;
 
@@ -71,8 +79,9 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
     /// to two more seconds to ping the server and to ask once more whether anybody is subscribed. If
     /// nobody is, the publish is handled like no-responders. If this process's own connection was
     /// replaced meanwhile or does not answer, the message may never have reached the server: the
-    /// publish throws <see cref="RecoveryStateUnconfirmedException"/>, to be retried. Keep it short.
-    /// Default: 5 seconds.
+    /// publish throws <see cref="RecoveryStateUnconfirmedException"/>, to be retried. A publish that
+    /// finds the connection down waits up to 25 more seconds for it and then throws a
+    /// <see cref="TimeoutException"/>. Keep it short. Default: 5 seconds.
     /// </summary>
     public TimeSpan DeliveryConfirmationTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -83,7 +92,8 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
     /// (<c>-1</c>) when a subscriber exists but does not answer in time — a waiter busy in a slow
     /// <c>Until</c> predicate answers late, so a timeout is never read as "dead" and never
     /// consumes a recovery registration. Bounds both the watchdog's liveness probe and the re-check
-    /// a publish makes before routing a response to recovery. Default: 2 seconds.
+    /// a publish makes before routing a response to recovery; while the connection is down, five more
+    /// seconds are spent on waiting for it. Default: 2 seconds.
     /// </summary>
     public TimeSpan PresenceProbeTimeout { get; set; } = TimeSpan.FromSeconds(2);
 

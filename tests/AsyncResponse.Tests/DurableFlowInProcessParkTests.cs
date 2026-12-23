@@ -10,10 +10,11 @@ namespace AsyncResponse.Tests;
 // ---------------------------------------------------------------------------------------------
 // In-process parks — a durable timer on a transport without delayed delivery, and an awaited
 // step's wait — hold the broker delivery for as long as they last. Three things bound that:
-//  * host stop hands an in-process TIMER over to a fresh delivery (or hands the delivery back),
-//    without touching the checkpointed due time;
-//  * host stop does NOT end an awaited step's wait: the channel's own shutdown does, keeping the
-//    step's recovery registration;
+//  * host stop hands the wait over to a fresh delivery (or hands the delivery back), without
+//    touching the checkpointed due time or deadline. For an awaited step see
+//    Round69FlowHostStopTests;
+//  * on a channel without recovery registrations nothing would catch the answer meanwhile, so there
+//    host stop does NOT end an awaited step's wait: the channel's own shutdown does;
 //  * on a broker with an in-flight ceiling a timer waits in hops, each under a fresh delivery.
 // ---------------------------------------------------------------------------------------------
 public class DurableFlowInProcessParkTests
@@ -227,13 +228,12 @@ public class DurableFlowInProcessParkTests
     }
 
     [Fact]
-    public async Task AwaitedStep_HostStop_DoesNotEndTheWait_SoTheWaiterAndItsRecoveryRegistrationSurvive()
+    public async Task AwaitedStep_OnAChannelWithoutRecovery_HostStop_DoesNotEndTheWait()
     {
         var pending = new TaskCompletionSource<OperationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var waiter = new Mock<IAsyncResponseWaiter<OperationResult>>();
         waiter.SetupGet(instance => instance.ResponseTask).Returns(pending.Task);
-        // The channel contract: disposing a waiter cancels its still-pending response task — and
-        // deletes its lost-subscriber recovery registration.
+        // The channel contract: disposing a waiter cancels its still-pending response task.
         waiter.Setup(instance => instance.DisposeAsync()).Returns(() =>
         {
             pending.TrySetCanceled();
@@ -281,10 +281,9 @@ public class DurableFlowInProcessParkTests
 
         hostStopping.Cancel();
 
-        // ApplicationStopping fires long before the channel's own shutdown, which ends its waiters
-        // while KEEPING their registrations. Ending the wait here instead disposed the waiter —
-        // deleting the registration a response landing during the deploy needed to be recovered.
-        // So the wait goes on, and the response still completes it in this delivery.
+        // ApplicationStopping fires long before the channel's own shutdown, and this channel has no
+        // recovery registration that would catch a response landing after the wait: ending the wait
+        // here could only lose one. So it goes on, and the response still completes it in this delivery.
         pending.TrySetResult(new OperationResult { Status = OperationStatus.Completed });
         Assert.Equal(OperationStatus.Completed, (await awaiting).Status);
 

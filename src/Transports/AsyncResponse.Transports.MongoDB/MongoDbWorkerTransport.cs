@@ -74,10 +74,12 @@ public sealed class MongoDbWorkerTransport : IWorkerTransport, IDelayedWorkerTra
             var messageId = Guid.NewGuid();
             if (delay is { } delayTag)
                 activity?.SetTag("asyncresponse.worker.delay_seconds", delayTag.TotalSeconds);
+            // One session for all attempts, so that the server refuses one that reaches it after a later one.
+            using var session = _store.StartSession();
             await MongoDbTransportRetry.ExecuteAsync(
                 async token =>
                 {
-                    await _store.PublishAsync(messageId, _options.WorkerQueue, payload, headers, token, delay).ConfigureAwait(false);
+                    await _store.PublishAsync(messageId, _options.WorkerQueue, payload, headers, token, delay, session).ConfigureAwait(false);
                     return true;
                 },
                 _options.PublishMaxAttempts,

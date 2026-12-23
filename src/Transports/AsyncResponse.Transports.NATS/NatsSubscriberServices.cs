@@ -42,7 +42,7 @@ internal abstract class NatsSubscriberService : BackgroundService
         IOptions<NatsAsyncResponseTransportOptions> options,
         INatsConnection connection,
         ILogger logger)
-        : this(options, new NatsJetStreamTransportAdapter(connection.CreateJetStreamContext(), logger, options.Value.StreamReplicas), logger)
+        : this(options, new NatsJetStreamTransportAdapter(connection.CreateJetStreamContext(), logger, options.Value.StreamReplicas, new NatsPublishPermissions(connection)), logger)
     {
     }
 
@@ -59,10 +59,17 @@ internal abstract class NatsSubscriberService : BackgroundService
         Logger = logger;
         Schema = new NatsTransportSubjectSchema(Options);
 
-        // Times the idle long poll, paces its fast-empty backoff and the in-progress heartbeat.
-        // The system clock in production — what is measured is a real server's answer; the seam
-        // exists for tests.
+        // Times the idle long poll, paces its fast-empty backoff and the in-progress heartbeat, and
+        // the dispatcher's drain. The system clock in production — what is measured is a real
+        // server's answer; the seam exists for tests.
         _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    /// <inheritdoc />
+    public override void Dispose()
+    {
+        base.Dispose();
+        (_jetStream as IDisposable)?.Dispose();
     }
 
     protected NatsAsyncResponseTransportOptions Options { get; }
@@ -72,6 +79,10 @@ internal abstract class NatsSubscriberService : BackgroundService
     protected abstract string Subject { get; }
     protected abstract string Stream { get; }
     protected abstract string Consumer { get; }
+
+    /// <summary>Subjects besides <see cref="Subject"/> that this role serves when they are on its stream.</summary>
+    protected virtual IReadOnlyCollection<string> FurtherSubjects => [];
+
     protected abstract NatsSubscriberOptions SubscriberOptions { get; }
     protected abstract NatsSubscriberRole Role { get; }
 
@@ -118,7 +129,8 @@ internal abstract class NatsSubscriberService : BackgroundService
             Logger,
             Role,
             Consumer,
-            IntakeGate);
+            IntakeGate,
+            _timeProvider);
 
         await SubscriberSupervisor.RunAsync(
             attemptToken => RunSubscriberAsync(dispatcher, attemptToken),
@@ -137,7 +149,10 @@ internal abstract class NatsSubscriberService : BackgroundService
                 await _jetStream.EnsureDeadLetterStreamAsync(Schema.DeadLetterStream, Schema.DeadLetterSubject, Options.DeadLetterStreamMaxMessages, stoppingToken).ConfigureAwait(false);
         }
 
-        var liveAckWait = await _jetStream.EnsureConsumerAsync(Stream, Subject, Consumer, Options.AckWait, SubscriberOptions.MaxDeliveryAttempts, stoppingToken).ConfigureAwait(false);
+        var furtherSubjects = FurtherSubjects;
+        var liveAckWait = furtherSubjects.Count == 0
+            ? await _jetStream.EnsureConsumerAsync(Stream, Subject, Consumer, Options.AckWait, SubscriberOptions.MaxDeliveryAttempts, stoppingToken).ConfigureAwait(false)
+            : await _jetStream.EnsureConsumerAsync(Stream, Subject, furtherSubjects, Consumer, Options.AckWait, SubscriberOptions.MaxDeliveryAttempts, stoppingToken).ConfigureAwait(false);
 
         // The heartbeat must land inside the window the server actually enforces: the consumer is
         // never modified, so after AckWait is raised (or on an operator-provisioned durable) the
@@ -506,6 +521,20 @@ internal sealed class NatsResponseIngressSubscriber : NatsSubscriberService
     protected override string Subject => Schema.ResponseSubject;
     protected override string Stream => Schema.ResponseStream;
     protected override string Consumer => Options.ResponseConsumer;
+
+    /// <summary>
+    /// The named reply targets' subjects. An operator may add one to the response stream, and this
+    /// subscriber then serves it: it has always taken whatever that stream holds. Nobody can publish
+    /// to a pattern, and the server would refuse one that overlaps <see cref="Subject"/>.
+    /// </summary>
+    protected override IReadOnlyCollection<string> FurtherSubjects
+        => Options.ReplyTargets.Values
+            .Select(target => target.ResponseSubject)
+            .OfType<string>()
+            .Where(subject => !string.IsNullOrWhiteSpace(subject) && subject != Subject && subject.IndexOfAny(['*', '>', ' ']) < 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
     protected override NatsSubscriberOptions SubscriberOptions => Options.ResponseSubscriber;
     protected override NatsSubscriberRole Role => NatsSubscriberRole.ResponseIngress;
 

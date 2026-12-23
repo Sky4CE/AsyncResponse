@@ -233,6 +233,8 @@ internal abstract class SqsMessageDispatcher : IAsyncDisposable
                 delivery.MessageId,
                 delivery.ReceiveCount,
                 TryReadCorrelationId(delivery),
+                delivery.Body,
+                delivery.MessageAttributes,
                 exception);
             await callback(context).ConfigureAwait(false);
         }
@@ -455,7 +457,7 @@ internal sealed class QueuedSqsMessageDispatcher : SqsMessageDispatcher
                 (Logger, ex, delivery.MessageId, _queueName),
                 static state => state.Logger.LogError(
                     state.ex,
-                    "Failed to delete SQS message {MessageId} for {Queue} after enqueue; it is being processed but SQS will redeliver it after the visibility timeout expires.",
+                    "Failed to delete SQS message {MessageId} for {Queue} after enqueue; it is being processed, and SQS redelivers it after the visibility timeout expires unless the call took effect after all.",
                     state.MessageId,
                     state._queueName));
         }

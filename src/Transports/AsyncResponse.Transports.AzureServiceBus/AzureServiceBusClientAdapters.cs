@@ -13,9 +13,21 @@ internal sealed class AzureServiceBusClientAdapter(
     ServiceBusClient inner,
     bool ownsClient) : IAzureServiceBusClient
 {
-    /// <summary>Creates a sender for the requested queue.</summary>
+    /// <summary>
+    /// How long one send may take: about one try of the SDK. At its defaults it makes four of 60 s each
+    /// before it gives up, and a flow start repeats a failed publish as well.
+    /// </summary>
+    private static readonly TimeSpan SendLimit = TimeSpan.FromMinutes(1);
+
+    /// <summary>Clocks the limit of a send; replaced by tests to drive it virtually.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
+    /// <summary>
+    /// Creates a sender for the requested queue. The limit is for the client the library created: an
+    /// application that registers its own has chosen that client's retry options.
+    /// </summary>
     public IAzureServiceBusSender CreateSender(string queue)
-        => new AzureServiceBusSenderAdapter(inner.CreateSender(queue));
+        => new AzureServiceBusSenderAdapter(inner.CreateSender(queue), ownsClient ? SendLimit : Timeout.InfiniteTimeSpan, Clock);
 
     /// <summary>Creates a peek-lock receiver for the requested queue.</summary>
     public IAzureServiceBusReceiver CreateReceiver(
@@ -56,10 +68,13 @@ internal interface IAzureServiceBusSender : IAsyncDisposable
     Task CloseAsync(CancellationToken cancellationToken = default);
 }
 
-internal sealed class AzureServiceBusSenderAdapter(ServiceBusSender inner) : IAzureServiceBusSender
+internal sealed class AzureServiceBusSenderAdapter(ServiceBusSender inner, TimeSpan sendLimit, TimeProvider clock) : IAzureServiceBusSender
 {
-    /// <summary>Sends the supplied outbound message.</summary>
-    public Task SendMessageAsync(AzureServiceBusOutboundMessage message, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Sends the supplied outbound message. A send that gets no answer within the limit ends in a
+    /// <see cref="TimeoutException"/>, and is left running.
+    /// </summary>
+    public async Task SendMessageAsync(AzureServiceBusOutboundMessage message, CancellationToken cancellationToken = default)
     {
         var serviceBusMessage = new ServiceBusMessage(BinaryData.FromString(message.Body))
         {
@@ -77,7 +92,27 @@ internal sealed class AzureServiceBusSenderAdapter(ServiceBusSender inner) : IAz
         foreach (var property in message.ApplicationProperties)
             serviceBusMessage.ApplicationProperties[property.Key] = property.Value;
 
-        return inner.SendMessageAsync(serviceBusMessage, cancellationToken);
+        if (sendLimit == Timeout.InfiniteTimeSpan)
+        {
+            await inner.SendMessageAsync(serviceBusMessage, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await BoundedCall.RunAsync(
+                token => inner.SendMessageAsync(serviceBusMessage, token),
+                sendLimit,
+                "The send",
+                cancellationToken,
+                clock).ConfigureAwait(false);
+        }
+        catch (TimeoutException ex)
+        {
+            throw new TimeoutException(
+                $"Azure Service Bus did not confirm the send to queue '{inner.EntityPath}' within {sendLimit}. The message may have been accepted all the same.",
+                ex);
+        }
     }
 
     /// <summary>Closes the sender link.</summary>
@@ -132,7 +167,7 @@ internal sealed class AzureServiceBusReceiverAdapter(
                 // lapsed, all N DeliveryCounts advanced, and the poison message crashed the loop
                 // again next cycle while its innocent batch-mates burned attempts toward the
                 // entity's MaxDeliveryCount without ever running. Bury this one and keep the rest.
-                await DeadLetterUnprojectableAsync(message, ex).ConfigureAwait(false);
+                await DeadLetterUnprojectableAsync(message, ex, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -142,17 +177,22 @@ internal sealed class AzureServiceBusReceiverAdapter(
     /// <summary>
     /// Buries a message this adapter cannot project (an unsupported AMQP body type). Best-effort:
     /// if the dead-letter itself fails the lock simply lapses and the broker redelivers, which is
-    /// still strictly better than tearing down the receive loop.
+    /// still strictly better than tearing down the receive loop. A stop leaves the call running
+    /// instead of waiting for it.
     /// </summary>
-    private async Task DeadLetterUnprojectableAsync(ServiceBusReceivedMessage message, Exception cause)
+    private async Task DeadLetterUnprojectableAsync(ServiceBusReceivedMessage message, Exception cause, CancellationToken stopping)
     {
         try
         {
-            await inner.DeadLetterMessageAsync(
-                message,
-                deadLetterReason: "AsyncResponseUnsupportedBody",
-                deadLetterErrorDescription: cause.GetType().Name,
-                cancellationToken: CancellationToken.None).ConfigureAwait(false);
+            await BoundedCall.RunAsync(
+                _ => inner.DeadLetterMessageAsync(
+                    message,
+                    deadLetterReason: "AsyncResponseUnsupportedBody",
+                    deadLetterErrorDescription: cause.GetType().Name,
+                    cancellationToken: CancellationToken.None),
+                Timeout.InfiniteTimeSpan,
+                "Dead-lettering the message",
+                stopping).ConfigureAwait(false);
         }
         catch
         {
@@ -180,11 +220,12 @@ internal sealed class AzureServiceBusReceiverAdapter(
                 deadLetterErrorDescription: description,
                 cancellationToken: CancellationToken.None)),
             // Settlement deliberately ignores cancellation so an in-flight message still settles
-            // during shutdown. Lock renewal is a background courtesy and honors the caller's token:
-            // on a degraded namespace each renew otherwise burns the SDK's full retry budget, and
-            // the renewal loop must be interruptible mid-call for the batch (and shutdown) to
-            // complete promptly.
-            cancellationToken => new ValueTask(inner.RenewMessageLockAsync(message, cancellationToken)));
+            // during shutdown; how long that is waited for is the subscriber's business. Lock renewal
+            // is a background courtesy and takes the caller's token, but the SDK looks at it only
+            // between its own tries: a renew that gets no answer runs on for up to 60 s.
+            cancellationToken => new ValueTask(inner.RenewMessageLockAsync(message, cancellationToken)),
+            // Read on demand: every renewal moves it.
+            () => message.LockedUntil);
 
     // Indexer, not the copying constructor: AMQP application-property names are case-sensitive,
     // so a message legally carries keys differing only in case — the constructor's internal Add
@@ -255,4 +296,10 @@ internal sealed record AzureServiceBusTransportDelivery(
     Func<ValueTask> CompleteAsync,
     Func<ValueTask> AbandonAsync,
     Func<string, string?, ValueTask> DeadLetterAsync,
-    Func<CancellationToken, ValueTask> RenewLockAsync);
+    Func<CancellationToken, ValueTask> RenewLockAsync,
+    Func<DateTimeOffset>? LockedUntil = null)
+{
+    /// <summary>What is left of the lock by this host's clock; <c>null</c> when Service Bus did not say.</summary>
+    public TimeSpan? LockLeft(TimeProvider clock)
+        => LockedUntil?.Invoke() is { } end && end != default ? end - clock.GetUtcNow() : null;
+}

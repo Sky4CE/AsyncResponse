@@ -46,6 +46,10 @@ public sealed class NativeAotPublishGateTests
                     Path.Combine("samples", "AsyncResponse.Sample", "AsyncResponse.Sample.csproj"),
                     "-c", "Release",
                     "-warnaserror",
+                    // The gate is about trim and AOT findings. With every warning an error, an
+                    // advisory feed that does not answer (NU1900) would fail it as well; the
+                    // ordinary restore does the audit.
+                    "-p:NuGetAudit=false",
                     "-o", output,
                     // No persistent build children: the Roslyn compiler server and MSBuild
                     // node-reuse workers would inherit this test host's redirected pipes and

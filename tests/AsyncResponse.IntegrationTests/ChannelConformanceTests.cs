@@ -6,11 +6,14 @@ using AsyncResponse.Channels.SqlServer;
 using AsyncResponse.Conformance;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using MongoDB.Bson;
 using MongoDB.Driver;
 using NATS.Client.Core;
 using Npgsql;
 using StackExchange.Redis;
 using Xunit;
+using Xunit.Sdk;
 
 namespace AsyncResponse.IntegrationTests;
 
@@ -48,6 +51,14 @@ public sealed class RedisChannelConformanceTests(DataBatchFixture fixture) : Cha
             return ValueTask.CompletedTask;
         });
     }
+
+    /// <summary>`redis-cli PSUBSCRIBE '*'`, or a Redis GUI's traffic view: PUBLISH counts it among the receivers.</summary>
+    protected override async Task<IAsyncDisposable> AttachSecondListenerAsync(ChannelConformanceHarness harness)
+    {
+        var observer = await ConnectionMultiplexer.ConnectAsync(fixture.RedisConnectionString);
+        await observer.GetSubscriber().SubscribeAsync(RedisChannel.Pattern("conformance:*"), static (_, _) => { });
+        return observer;
+    }
 }
 
 /// <summary>Contract run against real NATS (core request/reply channel + JetStream KV recovery).</summary>
@@ -79,6 +90,13 @@ public sealed class NatsChannelConformanceTests(DataBatchFixture fixture) : Chan
             services.BuildServiceProvider(),
             async () => await connection.DisposeAsync());
     }
+
+    /// <summary>
+    /// The server answers for whoever subscribed, so on NATS a second listener cannot be told from a waiter
+    /// that is busy. The channel forbids it instead of coping with it; its own tests cover that.
+    /// </summary>
+    protected override Task<IAsyncDisposable> AttachSecondListenerAsync(ChannelConformanceHarness harness)
+        => throw SkipException.ForSkip("Nothing else may listen on the response subjects of the NATS channel; see docs/recovery.md.");
 }
 
 /// <summary>Contract run against real PostgreSQL (LISTEN/NOTIFY + tables channel).</summary>
@@ -127,6 +145,18 @@ public sealed class PostgreSqlChannelConformanceTests(DataBatchFixture fixture) 
                 await dataSource.DisposeAsync();
             }
         }));
+    }
+
+    /// <summary>Another session that LISTENs. A waiter is a row of the subscriber table, so it must not count.</summary>
+    protected override async Task<IAsyncDisposable> AttachSecondListenerAsync(ChannelConformanceHarness harness)
+    {
+        var options = harness.Provider.GetRequiredService<IOptions<PostgreSqlAsyncResponseChannelOptions>>().Value;
+        var connection = new NpgsqlConnection(fixture.PostgreSqlConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"LISTEN \"{options.NotificationChannel}\";";
+        await command.ExecuteNonQueryAsync();
+        return connection;
     }
 }
 
@@ -183,6 +213,9 @@ public sealed class SqlServerChannelConformanceTests(DataBatchFixture fixture) :
             await command.ExecuteNonQueryAsync();
         }));
     }
+
+    protected override Task<IAsyncDisposable> AttachSecondListenerAsync(ChannelConformanceHarness harness)
+        => throw SkipException.ForSkip("SQL Server pushes nothing: a waiter is a row and responses are polled, so there is nothing to listen to.");
 }
 
 /// <summary>Contract run against real MongoDB (change-stream channel on the single-node replica set).</summary>
@@ -223,5 +256,25 @@ public sealed class MongoDbChannelConformanceTests(DataBatchFixture fixture) : C
                 client.Dispose();
             }
         }));
+    }
+
+    /// <summary>Another client that watches the message collection. A waiter is a document, so it must not count.</summary>
+    protected override async Task<IAsyncDisposable> AttachSecondListenerAsync(ChannelConformanceHarness harness)
+    {
+        await harness.RecoveryStateStore.GetAllAsync("first-use"); // the channel creates its collections now
+        var options = harness.Provider.GetRequiredService<IOptions<MongoDbAsyncResponseChannelOptions>>().Value;
+        var client = new MongoClient(fixture.MongoDbConnectionString);
+        var changes = await client.GetDatabase(options.DatabaseName).GetCollection<BsonDocument>(options.MessageCollection).WatchAsync();
+        return new ChangeStreamListener(client, changes);
+    }
+
+    private sealed class ChangeStreamListener(MongoClient client, IDisposable changes) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            changes.Dispose();
+            client.Dispose();
+            return ValueTask.CompletedTask;
+        }
     }
 }

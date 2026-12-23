@@ -5,9 +5,10 @@ namespace AsyncResponse.Transports.Kafka;
 /// <summary>
 /// Options for the Apache Kafka AsyncResponse transport. Built on classic consumer groups: manual
 /// offset management, in-process bounded retries (offsets cannot NACK a single message), and
-/// dead-letter topics. Ordering is per-partition, so consumer parallelism equals the partition
-/// count and a slow message delays its partition (head-of-line blocking); size
-/// <see cref="TopicNumPartitions"/> accordingly.
+/// dead-letter topics. Ordering is per partition, so a slow message delays the ones behind it in its
+/// partition (head-of-line blocking), and <see cref="TopicNumPartitions"/> is the most messages a
+/// consumer group handles at once. One replica handles short ones one at a time: see
+/// <see cref="KafkaSubscriberOptions.DetachHandlerAfter"/>.
 /// </summary>
 public sealed class KafkaAsyncResponseTransportOptions
 {
@@ -72,14 +73,19 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// <summary>
     /// Creates the worker, response, and dead-letter topics on subscriber startup using
     /// <see cref="TopicNumPartitions"/> and <see cref="TopicReplicationFactor"/>. Existing topics
-    /// are left untouched. Disable when your infra team owns topic provisioning.
+    /// are left untouched. The first job this process publishes, which can come before the subscriber has
+    /// started, has the worker topic created as well, without waiting for that call. The producer then
+    /// never lets the broker create a topic with its own defaults
+    /// (<c>allow.auto.create.topics = false</c>). Disable when your infra team owns topic provisioning.
     /// </summary>
     public bool CreateTopics { get; set; } = true;
 
     /// <summary>
-    /// Partition count used when <see cref="CreateTopics"/> provisions a missing topic. Partitions
-    /// are the unit of consumer parallelism and per-message ordering. <c>-1</c> uses the broker
-    /// default (<c>num.partitions</c>). Default: <c>8</c>.
+    /// Partition count used when <see cref="CreateTopics"/> provisions a missing topic. The messages
+    /// of one partition are handled one after another, so this is the most that all replicas of a
+    /// consumer group together handle at once; how many a single replica does depends on
+    /// <see cref="KafkaSubscriberOptions.DetachHandlerAfter"/>. <c>-1</c> uses the broker default
+    /// (<c>num.partitions</c>). Default: <c>8</c>.
     /// </summary>
     public int TopicNumPartitions { get; set; } = 8;
 
@@ -173,7 +179,8 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// The hosting shutdown budget that must contain the
     /// <see cref="KafkaSubscriberOptions.BackgroundDrainTimeout"/> of a subscriber that uses
     /// <see cref="KafkaAckMode.AckAfterEnqueue"/> — of both subscribers together when both do,
-    /// because the host stops them one after the other.
+    /// because the host stops them one after the other. The response subscriber is stopped first, and
+    /// waits for its running handlers only as long as the worker subscriber's drain leaves of it.
     /// </summary>
     public TimeSpan? HostShutdownTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -186,16 +193,19 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// <c>MessageMaxBytes</c> (default 1,000,000) also sizes dead-letter copies: while
     /// <see cref="DeadLetterEnabled"/>, a worker job whose record plus the burial headers its copy
     /// would carry exceeds it is refused at publish, since a failed run of it could never be buried.
+    /// Settings that switch the brokers' confirmation off (<c>EnableDeliveryReports = false</c>,
+    /// <c>EnableBackgroundPoll = false</c>, <c>Acks = None</c>) are refused at startup.
     /// </summary>
     public Action<ProducerConfig>? ConfigureProducer { get; set; }
 
     /// <summary>
     /// Optional last-chance hook over each subscriber's consumer configuration (fetch sizes,
     /// <c>max.poll.interval.ms</c>, security settings, …) after the package applies its defaults.
-    /// The package relies on <c>enable.auto.commit=true</c> with <c>enable.auto.offset.store=false</c>
-    /// for its manual offset management; overriding those breaks delivery guarantees. A
-    /// <c>max.poll.interval.ms</c> set here replaces <see cref="KafkaSubscriberOptions.MaxPollInterval"/>
-    /// for the poll-gap validation and the dead-letter budget too.
+    /// The package relies on <c>enable.auto.commit=true</c>, a positive <c>auto.commit.interval.ms</c> and
+    /// <c>enable.auto.offset.store=false</c> for its manual offset management; startup refuses to run
+    /// without them. A <c>max.poll.interval.ms</c> set here replaces
+    /// <see cref="KafkaSubscriberOptions.MaxPollInterval"/> for the poll-gap validation and the
+    /// dead-letter budget too.
     /// </summary>
     public Action<ConsumerConfig>? ConfigureConsumer { get; set; }
 

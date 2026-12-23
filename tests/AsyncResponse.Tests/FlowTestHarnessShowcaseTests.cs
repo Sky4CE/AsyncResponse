@@ -373,6 +373,10 @@ public class FlowTestHarnessShowcaseTests
 
         var ex = Assert.Throws<InvalidOperationException>(() => harness.CrashAfterStep("import-data"));
         Assert.Contains("already armed", ex.Message);
+
+        // The first one keeps the slot, and no run was started for it to fire in.
+        var disposal = await Assert.ThrowsAsync<InvalidOperationException>(async () => await harness.DisposeAsync());
+        Assert.Contains("before step 'run-migration'", disposal.Message, StringComparison.Ordinal);
     }
 
     private static int ParkedCount(FlowTestHarness harness) => QuiesceCount(harness, "ParkedCount");
@@ -559,7 +563,8 @@ public class FlowTestHarnessShowcaseTests
         // stay well inside the in-memory channel's 30-minute default wait timeout, so no awaited
         // step ever times out under the driver — the only disturbance is the injected crash.
         var answered = new HashSet<string>(StringComparer.Ordinal);
-        var guard = TimeProvider.System.GetUtcNow() + TimeSpan.FromSeconds(30);
+        // Hundreds of small steps of pure computing: a busy machine needs half a minute for them.
+        var guard = TimeProvider.System.GetUtcNow() + TimeSpan.FromMinutes(3);
         while (true)
         {
             var state = await run.GetStateAsync();

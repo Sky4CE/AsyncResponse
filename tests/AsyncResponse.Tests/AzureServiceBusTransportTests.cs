@@ -58,7 +58,7 @@ public sealed class AzureServiceBusTransportTests
         sender
             .Setup(s => s.DisposeAsync())
             .Returns(ValueTask.CompletedTask);
-        var adapter = new AzureServiceBusSenderAdapter(sender.Object);
+        var adapter = new AzureServiceBusSenderAdapter(sender.Object, Timeout.InfiniteTimeSpan, TimeProvider.System);
 
         await adapter.SendMessageAsync(new AzureServiceBusOutboundMessage(
             """{"ok":true}""",
@@ -1535,7 +1535,9 @@ public sealed class AzureServiceBusTransportTests
         await subscriber.StartAsync(CancellationToken.None);
         await subscriber.StopAsync(CancellationToken.None);
 
-        Assert.Contains(logger.Messages, message => message.Contains("prefetches 50 message(s)", StringComparison.Ordinal));
+        Assert.Contains(logger.Messages, message =>
+            message.Contains("prefetches 50 message(s)", StringComparison.Ordinal)
+            && message.Contains("At most 17 failed message(s)", StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -1705,7 +1707,9 @@ public sealed class AzureServiceBusTransportTests
         // after it returns, so a renewal beat racing the Complete renewed a lock the Complete had
         // just released — and the MessageLockLost it got back was logged as "lost … redelivers it
         // while it is still being processed", a false alarm. Here the second renew is in flight
-        // when the handler returns; it fails only after the Complete went through.
+        // when the handler returns; it fails only after the Complete went through. The clock moves to
+        // that beat and then stands still, so the renew is not given up first.
+        var clock = new VirtualTimeProvider();
         var receiver = new FakeReceiver();
         var client = new FakeServiceBusClient { Receiver = receiver };
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1734,12 +1738,14 @@ public sealed class AzureServiceBusTransportTests
             Options.Create(options),
             client,
             ingress.Object,
-            logger.For<AzureServiceBusWorkerSubscriber>());
+            logger.For<AzureServiceBusWorkerSubscriber>()) { Clock = clock };
 
         receiver.Enqueue(Delivery(calls, queue: "workers", messageId: "m1", body: "slow"));
         await subscriber.StartAsync(CancellationToken.None);
         try
         {
+            for (var beat = 1; beat <= 2; beat++)
+                await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMilliseconds(20), "no renewal is planned");
             await renewInFlight.Task.WaitAsync(TimeSpan.FromSeconds(10));
             release.TrySetResult();
             await calls.Completed.Task.WaitAsync(TimeSpan.FromSeconds(10));

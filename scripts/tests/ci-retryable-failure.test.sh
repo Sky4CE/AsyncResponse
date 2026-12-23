@@ -13,6 +13,12 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 failures=0
+own_output="$work/own-output.txt"
+# This script runs inside build-and-test, and that job's log is itself classified when one of its other
+# steps fails. Evidence printed here would become the verdict on the whole job, so a passing case prints
+# its name only, and a failing one what it got with underscores for the spaces, which no signature matches.
+report() { printf '%s\n' "$1" | tee -a "$own_output"; }
+defused() { printf '%s' "${1// /_}"; }
 expect() {
   local name="$1" expected_code="$2" expected_prefix="$3" content="$4"
   local file="$work/$name.log"
@@ -20,10 +26,10 @@ expect() {
   local output code=0
   output=$("$classifier" "$file") || code=$?
   if [ "$code" != "$expected_code" ] || [[ "$output" != "$expected_prefix"* ]]; then
-    echo "FAIL $name: expected exit $expected_code with '$expected_prefix…', got exit $code with '$output'"
+    report "FAIL $name: expected exit $expected_code with '$(defused "$expected_prefix")…', got exit $code with '$(defused "$output")'"
     failures=$((failures + 1))
   else
-    echo "ok   $name: exit $code ($output)"
+    report "ok   $name"
   fi
 }
 
@@ -153,13 +159,78 @@ expect api-log-sqlite-locked-in-an-ef-core-storm-test 0 "flake: SQLite Error 5: 
 expect sqlite-locked-outside-a-test-block-is-unmatched 2 "unmatched" \
   "Microsoft.Data.Sqlite.SqliteException : SQLite Error 5: 'database is locked'.\n"
 
+# ---- Round 69: the sample apps a batch fixture waits for are the product. ----
+#
+# The shape of two real runs whose apps found their port taken: every test of the batch fails on the
+# fixture, the runner prints the output it captured, app by app, and its summary comes last.
+sut_block() { printf '%s' "failed AsyncResponse.IntegrationTests.KafkaTransportTests.Worker_RoundTrips (0ms)\n  from ${dll}\n  Xunit.MicrosoftTestingPlatform.XunitException: Collection fixture type 'AsyncResponse.IntegrationTests.BrokersBatchFixture' threw in InitializeAsync\n  ---- System.InvalidOperationException : SUT app '$1' $2\n  -------- $3\n    \n    ----- Inner Stack Trace -----\n    at AsyncResponse.IntegrationTests.IntegrationFixture.WireAppsAsync(String[] names) in /src/tests/IntegrationFixture.cs:line 184\n"; }
+never_started="did not start: Stopped waiting for resource to become healthy because it failed to start."
+app_line() { printf '%s' "  fail: AsyncResponse.IntegrationTests.AppHost.Resources.$1[0]\n        266: 2026-10-07T22:05:33.7320000Z $2\n"; }
+port_taken="Unhandled exception. System.IO.IOException: Failed to bind to address http://127.0.0.1:32773: address already in use."
+run_end() { printf '%s' "${dll} failed with $1 error(s) (1m 03s)\nExit code: ${3:-2}\n  Standard output: info: Aspire.Hosting.DistributedApplication[0]\n        Distributed application started. Press Ctrl+C to shut down.\n$2Test run summary: Failed!\n  total: $1\n  failed: $1\n"; }
+rabbit_never_started="$(sut_block itest-app-rabbitmq "$never_started" "Aspire.Hosting.DistributedApplicationException : Stopped waiting for resource 'itest-app-rabbitmq'")"
+
+# The finding: an app that crashes at start was retried until it came up.
+expect sample-app-crashes-at-start 1 "real: SUT app 'itest-app-rabbitmq' did not come up" \
+  "${rabbit_never_started}$(run_end 1 "$(app_line itest-app-rabbitmq "Unhandled exception. System.NullReferenceException: Object reference not set to an instance of an object.")")"
+expect sample-app-refuses-the-reset 1 "real: SUT app 'itest-app-postgresql' did not come up" \
+  "$(sut_block itest-app-postgresql "refused /test/reset: Response status code does not indicate success: 500 (Internal Server Error)." "System.Net.Http.HttpRequestException : 500")$(run_end 1 "")"
+# The two runs were right to be retried: another process of the runner had the port.
+expect sample-app-finds-its-port-taken 0 "flake: SUT app 'itest-app-rabbitmq' found its port taken" \
+  "${rabbit_never_started}$(run_end 1 "$(app_line itest-app-rabbitmq "$port_taken")")"
+expect api-log-sample-app-finds-its-port-taken 0 "flake: SUT app 'itest-app-rabbitmq' found its port taken" \
+  "\xEF\xBB\xBF${ts}$(printf '%s' "${rabbit_never_started}$(run_end 1 "$(app_line itest-app-rabbitmq "$port_taken")")" | sed "s/\\\\n/\\\\n${ts}/g")Complete job name: integration-tests (brokers)\n"
+# Somebody else's clash excuses nobody, not even an app whose name starts the same way.
+expect sample-app-next-to-another-ones-port-clash 1 "real: SUT app 'itest-app-rabbitmq' did not come up" \
+  "${rabbit_never_started}$(run_end 1 "$(app_line itest-app-rabbitmq-early-ack "$port_taken")$(app_line itest-app-rabbitmq "Unhandled exception. System.TimeoutException: boom")")"
+# Nor does the clash of the first attempt excuse the second one, in the one log they share.
+expect sample-app-port-clash-then-a-crash 1 "real: SUT app 'itest-app-rabbitmq' did not come up" \
+  "${rabbit_never_started}$(run_end 1 "$(app_line itest-app-rabbitmq "$port_taken")")${rabbit_never_started}$(run_end 1 "")"
+# A container that does not come up carries no app's name, and stays a flake.
+expect container-that-does-not-start 0 "flake: Fixture' threw in InitializeAsync" \
+  "failed AsyncResponse.IntegrationTests.KafkaTransportTests.Worker_RoundTrips (0ms)\n  Xunit.MicrosoftTestingPlatform.XunitException: Collection fixture type 'AsyncResponse.IntegrationTests.BrokersBatchFixture' threw in InitializeAsync\n  ---- Aspire.Hosting.DistributedApplicationException : Dependency resource 'pubsub' failed to start.\n$(run_end 1 "")"
+expect sample-app-named-outside-a-test-block 1 "real: SUT app 'itest-app-sqs' did not come up" \
+  "Collection fixture type 'AsyncResponse.IntegrationTests.CloudBatchFixture' threw in InitializeAsync\n  SUT app 'itest-app-sqs' did not start: boom\n"
+
+# A test host that dies takes the unfinished tests with it, and no block says so. The AOT leg runs four
+# batches in one host, so a flake in an earlier one can stand next to it.
+expect fixture-flake-then-the-test-host-dies 1 "real: Exit code: 134" \
+  "  failed AsyncResponse.IntegrationTests.Boot.Baz\n  Xunit.Sdk.TestPipelineException: Class fixture type 'XFixture' threw in InitializeAsync\npassed AsyncResponse.IntegrationTests.Ok (1ms)\nStack overflow.\n   at AsyncResponse.ReflectionExtensions.ResolveType(System.String)\n$(run_end 1 "" 134)"
+# Windows ends a crashed process with a negative code. This one is its stack overflow.
+expect ef-core-storm-flake-then-the-test-host-dies-on-windows 1 "real: Exit code: -1073741571" \
+  "failed AsyncResponse.Tests.EFCoreDurableFlowStateStoreTests.EFCoreStore_ConcurrentSaveLoadDeleteStorm_WithScopedDbContext (41s 12ms)\n  Microsoft.Data.Sqlite.SqliteException : SQLite Error 5: 'database is locked'.\n$(run_end 1 "" -1073741571)"
+# A runner that goes away takes the test host with it. The host's exit code then says nothing about the
+# product, but a test that had failed before still does.
+runner_lost="##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.\n"
+expect runner-lost-with-the-test-host 0 "flake: The runner has received a shutdown signal" \
+  "passed AsyncResponse.IntegrationTests.Ok (1ms)\nExit code: 143\n${runner_lost}"
+expect runner-lost-after-a-test-had-failed 1 "real: System.NullReferenceException: boom in AsyncResponse.IntegrationTests.Foo.Bar" \
+  "failed AsyncResponse.IntegrationTests.Foo.Bar (3s)\n  System.NullReferenceException: boom\nExit code: 143\n${runner_lost}"
+
 code=0
 "$classifier" "$work/does-not-exist.log" > "$work/missing.out" || code=$?
 if [ "$code" != 3 ] || [ "$(cat "$work/missing.out")" != "unreadable" ]; then
-  echo "FAIL missing-log: expected exit 3 'unreadable', got exit $code '$(cat "$work/missing.out")'"
+  report "FAIL missing-log: expected exit 3 'unreadable', got exit $code '$(defused "$(cat "$work/missing.out")")'"
   failures=$((failures + 1))
 else
-  echo "ok   missing-log: exit 3 (unreadable)"
+  report "ok   missing-log"
+fi
+
+# What this script has printed is no evidence of anything, and neither is what a failing case prints.
+for evidence in "error CS1002: ; expected" "Fixture' threw in InitializeAsync" "SUT app 'itest-app' did not start" "The runner has received a shutdown signal"; do
+  (expect a-case-that-fails 9 "flake: $evidence" "$evidence\n" > /dev/null)
+done
+if [ "$(grep -c '^FAIL a-case-that-fails' "$own_output")" != 4 ]; then
+  echo "FAIL own-output: the four cases meant to fail did not"
+  failures=$((failures + 1))
+fi
+code=0
+"$classifier" "$own_output" > "$work/own.out" || code=$?
+if [ "$code" != 2 ]; then
+  echo "FAIL own-output: this script printed something the classifier takes for evidence: $(defused "$(cat "$work/own.out")")"
+  failures=$((failures + 1))
+else
+  echo "ok   own-output"
 fi
 
 if [ "$failures" -ne 0 ]; then

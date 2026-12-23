@@ -4,12 +4,14 @@ using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
 
 namespace AsyncResponse.Transports.NATS;
 
 /// <summary>A worker/response message pulled from a JetStream consumer, decoupled from NATS client types for testability.</summary>
 /// <param name="Subject">The subject the message was published to.</param>
-/// <param name="Payload">The raw JSON body.</param>
+/// <param name="Payload">The raw JSON body; for a message with a <see cref="DecodeError"/>, what the client kept of it.</param>
 /// <param name="Headers">The message headers (correlation id, etc.).</param>
 /// <param name="NumDelivered">How many times JetStream has delivered this message (1 on first delivery).</param>
 /// <param name="AckAsync">Acknowledges the message so it is not redelivered.</param>
@@ -33,6 +35,18 @@ internal sealed record NatsJobDelivery(
     /// batch — the SDK call it wraps takes the token for exactly that.
     /// </summary>
     public Func<CancellationToken, ValueTask> ProgressAsync { get; init; } = static _ => ValueTask.CompletedTask;
+
+    /// <summary>
+    /// Why the client could not decode this message; <c>null</c> when it could. <see cref="Payload"/> is
+    /// then not what was sent, and must not reach the handler.
+    /// </summary>
+    public Exception? DecodeError { get; init; }
+
+    /// <summary>
+    /// Reads the body of a message with a <see cref="DecodeError"/> back from the stream: the client drops
+    /// the body of a message whose headers it cannot parse. <c>null</c> when it kept the body.
+    /// </summary>
+    public Func<CancellationToken, Task<string>>? ReadStoredBodyAsync { get; init; }
 }
 
 /// <summary>
@@ -63,6 +77,24 @@ internal interface INatsJetStreamTransport
     /// </summary>
     Task<TimeSpan> EnsureConsumerAsync(string stream, string subject, string durable, TimeSpan ackWait, int maxDeliveryAttempts, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// The same for a consumer that serves more than one subject: one this call creates also
+    /// delivers those of <paramref name="furtherSubjects"/> that the stream captures. The default
+    /// ignores them, so out-of-package fakes keep compiling.
+    /// </summary>
+    Task<TimeSpan> EnsureConsumerAsync(string stream, string subject, IReadOnlyCollection<string> furtherSubjects, string durable, TimeSpan ackWait, int maxDeliveryAttempts, CancellationToken cancellationToken)
+        => EnsureConsumerAsync(stream, subject, durable, ackWait, maxDeliveryAttempts, cancellationToken);
+
+    /// <summary>How long the client waits for the reply to one JetStream request, once the request is sent.</summary>
+    TimeSpan RequestTimeout => TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Whether the server knows that <paramref name="stream"/> does not exist; <c>false</c> as well when it does not say. A
+    /// publish cannot tell: nobody answers it then, just as while a stream elects its leader. Carries a default so
+    /// out-of-package fakes keep compiling.
+    /// </summary>
+    Task<bool> IsStreamMissingAsync(string stream, CancellationToken cancellationToken) => Task.FromResult(false);
+
     /// <summary>Publishes <paramref name="payload"/> to <paramref name="subject"/> via JetStream and returns the assigned sequence.</summary>
     Task<string> PublishAsync(string subject, string payload, IReadOnlyDictionary<string, string>? headers, CancellationToken cancellationToken);
 
@@ -87,9 +119,44 @@ internal interface INatsJetStreamTransport
         => throw new NotSupportedException($"{GetType()} does not implement {nameof(FetchAsync)}.");
 }
 
-/// <summary>Production <see cref="INatsJetStreamTransport"/> over a NATS <see cref="INatsJSContext"/>.</summary>
-internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, ILogger? _logger = null, int _streamReplicas = 1) : INatsJetStreamTransport
+/// <summary>
+/// The text this package puts on the wire: plain UTF-8. Every call names the serializer, because the
+/// client otherwise takes it from the registry of the connection, and the connection is the
+/// application's: with a JSON registry a job travels as a quoted JSON string, and the plain JSON of a
+/// remote system does not decode at all.
+/// </summary>
+internal static class NatsTransportText
 {
+    public static readonly NatsUtf8PrimitivesSerializer<string> Utf8 = NatsUtf8PrimitivesSerializer<string>.Default;
+
+    /// <summary>
+    /// The object or array inside <paramref name="text"/> when it is one JSON string: what a host of an
+    /// older version on a connection with a JSON registry has written, and may have left on the stream.
+    /// Any other text is returned as it is.
+    /// </summary>
+    public static string Unquote(string text)
+    {
+        if (text is not ['"', ..])
+            return text;
+
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            return document.RootElement.GetString() is ['{' or '[', ..] content ? content : text;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) // the latter: half of a surrogate pair
+        {
+            return text; // malformed, and reported as such by whoever reads it
+        }
+    }
+}
+
+/// <summary>Production <see cref="INatsJetStreamTransport"/> over a NATS <see cref="INatsJSContext"/>.</summary>
+internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, ILogger? _logger = null, int _streamReplicas = 1, NatsPublishPermissions? _permissions = null) : INatsJetStreamTransport, IDisposable
+{
+    /// <summary>Lets go of the application's connection.</summary>
+    public void Dispose() => _permissions?.Dispose();
+
     // JetStream ApiError.ErrCode for "stream name already in use with a different configuration".
     private const int StreamNameInUseErrCode = 10058;
 
@@ -210,23 +277,25 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
                     "Delete the stream (after draining it) so this host can recreate it, or configure a different stream name.");
             }
 
-            _logger?.LogWarning(
+            // Guarded, like the drift lines below: a logging provider that throws here failed every
+            // attempt of the subscriber, which then consumed nothing.
+            SafeLog.Try(() => _logger?.LogWarning(
                 "The NATS dead-letter stream {Stream} has {Retention} retention instead of limits retention (an existing stream's retention policy is immutable). " +
                 "It keeps its current configuration; to migrate, delete and let this host recreate it (its messages are dead letters — export first if needed).",
                 stream,
-                existing.Retention);
+                existing.Retention));
         }
 
         if (existing.Discard != desired.Discard || existing.MaxMsgs != desired.MaxMsgs)
         {
-            _logger?.LogWarning(
+            SafeLog.Try(() => _logger?.LogWarning(
                 "NATS stream {Stream} already exists with discard={Discard}, max_msgs={MaxMsgs}; this host is configured for discard={DesiredDiscard}, max_msgs={DesiredMaxMsgs}. " +
                 "An existing stream is never modified by this transport — apply the change to the stream yourself, or align the transport options with it.",
                 stream,
                 existing.Discard,
                 existing.MaxMsgs,
                 desired.Discard,
-                desired.MaxMsgs);
+                desired.MaxMsgs));
         }
     }
 
@@ -260,13 +329,23 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
     /// without (the streams follow the same rule), and its own ack wait is returned so the
     /// heartbeat follows the consumer rather than the options.
     /// </summary>
-    public async Task<TimeSpan> EnsureConsumerAsync(string stream, string subject, string durable, TimeSpan ackWait, int maxDeliveryAttempts, CancellationToken cancellationToken)
+    public Task<TimeSpan> EnsureConsumerAsync(string stream, string subject, string durable, TimeSpan ackWait, int maxDeliveryAttempts, CancellationToken cancellationToken)
+        => EnsureConsumerAsync(stream, subject, furtherSubjects: [], durable, ackWait, maxDeliveryAttempts, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<TimeSpan> EnsureConsumerAsync(string stream, string subject, IReadOnlyCollection<string> furtherSubjects, string durable, TimeSpan ackWait, int maxDeliveryAttempts, CancellationToken cancellationToken)
     {
         var existing = await TryGetConsumerConfigAsync(stream, durable, cancellationToken).ConfigureAwait(false);
         if (existing is null)
         {
+            // Filtered, because without a filter a consumer takes every message of its stream. On one
+            // that captures more than this transport's subject it acknowledged other applications'
+            // messages, and a dead-letter copy could come back to it as a new job.
+            var delivered = await SubjectsToDeliverAsync(stream, subject, furtherSubjects, cancellationToken).ConfigureAwait(false);
             var config = new ConsumerConfig(durable)
             {
+                FilterSubject = delivered.Count == 1 ? subject : null,
+                FilterSubjects = delivered.Count == 1 ? null : delivered,
                 DurableName = durable,
                 AckPolicy = ConsumerConfigAckPolicy.Explicit,
                 AckWait = ackWait,
@@ -293,6 +372,7 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         }
 
         VerifyExistingConsumer(stream, subject, durable, existing, maxDeliveryAttempts);
+        await ReportFilterDriftAsync(stream, subject, furtherSubjects, durable, existing, cancellationToken).ConfigureAwait(false);
 
         // The server reports its resolved ack wait (30 s when none was set); a non-positive value
         // would only come from a non-conforming server, and then the options are all there is.
@@ -318,6 +398,91 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         return liveAckWait;
     }
 
+    /// <summary>
+    /// <paramref name="subject"/>, and those of <paramref name="furtherSubjects"/> that
+    /// <paramref name="stream"/> captures: the server refuses a filter for a subject that is not on the stream.
+    /// </summary>
+    private async Task<List<string>> SubjectsToDeliverAsync(string stream, string subject, IReadOnlyCollection<string> furtherSubjects, CancellationToken cancellationToken)
+    {
+        List<string> delivered = [subject];
+        if (furtherSubjects.Count > 0
+            && await TryGetStreamConfigAsync(stream, cancellationToken).ConfigureAwait(false) is { Subjects: { } captured })
+        {
+            delivered.AddRange(furtherSubjects.Where(further => captured.Any(pattern => SubjectCaptures(pattern, further))));
+        }
+
+        return delivered;
+    }
+
+    // Consumers whose subject filter has been compared with their stream. Once each, for the same reason
+    // as below, and whatever comes of it: a user who may not read the stream's configuration would
+    // otherwise wait for the answer at every attempt.
+    private readonly ConcurrentDictionary<(string Stream, string Durable), bool> _comparedFilters = new();
+
+    /// <summary>
+    /// Reports an existing consumer that delivers more or less than one this transport would create.
+    /// More: it has no filter, as every one an earlier version created, and its stream carries other
+    /// subjects as well (on a stream of its own it needs none). Less: it is filtered, and a named reply
+    /// target's subject was put on the stream later. Advisory: nothing here fails the subscriber.
+    /// </summary>
+    private async Task ReportFilterDriftAsync(string stream, string subject, IReadOnlyCollection<string> furtherSubjects, string durable, ConsumerConfig existing, CancellationToken cancellationToken)
+    {
+        var filters = SubjectFilters(existing);
+        if (_logger is null || (filters.Count > 0 && furtherSubjects.Count == 0) || !_comparedFilters.TryAdd((stream, durable), true))
+            return;
+
+        string[] captured;
+        try
+        {
+            captured = (await TryGetStreamConfigAsync(stream, cancellationToken).ConfigureAwait(false))?.Subjects?.ToArray() ?? [];
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        if (filters.Count == 0)
+        {
+            var others = captured.Where(pattern => pattern != subject && !furtherSubjects.Contains(pattern)).ToArray();
+            if (others.Length > 0)
+            {
+                SafeLog.Try(() => _logger.LogWarning(
+                    "NATS consumer {Consumer} has no subject filter, and its stream {Stream} captures {Subjects}, more than this transport's {Subject}. The consumer takes the other messages too, and acknowledges or dead-letters them. " +
+                    "An existing consumer is never modified by this transport — add a filter for that subject to it, or delete it so that this host creates it again.",
+                    durable,
+                    stream,
+                    string.Join(", ", others),
+                    subject));
+            }
+
+            return;
+        }
+
+        var undelivered = furtherSubjects
+            .Where(further => captured.Any(pattern => SubjectCaptures(pattern, further)) && !filters.Any(filter => SubjectCaptures(filter, further)))
+            .ToArray();
+        if (undelivered.Length > 0)
+        {
+            SafeLog.Try(() => _logger.LogWarning(
+                "NATS consumer {Consumer} on stream {Stream} is filtered to {Filters} and does not deliver {Subjects}, which a named reply target of this host uses: the responses published there stay on the stream. " +
+                "An existing consumer is never modified by this transport — add the subject to its filter, or delete it so that this host creates it again.",
+                durable,
+                stream,
+                string.Join(", ", filters),
+                string.Join(", ", undelivered)));
+        }
+    }
+
+    private static List<string> SubjectFilters(ConsumerConfig config)
+    {
+        var filters = new List<string>();
+        if (!string.IsNullOrEmpty(config.FilterSubject))
+            filters.Add(config.FilterSubject);
+        if (config.FilterSubjects is not null)
+            filters.AddRange(config.FilterSubjects.Where(filter => !string.IsNullOrEmpty(filter)));
+        return filters;
+    }
+
     // Consumers whose ack-wait drift has been reported, with the live value reported: this runs on
     // every subscriber attempt (fast-empty rebuilds included), and one warning per drift is enough.
     private readonly ConcurrentDictionary<(string Stream, string Durable), TimeSpan> _reportedAckWaitDrift = new();
@@ -338,13 +503,13 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
             return;
 
         _reportedAckWaitDrift[key] = liveAckWait;
-        _logger?.LogWarning(
+        SafeLog.Try(() => _logger?.LogWarning(
             "NATS consumer {Consumer} on stream {Stream} already exists with ack wait {AckWait} (its shortest BackOff step, when it has a shorter one); this host is configured for {DesiredAckWait}. " +
             "The in-progress heartbeat follows the shorter of the two. An existing consumer is never modified by this transport — apply the change to the consumer yourself, or align AckWait with it.",
             durable,
             stream,
             liveAckWait,
-            ackWait);
+            ackWait));
     }
 
     private async Task<ConsumerConfig?> TryGetConsumerConfigAsync(string stream, string durable, CancellationToken cancellationToken)
@@ -400,12 +565,7 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         // A consumer filtered to other subjects never delivers what this transport publishes: its
         // long polls expire empty as if the stream were idle, with no error and no warning, while
         // the jobs pile up on the stream.
-        var filters = new List<string>();
-        if (!string.IsNullOrEmpty(existing.FilterSubject))
-            filters.Add(existing.FilterSubject);
-        if (existing.FilterSubjects is not null)
-            filters.AddRange(existing.FilterSubjects.Where(filter => !string.IsNullOrEmpty(filter)));
-
+        var filters = SubjectFilters(existing);
         if (filters.Count > 0 && !filters.Any(filter => SubjectCaptures(filter, subject)))
         {
             throw new InvalidOperationException(
@@ -414,12 +574,38 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         }
     }
 
+    /// <inheritdoc />
+    public TimeSpan RequestTimeout => _jetStream.Opts?.RequestTimeout ?? TimeSpan.FromSeconds(5);
+
+    /// <inheritdoc />
+    public async Task<bool> IsStreamMissingAsync(string stream, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await TryGetStreamConfigAsync(stream, cancellationToken).ConfigureAwait(false) is null;
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Publishes the supplied message.</summary>
-    public async Task<string> PublishAsync(string subject, string payload, IReadOnlyDictionary<string, string>? headers, CancellationToken cancellationToken)
+    public Task<string> PublishAsync(string subject, string payload, IReadOnlyDictionary<string, string>? headers, CancellationToken cancellationToken)
+        // The worker transport's adapter watches no permissions: its publishes are the hot path.
+        => _permissions is null
+            ? PublishCoreAsync(subject, payload, headers, cancellationToken)
+            : PublishUnlessForbiddenAsync(_permissions, subject, payload, headers, cancellationToken);
+
+    private Task<string> PublishUnlessForbiddenAsync(NatsPublishPermissions permissions, string subject, string payload, IReadOnlyDictionary<string, string>? headers, CancellationToken cancellationToken)
+        => permissions.CallAsync(subject, token => PublishCoreAsync(subject, payload, headers, token), cancellationToken);
+
+    private async Task<string> PublishCoreAsync(string subject, string payload, IReadOnlyDictionary<string, string>? headers, CancellationToken cancellationToken)
     {
         var ack = await _jetStream.PublishAsync(
             subject,
             payload,
+            serializer: NatsTransportText.Utf8,
             headers: ToHeaders(headers),
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
@@ -455,8 +641,8 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         var consumer = await GetConsumerAsync(stream, durable, cancellationToken).ConfigureAwait(false);
         var fetchOpts = new NatsJSFetchOpts { MaxMsgs = maxMessages };
 
-        await foreach (var message in consumer.FetchNoWaitAsync<string>(opts: fetchOpts, cancellationToken: cancellationToken).ConfigureAwait(false))
-            yield return ToDelivery(message);
+        await foreach (var message in consumer.FetchNoWaitAsync<string>(opts: fetchOpts, serializer: NatsTransportText.Utf8, cancellationToken: cancellationToken).ConfigureAwait(false))
+            yield return ToDelivery(message, stream);
     }
 
     /// <summary>Runs the FetchAsync operation.</summary>
@@ -470,8 +656,8 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         var consumer = await GetConsumerAsync(stream, durable, cancellationToken).ConfigureAwait(false);
         var fetchOpts = new NatsJSFetchOpts { MaxMsgs = maxMessages, Expires = expires };
 
-        await foreach (var message in consumer.FetchAsync<string>(opts: fetchOpts, cancellationToken: cancellationToken).ConfigureAwait(false))
-            yield return ToDelivery(message);
+        await foreach (var message in consumer.FetchAsync<string>(opts: fetchOpts, serializer: NatsTransportText.Utf8, cancellationToken: cancellationToken).ConfigureAwait(false))
+            yield return ToDelivery(message, stream);
     }
 
     // The consumer wrapper only carries names for building pull requests, so it stays valid across
@@ -489,14 +675,14 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         return _consumers.GetOrAdd((stream, durable), consumer);
     }
 
-    private static NatsJobDelivery ToDelivery(INatsJSMsg<string> message)
+    private NatsJobDelivery ToDelivery(INatsJSMsg<string> message, string stream)
     {
         var numDelivered = (long)(message.Metadata?.NumDelivered ?? 1);
         var captured = message;
 
-        return new NatsJobDelivery(
+        var delivery = new NatsJobDelivery(
             captured.Subject,
-            captured.Data ?? string.Empty,
+            NatsTransportText.Unquote(captured.Data ?? string.Empty),
             FromHeaders(captured.Headers),
             numDelivered,
             () => captured.AckAsync(cancellationToken: CancellationToken.None),
@@ -508,6 +694,41 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
             // renewal loop's token cancels one that stalls, so the batch never waits on it.
             ProgressAsync = cancellationToken => captured.AckProgressAsync(cancellationToken: cancellationToken)
         };
+        if (captured.Error is not { } error)
+            return delivery;
+
+        // The error is not passed on: its text quotes the header line, and that may hold a credential.
+        if (error is NatsDeserializeException { RawData: { } body })
+        {
+            return delivery with
+            {
+                Payload = Encoding.UTF8.GetString(body),
+                DecodeError = new InvalidDataException($"The NATS client could not decode this message ({error.GetType().Name}).")
+            };
+        }
+
+        // One malformed header line is enough: the client then gives the message without its body, and
+        // keeps the header lines.
+        return delivery with
+        {
+            Payload = error is NatsHeaderParseException { RawData: { } headerLines } ? Encoding.UTF8.GetString(headerLines) : string.Empty,
+            DecodeError = new InvalidDataException(
+                $"The NATS client could not decode this message ({error.GetType().Name}). One of its header lines is probably malformed: a header name is printable ASCII without spaces, and a colon follows it directly."),
+            ReadStoredBodyAsync = cancellationToken => ReadStoredBodyAsync(stream, captured.Metadata?.Sequence.Stream ?? 0, cancellationToken)
+        };
+    }
+
+    private Task<string> ReadStoredBodyAsync(string stream, ulong sequence, CancellationToken cancellationToken)
+    {
+        var request = $"{_jetStream.Opts?.Prefix ?? "$JS.API"}.STREAM.MSG.GET.{stream}";
+        return _permissions is null ? ReadAsync(cancellationToken) : _permissions.CallAsync(request, ReadAsync, cancellationToken);
+
+        async Task<string> ReadAsync(CancellationToken token)
+        {
+            var response = await _jetStream.JSRequestResponseAsync<StreamMsgGetRequest, StreamMsgGetResponse>(
+                request, new StreamMsgGetRequest { Seq = sequence }, token).ConfigureAwait(false);
+            return Encoding.UTF8.GetString(response.Message.Data.Span);
+        }
     }
 
     private static NatsHeaders? ToHeaders(IReadOnlyDictionary<string, string>? headers)
@@ -539,14 +760,21 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
 /// <summary>Bounded exponential-backoff retry for transient NATS failures, mirroring the other transports.</summary>
 internal static class NatsTransportRetry
 {
+    // JetStream ApiError.ErrCode for "duplicate message id is in process".
+    private const int DuplicateInProcessErrCode = 10158;
+
+    // JetStream ApiError.ErrCode for "message size exceeds maximum allowed" (the stream's own limit).
+    private const int MessageTooLargeErrCode = 10054;
+
     /// <summary>Runs this background operation until cancellation is requested.</summary>
     public static Task<T> ExecuteAsync<T>(
         Func<CancellationToken, Task<T>> action,
         int maxAttempts,
         TimeSpan baseDelay,
         TimeSpan maxDelay,
-        CancellationToken cancellationToken)
-        => AsyncResponseRetry.ExecuteAsync(action, IsTransient, maxAttempts, baseDelay, maxDelay, cancellationToken);
+        CancellationToken cancellationToken,
+        TimeProvider? timeProvider = null)
+        => AsyncResponseRetry.ExecuteAsync(action, IsTransient, maxAttempts, baseDelay, maxDelay, cancellationToken, timeProvider);
 
     /// <summary>Runs the IsTransient operation.</summary>
     public static bool IsTransient(Exception exception)
@@ -557,14 +785,31 @@ internal static class NatsTransportRetry
         // report — unless the server itself said it was temporarily unable (5xx, e.g. 503 while a
         // meta-leader election settles). Everything else in the NatsException family — no
         // responders, no API response, connection loss — is the transient case.
+        //
+        // One answer below 500 is no decision either: a replicated stream gives it to a repeated
+        // message id while the first copy is still on its way to the replicas. That is our own second
+        // attempt, and a moment later the stream calls it a duplicate, which is a success.
         if (exception is NatsJSApiException api)
-            return api.Error.Code >= 500;
+            return api.Error.Code >= 500 || api.Error.ErrCode == DuplicateInProcessErrCode;
 
         // The client refuses a message above the server's max_payload before sending it, on every
-        // attempt alike: a decision, not a blip, even though it is a NatsException too.
-        if (exception is NatsPayloadTooLargeException)
+        // attempt alike: a decision, not a blip, even though it is a NatsException too. So is a missing
+        // permission.
+        if (exception is NatsPayloadTooLargeException or NatsPublishForbiddenException)
             return false;
 
         return exception is NatsException or TimeoutException && exception is not OperationCanceledException;
     }
+
+    /// <summary>
+    /// Whether a publish failed because nobody answered it: a stream that is electing its leader, a lost
+    /// connection. That passes. An answer is the stream's decision, and it decides the same a second later:
+    /// it is full, say, with nobody to empty it. (Except that our own earlier attempt is still being stored.)
+    /// </summary>
+    public static bool IsUnanswered(Exception exception)
+        => IsTransient(exception) && exception is not NatsJSApiException { Error.ErrCode: not DuplicateInProcessErrCode };
+
+    /// <summary>Whether a publish was refused for its size, by the client (the server's limit) or by the stream (its own).</summary>
+    public static bool IsTooLarge(Exception exception)
+        => exception is NatsPayloadTooLargeException or NatsJSApiException { Error.ErrCode: MessageTooLargeErrCode };
 }

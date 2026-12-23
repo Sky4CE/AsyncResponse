@@ -76,6 +76,8 @@ public sealed class TransportSubscriberCoverageTests
     public async Task GooglePubSubSubscriberService_HandlesCancellationException()
     {
         var ingress = new Mock<IAsyncResponseIngress>();
+        var logger = new CollectingLogger();
+        var clientsBuilt = 0;
         using var cts = new CancellationTokenSource();
         var subscriber = new GooglePubSubWorkerSubscriber(
             Options.Create(new GooglePubSubAsyncResponseOptions
@@ -84,13 +86,20 @@ public sealed class TransportSubscriberCoverageTests
                 WorkerSubscriptionId = "workers"
             }),
             ingress.Object,
-            NullLogger<GooglePubSubWorkerSubscriber>.Instance,
+            logger.For<GooglePubSubWorkerSubscriber>(),
             (_, _, _) => {
+                Interlocked.Increment(ref clientsBuilt);
                 cts.Cancel();
                 throw new OperationCanceledException(cts.Token);
             });
 
         await subscriber.StartAsync(cts.Token);
+
+        // A stop while the client is being built is no failure: the subscriber ends without a fault,
+        // which would stop the host, and does not try again.
+        await subscriber.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, Volatile.Read(ref clientsBuilt));
+        Assert.DoesNotContain(logger.Messages, message => message.Contains("retrying in", StringComparison.Ordinal));
     }
 
     [Fact]

@@ -338,8 +338,7 @@ public sealed class DurableFlowContextCoverageGapTests
     private static Task CheckpointWithoutLeaseAsync(DurableFlowContext context, string name, FlowStepState step, string correlationId)
         => (Task)typeof(DurableFlowContext)
             .GetMethod("CheckpointReceivedWithoutLeaseAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .MakeGenericMethod(typeof(OperationResult))
-            .Invoke(context, [name, step, new OperationResult { Status = OperationStatus.Completed, Message = "claimed" }, correlationId])!;
+            .Invoke(context, [name, step, new DurableFlowContext.HeldOutcome(JsonSerializer.Serialize(new OperationResult { Status = OperationStatus.Completed, Message = "claimed" })), correlationId, false])!;
 
     private sealed class FailingLoads(IFlowStateStore inner, string flowId) : DelegatingFlowStateStore(inner)
     {
@@ -355,28 +354,49 @@ public sealed class DurableFlowContextCoverageGapTests
     [Theory]
     [InlineData("missing", "the step no longer exists in the ledger")]
     [InlineData("completed", "the step is already completed")]
-    [InlineData("unreadable", "could not checkpoint the claimed response")]
     public async Task AClaimedResponseTheLedgerCannotTake_IsDiscardedWithAReason_AndTheStepStaysOpen(string ledger, string expected)
     {
-        var flowId = $"gap-claimed-{ledger}";
         var logger = new CollectingLogger();
-        FailingLoads? failing = null;
         await using var setup = await StartAsync(
-            flowId,
-            state => state.Steps = ledger switch
-            {
-                "missing" => new(),
-                "completed" => new() { ["remote"] = new FlowStepState { Completed = true } },
-                _ => new() { ["remote"] = new FlowStepState { PendingCorrelationId = "cid-gap-claimed" } }
-            },
-            inner => failing = new FailingLoads(inner, flowId),
+            $"gap-claimed-{ledger}",
+            state => state.Steps = ledger == "missing"
+                ? new()
+                : new() { ["remote"] = new FlowStepState { Completed = true } },
             logger: logger);
-        failing!.Fail = ledger == "unreadable";
         var step = new FlowStepState { PendingCorrelationId = "cid-gap-claimed" };
 
         await CheckpointWithoutLeaseAsync(setup.Context, "remote", step, "cid-gap-claimed");
 
         Assert.False(step.Completed);
         Assert.Contains(logger.Messages, message => message.Contains(expected, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AClaimedResponseTheStoreDoesNotTake_IsKept_AndStoredOnceTheStoreAnswers()
+    {
+        const string flowId = "gap-claimed-store-down";
+        var logger = new CollectingLogger();
+        FailingLoads? failing = null;
+        await using var setup = await StartAsync(
+            flowId,
+            state => state.Steps = new() { ["remote"] = new FlowStepState { PendingCorrelationId = "cid-gap-claimed" } },
+            inner => failing = new FailingLoads(inner, flowId),
+            logger: logger);
+        failing!.Fail = true;
+        var step = new FlowStepState { PendingCorrelationId = "cid-gap-claimed" };
+
+        var storing = CheckpointWithoutLeaseAsync(setup.Context, "remote", step, "cid-gap-claimed");
+        await logger.WaitForAsync("holds a response for step 'remote'");
+        await WaitForArmedTimerAsync(setup.Clock, TimeSpan.FromSeconds(10));
+        Assert.False(storing.IsCompleted);
+
+        failing.Fail = false;
+        setup.Clock.Advance(TimeSpan.FromSeconds(10));
+        await storing.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.True(step.Completed);
+        var stored = (await setup.Store.LoadAsync(flowId))!.Steps!["remote"];
+        Assert.True(stored.Completed);
+        Assert.Contains("claimed", stored.ResultJson, StringComparison.Ordinal);
     }
 }

@@ -1,3 +1,6 @@
+using AsyncResponse;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
 namespace Microsoft.Extensions.DependencyInjection;
 
 /// <summary>
@@ -16,7 +19,14 @@ namespace Microsoft.Extensions.DependencyInjection;
 /// </summary>
 public sealed class AsyncResponseRegistrationBuilder
 {
-    internal AsyncResponseRegistrationBuilder(IServiceCollection services) => Services = services;
+    internal AsyncResponseRegistrationBuilder(IServiceCollection services)
+    {
+        Services = services;
+
+        // The callback dispatcher judges generic service names by what is registered, and this is where
+        // the collection is at hand.
+        services.TryAddSingleton(provider => new GenericServiceRegistrations(services, provider));
+    }
 
     /// <summary>
     /// The underlying service collection, exposed for backend packages' <c>With…</c> extensions

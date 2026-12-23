@@ -77,7 +77,8 @@ public sealed class PostgreSqlAsyncResponseTransportOptions
 
     /// <summary>
     /// Maximum attempts for PostgreSQL publish commands, and for writing the dead-letter copy of a job
-    /// already ACKed at enqueue. Set to 1 to disable these retries.
+    /// already ACKed at enqueue. Set to 1 to disable these retries. A publish that is part of the caller's
+    /// transaction is tried once, whatever this says.
     /// </summary>
     public int PublishMaxAttempts { get; set; } = 3;
 

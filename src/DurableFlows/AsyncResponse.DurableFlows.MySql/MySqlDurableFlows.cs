@@ -140,7 +140,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         => $"TIMESTAMPADD(MICROSECOND, {parameterName} * 1000, UTC_TIMESTAMP(6))";
 
     private readonly MySqlDurableFlowOptions _options;
-    private readonly SemaphoreSlim _ensureGate = new(1, 1);
+    private readonly FirstUseGate _ensureGate = new();
     private readonly bool _noBackslashEscapes;
     private long _lastPruneTicks;
     private volatile bool _created;
@@ -199,61 +199,38 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     }
 
     /// <summary>
-    /// Learns <see cref="PacketLedgerBudget"/> while the host starts, so the starter's pre-publish
-    /// check (<see cref="ValidateCreate"/>) already applies it to the first start in the process —
-    /// learned only by the first schema verification, an oversized first start published and then
-    /// failed in the worker. Refuses nothing: a server that is briefly unreachable, or will not
-    /// say, leaves the budget to the first schema verification (see
-    /// <see cref="IFlowStateStoreStartupProbe"/>).
-    /// <para>
-    /// The WAIT is what <see cref="StartupProbeTimeout"/> and the caller's token bound, not only
-    /// the read: MySqlConnector reads the server's greeting without a token, so a server (or a
-    /// load balancer in front of a dead one) that accepts the connection and says nothing would
-    /// otherwise hold the host start for the whole connection timeout.
-    /// </para>
+    /// What the store wants to know before the first flow starts (see
+    /// <see cref="IFlowStateStoreStartupProbe"/>): whether the table is one it refuses, and the server's
+    /// packet limit, so that the starter's pre-publish check (<see cref="ValidateCreate"/>) already applies
+    /// it to the first start in the process — learned only by the first schema verification, an oversized
+    /// first start published and then failed in the worker. No DDL, and an absent table is left to the
+    /// first operation.
     /// </summary>
-    async Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
+    Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
+        => _created
+            ? Task.CompletedTask
+            : DurableFlowStoreShared.CheckTableAtHostStartAsync(CheckExistingTableAsync, StartupProbeTimeout, "MySQL", _logger, cancellationToken);
+
+    /// <summary>Longest the host start waits for the check before leaving it to the first operation (settable as a test seam).</summary>
+    internal TimeSpan StartupProbeTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    private async Task CheckExistingTableAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await LearnPacketLedgerBudgetAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (await VerifyFlowTableAsync(connection, mayRepair: false, cancellationToken).ConfigureAwait(false))
+            _created = true;
+    }
+
+    private async Task LearnPacketLedgerBudgetAsync(MySqlConnection connection, CancellationToken cancellationToken)
     {
         if (Volatile.Read(ref _packetLedgerBudget) != 0)
             return;
 
-        cancellationToken.ThrowIfCancellationRequested();
-        var read = LearnPacketLedgerBudgetAsync(cancellationToken);
-
-        // A read the start stops waiting for ends later with nobody awaiting it.
-        _ = read.ContinueWith(
-            static abandoned => _ = abandoned.Exception,
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-        try
-        {
-            await read.WaitAsync(StartupProbeTimeout, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            SafeLog.Try((Logger: _logger, Error: ex), static state => state.Logger?.LogDebug(
-                state.Error,
-                "The MySQL durable-flow store could not read @@max_allowed_packet while the host started; it is read when the store first verifies its table."));
-        }
-    }
-
-    /// <summary>
-    /// The host start's packet read. It owns its token source and its connection, so both are
-    /// released when the read ends, even if the start stopped waiting for it long before.
-    /// </summary>
-    private async Task LearnPacketLedgerBudgetAsync(CancellationToken cancellationToken)
-    {
-        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        bounded.CancelAfter(StartupProbeTimeout);
-        await using var connection = await OpenConnectionAsync(bounded.Token).ConfigureAwait(false);
-        var budget = await ReadPacketLedgerBudgetAsync(connection, bounded.Token).ConfigureAwait(false);
+        var budget = await ReadPacketLedgerBudgetAsync(connection, cancellationToken).ConfigureAwait(false);
         if (budget > 0)
             Interlocked.CompareExchange(ref _packetLedgerBudget, budget, 0);
     }
-
-    /// <summary>Longest the host start waits for the packet read before leaving it to the first operation (settable as a test seam).</summary>
-    internal TimeSpan StartupProbeTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>Refuses a ledger that cannot fit the server's packet, by name and size, before any I/O.</summary>
     private void EnsureFitsPacket(string flowId, string stateJson)
@@ -549,52 +526,46 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task EnsureCreatedAsync(CancellationToken cancellationToken)
+    private Task EnsureCreatedAsync(CancellationToken cancellationToken)
+        => _created ? Task.CompletedTask : _ensureGate.RunAsync(() => _created, EnsureCreatedCoreAsync, cancellationToken);
+
+    private async Task EnsureCreatedCoreAsync(CancellationToken cancellationToken)
     {
-        if (_created)
+        // (UseAffectedRows=true, the connection-string half of these checks, is refused by
+        // MySqlDurableFlowOptions.Validate in the constructor — at host start.)
+        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await LearnPacketLedgerBudgetAsync(connection, cancellationToken).ConfigureAwait(false);
+
+        // Look first: CREATE TABLE IF NOT EXISTS asks for the right to create whether or not there is
+        // anything to create, so a user with data rights only could not use a finished table.
+        //
+        // Latch only when the table was actually verified (Oracle parity): an absent table
+        // under AutoCreateSchema = false must keep re-verifying, or a migration that lands
+        // AFTER the first operation would never have its unique-key/collation/charset checks
+        // run for the process lifetime.
+        _created = await VerifyFlowTableAsync(connection, mayRepair: true, cancellationToken).ConfigureAwait(false);
+        if (_created || !_options.AutoCreateSchema)
             return;
 
-        await _ensureGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        await using (var command = connection.CreateCommand())
         {
-            if (_created)
-                return;
-
-            // (UseAffectedRows=true, the connection-string half of these checks, is refused by
-            // MySqlDurableFlowOptions.Validate in the constructor — at host start.)
-            await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            if (Volatile.Read(ref _packetLedgerBudget) == 0)
-                Volatile.Write(ref _packetLedgerBudget, await ReadPacketLedgerBudgetAsync(connection, cancellationToken).ConfigureAwait(false));
-
-            if (_options.AutoCreateSchema)
-            {
-                await using var command = connection.CreateCommand();
-                command.CommandText =
-                    $"""
-                    CREATE TABLE IF NOT EXISTS {Table} (
-                        flow_id varchar(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
-                        state_json longtext CHARACTER SET utf8mb4 NOT NULL,
-                        expires_at_utc datetime(6) NOT NULL,
-                        updated_at_utc datetime(6) NOT NULL,
-                        revision bigint NOT NULL DEFAULT 0,
-                        lease_id varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
-                        lease_expires_at_utc datetime(6) NULL,
-                        INDEX {IndexName} (expires_at_utc)
-                    );
-                    """;
-                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            // Latch only when the table was actually verified (Oracle parity): an absent table
-            // under AutoCreateSchema = false must keep re-verifying, or a migration that lands
-            // AFTER the first operation would never have its unique-key/collation/charset checks
-            // run for the process lifetime.
-            _created = await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false);
+            command.CommandText =
+                $"""
+                CREATE TABLE IF NOT EXISTS {Table} (
+                    flow_id varchar(400) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+                    state_json longtext CHARACTER SET utf8mb4 NOT NULL,
+                    expires_at_utc datetime(6) NOT NULL,
+                    updated_at_utc datetime(6) NOT NULL,
+                    revision bigint NOT NULL DEFAULT 0,
+                    lease_id varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+                    lease_expires_at_utc datetime(6) NULL,
+                    INDEX {IndexName} (expires_at_utc)
+                );
+                """;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        finally
-        {
-            _ensureGate.Release();
-        }
+
+        _created = await VerifyFlowTableAsync(connection, mayRepair: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -642,7 +613,12 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     /// </description></item>
     /// </list>
     /// </summary>
-    private async Task<bool> VerifyFlowTableAsync(MySqlConnection connection, CancellationToken cancellationToken)
+    /// <remarks>
+    /// Where the store may run DDL, a ledger column in a narrow character set is converted, not refused —
+    /// but only with <paramref name="mayRepair"/>: the check at host start leaves it to the first operation.
+    /// </remarks>
+    /// <returns>Whether the table is there and needs nothing more; <c>false</c> when it is absent, or still has that conversion ahead of it.</returns>
+    private async Task<bool> VerifyFlowTableAsync(MySqlConnection connection, bool mayRepair, CancellationToken cancellationToken)
     {
         var columns = new Dictionary<string, ActualColumn>(StringComparer.OrdinalIgnoreCase);
         await using (var command = connection.CreateCommand())
@@ -754,6 +730,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         // non-Latin-1 state (a name, an emoji in a step result) hard-fails every update under
         // strict mode or is silently truncated at the first bad byte otherwise — malformed JSON
         // that deserializes to null, a flow that can neither load nor be re-created.
+        var isComplete = true;
         var stateJsonColumn = columns["state_json"];
         if (stateJsonColumn.CharacterSet is not { } stateJsonCharacterSet
             || !stateJsonCharacterSet.Equals("utf8mb4", StringComparison.OrdinalIgnoreCase))
@@ -767,9 +744,10 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
             // actually represent. Operator-managed schemas keep the throw, with the exact ALTER.
             if (_options.AutoCreateSchema)
             {
-                await using var repair = connection.CreateCommand();
-                repair.CommandText = $"ALTER TABLE {Table} MODIFY state_json longtext CHARACTER SET utf8mb4 NOT NULL;";
-                await repair.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                if (mayRepair)
+                    await RepairLedgerCharsetAsync(cancellationToken).ConfigureAwait(false);
+                else
+                    isComplete = false;
             }
             else
             {
@@ -783,7 +761,35 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         }
 
         await VerifyFlowIdIsUniqueAsync(connection, cancellationToken).ConfigureAwait(false);
-        return true;
+        return isComplete;
+    }
+
+    /// <summary>
+    /// Runs <see cref="CharsetRepairCommand"/> on a session of its own: what it sets for the session ends
+    /// with it, instead of going back to the pool.
+    /// </summary>
+    private async Task RepairLedgerCharsetAsync(CancellationToken cancellationToken)
+    {
+        var connectionString = new MySqlConnectionStringBuilder(_options.ConnectionString!) { Pooling = false }.ConnectionString;
+        await using var connection = await DurableFlowStoreShared.OpenConnectionAsync<MySqlConnection>(connectionString, cancellationToken).ConfigureAwait(false);
+        await using var command = CharsetRepairCommand(connection, Table);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The one-time conversion of the ledger column to utf8mb4. It copies the table, so it may run for an
+    /// hour, like the PostgreSQL store's one-time rewrite: under the default command timeout of 30 s a
+    /// large table's conversion was cut off, rolled back, and started again by every operation. Its WAIT
+    /// for the table's metadata lock keeps those 30 s: while it waits, every other statement on the table
+    /// queues behind it.
+    /// </summary>
+    internal static MySqlCommand CharsetRepairCommand(MySqlConnection connection, string quotedTable)
+    {
+        var command = connection.CreateCommand();
+        command.CommandTimeout = 3600;
+        command.CommandText =
+            $"SET SESSION lock_wait_timeout = 30; ALTER TABLE {quotedTable} MODIFY state_json longtext CHARACTER SET utf8mb4 NOT NULL;";
+        return command;
     }
 
     /// <summary>One column as <c>information_schema</c> reports it.</summary>

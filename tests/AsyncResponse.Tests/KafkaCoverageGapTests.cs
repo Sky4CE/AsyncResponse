@@ -129,7 +129,8 @@ public class KafkaCoverageGapTests
         var logger = new GapLogger();
         var options = KafkaTestData.NewOptions();
         options.DeadLetterEnabled = false;
-        var subscriber = new KafkaSubscriberOptions().UseAckAfterEnqueue(1, 8, TimeSpan.FromMilliseconds(800));
+        // A quarter of it is the reserve. The first two callbacks must end within it on a slow machine too.
+        var subscriber = new KafkaSubscriberOptions().UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(4));
         subscriber.OnBackgroundFailure = async context =>
         {
             contexts.Enqueue(context);

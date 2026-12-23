@@ -44,7 +44,12 @@ internal sealed class WorkerJobExecutor(
     /// Executes the job. Exceptions propagate to the caller — transports decide whether to log,
     /// retry, or dead-letter.
     /// </summary>
-    public async Task ExecuteAsync(WorkerJobEnvelope job)
+    /// <param name="job">The job.</param>
+    /// <param name="detachParentSpan">
+    /// Set by the in-memory transport, whose ambient span is the one that published the job: the
+    /// execution's span then names it by its ids only (see <see cref="AsyncResponseDiagnostics.StartActivity"/>).
+    /// </param>
+    public async Task ExecuteAsync(WorkerJobEnvelope job, bool detachParentSpan = false)
     {
         ArgumentNullException.ThrowIfNull(job);
 
@@ -208,7 +213,8 @@ internal sealed class WorkerJobExecutor(
         var activity = AsyncResponseDiagnostics.StartActivity(
             "asyncresponse.worker.execute",
             ActivityKind.Consumer,
-            job.CorrelationId);
+            job.CorrelationId,
+            detachParentSpan);
         using var spanStop = AsyncResponseDiagnostics.StopOnExit(activity);
         AsyncResponseDiagnostics.SetReplyTarget(activity, job.ReplyTarget);
         AsyncResponseDiagnostics.SetWorker(activity, job.Call);
@@ -249,8 +255,15 @@ internal sealed class WorkerJobExecutor(
                 exception: null,
                 correlationId: job.CorrelationId);
 
-            await using var scope = _scopeFactory.CreateAsyncScope();
-            await scope.ServiceProvider.InvokeAsync(invocation).ConfigureAwait(false);
+            var scope = _scopeFactory.CreateAsyncScope();
+            try
+            {
+                await scope.ServiceProvider.InvokeAsync(invocation).ConfigureAwait(false);
+            }
+            finally
+            {
+                await scope.DisposeAfterCallAsync(invocation, _logger).ConfigureAwait(false);
+            }
 
             // Recorded first, logged second, through SafeLog: the job has run, and a logging
             // provider that threw here (MEL rethrows a provider's failure) landed in the catch

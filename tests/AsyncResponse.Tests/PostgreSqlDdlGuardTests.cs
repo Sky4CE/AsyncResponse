@@ -101,13 +101,13 @@ public sealed class PostgreSqlDdlGuardTests
     [Fact]
     public void FlowStoreDdl_BuildsTheIndexOnlyWhenAbsent_AsLongRunningDdl()
     {
-        var ddl = Literals(AsyncBody(typeof(PostgreSqlFlowStateStore), "EnsureCreatedAsync"));
+        var ddl = Literals(AsyncBody(typeof(PostgreSqlFlowStateStore), "EnsureCreatedCoreAsync"));
         var creates = ddl.Where(literal => literal.Contains("lease_expires_at_utc timestamptz NULL", StringComparison.Ordinal)).ToArray();
         Assert.NotEmpty(creates);
         Assert.DoesNotContain(creates, literal => literal.Contains("CREATE INDEX", StringComparison.Ordinal));
         Assert.DoesNotContain(ddl, literal => literal.Contains("DO $$", StringComparison.Ordinal));
 
-        var calls = Decode(AsyncBody(typeof(PostgreSqlFlowStateStore), "EnsureCreatedAsync"))
+        var calls = Decode(AsyncBody(typeof(PostgreSqlFlowStateStore), "EnsureCreatedCoreAsync"))
             .Select(instruction => instruction.Operand).OfType<MethodBase>().Select(method => method.Name).ToArray();
         Assert.Contains("ExecuteLongRunningAsync", calls);
         Assert.Contains(
@@ -348,7 +348,9 @@ public sealed class PostgreSqlDdlGuardTests
         var lockTimeout = new PostgresException("canceling statement due to lock timeout", "ERROR", "ERROR", PostgresErrorCodes.LockNotAvailable);
 
         // A caller already queued on the gate behind the failing attempt.
-        var gate = (SemaphoreSlim)store.GetType().GetField("_ensureGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(store)!;
+        var ensureGate = store.GetType().GetField("_ensureGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(store)!;
+        var gate = ensureGate as SemaphoreSlim
+            ?? (SemaphoreSlim)ensureGate.GetType().GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(ensureGate)!;
         await gate.WaitAsync();
         var queued = operation();
         Assert.False(queued.IsCompleted);
@@ -379,7 +381,7 @@ public sealed class PostgreSqlDdlGuardTests
     {
         Package.Channel => (typeof(PostgreSqlChannelSql), nameof(PostgreSqlChannelSql.EnsureCreatedAsync)),
         Package.Transport => (typeof(PostgreSqlTransportStore), "EnsureCreatedCoreAsync"),
-        _ => (typeof(PostgreSqlFlowStateStore), "EnsureCreatedAsync")
+        _ => (typeof(PostgreSqlFlowStateStore), "EnsureCreatedCoreAsync")
     };
 
     /// <summary>Reflection facade over one package's compiled copy of the guard.</summary>

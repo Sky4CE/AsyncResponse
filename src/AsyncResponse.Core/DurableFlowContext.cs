@@ -1,8 +1,12 @@
 using Microsoft.Extensions.Logging;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using System.Text.Json;
+using System.Transactions;
 
 namespace AsyncResponse;
 
@@ -37,16 +41,24 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     private readonly IWorkerTransport? _workerTransport;
     private readonly TimeSpan? _channelDefaultWaitTimeout;
     private readonly CancellationToken _hostStopping;
+    private readonly CancellationToken _handOverDue;
+    private readonly ConcurrentDictionary<string, bool>? _leftAtStop;
     private readonly DateTime? _deliveryStartedUtc;
-    private bool _suspended;
+    private readonly Func<IRecoveryStateStore?>? _recoveryStates;
+    // What the committed park of this execution says; null while there is none.
+    private string? _suspended;
 
-    // The failure of a park that did not commit (see ParkAsync). Sticky like _suspended: flow
-    // code that swallowed the first throw gets it again from every later context call, and from
-    // the executor's flush when the body returns normally.
-    private ExceptionDispatchInfo? _parkFailure;
+    // A failure of the engine's own work that left a step undecided: a park that did not commit (see
+    // ParkAsync) or was refused (see ThrowIfInTrigger), or a call the engine makes on its own account (see
+    // AsEngineAsync). Sticky like _suspended: flow code that swallowed the first throw gets it again from
+    // every later context call, and from the executor's flush when the body returns normally.
+    private ExceptionDispatchInfo? _engineFailure;
+
+    // Set once this execution has ended the run itself, without its lease (see HeldOutcome.Unstorable).
+    private DurableFlowFailedException? _endedRun;
 
     // The host-stop interruption of an in-process wait that was handed back rather than handed
-    // over (see Interrupt). Sticky for the same reason as _parkFailure.
+    // over (see Interrupt). Sticky for the same reason as _engineFailure.
     private ExceptionDispatchInfo? _interrupted;
 
     // Whether the run is over, once this execution has found out by a look at the ledger (see
@@ -54,8 +66,10 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     // that is over, so no recovery registration is left behind for one (see EndWaitAsync).
     private bool? _runOver;
 
-    // Step names that RETURNED in this execution (memoized or freshly completed); see GetStep.
-    private HashSet<string>? _returnedSteps;
+    // The steps that RETURNED in this execution (memoized or freshly completed), each with the call
+    // that returned it; see GetStep and ForgetStepsInside. Its own lock: a nested call nobody awaited
+    // can end beside the one after it.
+    private readonly Dictionary<string, StepToken> _returnedSteps = new(StringComparer.Ordinal);
 
     // The innermost step call of this context in flight (null when none); see EnterStep.
     private StepToken? _innermostStep;
@@ -120,8 +134,13 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         IWorkerTransport? workerTransport = null,
         TimeSpan? channelDefaultWaitTimeout = null,
         CancellationToken hostStopping = default,
-        DateTime? deliveryStartedUtc = null)
+        DateTime? deliveryStartedUtc = null,
+        Func<IRecoveryStateStore?>? recoveryStates = null,
+        CancellationToken? handOverDue = null,
+        ConcurrentDictionary<string, bool>? leftAtStop = null)
     {
+        _handOverDue = handOverDue ?? hostStopping;
+        _leftAtStop = leftAtStop;
         _state = state;
         _store = store;
         _builder = builder;
@@ -138,6 +157,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         _channelDefaultWaitTimeout = channelDefaultWaitTimeout;
         _hostStopping = hostStopping;
         _deliveryStartedUtc = deliveryStartedUtc;
+        _recoveryStates = recoveryStates;
 
         // A ledger its start already made large (a 600 KiB input against the 512 KiB default) is
         // past the threshold before anything is saved: warned here, on the run's first execution,
@@ -204,13 +224,26 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         }
     }
 
-    internal bool IsSuspended => _suspended;
+    internal bool IsSuspended => _suspended is not null;
+
+    /// <summary>
+    /// Whether the ledger already says that the run has failed, because this execution has written it there
+    /// although its lease was lost. The executor has only the announcements left to make then.
+    /// </summary>
+    internal bool HasEndedRun => _endedRun is not null;
 
     /// <summary>
     /// The host-stop interruption this execution was handed back with (see <see cref="Interrupt"/>),
     /// or <c>null</c>. The executor rethrows it in place of whatever flow code converted it into.
     /// </summary>
     internal ExceptionDispatchInfo? Interruption => _interrupted;
+
+    /// <summary>
+    /// The failure of the engine's own work this execution met (see <see cref="AsEngineAsync"/>), or
+    /// <c>null</c>. The executor retries the attempt over it even where flow code took it for a failed
+    /// step and failed the run.
+    /// </summary>
+    internal ExceptionDispatchInfo? EngineFailure => _engineFailure;
 
     /// <inheritdoc />
     public string FlowId => _state.FlowId!;
@@ -219,7 +252,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     public async Task StepAsync(string name, Func<Task> step, CancellationToken cancellationToken = default)
     {
         ThrowIfSuspended();
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ThrowIfUnusable(name, "Step name");
         ArgumentNullException.ThrowIfNull(step);
 
         using var active = EnterStep(name);
@@ -232,7 +265,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         // A checkpoint cancelled mid-write before this step may have committed: settled here,
         // before the body's side effect, not by the compare-and-swap after it — which could then
         // only fail, and the redelivery would run the side effect again.
-        await _lease.ResolveUncertainSaveAsync(_state).ConfigureAwait(false);
+        await SettleUncertainSaveAsync().ConfigureAwait(false);
         await StorePendingProgressAsync(cancellationToken).ConfigureAwait(false);
         await NotifyStepAsync(static (o, e) => o.OnStepStartingAsync(e), name, DurableFlowStepKind.Local).ConfigureAwait(false);
         // Checked again right before the side effect: the store calls and the observers above take as
@@ -251,16 +284,16 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     public async Task<TResult> StepAsync<TResult>(string name, Func<Task<TResult>> step, CancellationToken cancellationToken = default)
     {
         ThrowIfSuspended();
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ThrowIfUnusable(name, "Step name");
         ArgumentNullException.ThrowIfNull(step);
 
         using var active = EnterStep(name);
         var checkpoint = GetStep(name);
         if (checkpoint.Completed)
-            return ReadStepResult<TResult>(checkpoint.ResultJson, out _);
+            return ReadStepResult<TResult>(StoredResult(name, checkpoint, typeof(TResult)), out _);
 
         cancellationToken.ThrowIfCancellationRequested();
-        await _lease.ResolveUncertainSaveAsync(_state).ConfigureAwait(false);
+        await SettleUncertainSaveAsync().ConfigureAwait(false);
         await StorePendingProgressAsync(cancellationToken).ConfigureAwait(false);
         await NotifyStepAsync(static (o, e) => o.OnStepStartingAsync(e), name, DurableFlowStepKind.Local).ConfigureAwait(false);
         // Right before the side effect: see the untyped overload above.
@@ -348,7 +381,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     public async Task DelayAsync(string name, TimeSpan delay, CancellationToken cancellationToken = default)
     {
         ThrowIfSuspended();
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ThrowIfUnusable(name, "Step name");
 
         // The guard BEFORE the step lookup, like every other step: GetStep inserts into the
         // ledger's step dictionary, and a concurrent sibling (Task.WhenAll over context calls)
@@ -383,7 +416,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     public async Task DelayUntilAsync(string name, DateTimeOffset wakeAtUtc, CancellationToken cancellationToken = default)
     {
         ThrowIfSuspended();
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ThrowIfUnusable(name, "Step name");
 
         // Guard first — see DelayAsync.
         using var active = EnterStep(name);
@@ -426,6 +459,10 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         // 49.7-day ceiling below.
         var forcedEarly = !firstPass && WorkerJobSkewScope.TryConsumeForcedEarlyExecution();
 
+        // Known before anything is armed. (ParkAsync asks again, for a wait that only turns out to need it.)
+        if (WakesByDelayedDelivery(remaining, forcedEarly) || InProcessHop(forcedEarly) < remaining)
+            ThrowIfInTrigger();
+
         if (firstPass)
         {
             // Persist the breadcrumb BEFORE any wake-up can exist, with a TTL that covers the whole
@@ -465,10 +502,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
             // forever — so the remainder is waited out in process instead, which honors the due
             // time. That fallback needs no new envelope and is the same one non-delayed transports
             // always take.
-            if (remaining > _options.TimerInProcessThreshold
-                && !forcedEarly
-                && _workerTransport is IDelayedWorkerTransport delayedTransport
-                && delayedTransport.MaxPublishDelay > TimeSpan.Zero)
+            if (WakesByDelayedDelivery(remaining, forcedEarly))
             {
                 // Suspend instead of waiting here: the delayed wake-up job re-executes the flow at
                 // (or chunked toward) the due time, and this run holds no worker, lease, or memory
@@ -499,7 +533,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
             // transport with neither delayed delivery nor an in-flight ceiling (Kafka, NATS, Redis
             // Streams) used to fail the run terminally although a hand-over can wait any remainder.
             // Not for a skew-forced wake-up, whose hand-over would drop the skew proof and loop.
-            var hop = InProcessParkBudget() ?? (forcedEarly ? null : AsyncResponseChannelOptions.MaxTimerBackedTimeout);
+            var hop = InProcessHop(forcedEarly);
             var wait = hop is { } budget && budget < remaining ? budget : remaining;
 
             if (wait > AsyncResponseChannelOptions.MaxTimerBackedTimeout)
@@ -529,6 +563,17 @@ internal sealed class DurableFlowContext : IDurableFlowContext
 
         await CompleteStepAsync(name, checkpoint, resultJson: null, CancellationToken.None, kind: DurableFlowStepKind.Timer).ConfigureAwait(false);
     }
+
+    /// <summary>Whether a timer with this much left suspends the run on a delayed wake-up instead of waiting in process.</summary>
+    private bool WakesByDelayedDelivery(TimeSpan remaining, bool forcedEarly)
+        => remaining > _options.TimerInProcessThreshold
+            && !forcedEarly
+            && _workerTransport is IDelayedWorkerTransport delayedTransport
+            && delayedTransport.MaxPublishDelay > TimeSpan.Zero;
+
+    /// <summary>The longest a timer waits in process under one delivery before it is handed over, or <c>null</c> for no bound.</summary>
+    private TimeSpan? InProcessHop(bool forcedEarly)
+        => InProcessParkBudget() ?? (forcedEarly ? null : AsyncResponseChannelOptions.MaxTimerBackedTimeout);
 
     /// <summary>
     /// What is left until <paramref name="wakeAtUtc"/>, floored at zero: a near-due remainder can run
@@ -644,40 +689,63 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         {
             _lease.ThrowIfLost(ex);
             if (_hostStopping.IsCancellationRequested)
-                await HandOverAtHostStopAsync(name, wakeAtUtc, ex).ConfigureAwait(false);
+            {
+                await HandOverAtHostStopAsync(
+                    name,
+                    "in-process timer",
+                    wakeAtUtc,
+                    $"Flow {FlowId} sleeping until {wakeAtUtc:O} at step '{name}' (handed over to a fresh delivery at host stop).",
+                    recordMessage: true,
+                    ex).ConfigureAwait(false);
+            }
+
             throw;
         }
     }
 
     /// <summary>
-    /// Ends an in-process timer wait at host stop as a hand-over (see
-    /// <see cref="WaitInProcessAsync"/>): the wake-up is immediate, and whichever host takes it — a
-    /// replica still running, or this one after its restart — waits out the remainder under a
-    /// delivery whose attempt count starts from zero. When the hand-over cannot commit (the save
-    /// or the publish fails) the delivery is handed back instead, as an interruption.
+    /// Ends an in-process wait at host stop as a hand-over (see <see cref="WaitInProcessAsync"/>, and
+    /// <see cref="WaitForResponseAsync"/> for an awaited step): the wake-up is immediate, and whichever
+    /// host takes it — a replica still running, or this one after its restart — waits out the remainder
+    /// under a delivery whose attempt count starts from zero. When the hand-over cannot commit (the save
+    /// or the publish fails) the delivery is handed back instead, as an interruption. Always throws.
     /// </summary>
-    private async Task HandOverAtHostStopAsync(string name, DateTime wakeAtUtc, OperationCanceledException stop)
+    /// <param name="name">The waiting step.</param>
+    /// <param name="wait">What kind of wait it is, for the log line.</param>
+    /// <param name="waitEndsUtc">When the wait ends by itself: the timer's due time, the awaited step's deadline.</param>
+    /// <param name="message">What the run is doing meanwhile.</param>
+    /// <param name="recordMessage">Whether the ledger says so too, in place of the run's last message.</param>
+    /// <param name="stop">The cancellation the wait ended with.</param>
+    private async Task HandOverAtHostStopAsync(
+        string name,
+        string wait,
+        DateTime waitEndsUtc,
+        string message,
+        bool recordMessage,
+        OperationCanceledException stop)
     {
         var id = FlowId;
         try
         {
             await ParkAsync(
-                wakeAtUtc,
-                $"Flow {FlowId} sleeping until {wakeAtUtc:O} at step '{name}' (handed over to a fresh delivery at host stop).",
+                waitEndsUtc,
+                message,
                 () => _builder.EnqueueWorkerAsync<IDurableFlowExecutor>(executor => executor.ExecuteAsync(id)),
                 CancellationToken.None,
-                recordFailure: false).ConfigureAwait(false);
+                recordFailure: false,
+                recordMessage).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not DurableFlowSuspendedException)
         {
             // Guarded: a throwing logging provider replaced the interruption, and the transport
             // counted the hand-back as a failed attempt.
             SafeLog.Try(
-                (Logger: _logger, Error: ex, FlowId, Step: name),
+                (Logger: _logger, Error: ex, FlowId, Wait: wait, Step: name),
                 static s => s.Logger.LogWarning(
                     s.Error,
-                    "Flow {FlowId} could not hand its in-process timer '{Step}' over to a fresh delivery at host stop; the delivery is handed back to the worker transport instead.",
+                    "Flow {FlowId} could not hand its {Wait} '{Step}' over to a fresh delivery at host stop; the delivery is handed back to the worker transport instead.",
                     s.FlowId,
+                    s.Wait,
                     s.Step));
             throw Interrupt(stop);
         }
@@ -749,27 +817,35 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     /// run stayed Running with nothing queued. See <see cref="FlowExecutionLease.EndForParkAsync"/>.
     /// </para>
     /// </summary>
-    private async Task ParkAsync(DateTime waitEndsUtc, string message, Func<Task> publishWakeUp, CancellationToken cancellationToken, bool recordFailure = true)
+    private async Task ParkAsync(
+        DateTime waitEndsUtc,
+        string message,
+        Func<Task> publishWakeUp,
+        CancellationToken cancellationToken,
+        bool recordFailure = true,
+        bool recordMessage = true)
     {
         try
         {
-            await SaveForSleepAsync(waitEndsUtc, cancellationToken, message).ConfigureAwait(false);
+            ThrowIfInTrigger();
+            await SaveForSleepAsync(waitEndsUtc, cancellationToken, recordMessage ? message : null).ConfigureAwait(false);
             if (!await _lease.PauseRenewalAsync().ConfigureAwait(false))
             {
-                // A renewal is still in flight past the join budget (a store call ignoring its
-                // cancellation). The wake-up judges the lease by whether it changes, so that
+                // A renewal is still in flight past the join budget (a store call that has not
+                // answered). The wake-up judges the lease by whether it changes, so that
                 // renewal landing after the publish read as a live holder running another job —
                 // the park's own continuation acknowledged as a duplicate, and the release skipped.
                 // Nothing is published: the attempt fails as retriable, and its redelivery carries
                 // this same job, which a late renewal can never get acknowledged.
                 throw new InvalidOperationException(
                     $"Durable flow '{FlowId}' could not park: its execution lease renewal did not stop within {FlowExecutionLease.DisposeJoinLimit} " +
-                    "(a flow state store call that ignores its cancellation token), and a renewal landing after the wake-up is published would have " +
+                    "(a flow state store call that has not answered yet), and a renewal landing after the wake-up is published would have " +
                     "that wake-up acknowledged as a duplicate. Nothing was published; the delivery retries from the checkpoint.");
             }
 
             try
             {
+                using var outside = LeaveAmbientTransaction();
                 await publishWakeUp().ConfigureAwait(false);
             }
             catch
@@ -782,13 +858,49 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         }
         catch (Exception ex) when (recordFailure)
         {
-            _parkFailure = ExceptionDispatchInfo.Capture(ex);
+            _engineFailure = ExceptionDispatchInfo.Capture(ex);
             throw;
         }
 
-        _suspended = true;
+        _suspended = message;
         await _lease.EndForParkAsync().ConfigureAwait(false);
         throw new DurableFlowSuspendedException(message);
+    }
+
+    /// <summary>
+    /// Hides the ambient transaction from the rest of the calling method, its asynchronous calls included,
+    /// until the result is disposed. For what the engine does on its own account and cannot do again: a
+    /// wake-up, or a record of something that exists nowhere else. Flow code may hold a
+    /// <see cref="TransactionScope"/> around a context call, and the exception that suspends the run or ends
+    /// the attempt leaves that scope without completing it. A wake-up that had joined it, as on PostgreSQL and
+    /// SQL Server, was rolled back then, and the delivery acknowledged: nothing woke the run again.
+    /// </summary>
+    internal static TransactionScope LeaveAmbientTransaction()
+        // Not asked first whether there is one: that throws while a scope is complete and not disposed yet.
+        => new(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled);
+
+    /// <summary>
+    /// Refuses to suspend the run from inside the trigger of an awaited step. That step is marked as waiting
+    /// already, so the next execution would not run the trigger again but wait, until the step's timeout,
+    /// for the answer to a request that has yet to be sent. Kept like a park that did not commit
+    /// (<see cref="_engineFailure"/>): the attempt ends as retriable whatever flow code makes of it, and a
+    /// corrected flow goes on from there. At host stop the refusal only means that the wait is handed back
+    /// instead of handed over (<see cref="HandOverAtHostStopAsync"/>).
+    /// </summary>
+    private void ThrowIfInTrigger()
+    {
+        for (var call = Volatile.Read(ref _innermostStep); call is not null; call = call.Parent)
+        {
+            if (call.Triggering is not { } step)
+                continue;
+
+            call.TriggerRefused = true;
+            var refusal = new InvalidOperationException(
+                $"The trigger of step '{step}' of flow '{FlowId}' cannot suspend the run: the next execution would wait for an answer to a " +
+                "request that was never sent. Await the timer or child flow in a step of its own before this one.");
+            _engineFailure = ExceptionDispatchInfo.Capture(refusal);
+            throw refusal;
+        }
     }
 
     /// <summary>
@@ -863,7 +975,15 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         // is published (every caller publishes after this save), so the delivery is retried from
         // the checkpoint above instead of the run parking on an ancestor that will expire under it.
         if (waits && _state.ParentFlowId is not null)
-            await ExtendAncestorLedgersAsync(FlowStateRetention.AddSaturating(retainUntil, AncestorFloorSlack), cancellationToken).ConfigureAwait(false);
+        {
+            await AsEngineAsync(
+                async () =>
+                {
+                    await ExtendAncestorLedgersAsync(FlowStateRetention.AddSaturating(retainUntil, AncestorFloorSlack), cancellationToken).ConfigureAwait(false);
+                    return true;
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -1106,6 +1226,26 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         return SaveAsync(cancellationToken, prepare: () => Volatile.Read(ref _pendingProgress) is not null && ProgressWriteIsDue());
     }
 
+    /// <summary>
+    /// Refuses a name that the ledger cannot give back: a blank one, or one with half a surrogate pair in
+    /// it (an emoji cut in the middle). The JSON the ledger is stored as holds U+FFFD in place of the
+    /// half, so after a reload nothing is found under the name any more, and a step whose checkpoint is
+    /// never found runs its body again on every replay. Flow ids and correlation ids are refused for the
+    /// same reason.
+    /// </summary>
+    private static void ThrowIfUnusable(string name, string kind, [CallerArgumentExpression(nameof(name))] string? parameter = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name, parameter);
+        if (PortableText.IndexOfIllFormedUtf16(name) is var half and >= 0)
+        {
+            throw new ArgumentException(
+                $"{kind} '{DiagnosticText.EscapedExcerpt(name)}' has half of a surrogate pair at index {half}: an emoji or another character " +
+                "outside the basic plane was cut in the middle. The ledger cannot store the half, so nothing would be found under this name " +
+                "again. Cut the text between characters.",
+                parameter);
+        }
+    }
+
     private bool ProgressWriteIsDue()
     {
         if (_options.ProgressPersistenceInterval <= TimeSpan.Zero)
@@ -1129,7 +1269,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     public Task SetValueAsync<TValue>(string key, TValue value, CancellationToken cancellationToken = default)
     {
         ThrowIfSuspended();
-        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        ThrowIfUnusable(key, "Value key");
         var json = AsyncResponseJson.SerializeFlowData(value, out var fieldsLost);
         if (fieldsLost is not null)
         {
@@ -1163,7 +1303,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         where TFlow : class, IDurableFlow<TInput>
     {
         ThrowIfSuspended();
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ThrowIfUnusable(name, "Step name");
         ArgumentNullException.ThrowIfNull(input);
         if (flowId is not null)
             ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
@@ -1201,7 +1341,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         }
 
         // Settled before the child's ledger is created (see StepAsync).
-        await _lease.ResolveUncertainSaveAsync(_state).ConfigureAwait(false);
+        await SettleUncertainSaveAsync().ConfigureAwait(false);
         await NotifyStepAsync(static (o, e) => o.OnStepStartingAsync(e), name, DurableFlowStepKind.ChildFlow).ConfigureAwait(false);
 
         // Both child reads are current (IFlowStateStore.LoadCurrentAsync). What they return is
@@ -1211,7 +1351,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         // parent for good while the current child was still running (its success let the parent
         // go on without the child's result), and a copy bound to different work failed the
         // ownership check terminally. Every replay answered from that memo.
-        var child = await _store.LoadCurrentAsync(childFlowId, cancellationToken).ConfigureAwait(false);
+        var child = await AsEngineAsync(() => _store.LoadCurrentAsync(childFlowId, cancellationToken), cancellationToken).ConfigureAwait(false);
         if (child is null)
         {
             if (breadcrumb is not null)
@@ -1226,17 +1366,41 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                     "or start a new parent run to re-execute the work.");
             }
 
+            // Before anything is created: this step is about to suspend the run (see ParkAsync).
+            ThrowIfInTrigger();
+
             // Create the child BEFORE persisting the breadcrumb: "breadcrumb exists" must always
             // imply "child state existed", which keeps the expired-child check above sound. A crash
             // between the two writes is safe — the child id is deterministic, so the re-delivered
             // parent execution loads this child instead of re-creating it.
+            //
+            // The input is refused only here, where it would be stored: a parent already past this step, or
+            // waiting for a child that an earlier version started, must not fail its replay over it.
+            if (ValueTupleGuard.FindIn(typeof(TInput)) is { } tuple)
+                throw new ArgumentException(ValueTupleGuard.Refusal($"The input of child flow '{typeof(TFlow).Name}' (step '{name}')", tuple), nameof(input));
             child = CreateChildState<TFlow, TInput>(childFlowId, name, inputJson);
-            if (await FlowStateConcurrency.TryCreateAsync(
-                    _store,
-                    childFlowId,
-                    child,
-                    _options.StateExpiry,
-                    cancellationToken).ConfigureAwait(false))
+            var fresh = child;
+            bool created;
+            try
+            {
+                created = await AsEngineAsync(
+                    () => FlowStateConcurrency.TryCreateAsync(
+                        _store,
+                        childFlowId,
+                        fresh,
+                        _options.StateExpiry,
+                        cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (FlowStateTooLargeException)
+            {
+                // The input flow code passed is too large for the store: the step's own failure, and no
+                // redelivery changes it.
+                _engineFailure = null;
+                throw;
+            }
+
+            if (created)
             {
                 // Guarded: the child's ledger now exists. A throw here failed the attempt before the
                 // breadcrumb below was persisted; the replay recovers (it loads the child), but a
@@ -1247,8 +1411,10 @@ internal sealed class DurableFlowContext : IDurableFlowContext
             }
             else
             {
-                child = await _store.LoadCurrentAsync(childFlowId, cancellationToken).ConfigureAwait(false)
-                    ?? throw new InvalidOperationException($"Child flow '{childFlowId}' was created concurrently but could not be loaded.");
+                child = await AsEngineAsync(
+                    async () => await _store.LoadCurrentAsync(childFlowId, cancellationToken).ConfigureAwait(false)
+                        ?? throw new InvalidOperationException($"Child flow '{childFlowId}' was created concurrently but could not be loaded."),
+                    cancellationToken).ConfigureAwait(false);
                 ThrowIfChildMismatched<TFlow, TInput>(child, childFlowId, name, inputJson);
             }
         }
@@ -1318,13 +1484,13 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         CancellationToken cancellationToken) where TResponse : IAsyncResponsePayload
     {
         ThrowIfSuspended();
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ThrowIfUnusable(name, "Step name");
         ArgumentNullException.ThrowIfNull(trigger);
 
         using var active = EnterStep(name);
         var checkpoint = GetStep(name);
         if (checkpoint.Completed)
-            return DeserializeResult<TResponse>(checkpoint.ResultJson);
+            return StoredResponse<TResponse>(name, checkpoint);
 
         // Re-attach when a previous execution already triggered this step and died waiting; start
         // fresh when there is no breadcrumb or the last attempt faulted (steps are idempotent).
@@ -1341,7 +1507,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
 
         // Settled before the trigger, or before a re-attach adopts a recovered checkpoint's revision
         // (see StepAsync).
-        await _lease.ResolveUncertainSaveAsync(_state).ConfigureAwait(false);
+        await SettleUncertainSaveAsync().ConfigureAwait(false);
         await NotifyStepAsync(static (o, e) => o.OnStepStartingAsync(e), name, DurableFlowStepKind.Awaited, correlationId).ConfigureAwait(false);
 
         if (reattach && checkpoint.AwaitDeadlineUtc is { } awaitDeadline)
@@ -1358,7 +1524,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                 // response and completed the step in that gap — prefer its checkpoint over a
                 // fault (same authority argument as the post-registration short-circuit below).
                 if (await TryShortCircuitRecoveredCheckpointAsync(name, checkpoint, CancellationToken.None).ConfigureAwait(false))
-                    return DeserializeResult<TResponse>(checkpoint.ResultJson);
+                    return StoredResponse<TResponse>(name, checkpoint);
 
                 // Settle exactly like the live timeout the waiter would have produced: the fault
                 // is recorded so the next execution restarts the step fresh, and the exception
@@ -1367,6 +1533,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                     $"Timed out waiting for response for correlationId {correlationId}: the await deadline {awaitDeadline:O} " +
                     "elapsed while no execution was live.");
                 await SaveFaultAsync(checkpoint, timedOut).ConfigureAwait(false);
+                await RetireRegistrationsAsync(correlationId, name).ConfigureAwait(false);
                 throw timedOut;
             }
 
@@ -1374,7 +1541,41 @@ internal sealed class DurableFlowContext : IDurableFlowContext
             waitWindow = remainingWindow;
         }
 
-        var waiter = await CreateWaiterAsync(correlationId, JudgingUnderTheLease(until), stepTimeout, name).ConfigureAwait(false);
+        // Once waits are being handed over, nobody listens here for the answer to a request that is only sent
+        // now: a quick refusal would go past the flow and end the run. So the step is left to the next
+        // process, by the wake-up of a hand-over alone, which costs the delivery no attempt. Once per run: where
+        // a consumer goes on taking jobs during the stop the wake-up comes straight back, and left again it
+        // would go round for as long as the stop takes.
+        var nobodyListens = HandsWaitsOver && _handOverDue.IsCancellationRequested;
+        if (nobodyListens && !reattach && _leftAtStop?.TryAdd(FlowId, true) != false)
+        {
+            await HandOverAtHostStopAsync(
+                name,
+                "start of step",
+                UtcNow,
+                $"Flow {FlowId} goes on with step '{name}' under a fresh delivery (host stop).",
+                recordMessage: false,
+                new OperationCanceledException(_hostStopping)).ConfigureAwait(false);
+        }
+
+        // Such a wake-up is handed back, and so is a wait taken up again on a host that is stopping, like a
+        // timer reached there (see WaitInProcessAsync). Nothing is registered for it; what an earlier
+        // execution registered takes the answer meanwhile. A step that has yet to send its request, and has
+        // some of the moment left to wait, is not held up, unless its caller's token is cancelled along with
+        // the host, when it could only fail.
+        if (_hostStopping.IsCancellationRequested
+            && (cancellationToken.IsCancellationRequested || nobodyListens || (reattach && HandsWaitsOver)))
+        {
+            throw Interrupt(new OperationCanceledException(_hostStopping));
+        }
+
+        var superseded = reattach ? await FindRegistrationsAsync(correlationId, name).ConfigureAwait(false) : null;
+        var judge = JudgingUnderTheLease(until, name, correlationId);
+        // With the request out, a channel that cannot take the wait up is no failure of the step.
+        var waiter = reattach
+            ? await AsEngineAsync(() => CreateWaiterAsync(correlationId, judge, stepTimeout, name), CancellationToken.None).ConfigureAwait(false)
+            : await CreateWaiterAsync(correlationId, judge, stepTimeout, name).ConfigureAwait(false);
+        var handsOver = HandsWaitsOver && waiter is IRecoveryRetainingWaiter;
         var triggerCompleted = reattach;
         // The stored step is pending on this correlation id and its request may be out: what the next
         // execution re-attaches to when this one ends without the answer (see EndWaitAsync).
@@ -1383,6 +1584,9 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         var notifyCompletion = false;
         try
         {
+            // After the waiter's own registration has been stored: the answer is never without one.
+            await RemoveRegistrationsAsync(correlationId, superseded, name).ConfigureAwait(false);
+
             if (reattach && await TryShortCircuitRecoveredCheckpointAsync(name, checkpoint, CancellationToken.None).ConfigureAwait(false))
             {
                 // Lost-subscriber recovery checkpointed this step between our state load and the
@@ -1392,7 +1596,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                 // already consumed. (Recovery always checkpoints BEFORE enqueueing its wake-up,
                 // so a completed persisted checkpoint here is authoritative.)
                 answerOutstanding = false;
-                return DeserializeResult<TResponse>(checkpoint.ResultJson);
+                return StoredResponse<TResponse>(name, checkpoint);
             }
 
             if (!reattach)
@@ -1429,7 +1633,16 @@ internal sealed class DurableFlowContext : IDurableFlowContext
 
                 // From here on, not from the trigger's return: one that throws may have sent.
                 answerOutstanding = true;
-                await trigger(correlationId).ConfigureAwait(false);
+                active.Call.Triggering = name;
+                try
+                {
+                    await trigger(correlationId).ConfigureAwait(false);
+                }
+                finally
+                {
+                    active.Call.Triggering = null;
+                }
+
                 triggerCompleted = true;
             }
             else
@@ -1464,7 +1677,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                 await NotifyStepAsync(static (o, e) => o.OnStepWaitingAsync(e), name, DurableFlowStepKind.Awaited, correlationId).ConfigureAwait(false);
 
                 WarnIfWaitOutlivesInFlightCeiling(name, waitWindow);
-                arrived = await WaitForResponseAsync(name, checkpoint, waiter is IRecoveryRetainingWaiter, waiter.ResponseTask, cancellationToken).ConfigureAwait(false);
+                arrived = await WaitForResponseAsync(name, checkpoint, waiter is IRecoveryRetainingWaiter, handsOver, waiter.ResponseTask, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -1479,7 +1692,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                 // nothing is written here. The completion is still reported: this process reported the
                 // step waiting, and recovery raised the event only where it ran.
                 answerOutstanding = false;
-                var recovered = DeserializeResult<TResponse>(checkpoint.ResultJson);
+                var recovered = StoredResponse<TResponse>(name, checkpoint);
                 notifyCompletion = true;
                 return recovered;
             }
@@ -1504,8 +1717,12 @@ internal sealed class DurableFlowContext : IDurableFlowContext
             // and the decision below is the race's single authoritative outcome.
             //
             // The caller's own token is what gives the wait up for good. Any other cancellation (the
-            // lost lease, an observer's timeout) ends this execution only.
-            await EndWaitAsync(waiter, answerOutstanding && (_lease.IsLost || !cancellationToken.IsCancellationRequested), cancellationToken).ConfigureAwait(false);
+            // lost lease, an observer's timeout) ends this execution only, and so does a host stop,
+            // whichever token it reached first: flow code that passes ApplicationStopping along means
+            // "stop here", and the next execution waits for the same answer.
+            var keepsRegistration = answerOutstanding
+                && (_lease.IsLost || _hostStopping.IsCancellationRequested || !cancellationToken.IsCancellationRequested);
+            await EndWaitAsync(waiter, keepsRegistration, cancellationToken).ConfigureAwait(false);
             waitEnded = true;
 
             if (waiter.ResponseTask.IsCompletedSuccessfully)
@@ -1520,10 +1737,6 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                 return received;
             }
 
-            // No response was won, so nothing is at risk: a lost lease is now just the takeover
-            // signal it always was.
-            _lease.ThrowIfLost(ex);
-
             if (waiter.ResponseTask.IsFaulted)
             {
                 // The wait FAULTED — a throwing Until predicate (possibly between the catch
@@ -1532,8 +1745,37 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                 // consumed: restart the idempotent step fresh, exactly like the general fault
                 // path below. The checkpoint records the fault's own message (not the
                 // cancellation's) so the ledger says WHY the step restarts.
-                await SaveFaultAsync(checkpoint, waiter.ResponseTask.Exception?.GetBaseException() ?? ex).ConfigureAwait(false);
+                var fault = waiter.ResponseTask.Exception?.GetBaseException() ?? ex;
+                await RecordStepFailureAsync(name, checkpoint, correlationId, new HeldOutcome(Fault: fault), answered: true).ConfigureAwait(false);
+                _lease.ThrowIfLost(fault);
+                if (keepsRegistration)
+                    await RetireRegistrationsAsync(correlationId, name).ConfigureAwait(false);
+                if (_hostStopping.IsCancellationRequested)
+                    throw Interrupt(ex);
                 throw;
+            }
+
+            // Nothing was delivered, so nothing is at risk: a lost lease is now just the takeover
+            // signal it always was.
+            _lease.ThrowIfLost(ex);
+
+            if (_hostStopping.IsCancellationRequested)
+            {
+                // Nobody waits any more, and the registration is there for an answer that lands before
+                // the next process does. The step keeps the deadline it was given at first, and the
+                // ledger its last message, which may be the progress the remote system reported.
+                if (handsOver)
+                {
+                    await HandOverAtHostStopAsync(
+                        name,
+                        "wait for the response to step",
+                        checkpoint.AwaitDeadlineUtc ?? UtcNow,
+                        $"Flow {FlowId} waiting for the response to step '{name}' (handed over to a fresh delivery at host stop).",
+                        recordMessage: false,
+                        ex).ConfigureAwait(false);
+                }
+
+                throw Interrupt(ex);
             }
 
             // Cancellation won the settlement (the task is now canceled; nothing was delivered).
@@ -1553,6 +1795,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         }
         catch (Exception ex)
         {
+            var keepsRegistration = false;
             if (triggerCompleted)
             {
                 // The remote request is in flight (or already answered). SETTLE the handoff
@@ -1562,7 +1805,8 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                 // Unless the wait itself has failed (timed out, say, which restarts the step under a
                 // new id below), the next execution re-attaches to it, lease lost or not, and an
                 // answer that lands before it does needs the registration.
-                await EndWaitAsync(waiter, answerOutstanding && (_lease.IsLost || !waiter.ResponseTask.IsFaulted), cancellationToken).ConfigureAwait(false);
+                keepsRegistration = answerOutstanding && (_lease.IsLost || !waiter.ResponseTask.IsFaulted);
+                await EndWaitAsync(waiter, keepsRegistration, cancellationToken).ConfigureAwait(false);
                 waitEnded = true;
 
                 if (waiter.ResponseTask.IsCompletedSuccessfully)
@@ -1603,8 +1847,23 @@ internal sealed class DurableFlowContext : IDurableFlowContext
             // wait: record it so the next execution restarts this step fresh instead of
             // re-attaching to a dead correlation id. The original failure rides along as `cause`
             // so a rejected save cannot displace it.
-            await SaveFaultAsync(checkpoint, ex).ConfigureAwait(false);
+            if (triggerCompleted || !answerOutstanding || active.Call.TriggerRefused)
+            {
+                // Answered, or never sent: a breadcrumb whose save ended in an error may be in the ledger,
+                // and one whose trigger was refused is there (see ThrowIfInTrigger).
+                await RecordStepFailureAsync(name, checkpoint, correlationId, new HeldOutcome(Fault: ex), answered: triggerCompleted).ConfigureAwait(false);
+                _lease.ThrowIfLost(ex);
+            }
+            else
+            {
+                // The trigger failed. With the lease lost as well, its request may be on its way, and the
+                // next execution re-attaches to it: nothing is recorded then.
+                await SaveFaultAsync(checkpoint, ex).ConfigureAwait(false);
+            }
+
             answerOutstanding = false;
+            if (keepsRegistration)
+                await RetireRegistrationsAsync(correlationId, name).ConfigureAwait(false);
             throw;
         }
         finally
@@ -1619,6 +1878,15 @@ internal sealed class DurableFlowContext : IDurableFlowContext
                 await NotifyStepAsync(static (o, e) => o.OnStepCompletedAsync(e), name, DurableFlowStepKind.Awaited, correlationId, checkpoint.WakeAtUtc).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// Whether a host stop ends the wait of an awaited step here, to hand it over to a fresh delivery like
+    /// a timer's (see <see cref="WaitForResponseAsync"/>). That takes a recovery registration, which is
+    /// what catches an answer that lands before the next process waits. And not on the in-memory
+    /// transport: a wake-up in its queue comes straight back to this process and dies with it, while the
+    /// wait has until the end of the drain for its answer.
+    /// </summary>
+    private bool HandsWaitsOver => _recoverableSubscriber is not null && _workerTransport is not InMemoryWorkerTransport;
 
     /// <summary>
     /// Ends this execution's wait: drains a delivery in flight, after which the response task is
@@ -1716,7 +1984,7 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     /// it, as it had when the exception failed the wait, and the re-attached step waits out its deadline.
     /// </para>
     /// </summary>
-    private Func<TResponse, ValueTask<bool>>? JudgingUnderTheLease<TResponse>(Func<TResponse, ValueTask<bool>>? until)
+    private Func<TResponse, ValueTask<bool>>? JudgingUnderTheLease<TResponse>(Func<TResponse, ValueTask<bool>>? until, string name, string correlationId)
     {
         if (until is null)
             return null;
@@ -1727,10 +1995,16 @@ internal sealed class DurableFlowContext : IDurableFlowContext
             {
                 return await until(response).ConfigureAwait(false);
             }
-            catch (Exception) when (_lease.IsLost)
+            catch (Exception ex) when (_lease.IsLost)
             {
                 // Declared, not only read off the clock: this message is gone, so the wait has to end.
                 _lease.MarkLost();
+                SafeLog.Try(
+                    (Logger: _logger, Error: ex, FlowId, Step: name, CorrelationId: correlationId),
+                    static s => s.Logger.LogWarning(
+                        s.Error,
+                        "Flow {FlowId} lost its execution lease while step '{Step}' was judging a message for correlationId {CorrelationId}, and the message is lost. If it was the answer, the step waits until its deadline before it sends its request again.",
+                        s.FlowId, s.Step, s.CorrelationId));
                 return false;
             }
         };
@@ -1752,15 +2026,52 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     }
 
     /// <summary>
+    /// Records that an awaited step has failed (<see cref="SaveFaultAsync"/>), and makes sure of it, for a
+    /// step that no answer is going to reach any more: the ledger may say that it waits for
+    /// <paramref name="correlationId"/>, and the next execution would take that wait up until the step's
+    /// timeout. So a record that the store does not take under the lease is offered again without it
+    /// (<see cref="CheckpointReceivedWithoutLeaseAsync"/>).
+    /// </summary>
+    /// <param name="name">The step.</param>
+    /// <param name="checkpoint">Its in-memory checkpoint.</param>
+    /// <param name="correlationId">The id it was to wait for.</param>
+    /// <param name="failure">What it has failed with.</param>
+    /// <param name="answered">
+    /// <c>true</c> when the wait has failed, with something consumed like any response: the failure that the
+    /// remote system reported, or a message that the predicate choked on. The record is its only trace, so
+    /// it is offered until the store takes it, as a response is. Only close to the step's deadline, where a
+    /// timeout ends up too, is that not worth holding the delivery for: the next execution restarts the step
+    /// then by itself. <c>false</c> when the request was never sent: saving the breadcrumb ended in an error,
+    /// which does not mean that the store has not applied it, or the trigger was refused
+    /// (<see cref="ThrowIfInTrigger"/>). Only this execution knows then that nothing went out. With nothing in
+    /// hand to keep, it makes one more attempt.
+    /// </param>
+    private async Task RecordStepFailureAsync(string name, FlowStepState checkpoint, string correlationId, HeldOutcome failure, bool answered)
+    {
+        try
+        {
+            await SaveFaultAsync(checkpoint, (failure.Fault ?? failure.Unstorable)!).ConfigureAwait(false);
+        }
+        catch (Exception refusal) when (_lease.IsLost
+            && !(answered && failure.Unstorable is null && checkpoint.AwaitDeadlineUtc - UtcNow <= MaxHeldResponseRetryDelay))
+        {
+            SafeLog.Try(
+                (Logger: _logger, Error: refusal, FlowId, Step: name),
+                static s => s.Logger.LogDebug(s.Error, "Flow {FlowId} could not record under the lease that step '{Step}' has failed; falling back to the lease-less checkpoint.", s.FlowId, s.Step));
+            await CheckpointReceivedWithoutLeaseAsync(name, checkpoint, failure, correlationId, once: !answered).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
     /// An awaited step holds its delivery for the whole wait, and — unlike a timer — it is NOT
-    /// handed over to a fresh delivery at the in-process budget: disposing the waiter deletes its
-    /// lost-subscriber recovery registration, so a response landing between one hop's waiter and
-    /// the next hop's re-attach would find neither a subscriber nor a recovery target and be
-    /// dropped. On a transport with an in-flight ceiling a wait longer than the budget can
-    /// therefore outlive its delivery: the broker redelivers the job while this handler is still
-    /// parked, and the copy contends on the execution lease this handler holds. That is
-    /// configuration the operator can fix and should hear about — hence one warning per parked
-    /// step. Judged against the TRANSPORT's half-ceiling, the budget its message names:
+    /// handed over to a fresh delivery at the in-process budget, only at host stop: every hop would
+    /// take the wait up from the ledger again, with a registration to store and one to remove, and a
+    /// response that lands in between would take the way through recovery. On a transport with an
+    /// in-flight ceiling a wait longer than the budget can therefore outlive its delivery: the broker
+    /// redelivers the job while this handler is still parked, and the copy contends on the execution
+    /// lease this handler holds. That is configuration the operator can fix and should hear about —
+    /// hence one warning per parked step. Judged against the TRANSPORT's half-ceiling, the budget its
+    /// message names:
     /// <see cref="DurableFlowOptions.MaxInProcessParkDuration"/> shortens timer hops only, and
     /// comparing against it warned about a broker ceiling no such step could reach.
     /// </summary>
@@ -1797,6 +2108,10 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     /// is persisted through the lease-less compare-and-swap the recovery path already uses; only
     /// then is the takeover signal raised, with <paramref name="cause"/> attached.
     /// </para>
+    /// <para>
+    /// A response that JSON cannot write back can never be stored, and the next one would be no different: the
+    /// run ends, as for one that the store cannot take (<see cref="HeldOutcome.Unstorable"/>).
+    /// </para>
     /// </summary>
     private async Task<TResponse> SettleWonResponseAsync<TResponse>(
         string name,
@@ -1805,30 +2120,42 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         string correlationId,
         Exception cause)
     {
-        if (_lease.IsLost)
-        {
-            await CheckpointReceivedWithoutLeaseAsync(name, checkpoint, received, correlationId).ConfigureAwait(false);
-            _lease.ThrowIfLost(cause);
-        }
-
+        string resultJson;
         try
         {
-            await CompleteStepAsync(name, checkpoint, AsyncResponseJson.Serialize(received), CancellationToken.None, kind: DurableFlowStepKind.Awaited, correlationId: correlationId, notify: false).ConfigureAwait(false);
+            resultJson = AsyncResponseJson.Serialize(received);
         }
-        catch (Exception saveFailure) when (_lease.IsLost)
+        catch (Exception unstorable)
         {
-            // The lease lapsed (or the store refused the fenced write) between the check above and
-            // this save — every failed fenced save marks it lost. Same rescue as above, or the
-            // claimed response is dropped with the breadcrumb still pointing at a consumed id.
-            // Guarded: a throwing logging provider must not skip the checkpoint below.
-            SafeLog.Try(
-                (Logger: _logger, Error: saveFailure, FlowId, Step: name),
-                static s => s.Logger.LogDebug(s.Error, "Flow {FlowId} step '{Step}' could not checkpoint its claimed response under the lease; falling back to the lease-less checkpoint.", s.FlowId, s.Step));
-            await CheckpointReceivedWithoutLeaseAsync(name, checkpoint, received, correlationId).ConfigureAwait(false);
-            _lease.ThrowIfLost(cause);
-            throw;
+            await RecordStepFailureAsync(name, checkpoint, correlationId, new HeldOutcome(Unstorable: unstorable), answered: true).ConfigureAwait(false);
+            if (_endedRun is null)
+                _lease.ThrowIfLost(unstorable);
+            throw _endedRun ?? new DurableFlowFailedException(NeverStorable(name, unstorable), unstorable);
         }
 
+        if (!_lease.IsLost)
+        {
+            try
+            {
+                await CompleteStepAsync(name, checkpoint, resultJson, CancellationToken.None, kind: DurableFlowStepKind.Awaited, correlationId: correlationId, notify: false).ConfigureAwait(false);
+                return received;
+            }
+            catch (Exception saveFailure) when (_lease.IsLost)
+            {
+                // The lease lapsed (or the store refused the fenced write) between the check above and
+                // this save — every failed fenced save marks it lost. Same rescue as above, or the
+                // claimed response is dropped with the breadcrumb still pointing at a consumed id.
+                // Guarded: a throwing logging provider must not skip the checkpoint below.
+                SafeLog.Try(
+                    (Logger: _logger, Error: saveFailure, FlowId, Step: name),
+                    static s => s.Logger.LogDebug(s.Error, "Flow {FlowId} step '{Step}' could not checkpoint its claimed response under the lease; falling back to the lease-less checkpoint.", s.FlowId, s.Step));
+            }
+        }
+
+        await CheckpointReceivedWithoutLeaseAsync(name, checkpoint, new HeldOutcome(resultJson), correlationId, once: false).ConfigureAwait(false);
+        if (_endedRun is not null)
+            throw _endedRun;
+        _lease.ThrowIfLost(cause);
         return received;
     }
 
@@ -1911,6 +2238,119 @@ internal sealed class DurableFlowContext : IDurableFlowContext
             return false;
         }
     }
+
+    /// <summary>
+    /// The recovery registrations this run has under a step's correlation id. A process that died in the
+    /// wait, or handed it over, leaves its registration behind for the answer. The next execution
+    /// registers anew, and nothing took the old one away: it stayed until it expired, and a day later the
+    /// recovery health check reported a stuck flow that had long finished. (An id derived from the step
+    /// would replace the old registration by itself; but then an execution that has lost the run would,
+    /// as it clears up, delete the registration of the one that has it.)
+    /// <para>
+    /// An execution that takes a wait up again asks before it registers, so its own is not among them.
+    /// Only registrations with this run's own recovery callback count, whoever else may listen on the id.
+    /// Best effort, like the removal: a leftover is a false alarm, not a loss.
+    /// </para>
+    /// </summary>
+    private async Task<IReadOnlyCollection<Guid>?> FindRegistrationsAsync(string correlationId, string stepName)
+    {
+        if (_recoverableSubscriber is null || _recoveryStates is null)
+            return null;
+
+        try
+        {
+            if (_recoveryStates() is not { } store)
+                return null;
+
+            var stored = await BoundedCall.RunAsync(
+                token => store.GetAllAsync(correlationId, token),
+                RegistrationCallLimit,
+                "Reading the step's recovery registrations",
+                _lease.LostToken,
+                _timeProvider).ConfigureAwait(false);
+            List<Guid>? earlier = null;
+            foreach (var registration in stored)
+            {
+                if (RecoversThisRun(registration.ResumeCallback))
+                    (earlier ??= []).Add(registration.RegistrationId);
+            }
+
+            return earlier;
+        }
+        catch (Exception ex)
+        {
+            LogRegistrationsLeftBehind(ex, stepName, correlationId);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Clears away what is registered under an id on which its step has faulted: the step restarts under
+    /// a new one, and no waiter is left to do it.
+    /// </summary>
+    private async Task RetireRegistrationsAsync(string correlationId, string stepName)
+        => await RemoveRegistrationsAsync(
+            correlationId,
+            await FindRegistrationsAsync(correlationId, stepName).ConfigureAwait(false),
+            stepName).ConfigureAwait(false);
+
+    /// <summary>Removes what <see cref="FindRegistrationsAsync"/> found, once nothing depends on it any more.</summary>
+    private async Task RemoveRegistrationsAsync(string correlationId, IReadOnlyCollection<Guid>? registrations, string stepName)
+    {
+        // An execution that has lost the run by now may be looking at the new holder's registration.
+        if (registrations is not { Count: > 0 } || _lease.IsLost)
+            return;
+
+        try
+        {
+            await BoundedCall.RunAsync(
+                async token =>
+                {
+                    var store = _recoveryStates!()!;
+                    if (store is IRecoveryStateBatchDeletion batch)
+                    {
+                        await batch.TryDeleteManyAsync(correlationId, registrations, token).ConfigureAwait(false);
+                        return;
+                    }
+
+                    foreach (var registration in registrations)
+                        await store.TryDeleteAsync(correlationId, registration, token).ConfigureAwait(false);
+                },
+                RegistrationCallLimit,
+                "Removing the step's earlier recovery registrations",
+                _lease.LostToken,
+                _timeProvider).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            LogRegistrationsLeftBehind(ex, stepName, correlationId);
+        }
+    }
+
+    /// <summary>How long a wait that is being taken up lets the recovery store take over its old registrations.</summary>
+    private static readonly TimeSpan RegistrationCallLimit = TimeSpan.FromSeconds(10);
+
+    private void LogRegistrationsLeftBehind(Exception error, string stepName, string correlationId)
+        => SafeLog.Try(
+            (Logger: _logger, Error: error, FlowId, Step: stepName, CorrelationId: correlationId),
+            static s => s.Logger.LogDebug(
+                s.Error,
+                "Flow {FlowId} could not clear away what earlier executions of step '{Step}' registered under correlationId {CorrelationId}; it expires by itself.",
+                s.FlowId, s.Step, s.CorrelationId));
+
+    /// <summary>
+    /// Whether <paramref name="callback"/> is the one <see cref="CreateWaiterAsync"/> registers for this
+    /// run. The flow id is a string in memory and a <see cref="JsonElement"/> once a store has kept it.
+    /// </summary>
+    private bool RecoversThisRun(ReflectionCallDto? callback)
+        => callback is { MethodName: nameof(IDurableFlowExecutor.RecoverAsync), Params: [{ Placeholder: null, Value: { } flowId }, ..] }
+            && string.Equals(callback.ServiceInterfaceFullName, typeof(IDurableFlowExecutor).FullName, StringComparison.Ordinal)
+            && flowId switch
+            {
+                string text => string.Equals(text, FlowId, StringComparison.Ordinal),
+                JsonElement { ValueKind: JsonValueKind.String } json => json.ValueEquals(FlowId),
+                _ => false
+            };
 
     private async Task<IAsyncResponseWaiter<TResponse>> CreateWaiterAsync<TResponse>(
         string correlationId,
@@ -2032,8 +2472,33 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         return furthest;
     }
 
+    /// <summary>Notes that the running step call returns the result of <paramref name="name"/>.</summary>
     private void MarkStepReturned(string name)
-        => (_returnedSteps ??= new HashSet<string>(StringComparer.Ordinal)).Add(name);
+    {
+        // The second only for a call whose caller has suppressed the flow of the execution context.
+        var call = ActiveStepOwner.Value ?? Volatile.Read(ref _innermostStep)!;
+        call.Returned = true;
+        lock (_returnedSteps)
+            _returnedSteps[name] = call;
+    }
+
+    /// <summary>
+    /// Frees the names of the steps that returned inside <paramref name="failed"/>, a call that ends
+    /// with an exception. Flow code may try that step again, and its body then calls the same steps
+    /// again: they answer from their checkpoints, as they do in the next execution. Refused as used
+    /// twice, they failed every retry before it reached the call that had failed.
+    /// </summary>
+    private void ForgetStepsInside(StepToken failed)
+    {
+        lock (_returnedSteps)
+        {
+            foreach (var (name, call) in _returnedSteps)
+            {
+                if (call.IsInside(failed))
+                    _returnedSteps.Remove(name);
+            }
+        }
+    }
 
     /// <summary>
     /// Marks a step call in flight for its whole duration. A flow body is sequential by contract
@@ -2084,12 +2549,38 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         public StepToken? Parent { get; } = parent;
 
         public volatile bool Done;
+
+        /// <summary>Whether the call returned its step's result; one that has ended without it threw.</summary>
+        public volatile bool Returned;
+
+        /// <summary>The name of the awaited step whose trigger this call is running at the moment.</summary>
+        public volatile string? Triggering;
+
+        /// <summary>Whether that trigger was about to suspend the run (see <see cref="ThrowIfInTrigger"/>).</summary>
+        public volatile bool TriggerRefused;
+
+        /// <summary>Whether this call was made from the body of <paramref name="call"/>, at any depth.</summary>
+        public bool IsInside(StepToken call)
+        {
+            for (var outer = Parent; outer is not null; outer = outer.Parent)
+            {
+                if (ReferenceEquals(outer, call))
+                    return true;
+            }
+
+            return false;
+        }
     }
 
     private readonly struct StepScope(DurableFlowContext owner, StepToken token) : IDisposable
     {
+        public StepToken Call => token;
+
         public void Dispose()
         {
+            if (!token.Returned)
+                owner.ForgetStepsInside(token);
+
             token.Done = true;
 
             // Pop every finished call off the top: normally just this one, but a nested call that
@@ -2103,11 +2594,57 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     {
         // A committed park first: it released the lease on purpose (see ParkAsync), so the lease
         // check below would misreport it as a takeover.
-        if (_suspended)
-            throw new DurableFlowSuspendedException(_state.LastMessage ?? $"Flow {FlowId} is suspended.");
+        if (_suspended is { } parked)
+            throw new DurableFlowSuspendedException(parked);
         _lease.ThrowIfLost();
-        _parkFailure?.Throw();
+        // Before the failure: a hand-over at host stop that fails on an ancestor's ledger leaves both,
+        // and the delivery is handed back.
         _interrupted?.Throw();
+        _engineFailure?.Throw();
+    }
+
+    /// <summary>
+    /// Runs a call that the engine makes on its own account while a step has yet to be decided: it reads
+    /// or creates a child's ledger, keeps an ancestor's alive, settles a cancelled write of this run's, or
+    /// takes a wait up again whose request is out. (A failed write of this run's own ledger costs the
+    /// lease instead, which is just as final.) The failure of such a call says nothing about the step, but
+    /// it reached flow code with the run still held, where the documented compensation took it for one: a
+    /// healthy run was refunded and failed for good. So it is kept (<see cref="_engineFailure"/>), and the
+    /// attempt ends as the retriable failure it is. A cancellation by the caller is not kept, nor is a run
+    /// that fails by design (<see cref="DurableFlowFailedException"/>).
+    /// </summary>
+    private async Task<T> AsEngineAsync<T>(Func<Task<T>> call, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await call().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
+        {
+            // Judged by the token, not the type: some drivers report the caller's cancellation as an
+            // error of their own, which would read as a failed step.
+            throw new OperationCanceledException($"The call on behalf of durable flow '{FlowId}' was cancelled by its caller.", ex, cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not (DurableFlowFailedException or DurableFlowLeaseLostException))
+        {
+            _engineFailure = ExceptionDispatchInfo.Capture(ex);
+            throw;
+        }
+    }
+
+    /// <summary>Settles a checkpoint that its caller cancelled mid-write, if there is one (see <see cref="FlowExecutionLease.ResolveUncertainSaveAsync"/>).</summary>
+    private Task SettleUncertainSaveAsync()
+    {
+        var settled = _lease.ResolveUncertainSaveAsync(_state);
+        return settled.IsCompletedSuccessfully
+            ? Task.CompletedTask
+            : AsEngineAsync(
+                async () =>
+                {
+                    await settled.ConfigureAwait(false);
+                    return true;
+                },
+                CancellationToken.None);
     }
 
     /// <summary>
@@ -2213,9 +2750,13 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         // A name that already RETURNED in this execution is being used for a second step. The
         // checkpoint is keyed by name alone, so the second use would be answered from the first
         // one's memo: a step inside a loop ran its first iteration and silently skipped the rest,
-        // returning iteration one's result every time. A step that THREW is not recorded, so
-        // retrying it under its name within one execution keeps working.
-        if (_returnedSteps is not null && _returnedSteps.Contains(name))
+        // returning iteration one's result every time. A step that THREW is not recorded, nor are the
+        // steps inside it (see ForgetStepsInside), so retrying it under its name within one execution
+        // keeps working.
+        bool returned;
+        lock (_returnedSteps)
+            returned = _returnedSteps.ContainsKey(name);
+        if (returned)
         {
             throw new InvalidOperationException(
                 $"Step name '{name}' was already used in this execution of flow '{FlowId}'. Checkpoints are keyed by step name, so a second " +
@@ -2288,13 +2829,26 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     }
 
     /// <summary>
-    /// Persists a response that was already claimed and acked by the channel when this execution's
-    /// lease had ALREADY been lost — the one case where a lease-fenced write is impossible but the
-    /// payload exists nowhere else. Uses the same lease-less compare-and-swap the recovery
-    /// dispatcher uses, and re-reads the ledger so it mutates whatever the new owner wrote rather
-    /// than clobbering it. Best-effort by construction: on a conflict or an absent ledger the step
-    /// simply restarts, which is the pre-existing behavior — but on the common path the response
-    /// survives instead of being dropped.
+    /// Stores a response that was already claimed and acked by the channel when this execution's lease
+    /// had ALREADY been lost — the one case where a lease-fenced write is impossible but the payload
+    /// exists nowhere else. Uses the same lease-less compare-and-swap the recovery dispatcher uses, and
+    /// re-reads the ledger so it mutates whatever the new owner wrote rather than clobbering it.
+    /// <para>
+    /// The usual reason for the lost lease is a store that is down for a moment, so a failed attempt is
+    /// repeated, with growing gaps of at most <see cref="MaxHeldResponseRetryDelay"/>: until the response
+    /// is stored, until the ledger shows that the step does not wait for this id any more, or until the
+    /// step's own deadline, after which the next execution restarts the step whatever is stored now. A
+    /// host stop gets one last attempt. Given up at the first failure, the response was gone although the
+    /// store was back a moment later, and the step waited out its whole timeout for an id that had been
+    /// answered.
+    /// </para>
+    /// <para>
+    /// A response the store can never take (<see cref="CanNeverSucceed"/>) is not offered again. It ends the
+    /// run instead: a restarted step would repeat a remote operation that has succeeded, and bring the same
+    /// response, once per delivery. A step that has failed (<see cref="RecordStepFailureAsync"/>) is marked as
+    /// faulted, and restarts. Both only while nobody else has written the ledger: an execution that has taken
+    /// the run over may be waiting for the same id in good health.
+    /// </para>
     /// <para>
     /// Fenced to THIS attempt, exactly as <c>DurableFlowExecutor.RecoverAsync</c> fences a recovered
     /// payload: the reloaded step must still be pending on <paramref name="correlationId"/> and the
@@ -2306,119 +2860,315 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     /// discarded with a warning; the newer attempt's own response is the one that counts.
     /// </para>
     /// </summary>
-    private async Task CheckpointReceivedWithoutLeaseAsync<T>(
+    /// <param name="name">The step.</param>
+    /// <param name="step">Its in-memory checkpoint, which takes the outcome over.</param>
+    /// <param name="held">What there is to record.</param>
+    /// <param name="correlationId">The id the step waits for.</param>
+    /// <param name="once">Whether nothing was sent under the id. There is nothing in hand then, and one attempt is enough.</param>
+    private async Task CheckpointReceivedWithoutLeaseAsync(
         string name,
         FlowStepState step,
-        T received,
-        string correlationId)
+        HeldOutcome held,
+        string correlationId,
+        bool once)
     {
-        var resultJson = AsyncResponseJson.Serialize(received);
+        // One stamp for all attempts: it tells a write of this execution's from anybody else's.
         var completedAtUtc = UtcNow;
-        var applied = false;
-        string? skipReason = null;
+        var giveUpAtUtc = step.AwaitDeadlineUtc ?? FlowStateRetention.AddSaturating(completedAtUtc, _options.StateExpiry);
+        var failures = 0;
+
+        // The latest revision that this execution can have written: the one it knows, or one more with a
+        // breadcrumb in doubt. (Its id was made here, so a ledger that has the id has taken that save.)
+        var ownRevision = _state.Revision + (once ? 1 : 0);
+        while (true)
+        {
+            // Asked before the attempt: a stop that comes while it runs still leaves the last one.
+            var last = once || _hostStopping.IsCancellationRequested;
+            try
+            {
+                var write = await BoundedCall.RunAsync(
+                    token => WriteHeldOutcomeAsync(name, held, ownRevision, correlationId, completedAtUtc, token),
+                    last ? LastHeldResponseWriteLimit : HeldResponseWriteLimit,
+                    "Storing the outcome of an awaited step",
+                    last ? CancellationToken.None : _hostStopping,
+                    _timeProvider).ConfigureAwait(false);
+
+                if (write.Written is { } written)
+                    WarnIfWriteCrossedLedgerWarning(_logger, _options, written, write.SizeBefore);
+                if (write.Stored)
+                    AdoptHeldOutcome(name, step, held, correlationId, completedAtUtc);
+                else
+                    LogHeldOutcomeDropped(name, correlationId, write.Refusal, isResponse: held.Fault is null);
+                return;
+            }
+            catch (Exception ex) when (held.ResultJson is not null && CanNeverSucceed(ex))
+            {
+                held = new HeldOutcome(Unstorable: ex);
+                continue;
+            }
+            catch (Exception ex)
+            {
+                if (last || UtcNow >= giveUpAtUtc || CanNeverSucceed(ex))
+                {
+                    LogHeldOutcomeLost(held.Unstorable ?? ex, name, correlationId, giveUpAtUtc, isResponse: held.Fault is null, once);
+                    return;
+                }
+
+                // The first failure is worth a warning, not one line per attempt of a long outage.
+                SafeLog.Try(
+                    (Logger: _logger, Error: ex, FlowId, Step: name, CorrelationId: correlationId, First: failures++ == 0),
+                    static s => s.Logger.Log(
+                        s.First ? LogLevel.Warning : LogLevel.Debug,
+                        s.Error,
+                        "Flow {FlowId} holds a response for step '{Step}' (correlationId {CorrelationId}) that the flow store did not take; trying again until it is stored or the step's time is up.",
+                        s.FlowId, s.Step, s.CorrelationId));
+            }
+
+            await EngineGuardTimers.Delay(
+                AsyncResponseRetry.Backoff(failures, HeldResponseRetryBaseDelay, MaxHeldResponseRetryDelay),
+                _timeProvider,
+                _hostStopping).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private static readonly TimeSpan HeldResponseRetryBaseDelay = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>The longest gap between two attempts to store a response that this execution holds.</summary>
+    private static readonly TimeSpan MaxHeldResponseRetryDelay = TimeSpan.FromSeconds(10);
+
+    /// <summary>The time limit of one attempt, against a store that never answers.</summary>
+    private static readonly TimeSpan HeldResponseWriteLimit = FlowExecutionLease.DisposeJoinLimit;
+
+    /// <summary>The time limit of the last attempt, which a stopping host waits for.</summary>
+    private static readonly TimeSpan LastHeldResponseWriteLimit = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Whether a write that failed like this fails every time: the ledger would be too large or cannot be
+    /// read by this build, or the store rejects what it is given. Not that something has been disposed: a
+    /// driver says so of a server that leaves a cluster, too, and a store that is really gone goes with a
+    /// stopping host.
+    /// </summary>
+    private static bool CanNeverSucceed(Exception ex)
+        => ex is FlowStateTooLargeException or FlowStateUnreadableException or ArgumentException;
+
+    /// <summary>What an execution that has lost its lease has to record for an awaited step. One of the three is set.</summary>
+    /// <param name="ResultJson">The response, as the ledger stores it.</param>
+    /// <param name="Fault">What the step has failed with. It is marked as faulted, and restarts.</param>
+    /// <param name="Unstorable">Why the response can never be stored. That ends the run.</param>
+    internal sealed record HeldOutcome(string? ResultJson = null, Exception? Fault = null, Exception? Unstorable = null);
+
+    /// <summary>
+    /// What the ledger of a run says that has ended because the response to <paramref name="step"/> can never
+    /// be stored.
+    /// </summary>
+    internal static string NeverStorable(string step, Exception reason)
+        => FlowLedgerText.Cap(
+            // The store's own words for the reason: a limit that is not its option's, like MySQL's, says how it is lifted.
+            $"Step '{step}' has received a response that can never be stored. The run ends here, because sending the request again would " +
+            $"repeat the remote operation and bring the same response. {FlowLedgerText.Describe(reason)}");
+
+    /// <summary>What one attempt to store a held response came to.</summary>
+    /// <param name="Stored">Whether the ledger holds it (or, for one that cannot be stored, the mark) now.</param>
+    /// <param name="Written">The ledger as this attempt wrote it, or <c>null</c> when it wrote nothing.</param>
+    /// <param name="SizeBefore">The ledger's size before that write.</param>
+    /// <param name="Refusal">Why the response is of no use any more, when it is not stored.</param>
+    private sealed record HeldResponseWrite(bool Stored, FlowState? Written, long SizeBefore, string? Refusal);
+
+    /// <summary>
+    /// One attempt to record <paramref name="held"/>; anything but a response only up to
+    /// <paramref name="ownRevision"/> of the ledger. All it changes is its own: an attempt that was given up
+    /// on may still be running beside the next one.
+    /// </summary>
+    private async Task<HeldResponseWrite> WriteHeldOutcomeAsync(
+        string name,
+        HeldOutcome held,
+        long ownRevision,
+        string correlationId,
+        DateTime completedAtUtc,
+        CancellationToken cancellationToken)
+    {
+        using var outside = LeaveAmbientTransaction();
+        var stored = false;
         FlowState? written = null;
         long sizeBefore = 0;
+        string? refusal = null;
 
-        try
+        bool Apply(FlowState state)
         {
-            var found = await FlowStateConcurrency.MutateAsync(
-                _store,
-                FlowId,
-                _options.StateExpiry,
-                _timeProvider,
-                state =>
-                {
-                    applied = false;
-                    skipReason = null;
+            stored = false;
+            written = null;
+            refusal = null;
 
-                    // Same eligibility as RecoverAsync: Suspended runs still take the checkpoint
-                    // (an operator parked the run; the payload exists nowhere else and un-parking
-                    // replays from it), terminal runs never do.
-                    if (state.Status is not (FlowRunStatus.Running or FlowRunStatus.Suspended))
-                    {
-                        skipReason = $"the run is {state.Status}";
-                        return false;
-                    }
-
-                    if (state.Steps is not { } steps || !steps.TryGetValue(name, out var current))
-                    {
-                        skipReason = "the step no longer exists in the ledger";
-                        return false;
-                    }
-
-                    if (current.Completed)
-                    {
-                        skipReason = "the step is already completed";
-                        return false;
-                    }
-
-                    if (!IsAwaitingResponse(current, correlationId))
-                    {
-                        skipReason = current.PendingCorrelationId is null
-                            ? "the step is no longer pending on any correlation id"
-                            : !string.Equals(current.PendingCorrelationId, correlationId, StringComparison.Ordinal)
-                                ? "the step is pending on a newer correlation id (a takeover re-triggered it)"
-                                : "the step faulted on this correlation id (a takeover timed it out), so it restarts fresh and flow code may already have acted on the fault";
-                        return false;
-                    }
-
-                    sizeBefore = FlowStateSize.Take(state);
-                    current.Completed = true;
-                    current.ResultJson = resultJson;
-                    current.PendingCorrelationId = null;
-                    current.PendingPayloadTypeFullName = null;
-                    current.Faulted = false;
-                    current.CompletedAtUtc = completedAtUtc;
-                    state.LastMessage = $"Step '{name}' completed (checkpointed after the execution lease was lost).";
-                    written = state;
-                    applied = true;
-                    return true;
-                },
-                CancellationToken.None).ConfigureAwait(false);
-
-            // Guarded: a throwing logging provider must neither hide the takeover signal the caller
-            // raises next nor skip marking the checkpointed step completed below.
-            if (applied)
+            // Same eligibility as RecoverAsync: Suspended runs still take the checkpoint
+            // (an operator parked the run; the payload exists nowhere else and un-parking
+            // replays from it), terminal runs never do.
+            if (state.Status is not (FlowRunStatus.Running or FlowRunStatus.Suspended))
             {
-                SafeLog.Try(() =>
-                {
-                    WarnIfWriteCrossedLedgerWarning(_logger, _options, written!, sizeBefore);
-                    _logger.LogWarning(
-                        "Flow {FlowId} lost its execution lease while step '{Step}' held a claimed response for correlationId {CorrelationId}; the response was checkpointed without the lease so the takeover resumes from it.",
-                        FlowId,
-                        name,
-                        correlationId);
-                });
+                refusal = $"the run is {state.Status}";
+                return false;
+            }
+
+            if (state.Steps is not { } steps || !steps.TryGetValue(name, out var current))
+            {
+                refusal = "the step no longer exists in the ledger";
+                return false;
+            }
+
+            if (current.Completed)
+            {
+                // An earlier attempt whose reply was lost may have written this.
+                stored = current.CompletedAtUtc == completedAtUtc && string.Equals(current.ResultJson, held.ResultJson, StringComparison.Ordinal);
+                refusal = "the step is already completed";
+                return false;
+            }
+
+            if (!IsAwaitingResponse(current, correlationId))
+            {
+                // Faulted on this id is what the mark is for, whoever set it.
+                stored = held.Fault is not null && current.Faulted && string.Equals(current.PendingCorrelationId, correlationId, StringComparison.Ordinal);
+                refusal = current.PendingCorrelationId is null
+                    ? "the step is no longer pending on any correlation id"
+                    : !string.Equals(current.PendingCorrelationId, correlationId, StringComparison.Ordinal)
+                        ? "the step is pending on a newer correlation id (a takeover re-triggered it)"
+                        : "the step faulted on this correlation id (a takeover timed it out), so it restarts fresh and flow code may already have acted on the fault";
+                return false;
+            }
+
+            if (held.ResultJson is null && state.Revision > ownRevision)
+            {
+                refusal = "another execution has the run by now";
+                return false;
+            }
+
+            sizeBefore = FlowStateSize.Take(state);
+            if (held.ResultJson is not null)
+            {
+                current.Completed = true;
+                current.ResultJson = held.ResultJson;
+                current.PendingCorrelationId = null;
+                current.PendingPayloadTypeFullName = null;
+                current.Faulted = false;
+                current.CompletedAtUtc = completedAtUtc;
+                state.LastMessage = $"Step '{name}' completed (checkpointed after the execution lease was lost).";
+            }
+            else if (held.Fault is { } fault)
+            {
+                current.Faulted = true;
+                current.Message = FlowLedgerText.Describe(fault);
+                state.LastMessage = $"Step '{name}' failed and restarts.";
             }
             else
             {
-                SafeLog.Try(() => _logger.LogWarning(
-                    "Flow {FlowId} lost its execution lease while step '{Step}' held a claimed response for correlationId {CorrelationId}; the response was discarded because {Reason}.",
-                    FlowId,
-                    name,
-                    correlationId,
-                    found ? skipReason : "the ledger no longer exists"));
+                current.Faulted = true;
+                current.Message = "Its response can never be stored.";
+                state.Status = FlowRunStatus.Failed;
+                state.LastMessage = NeverStorable(name, held.Unstorable!);
             }
+
+            stored = true;
+            written = state;
+            return true;
         }
-        catch (Exception ex)
+
+        var found = await FlowStateConcurrency.MutateAsync(_store, FlowId, _options.StateExpiry, _timeProvider, Apply, cancellationToken).ConfigureAwait(false);
+
+        // To let the response go writes nothing, so no fence corrects a stale read behind it: looked at
+        // again, currently, as RecoverAsync does.
+        if (found && !stored)
         {
-            // The takeover signal is raised by the caller regardless; losing this write only means
-            // the step restarts as it did before.
-            SafeLog.Try(() => _logger.LogError(
-                ex,
-                "Flow {FlowId} could not checkpoint the claimed response for step '{Step}' after losing its execution lease; the step will restart.",
-                FlowId,
-                name));
+            found = await FlowStateConcurrency.MutateAsync(
+                new CurrentReadFlowStateStore(_store), FlowId, _options.StateExpiry, _timeProvider, Apply, cancellationToken).ConfigureAwait(false);
         }
 
-        if (!applied)
-            return;
+        return new HeldResponseWrite(found && stored, written, sizeBefore, found ? refusal : "the ledger no longer exists");
+    }
 
-        step.Completed = true;
-        step.ResultJson = resultJson;
-        step.PendingCorrelationId = null;
-        step.PendingPayloadTypeFullName = null;
-        step.CompletedAtUtc = completedAtUtc;
+    // What becomes of a held response is logged guarded: a throwing logging provider must neither hide the
+    // takeover signal the caller raises next nor keep the in-memory checkpoint from following the stored one.
+
+    private void LogHeldOutcomeLost(Exception error, string name, string correlationId, DateTime waitsUntilUtc, bool isResponse, bool once)
+    {
+        if (isResponse)
+        {
+            SafeLog.Try(() => _logger.LogError(
+                error,
+                "Flow {FlowId} could not store the response it had received for step '{Step}' (correlationId {CorrelationId}), and it is lost. The step goes on waiting for that id until {Deadline:O}; only then is its request sent again.",
+                FlowId,
+                name,
+                correlationId,
+                waitsUntilUtc));
+            return;
+        }
+
+        // A breadcrumb that could not be saved is mostly not there, and then nothing waits.
+        SafeLog.Try(() => _logger.Log(
+            once ? LogLevel.Warning : LogLevel.Error,
+            error,
+            "Flow {FlowId} could not record that step '{Step}' has failed (correlationId {CorrelationId}). If the ledger shows it waiting for that id, it goes on waiting until {Deadline:O}; only then is its request sent again.",
+            FlowId,
+            name,
+            correlationId,
+            waitsUntilUtc));
+    }
+
+    private void LogHeldOutcomeDropped(string name, string correlationId, string? reason, bool isResponse)
+    {
+        if (isResponse)
+        {
+            SafeLog.Try(() => _logger.LogWarning(
+                "Flow {FlowId} lost its execution lease while step '{Step}' held a claimed response for correlationId {CorrelationId}; the response was discarded because {Reason}.",
+                FlowId,
+                name,
+                correlationId,
+                reason));
+            return;
+        }
+
+        SafeLog.Try(() => _logger.LogDebug(
+            "Flow {FlowId} did not record without its execution lease that step '{Step}' has failed (correlationId {CorrelationId}), because {Reason}.",
+            FlowId,
+            name,
+            correlationId,
+            reason));
+    }
+
+    /// <summary>Says what has been recorded without the lease, and brings the in-memory checkpoint in line.</summary>
+    private void AdoptHeldOutcome(string name, FlowStepState step, HeldOutcome held, string correlationId, DateTime completedAtUtc)
+    {
+        if (held.ResultJson is { } resultJson)
+        {
+            SafeLog.Try(() => _logger.LogWarning(
+                "Flow {FlowId} lost its execution lease while step '{Step}' held a claimed response for correlationId {CorrelationId}; the response was checkpointed without the lease so the takeover resumes from it.",
+                FlowId,
+                name,
+                correlationId));
+            step.Completed = true;
+            step.ResultJson = resultJson;
+            step.PendingCorrelationId = null;
+            step.PendingPayloadTypeFullName = null;
+            step.CompletedAtUtc = completedAtUtc;
+            return;
+        }
+
+        step.Faulted = true;
+        if (held.Fault is { } fault)
+        {
+            SafeLog.Try(() => _logger.LogWarning(
+                fault,
+                "Flow {FlowId} lost its execution lease before it could record that step '{Step}' had failed (correlationId {CorrelationId}); the step was marked as faulted without the lease, so the next execution sends its request again.",
+                FlowId,
+                name,
+                correlationId));
+            return;
+        }
+
+        _endedRun = new DurableFlowFailedException(NeverStorable(name, held.Unstorable!), held.Unstorable!);
+        SafeLog.Try(() => _logger.LogError(
+            held.Unstorable,
+            "Flow {FlowId} has received a response for step '{Step}' (correlationId {CorrelationId}) that can never be stored. The run ends as failed: sending the request again would repeat the remote operation and bring the same response.",
+            FlowId,
+            name,
+            correlationId));
     }
 
     /// <summary>
@@ -2429,15 +3179,16 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     /// </summary>
     internal Task FlushProgressAsync()
     {
-        // The body returned normally although a park failed — flow code swallowed the throw. The
-        // run is neither finished nor parked, so the executor must not mark it Succeeded: the
-        // failure surfaces here, where the executor awaits the body's outcome.
-        if (_parkFailure is { } failure)
-            return Task.FromException(failure.SourceException);
-
-        // Likewise a swallowed host-stop interruption: the timer it left is unfinished.
+        // The body returned normally although host stop interrupted a wait and flow code swallowed the
+        // throw: the wait is unfinished, so the executor must not mark the run Succeeded. The
+        // interruption surfaces here, where the executor awaits the body's outcome.
         if (_interrupted is { } interrupted)
             return Task.FromException(interrupted.SourceException);
+
+        // Likewise a swallowed park that failed, or another failure of the engine's own work: the step
+        // it left is undecided.
+        if (_engineFailure is { } failure)
+            return Task.FromException(failure.SourceException);
 
         return Task.CompletedTask;
     }
@@ -2601,15 +3352,17 @@ internal sealed class DurableFlowContext : IDurableFlowContext
             threshold);
 
     /// <summary>
-    /// The awaited step's wait: ended by the response, the caller's token, or lease loss — but
-    /// deliberately NOT by host stop (unlike <see cref="WaitInProcessAsync"/>). An exit with the
-    /// lease still held disposes the waiter (see <see cref="EndWaitAsync"/>), and that deletes its
-    /// lost-subscriber recovery registration on every channel. ApplicationStopping fires before
-    /// any hosted service stops, so ending the wait there replaced the channel's own shutdown —
-    /// which cancels its waiters but KEEPS their registrations — with the path that deletes them:
-    /// a response landing during the deploy's downtime then found neither a subscriber nor a
-    /// registration and was dropped, and the restarted run re-attached to a consumed correlation
-    /// id, waited out its deadline and re-sent the request. The channel's shutdown ends the wait.
+    /// The awaited step's wait: ended by the response, the caller's token, lease loss, or, with
+    /// <paramref name="endsAtHostStop"/>, a moment after the host has begun to stop (see
+    /// <see cref="DurableFlowExecutor.HandOverDue"/>). The caller then hands the wait over to a fresh
+    /// delivery, like a timer's (<see cref="HandOverAtHostStopAsync"/>). Held until the process died instead, the delivery
+    /// came back as a failed attempt at every deploy, and a step that outlived as many deploys as the
+    /// transport allows attempts lost the run's only wake-up: its timeout never fired.
+    /// <para>
+    /// Without <paramref name="endsAtHostStop"/> the wait goes on until the channel shuts down: nothing
+    /// would catch an answer that lands after it (see <see cref="HandsWaitsOver"/>), so giving it up early
+    /// could only lose one.
+    /// </para>
     /// <para>
     /// The answer can also turn up in the ledger. A channel that cannot reach this process for a moment
     /// (a dropped connection) hands the response to lost-subscriber recovery in another one. That
@@ -2627,10 +3380,14 @@ internal sealed class DurableFlowContext : IDurableFlowContext
         string name,
         FlowStepState checkpoint,
         bool keepsRecovery,
+        bool endsAtHostStop,
         Task responseTask,
         CancellationToken cancellationToken)
     {
-        using var ends = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lease.LostToken);
+        using var ends = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            _lease.LostToken,
+            endsAtHostStop ? _handOverDue : CancellationToken.None);
         var gap = FirstLedgerLook;
         while (true)
         {
@@ -2768,10 +3525,24 @@ internal sealed class DurableFlowContext : IDurableFlowContext
     private static TResult DeserializeResult<TResult>(string? resultJson)
         => resultJson is null ? default! : JsonSafety.SafeDeserialize<TResult>(resultJson)!;
 
-    /// <summary><see cref="DeserializeResult{TResult}"/> for a local step's result, which is stored with its public fields.</summary>
-    private static TResult ReadStepResult<TResult>(string? resultJson, out string? fieldsLost)
-    {
-        fieldsLost = null;
-        return resultJson is null ? default! : AsyncResponseJson.DeserializeFlowData<TResult>(resultJson, out fieldsLost)!;
-    }
+    /// <summary>A local step's result, which is stored with its public fields.</summary>
+    private static TResult ReadStepResult<TResult>(string resultJson, out string? fieldsLost)
+        => AsyncResponseJson.DeserializeFlowData<TResult>(resultJson, out fieldsLost)!;
+
+    /// <summary>The response a completed awaited step has stored.</summary>
+    private TResponse StoredResponse<TResponse>(string name, FlowStepState checkpoint)
+        => DeserializeResult<TResponse>(StoredResult(name, checkpoint, typeof(TResponse)));
+
+    /// <summary>
+    /// The stored result of a completed step, for a call that wants one. A result that is null is stored
+    /// as such, so a checkpoint without any was written by a step that had none: the flow was edited after
+    /// this run had passed it. Answered with a default value, the run went on with an empty id or a zero
+    /// that nobody had ever returned. An ordinary exception, not a terminal one: with the flow corrected,
+    /// the run goes on.
+    /// </summary>
+    private string StoredResult(string name, FlowStepState checkpoint, Type resultType)
+        => checkpoint.ResultJson ?? throw new InvalidOperationException(
+            $"Step '{name}' of flow '{FlowId}' has completed without a result, and the flow now asks it for a {resultType}. The step returned " +
+            "nothing when this run passed it. Give the step that returns the result a name of its own, so that it runs for this run too, or call " +
+            "this one without a result as before.");
 }

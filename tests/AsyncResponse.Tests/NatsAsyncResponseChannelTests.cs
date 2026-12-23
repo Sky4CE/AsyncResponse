@@ -1003,14 +1003,15 @@ public class NatsAsyncResponseChannelTests
 
         clock.Advance(TimeSpan.FromMinutes(11));
 
+        // Without the bound this would hang, so the guard can be long enough for the slowest machine.
         var fault = await Assert.ThrowsAsync<AsyncResponseIndeterminateDeliveryException>(
-            () => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(10)));
+            () => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(60)));
         Assert.Equal("corr-timeout-outage", fault.CorrelationId);
 
         try
         {
             // Still inside the outage: disposal completes without the reconnect.
-            await waiter.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            await waiter.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(60));
 
             Assert.Equal(1, Volatile.Read(ref deletes));
             Assert.Equal(1, _client.SubscriptionDisposeCount);

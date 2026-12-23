@@ -41,7 +41,7 @@ public sealed class Round68FlowStoreTests
 
         await ((IFlowStateStoreStartupProbe)store).VerifyConfigurationAsync(CancellationToken.None).WaitAsync(HangGuard);
 
-        Assert.Single(logger.Messages, message => message.Contains("could not read @@max_allowed_packet while the host started", StringComparison.Ordinal));
+        Assert.Single(logger.Messages, message => message.Contains("could not check its table while the host started", StringComparison.Ordinal));
     }
 
     /// <summary>The same for a start the host cancels: its token ends the wait, not the connection timeout.</summary>

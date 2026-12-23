@@ -12,7 +12,9 @@ public enum KafkaAckMode
     /// the dead-letter topic and its offset is committed so the partition keeps moving. While that
     /// produce keeps failing, the message's partition — and no other — waits at it: the produce is
     /// tried again with backoff, the handler is not run again, and each failure is logged at Error.
-    /// Messages are processed serially per partition. A handler still running after
+    /// Messages are processed serially per partition, and across the partitions of one replica too as
+    /// long as their handlers are quick: the subscriber waits for each one before it takes the next
+    /// message. A handler still running after
     /// <see cref="KafkaSubscriberOptions.DetachHandlerAfter"/> is detached: its partition is
     /// paused, the handler (retries included) runs on while the poll thread keeps polling — the
     /// consumer's other partitions, its <c>max.poll.interval.ms</c> liveness, and rebalance
@@ -26,8 +28,8 @@ public enum KafkaAckMode
     /// Commit the offset immediately after the message is accepted into a bounded in-process
     /// background queue. Handler failures are retried in-process, logged, reported through
     /// <see cref="KafkaSubscriberOptions.OnBackgroundFailure"/>, and dead-lettered when enabled
-    /// because the offset has already been committed. When the queue saturates, consumption is
-    /// paused on all assigned partitions until capacity frees.
+    /// because the offset has already been committed. When the queue stays full, consumption is
+    /// paused on all assigned partitions until half of it is free.
     /// </summary>
     AckAfterEnqueue = 1
 }
@@ -89,7 +91,8 @@ public sealed class KafkaSubscriberOptions
 
     /// <summary>
     /// Maximum time one poll waits for a message before the subscriber loop re-checks cancellation
-    /// and backpressure state. Default: <c>200ms</c>.
+    /// and backpressure state. A value above one second is polled in steps of one second, so that a stop
+    /// is noticed in time. Default: <c>200ms</c>.
     /// </summary>
     public TimeSpan PollTimeout { get; set; } = TimeSpan.FromMilliseconds(200);
 
@@ -114,7 +117,21 @@ public sealed class KafkaSubscriberOptions
     /// for different partitions run concurrently; a stop waits for them so their offsets are
     /// committed. <see cref="TimeSpan.Zero"/> detaches every handler immediately. Plus
     /// <see cref="PollTimeout"/> this is the poll thread's longest gap, and startup validation
-    /// requires it to fit within half of <see cref="MaxPollInterval"/>. Default: <c>1s</c>.
+    /// requires it to fit within half of <see cref="MaxPollInterval"/>.
+    /// <para>
+    /// This also decides how much of a replica's work runs at once. There is one poll thread, so jobs that
+    /// finish within the wait run one after another, however many partitions the replica has, and longer
+    /// ones start at most once per wait: eight partitions are busy only with jobs of eight times this
+    /// value or more. A lower value lets short jobs overlap. Its price is a paused partition for every
+    /// detached handler, for which the client throws away the messages it has already fetched, to fetch
+    /// them again afterwards.
+    /// </para>
+    /// <para>
+    /// In <see cref="KafkaAckMode.AckAfterEnqueue"/> mode it is how long the poll thread waits for a free slot
+    /// in a full background queue before it pauses all partitions, which costs the same kind of
+    /// repeated fetch; at most half of <see cref="MaxPollInterval"/> less <see cref="PollTimeout"/>.
+    /// </para>
+    /// Default: <c>1s</c>.
     /// </summary>
     public TimeSpan DetachHandlerAfter { get; set; } = TimeSpan.FromSeconds(1);
 
@@ -147,7 +164,12 @@ public sealed class KafkaSubscriberOptions
     /// means a single attempt before the message is dead-lettered and surfaced via
     /// <see cref="OnBackgroundFailure"/> (retrying a committed message forever wedged the
     /// background worker with no record). Attempts are counted per process delivery: a consumer
-    /// restart before the offset commit resets the count. Default: <c>5</c>.
+    /// restart before the offset commit resets the count. A durable flow's wake-up that finds the
+    /// flow still running on another replica, as after a rebalance, is tried again without counting. So
+    /// is, for up to four minutes, a response whose channel cannot tell yet whether its waiter is still
+    /// there, as for a while after an outage. After about ten seconds that response is written to the
+    /// end of its partition once more, so that the ones behind it do not wait. An application without
+    /// the right to write to its response topic keeps it where it is instead. Default: <c>5</c>.
     /// </summary>
     public int MaxDeliveryAttempts { get; set; } = 5;
 
@@ -156,9 +178,9 @@ public sealed class KafkaSubscriberOptions
 
     /// <summary>
     /// Maximum delay between in-process handler retry attempts. The retry ladder runs inside the
-    /// message's handler task — detached from the poll thread past <see cref="DetachHandlerAfter"/>
-    /// — so it stalls only that message's partition, never the consumer's group membership.
-    /// Default: <c>5s</c>.
+    /// message's handler task. Past <see cref="DetachHandlerAfter"/> it is detached from the poll thread
+    /// and stalls only that message's partition; until then the replica's other partitions wait too.
+    /// It never costs the consumer its group membership. Default: <c>5s</c>.
     /// </summary>
     public TimeSpan HandlerRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -184,12 +206,15 @@ public sealed class KafkaSubscriberOptions
 
     /// <summary>
     /// Maximum number of messages waiting in the background queue for
-    /// <see cref="KafkaAckMode.AckAfterEnqueue"/>. When full, partition consumption is paused
-    /// until capacity frees.
+    /// <see cref="KafkaAckMode.AckAfterEnqueue"/>. When it stays full for
+    /// <see cref="DetachHandlerAfter"/>, partition consumption is paused until half of it is free.
     /// </summary>
     public int BackgroundQueueCapacity { get; set; }
 
-    /// <summary>Maximum time to wait for queued/running background handlers while the hosted subscriber stops.</summary>
+    /// <summary>
+    /// Maximum time to wait for queued/running background handlers while the hosted subscriber stops. It
+    /// runs from the moment the stop begins; the consumer leaves its group beside it.
+    /// </summary>
     public TimeSpan BackgroundDrainTimeout { get; set; } = TimeSpan.FromSeconds(20);
 
     /// <summary>

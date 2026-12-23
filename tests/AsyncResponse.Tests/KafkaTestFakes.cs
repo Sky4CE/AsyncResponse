@@ -34,12 +34,13 @@ internal sealed class FakeKafkaProducerClient : IKafkaProducerClient
         string? key,
         byte[] payload,
         IReadOnlyList<KafkaTransportHeader> headers,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? partition = null)
     {
         if (PublishDelay is { } delay)
-            return DelayedPublishAsync(delay, topic, key, payload, headers, cancellationToken);
+            return DelayedPublishAsync(delay, topic, key, payload, headers, partition, cancellationToken);
 
-        return Record(topic, key, payload, headers);
+        return Record(topic, key, payload, headers, partition);
     }
 
     private async Task<KafkaPublishResult> DelayedPublishAsync(
@@ -48,17 +49,19 @@ internal sealed class FakeKafkaProducerClient : IKafkaProducerClient
         string? key,
         byte[] payload,
         IReadOnlyList<KafkaTransportHeader> headers,
+        int? partition,
         CancellationToken cancellationToken)
     {
         await delay(cancellationToken);
-        return await Record(topic, key, payload, headers);
+        return await Record(topic, key, payload, headers, partition);
     }
 
     private Task<KafkaPublishResult> Record(
         string topic,
         string? key,
         byte[] payload,
-        IReadOnlyList<KafkaTransportHeader> headers)
+        IReadOnlyList<KafkaTransportHeader> headers,
+        int? partition)
     {
         lock (_gate)
         {
@@ -68,7 +71,7 @@ internal sealed class FakeKafkaProducerClient : IKafkaProducerClient
             if (PublishException is not null)
                 throw PublishException;
 
-            Publishes.Add(new PublishCall(topic, key, Encoding.UTF8.GetString(payload), headers));
+            Publishes.Add(new PublishCall(topic, key, Encoding.UTF8.GetString(payload), headers, partition));
             return Task.FromResult(new KafkaPublishResult(topic, 0, ++_offset));
         }
     }
@@ -79,7 +82,8 @@ internal sealed class FakeKafkaProducerClient : IKafkaProducerClient
         string Topic,
         string? Key,
         string Payload,
-        IReadOnlyList<KafkaTransportHeader> Headers);
+        IReadOnlyList<KafkaTransportHeader> Headers,
+        int? Partition = null);
 
     internal static string? Header(IReadOnlyList<KafkaTransportHeader> headers, string name)
         => headers.Where(header => header.Key == name).Select(header => header.ValueUtf8).FirstOrDefault();

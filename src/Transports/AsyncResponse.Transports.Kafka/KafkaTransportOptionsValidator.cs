@@ -33,11 +33,13 @@ internal static class KafkaTransportOptionsValidator
     /// enforces only when the consumer is constructed: under the classic group protocol,
     /// <c>max.poll.interval.ms</c> must be at least <c>session.timeout.ms</c>. Construction happens
     /// inside the supervised subscriber loop, so a violation used to start the host cleanly and then
-    /// fail every attempt forever with nothing consumed.
+    /// fail every attempt forever with nothing consumed. Also for the settings the client accepts and
+    /// this transport cannot run with (<see cref="EnsureOffsetsAreCommitted"/>).
     /// </summary>
     internal static void EnsureConsumerConfigAccepted(KafkaAsyncResponseTransportOptions options, KafkaSubscriberRole role)
     {
         var config = KafkaConsumerClientFactory.BuildConfig(options, role);
+        EnsureOffsetsAreCommitted(config);
         if (config.GroupProtocol is Confluent.Kafka.GroupProtocol.Consumer)
             return; // KIP-848: the session timeout is broker-side, and librdkafka skips this check.
 
@@ -54,6 +56,104 @@ internal static class KafkaTransportOptionsValidator
                 $"SessionTimeoutMs through {nameof(KafkaAsyncResponseTransportOptions)}.{nameof(KafkaAsyncResponseTransportOptions.ConfigureConsumer)}.");
         }
     }
+
+    /// <summary>
+    /// Refuses the consumer settings that break the transport's offsets without any error: it stores the
+    /// offset of a message once the message is settled, and leaves the commits to the client.
+    /// </summary>
+    private static void EnsureOffsetsAreCommitted(Confluent.Kafka.ConsumerConfig config)
+    {
+        if (IsOff(config.Get("enable.auto.commit")))
+        {
+            throw Refused(
+                nameof(KafkaAsyncResponseTransportOptions.ConfigureConsumer),
+                "enable.auto.commit = false",
+                "the transport leaves every commit to the client, so nothing would ever be committed and each restart or rebalance would consume the whole topic again. " +
+                $"To commit less often, raise {nameof(KafkaAsyncResponseTransportOptions.OffsetCommitInterval)}");
+        }
+
+        if (config.Get("auto.commit.interval.ms") is { } interval && int.TryParse(interval, out var milliseconds) && milliseconds == 0)
+        {
+            throw Refused(
+                nameof(KafkaAsyncResponseTransportOptions.ConfigureConsumer),
+                "auto.commit.interval.ms = 0",
+                "that switches the client's periodic commit off, so a crash would run everything since the last rebalance again. " +
+                $"Set {nameof(KafkaAsyncResponseTransportOptions.OffsetCommitInterval)} instead");
+        }
+
+        // The client's own default is on.
+        if (!IsOff(config.Get("enable.auto.offset.store")))
+        {
+            throw Refused(
+                nameof(KafkaAsyncResponseTransportOptions.ConfigureConsumer),
+                "enable.auto.offset.store = true (the client's default, when it is cleared)",
+                "a message would then be committed as soon as it is handed out, so a crash would lose the one being handled, and the client would refuse the transport's own offsets. " +
+                "Leave it at false");
+        }
+    }
+
+    /// <summary>
+    /// Checks the producer configuration at startup. A <see cref="KafkaAsyncResponseTransportOptions.ConfigureProducer"/>
+    /// that throws is not reported here: it may only fail for now (a secret store that is not up yet), and
+    /// the first publish calls it again and does report it.
+    /// </summary>
+    internal static void EnsureProducerConfigAccepted(KafkaAsyncResponseTransportOptions options)
+    {
+        Confluent.Kafka.ProducerConfig config;
+        try
+        {
+            config = KafkaProducerClientAdapter.BuildConfig(options);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return;
+        }
+
+        EnsureProducerConfigAccepted(config);
+    }
+
+    /// <summary>
+    /// Refuses the producer settings under which a publish succeeds, or never ends, without the brokers'
+    /// confirmation. The transport stores a failed message's offset once its dead-letter copy is written,
+    /// so an unconfirmed copy that is lost takes the message with it.
+    /// </summary>
+    internal static void EnsureProducerConfigAccepted(Confluent.Kafka.ProducerConfig config)
+    {
+        if (IsOff(config.Get("dotnet.producer.enable.delivery.reports")))
+        {
+            throw Refused(
+                nameof(KafkaAsyncResponseTransportOptions.ConfigureProducer),
+                "dotnet.producer.enable.delivery.reports = false",
+                "every publish, and every dead-letter copy, would then count as written before any broker has it");
+        }
+
+        if (IsOff(config.Get("dotnet.producer.enable.background.poll")))
+        {
+            throw Refused(
+                nameof(KafkaAsyncResponseTransportOptions.ConfigureProducer),
+                "dotnet.producer.enable.background.poll = false",
+                "nothing would then receive the brokers' answers, and every publish would wait for ever");
+        }
+
+        // Two names of one setting. The package sets "acks", so the other one can only come from the
+        // hook, and the client takes the one that was set last.
+        var acks = config.Get("request.required.acks") is null ? "acks" : "request.required.acks";
+        if (config.Get(acks) is "0")
+        {
+            throw Refused(
+                nameof(KafkaAsyncResponseTransportOptions.ConfigureProducer),
+                $"{acks} = 0",
+                "the brokers would then not answer, and every publish, and every dead-letter copy, would count as written although it may be lost");
+        }
+    }
+
+    private static InvalidOperationException Refused(string hook, string setting, string consequence)
+        => new($"{nameof(KafkaAsyncResponseTransportOptions)}.{hook} sets {setting}, which this transport cannot run with: {consequence}.");
+
+    /// <summary>A boolean client setting that is off, in any of the spellings librdkafka reads.</summary>
+    private static bool IsOff(string? value)
+        => value is not null
+            && (value.Equals("false", StringComparison.OrdinalIgnoreCase) || value.Equals("f", StringComparison.OrdinalIgnoreCase) || value == "0");
 
     /// <summary>
     /// The Kafka client passes timeouts to librdkafka as 32-bit millisecond values

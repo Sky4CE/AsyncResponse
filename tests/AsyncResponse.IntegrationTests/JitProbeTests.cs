@@ -61,16 +61,20 @@ public sealed class JitProbeTests
     public void ForceJit_EveryAsyncResponseMethod_CompilesWithoutInvalidProgram()
     {
         var failures = new List<string>();
+        var compiled = new Dictionary<string, int>(StringComparer.Ordinal);
         var baseDir = AppContext.BaseDirectory;
         foreach (var path in Directory.GetFiles(baseDir, "AsyncResponse*.dll").OrderBy(p => p, StringComparer.Ordinal))
         {
+            var file = Path.GetFileName(path);
+            compiled[file] = 0;
             Assembly assembly;
             try
             {
                 assembly = Assembly.LoadFrom(path);
             }
-            catch
+            catch (Exception ex)
             {
+                failures.Add($"{file} cannot be loaded -- {ex.Message}");
                 continue;
             }
 
@@ -101,10 +105,12 @@ public sealed class JitProbeTests
                             if (closedMethod is null)
                                 continue;
                             RuntimeHelpers.PrepareMethod(closedMethod.MethodHandle);
+                            compiled[file]++;
                         }
                         else if (!method.ContainsGenericParameters)
                         {
                             RuntimeHelpers.PrepareMethod(method.MethodHandle);
+                            compiled[file]++;
                         }
                     }
                     catch (InvalidProgramException ex)
@@ -121,6 +127,10 @@ public sealed class JitProbeTests
         }
 
         Assert.Empty(failures);
+
+        // "No failures" is also what a probe that compiled nothing reports.
+        Assert.Contains("AsyncResponse.Core.dll", compiled.Keys);
+        Assert.All(compiled, assembly => Assert.True(assembly.Value > 0, $"no method of {assembly.Key} was compiled"));
     }
 
     private static Type[] SafeGetTypes(Assembly assembly)

@@ -24,9 +24,9 @@ namespace AsyncResponse.IntegrationTests;
 // everything else — oracle 2,180 MiB, the two SQL Servers ~1,328 MiB each, cosmos 1,031 MiB — so the
 // split is mostly about keeping those apart. Oracle and SQL Server are also capped in the AppHost.
 //
-//   data           8 containers,  9 apps, 428 tests   every database-backed test
-//   oracle-cosmos  2 containers,  0 apps,  17 tests   the two heavyweight stores, isolated
-//   brokers        5 containers, 10 apps,  69 tests   message brokers (all small)
+//   data           9 containers,  9 apps, 598 tests   every database-backed test
+//   oracle-cosmos  2 containers,  0 apps,  32 tests   the two heavyweight stores, isolated
+//   brokers        5 containers, 10 apps,  84 tests   message brokers (all small)
 //   cloud          4 containers,  4 apps,  18 tests   Service Bus + SQS emulators
 //
 // Tests needing no AppHost (in-memory suite, AOT publish gate, these guards) belong to no batch and
@@ -157,6 +157,7 @@ public sealed class DataBatchFixture : DriverOnlyBatchFixture
     protected override async ValueTask WireAsync()
     {
         await WireRedisConnectionStringAsync();
+        WireRedisClusterEndPoint();
         WireNatsConnectionString();
         WirePostgreSqlConnectionString();
         WireMySqlConnectionString();
@@ -219,7 +220,7 @@ public sealed class BrokersBatchFixture : IntegrationFixture
     {
         await WireRedisConnectionStringAsync();
         // The Redis-compatibility profile replaces this batch's fleet with Redis alone; CI filters the
-        // run to the two Redis classes, so nothing else in the batch is touched.
+        // run to the Redis classes, so nothing else in the batch is touched.
         if (string.Equals(Env("ASYNCRESPONSE_ITEST_PROFILE", ""), "redis-compat", StringComparison.OrdinalIgnoreCase))
         {
             var redisOnly = await WireAppsAsync("itest-app-redis", "itest-app-redis-early-ack");

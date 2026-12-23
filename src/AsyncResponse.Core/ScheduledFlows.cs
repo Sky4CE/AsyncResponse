@@ -22,8 +22,8 @@ public sealed class ScheduledFlowOptions
     /// ladder). The publish is the start's commit point, so such an occurrence has <em>no
     /// ledger</em> yet; a re-drive is the same idempotent start — it publishes the job, and the
     /// executor creates the run from it — and repeats at this interval until the job is published
-    /// or the run is seen to exist and to have executed (another replica started it). Default:
-    /// 30 seconds.
+    /// or the run is seen to exist and to have executed (another replica started it), for at most
+    /// <see cref="DurableFlowOptions.StateExpiry"/> after the occurrence was due. Default: 30 seconds.
     /// </summary>
     public TimeSpan RedriveInterval { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -53,6 +53,8 @@ internal sealed class ScheduledFlowRegistration
     public required string Name { get; init; }
     public required string CronExpression { get; init; }
     public required ScheduledFlowOptions Options { get; init; }
+    /// <summary>The flow's input type, for the startup validation; <c>null</c> skips it.</summary>
+    public Type? InputType { get; init; }
     public required Func<IDurableFlows, string, DateTimeOffset, CancellationToken, Task> StartOccurrenceAsync { get; init; }
 }
 
@@ -87,12 +89,20 @@ internal sealed class ScheduledFlowRegistration
 /// transit (an early-ACK worker subscriber, a broker that dropped it) and that nothing else will
 /// find.
 /// </para>
+/// <para>
+/// <b>An occurrence is started only while a ledger of it could still exist.</b> The ledger is all that says
+/// that another replica has run it, and it lives <see cref="DurableFlowOptions.StateExpiry"/> once the run has
+/// finished. A replica that gets to an occurrence later than that (a host suspended for weeks, a broker
+/// outage as long) finds none either way, and used to run the whole occurrence again. It counts as missed
+/// instead, with a warning that names it.
+/// </para>
 /// </summary>
 internal sealed class ScheduledFlowService(
     IDurableFlows _flows,
     IEnumerable<ScheduledFlowRegistration> _registrations,
     ILogger<ScheduledFlowService> _logger,
-    TimeProvider? _timeProvider = null) : BackgroundService
+    TimeProvider? _timeProvider = null,
+    DurableFlowOptions? _flowOptions = null) : BackgroundService
 {
     /// <summary>
     /// Longest single sleep between checks. Chunking keeps every armed delay far under the BCL
@@ -109,6 +119,31 @@ internal sealed class ScheduledFlowService(
     /// set back. Anything smaller only ends a sleep a moment early, and the loop sleeps the rest.
     /// </summary>
     private static readonly TimeSpan ClockSetBackTolerance = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Both clocks at the start of this service, where the schedules begin to count. The base class only
+    /// queues <see cref="ExecuteAsync"/> to the thread pool: counted from the first look a loop takes
+    /// there, an occurrence that had fallen due in between was skipped as missed.
+    /// </summary>
+    private (DateTimeOffset Utc, long Timestamp)? _startedAt;
+
+    /// <inheritdoc />
+    public override Task StartAsync(CancellationToken cancellationToken)
+    {
+        _startedAt = ReadClocks(_timeProvider ?? TimeProvider.System);
+        return base.StartAsync(cancellationToken);
+    }
+
+    private static (DateTimeOffset Utc, long Timestamp) ReadClocks(TimeProvider timeProvider)
+        => (timeProvider.GetUtcNow(), timeProvider.GetTimestamp());
+
+    /// <summary>
+    /// AsyncResponse.Testing only: how many schedules are running, each in a loop that holds a timer while it
+    /// waits for the clock. Negative until the loops exist, which can take a while (<see cref="_startedAt"/>).
+    /// </summary>
+    internal int RunningLoops => _runningLoops;
+
+    private volatile int _runningLoops = -1;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -150,6 +185,7 @@ internal sealed class ScheduledFlowService(
         var pending = new List<Task>(loops);
         while (pending.Count > 0)
         {
+            _runningLoops = pending.Count;
             var finished = await Task.WhenAny(pending).ConfigureAwait(false);
             pending.Remove(finished);
             if (finished.IsFaulted)
@@ -227,10 +263,9 @@ internal sealed class ScheduledFlowService(
             throw new InvalidOperationException($"Scheduled flow '{registration.Name}' has an invalid cron expression.", ex);
         }
 
-        // Both clocks as the loop last read them. The monotonic one cannot be set back, so it shows
-        // when the wall clock was.
-        var readUtc = timeProvider.GetUtcNow();
-        var readTimestamp = timeProvider.GetTimestamp();
+        // Both clocks as the loop last read them, at first those of the service's start. The monotonic
+        // one cannot be set back, so it shows when the wall clock was.
+        var (readUtc, readTimestamp) = _startedAt ?? ReadClocks(timeProvider);
         var next = schedule.GetNextOccurrence(readUtc);
 
         // Every log line of this service is guarded (SafeLog): a logging provider that throws —
@@ -287,8 +322,11 @@ internal sealed class ScheduledFlowService(
                     // built for it, and then skipped every newer one.
                     var latest = RecentOccurrences(schedule, now, now - due, 1);
                     var occurrence = latest.Count > 0 ? latest[^1] : due;
-                    if (!await StartOccurrenceAsync(registration, occurrence, stoppingToken).ConfigureAwait(false))
+                    if (!CountsAsMissed(registration, occurrence, now)
+                        && !await StartOccurrenceAsync(registration, occurrence, stoppingToken).ConfigureAwait(false))
+                    {
                         Enqueue(undispatched, registration, occurrence, timeProvider.GetUtcNow());
+                    }
 
                     // Strictly after the fired occurrence, not after now: one that fell due while the
                     // start ran (a broker outage holds a start for minutes) is due at the next turn,
@@ -330,6 +368,24 @@ internal sealed class ScheduledFlowService(
         {
             // Host shutdown.
         }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="occurrence"/> is so old that the ledger of its run may have expired: nothing can
+    /// tell any more whether another replica ran it, and starting it could run it a second time. Says so in
+    /// the log, which is all that is left of the occurrence.
+    /// </summary>
+    private bool CountsAsMissed(ScheduledFlowRegistration registration, DateTimeOffset occurrence, DateTimeOffset now)
+    {
+        if (_flowOptions is not { } options || now - occurrence < options.StateExpiry)
+            return false;
+
+        SafeLog.Try(
+            (Logger: _logger, registration.Name, FlowId: OccurrenceFlowId(registration.Name, occurrence), Late: now - occurrence, options.StateExpiry),
+            static s => s.Logger.LogWarning(
+                "Scheduled flow '{Schedule}' reached occurrence {FlowId} {Late} after it was due; it counts as missed. A run's ledger is kept for {StateExpiry} (DurableFlowOptions.StateExpiry), so whether another replica has run it cannot be told any more, and starting it now could run it twice. If it has not run, start it by hand with this id.",
+                s.Name, s.FlowId, s.Late, s.StateExpiry));
+        return true;
     }
 
     /// <summary>
@@ -505,7 +561,11 @@ internal sealed class ScheduledFlowService(
             // evidence that its run expired. Settling here (the pre-fix reading, written for the
             // old create-then-publish order) permanently lost every occurrence that fell due during
             // a broker outage: the queue held the id, the ledger it looked for had never existed,
-            // and the startup probe cannot find a run that was never persisted either.
+            // and the startup probe cannot find a run that was never persisted either. Only while a
+            // ledger would still be there, though: later, another replica's run may have come and gone.
+            if (CountsAsMissed(registration, entry.Occurrence, (_timeProvider ?? TimeProvider.System).GetUtcNow()))
+                return RedriveOutcome.Settled;
+
             SafeLog.Try(
                 (Logger: _logger, registration.Name, entry.FlowId),
                 static s => s.Logger.LogInformation("Scheduled flow '{Schedule}' occurrence {FlowId} has no ledger because its start job was never published; re-driving the start.", s.Name, s.FlowId));

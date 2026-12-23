@@ -100,12 +100,17 @@ public class NatsResponseChannelClientTests
                 It.IsAny<INatsDeserialize<string>?>(),
                 It.IsAny<NatsPubOpts?>(),
                 It.IsAny<NatsSubOpts?>(),
-                cts.Token))
+                It.IsAny<CancellationToken>()))
             .Callback<string, string?, NatsHeaders?, INatsSerialize<string?>?, INatsDeserialize<string>?, NatsPubOpts?, NatsSubOpts?, CancellationToken>(
-                (_, _, headers, _, _, _, replyOptions, _) =>
+                (_, _, headers, _, _, _, replyOptions, token) =>
                 {
                     capturedHeaders = headers;
                     capturedReplyOptions = replyOptions;
+
+                    // The request has a limit of its own, hence a token of its own; the caller's trips it too.
+                    Assert.False(token.IsCancellationRequested);
+                    cts.Cancel();
+                    Assert.True(token.IsCancellationRequested);
                 })
             .ReturnsAsync(new NatsMsg<string>("reply", replyTo: null, 0, headers: null, data: "ack", connection: null));
         var requester = new NatsRawRequester(connection.Object);

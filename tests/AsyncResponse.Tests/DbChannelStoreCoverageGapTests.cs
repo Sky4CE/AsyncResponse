@@ -91,7 +91,7 @@ public sealed class DbChannelStoreCoverageGapTests
         await using var server = new PgServer();
         server.Respond = statement => Task.FromResult(statement switch
         {
-            _ when statement.Contains("information_schema.columns") => PgServer.Reply.Rows(
+            _ when statement.Contains("data_type = 'jsonb'") => PgServer.Reply.Rows(
                 [("recovery_claimed", PgServer.Bool), ("acked_seq", PgServer.Bool), ("envelope_jsonb", PgServer.Bool), ("state_jsonb", PgServer.Bool)],
                 [false, false, true, true]),
             _ when statement.Contains("pg_catalog.pg_index") => PgServer.Reply.Rows([("usable", PgServer.Bool)], [true]),

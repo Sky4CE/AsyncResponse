@@ -43,12 +43,7 @@ public sealed class RedisWorkerTransport : IWorkerTransport
         ValidatePublishOptions(_options);
         _database = database;
         _keys = new RedisTransportKeySchema(_options);
-
-        // The dedup marker must outlive the whole retry window — attempts x (operation timeout +
-        // max backoff) — so a late retry still finds it; 2x margin, then it is garbage and
-        // expires. ~66s at the defaults.
-        var perAttempt = _options.OperationTimeout + _options.PublishRetryMaxDelay;
-        _publishDedupTtl = TimeSpan.FromTicks(perAttempt.Ticks * Math.Max(1, _options.PublishMaxAttempts) * 2);
+        _publishDedupTtl = RedisTransportRetry.DedupTtl(_options);
     }
 
     private static RedisAsyncResponseTransportOptions RedisTransportOptionsValidatorWithValue(
@@ -92,6 +87,7 @@ public sealed class RedisWorkerTransport : IWorkerTransport
             // multiplexer keeps running it — must not append the same worker job twice. The
             // server-side marker makes the retried append a no-op instead.
             var publishId = Guid.NewGuid().ToString("N");
+            var capacity = CapacityOfThisPublish(_options.StreamMaxLength);
             var dedupKey = _keys.WorkerPublishDedupKey(publishId);
             var messageId = await RedisTransportRetry.ExecuteAsync(
                 token => _database.StreamAddOnceAsync(
@@ -99,7 +95,7 @@ public sealed class RedisWorkerTransport : IWorkerTransport
                     dedupKey,
                     _publishDedupTtl,
                     fields,
-                    _options.StreamMaxLength,
+                    capacity,
                     // The group whose settled entries a full stream may drop: the worker
                     // subscriber's. Nothing it has not settled is ever removed.
                     _options.WorkerConsumerGroup,
@@ -119,6 +115,18 @@ public sealed class RedisWorkerTransport : IWorkerTransport
             throw;
         }
     }
+
+    /// <summary>
+    /// The capacity the publish is held to. A job that is running may fill the worker stream up to twice
+    /// <see cref="RedisAsyncResponseTransportOptions.StreamMaxLength"/>: every job in the stream holds a place
+    /// that only its own end gives back, so in a full stream a job that has to enqueue another one before it
+    /// can end (a flow's wake-up, a follow-up) was refused, failed, and was in the end dead-lettered with
+    /// nothing wrong with it. Once more the capacity is room for one such job from every place.
+    /// </summary>
+    private static long? CapacityOfThisPublish(long? capacity)
+        => WorkerJobScope.Current is null || capacity is not { } entries
+            ? capacity
+            : entries > long.MaxValue / 2 ? long.MaxValue : entries * 2;
 
     internal static NameValueEntry[] CreateMessageFields(
         string payloadJson,

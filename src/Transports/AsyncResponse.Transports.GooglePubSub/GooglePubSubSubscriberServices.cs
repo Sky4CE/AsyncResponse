@@ -74,6 +74,11 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
         GooglePubSubSubscriberRole role,
         TimeSpan sinceHostStopBegan)
     {
+        // Asked by the transport's marker too, before the subscriber has validated the options: a value that
+        // it is about to refuse must not overflow here.
+        if (options.ShutdownTimeout < TimeSpan.Zero || options.HostShutdownTimeout < TimeSpan.Zero)
+            return TimeSpan.Zero;
+
         var wait = subscriberOptions.BackgroundDrainTimeout;
         var left = (options.HostShutdownTimeout ?? DefaultHostShutdownTimeout) - sinceHostStopBegan - options.ShutdownTimeout;
 
@@ -145,6 +150,7 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
             SubscriptionName = subscriptionName,
             EmulatorDetection = EmulatorDetection.EmulatorOrProduction,
             ClientCount = subscriberOptions.ClientCount,
+            ApiSettings = new SubscriberServiceApiSettings { Interceptor = new RefusedPullInterceptor() },
             Settings = new SubscriberClient.Settings
             {
                 MaxTotalAckExtension = subscriberOptions.MaxTotalAckExtension,
@@ -296,10 +302,11 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
                         $"The Pub/Sub client for {subscriptionName} ({SubscriberRole}) ended while {dispatcher.InFlightCount} handler(s) are still running, so it consumes nothing more; replacing it. Its own error is logged once those handlers return.");
                 }
 
-                // It ended without an error, and nobody stopped it: the SDK takes a CANCELLED answer to
-                // a pull's very first request for a stop. Returning would end the supervised loop for
-                // good — the subscriber off, with nothing logged — so this client is replaced like any
-                // other that ended. (If the host stop has begun meanwhile, the supervisor ends quietly.)
+                // It ended without an error, and nobody stopped it. The one way there that is known (the
+                // SDK takes a pull the server refused with CANCELLED for its own stop) is closed by
+                // RefusedPullInterceptor. Returning would end the supervised loop for good — the
+                // subscriber off, with nothing logged — so this client is replaced like any other that
+                // ended. (If the host stop has begun meanwhile, the supervisor ends quietly.)
                 throw new InvalidOperationException(
                     $"The Pub/Sub client for {subscriptionName} ({SubscriberRole}) ended without an error although the host is not stopping, so it consumes nothing more; replacing it.");
             }

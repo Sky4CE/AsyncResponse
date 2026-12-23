@@ -96,9 +96,9 @@ public sealed class MatrixCompletenessTests
     /// its trait, and nothing above ties the two: a class copied from another shard with only the
     /// trait and collection updated runs the OTHER shard's cells — that shard twice, its own never —
     /// while the shards still partition the product and every trait is still carried. This is the
-    /// tie: every class tagged with a <c>matrix-*</c> trait that runs theories must feed each of them
-    /// from a static <c>Cells</c> member holding exactly the cells of the shard that trait names. (The
-    /// transport contract classes share the shards' fleets but run facts, not cells.)
+    /// tie: every class tagged with a <c>matrix-*</c> trait that runs theories over cells must feed each
+    /// of them from a static <c>Cells</c> member holding exactly the cells of the shard that trait names.
+    /// (The transport contract classes share the shards' fleets but run facts, not cells.)
     /// </summary>
     [Fact]
     public void EveryMatrixClass_RunsTheCellsOfTheShardItsTraitNames()
@@ -112,7 +112,7 @@ public sealed class MatrixCompletenessTests
         {
             if (BatchAssignmentTests.BatchTrait(type) is not { } trait
                 || !shardByTrait.TryGetValue(trait, out var shard)
-                || !type.GetMethods().Any(method => method.GetCustomAttributes<TheoryAttribute>().Any()))
+                || !type.GetMethods().Any(RunsCells))
             {
                 continue;
             }
@@ -135,7 +135,7 @@ public sealed class MatrixCompletenessTests
             }
 
             var foreignSources = type.GetMethods()
-                .Where(method => method.GetCustomAttributes<TheoryAttribute>().Any())
+                .Where(RunsCells)
                 .Where(method => !method.GetCustomAttributesData().Any(attribute =>
                     attribute.AttributeType == typeof(MemberDataAttribute)
                     && attribute.ConstructorArguments is [{ Value: "Cells" }, ..]
@@ -156,6 +156,11 @@ public sealed class MatrixCompletenessTests
             + "runs one shard twice and another never while every other guard stays green. "
             + string.Join("; ", mismatches));
     }
+
+    /// <summary>Whether a method is a theory over cells. A shard's batch also has tests of one provider, with theories of their own.</summary>
+    private static bool RunsCells(MethodInfo method)
+        => method.GetCustomAttributes<TheoryAttribute>().Any()
+            && method.GetParameters().Any(static parameter => parameter.ParameterType == typeof(MatrixCell));
 
     private static HashSet<MatrixCell> CellsIn(IEnumerable theoryData)
     {

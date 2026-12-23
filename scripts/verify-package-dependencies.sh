@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fails when a packed AsyncResponse package depends on a SIBLING AsyncResponse package with
-# anything other than an exact version range.
+# Fails when a packed AsyncResponse package does not depend on exactly the SIBLING AsyncResponse
+# packages of its own version: a dependency that is missing, open, or pinned to another version.
 #
 # The packages are one product split along provider lines: Core grants InternalsVisibleTo to every
 # provider package and the providers compile against those internals, a surface no public-API
@@ -9,7 +9,11 @@
 # MissingMethodException at the first call across the seam. src/Directory.Build.targets rewrites
 # those ranges to "[x]" through a PRIVATE NuGet pack target (_GetProjectReferenceVersions); this
 # script is the check from outside, so an SDK that renames or drops that target is caught here
-# rather than by a user at runtime.
+# rather than by a user at runtime. It is also the last look before nuget.org, where a published
+# version cannot be replaced: a package that lost its dependency installs without Core, and one
+# pinned to another version installs a Core it refuses to start with.
+#
+# Every package but AsyncResponse.Abstractions needs a sibling in EACH of its target-framework groups.
 #
 # Usage: verify-package-dependencies.sh <directory-with-nupkg-files>
 set -euo pipefail
@@ -31,42 +35,73 @@ fi
 
 failures=0
 checked=0
+fail() {
+    echo "FAIL $name: $1" >&2
+    failures=$((failures + 1))
+}
+attribute() { printf '%s' "$1" | sed -n "s/.*[[:space:]]$2=\"\([^\"]*\)\".*/\1/p"; }
+end_group() {
+    if [ "$siblings" -eq 0 ] && [ "$id" != "AsyncResponse.Abstractions" ]; then
+        fail "has no dependency on a sibling AsyncResponse package for ${framework:-any target framework}; it would install without the packages it is compiled against"
+    fi
+}
+
 for package in "${packages[@]}"; do
     name=$(basename "$package")
     # The .nuspec is the packed manifest; unzip -p writes it to stdout without extracting.
     nuspec=$(unzip -p "$package" '*.nuspec' 2>/dev/null || true)
     if [ -z "$nuspec" ]; then
-        echo "FAIL $name: no .nuspec inside the package" >&2
-        failures=$((failures + 1))
+        fail "no .nuspec inside the package"
         continue
     fi
 
-    # One <dependency .../> element per line, then keep the AsyncResponse.* ones.
-    while IFS= read -r dependency; do
-        id=$(printf '%s' "$dependency" | sed -n 's/.*id="\([^"]*\)".*/\1/p')
-        version=$(printf '%s' "$dependency" | sed -n 's/.*version="\([^"]*\)".*/\1/p')
-        case "$id" in
-            AsyncResponse|AsyncResponse.*) ;;
-            *) continue ;;
-        esac
+    id=$(printf '%s' "$nuspec" | sed -n 's/.*<id>\([^<]*\)<\/id>.*/\1/p')
+    version=$(printf '%s' "$nuspec" | sed -n 's/.*<version>\([^<]*\)<\/version>.*/\1/p')
+    # Build metadata ("1.2.3+sha") does not count in a comparison of versions.
+    version=${version%%+*}
+    if [ -z "$id" ] || [ -z "$version" ]; then
+        fail "its .nuspec names no id or no version"
+        continue
+    fi
 
-        checked=$((checked + 1))
-        # Exact range: "[1.2.3]". Anything else — a bare version (">= 1.2.3"), "[1.0,2.0)",
-        # "(1.0,)" — lets a mismatched sibling resolve.
-        case "$version" in
-            \[*\]) if printf '%s' "$version" | grep -q ','; then
-                       echo "FAIL $name: depends on $id with range $version (a range, not one exact version)" >&2
-                       failures=$((failures + 1))
-                   fi ;;
-            *) echo "FAIL $name: depends on $id with version $version (expected an exact range like [$version])" >&2
-               failures=$((failures + 1)) ;;
+    # One XML element per line. A <group> holds the dependencies of one target framework, and an empty
+    # one is written as <group ... />.
+    groups=0
+    framework=""
+    siblings=0
+    while IFS= read -r element; do
+        case "$element" in
+            *"<group "*)
+                groups=$((groups + 1))
+                framework=$(attribute "$element" targetFramework)
+                siblings=0
+                case "$element" in *"/>") end_group ;; esac ;;
+            *"</group>"*)
+                end_group ;;
+            *"<dependency "*)
+                sibling=$(attribute "$element" id)
+                case "$sibling" in
+                    AsyncResponse|AsyncResponse.*) ;;
+                    *) continue ;;
+                esac
+
+                siblings=$((siblings + 1))
+                checked=$((checked + 1))
+                # "[1.2.3]" and nothing else: a bare version (">= 1.2.3") or a range lets a mismatched
+                # sibling resolve, and another version is a mismatch by itself.
+                pinned=$(attribute "$element" version)
+                case "$pinned" in
+                    "[$version]"|"[$version+"*"]") ;;
+                    *) fail "depends on $sibling with version '$pinned' for ${framework:-any target framework} (expected exactly [$version], its own version)" ;;
+                esac ;;
         esac
-    done < <(printf '%s' "$nuspec" | sed 's/>/>\'$'\n''/g' | grep '<dependency ' || true)
+    done < <(printf '%s' "$nuspec" | sed 's/>/>\'$'\n''/g')
+    [ "$groups" -gt 0 ] || end_group
 done
 
 if [ "$failures" -gt 0 ]; then
-    echo "verify-package-dependencies: $failures sibling dependency/dependencies are not pinned" >&2
+    echo "verify-package-dependencies: $failures problem(s) with sibling dependencies" >&2
     exit 1
 fi
 
-echo "verify-package-dependencies: ${#packages[@]} package(s), $checked sibling dependency/dependencies, all pinned to an exact version"
+echo "verify-package-dependencies: ${#packages[@]} package(s), $checked sibling dependency/dependencies, each pinned to its package's own version"

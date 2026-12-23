@@ -334,13 +334,13 @@ public sealed class DbTransportStoreCoverageGapTests
         var upserts = new List<UpdateDefinition<MongoTransportMessageDocument>>();
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .Callback((FilterDefinition<MongoTransportMessageDocument> _, UpdateDefinition<MongoTransportMessageDocument> update, UpdateOptions _, CancellationToken _) => upserts.Add(update))
-            .ReturnsAsync(new UpdateResult.Acknowledged(0, 0, BsonNull.Value));
+            .Callback((FilterDefinition<MongoTransportMessageDocument> _, UpdateDefinition<MongoTransportMessageDocument> update, FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument> _, CancellationToken _) => upserts.Add(update))
+            .ReturnsAsync((BsonDocument)null!);
         var claims = new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning();
         claims.ClaimsInOrder(new BsonDocument { ["_id"] = ObjectId.GenerateNewId(), ["queue"] = "worker", ["payload"] = BsonNull.Value }, null);
         claims
@@ -387,10 +387,10 @@ public sealed class DbTransportStoreCoverageGapTests
 
         Assert.Null(await store.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None));
 
-        collection.Verify(c => c.UpdateOneAsync(
+        collection.Verify(c => c.FindOneAndUpdateAsync(
             It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
             It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-            It.IsAny<UpdateOptions>(),
+            It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
             It.IsAny<CancellationToken>()), Times.Never);
         claims.Verify(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<BsonDocument>>(), It.IsAny<CancellationToken>()), Times.Once);
         var (message, exception) = Assert.Single(logger.Entries, entry => entry.Message.Contains(poisonId.ToString(), StringComparison.Ordinal));
@@ -407,22 +407,22 @@ public sealed class DbTransportStoreCoverageGapTests
     {
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
-            .Setup(c => c.UpdateOneAsync(
+            .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new MongoWriteException(MongoReplicationTimeouts.Connection, MongoReplicationTimeouts.DuplicateKeyError(), writeConcernError: null, innerException: null));
+            .ThrowsAsync(new MongoCommandException(MongoReplicationTimeouts.Connection, "E11000 duplicate key error", command: null, result: new BsonDocument { ["ok"] = 0, ["code"] = 11000 }));
         var options = Options.Create(new MongoDbAsyncResponseTransportOptions { AutoCreateIndexes = false, UseOwnershipLedger = false });
         using var store = CreateMongoStore(collection.Object, claims: null, options.Value, logger: null);
         var transport = new MongoDbWorkerTransport(options, store);
 
         await transport.PublishAsync(Job());
 
-        collection.Verify(c => c.UpdateOneAsync(
+        collection.Verify(c => c.FindOneAndUpdateAsync(
             It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
             It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-            It.IsAny<UpdateOptions>(),
+            It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
             It.IsAny<CancellationToken>()), Times.Once);
     }
 

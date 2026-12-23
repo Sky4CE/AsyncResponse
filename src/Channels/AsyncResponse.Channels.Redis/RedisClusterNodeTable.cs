@@ -1,20 +1,22 @@
+using AsyncResponse.Internal;
 using Microsoft.Extensions.Logging;
 using StackExchange.Redis;
 using System.Globalization;
 using System.Net;
+using System.Text;
 
 namespace AsyncResponse.Channels.Redis;
 
 /// <summary>
 /// The slice of a <c>CLUSTER NODES</c> reply the recovery scan and the liveness probe need: which
 /// address each node is reachable at, and whether it owns slots as a primary. Parsed from the raw
-/// reply — the text format is Redis's own wire contract — rather than read through the client's
-/// <c>ClusterConfiguration</c>, which cannot be constructed outside the client and would leave
-/// this classification untestable.
+/// reply — the text format is Redis's own wire contract — and not taken from the client's
+/// <c>ClusterConfiguration</c>, which leaves out the nodes marked as failed and is as old as the client's
+/// last look (see <see cref="FromClient"/>).
 /// <para>
-/// One line per node: <c>id ip:port@cport[,hostname] flags master-id ping pong epoch link-state
-/// [slot ...]</c>. Redis 3 omits <c>@cport</c>; an IPv6 address carries colons of its own, so the
-/// port is whatever follows the LAST colon.
+/// One line per node: <c>id ip:port@cport[,hostname[,field=value ...]] flags master-id ping pong epoch
+/// link-state [slot ...]</c>. Redis 3 omits <c>@cport</c>; an IPv6 address carries colons of its own, so
+/// the port is whatever follows the LAST colon.
 /// </para>
 /// </summary>
 internal static class RedisClusterNodeTable
@@ -33,6 +35,12 @@ internal static class RedisClusterNodeTable
     }
 
     private const int FirstSlotField = 8;
+
+    /// <summary>The slots of every Redis Cluster.</summary>
+    private const int SlotCount = 16384;
+
+    /// <summary>What <see cref="TryReadAsync"/> runs on the node when the client will not send the command itself.</summary>
+    internal const string NodesScript = "return redis.call('CLUSTER', 'NODES')";
 
     /// <summary>
     /// Parses a <c>CLUSTER NODES</c> reply as <paramref name="origin"/> — the endpoint the reply
@@ -53,6 +61,10 @@ internal static class RedisClusterNodeTable
             {
                 hostName = address[(comma + 1)..];
                 address = address[..comma];
+
+                // Further fields may follow the name (shard-id=…), the way the node writes its own file.
+                if (hostName.IndexOf(',') is var next and >= 0)
+                    hostName = hostName[..next];
             }
 
             if (address.IndexOf('@') is var bus and >= 0)
@@ -102,19 +114,26 @@ internal static class RedisClusterNodeTable
     /// <summary>
     /// Reads and parses <paramref name="clusterNode"/>'s view of the node table, or <c>null</c>
     /// when it cannot be read or lists nothing — which every caller treats as "unknown", never as
-    /// "no slot owners".
+    /// "no slot owners". Whatever the read runs into ends that way: an exception that got out of here
+    /// failed the scan of a healthy cluster, and the publish of a response that had lost its waiter.
     /// </summary>
     internal static async Task<List<Node>?> TryReadAsync(IServer clusterNode, ILogger logger)
     {
         string? nodeTable;
         try
         {
-            nodeTable = await clusterNode.ClusterNodesRawAsync().ConfigureAwait(false);
+            nodeTable = await ReadRawAsync(clusterNode).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is RedisException or TimeoutException or InvalidOperationException)
+        catch (Exception ex)
         {
-            logger.LogDebug(ex, "Could not read CLUSTER NODES from {EndPoint}.", clusterNode.EndPoint);
-            return null;
+            SafeLog.Try(
+                (logger, ex, clusterNode),
+                static s => s.logger.LogDebug(s.ex, "Could not read CLUSTER NODES from {EndPoint}.", s.clusterNode.EndPoint));
+
+            // Refused for good, not out of reach: what the client itself goes by is the next best thing.
+            return ex is RedisCommandException or RedisServerException && !RedisReplies.IsTransient(ex)
+                ? FromClient(clusterNode)
+                : null;
         }
 
         if (string.IsNullOrWhiteSpace(nodeTable))
@@ -122,6 +141,48 @@ internal static class RedisClusterNodeTable
 
         var nodes = Parse(nodeTable, clusterNode.EndPoint);
         return nodes.Count == 0 ? null : nodes;
+    }
+
+    private static async Task<string?> ReadRawAsync(IServer clusterNode)
+    {
+        try
+        {
+            return await clusterNode.ClusterNodesRawAsync().ConfigureAwait(false);
+        }
+        catch (RedisCommandException)
+        {
+            // The client's refusal, before anything is sent: StackExchange.Redis takes CLUSTER for an
+            // administrative command and wants allowAdmin=true in the connection string, which an
+            // ordinary one does not have. Redis itself serves CLUSTER NODES to everybody, a script
+            // included, and the client does not look into scripts.
+            return (string?)await clusterNode.ExecuteAsync("EVAL", NodesScript, 0).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The table as the client keeps it for its own routing. It re-reads it at every connect, after a
+    /// redirect and every half hour, so it can be behind, no more than the client's own idea of who is a
+    /// primary. It also leaves out nodes that are marked as failed, and a failed slot owner is the very node
+    /// that must not go missing: the table counts only when the nodes in it own every slot.
+    /// </summary>
+    private static List<Node>? FromClient(IServer clusterNode)
+    {
+        if (clusterNode.ClusterConfiguration is not { } topology)
+            return null;
+
+        var owned = 0;
+        var table = new StringBuilder();
+        foreach (var node in topology.Nodes)
+        {
+            table.Append(node.Raw).Append('\n');
+            if (node.IsReplica)
+                continue;
+
+            foreach (var range in node.Slots)
+                owned += range.To - range.From + 1;
+        }
+
+        return owned < SlotCount ? null : Parse(table.ToString(), clusterNode.EndPoint);
     }
 
     /// <summary>
@@ -173,11 +234,13 @@ internal static class RedisClusterNodeTable
         {
             foreach (var endPoint in unanswered)
             {
-                logger.LogDebug(
-                    "{Purpose}: Redis endpoint {EndPoint} could not be asked, but every slot owner in the cluster's node table was; it is {Standing} and cannot hold anything the asked nodes missed.",
-                    purpose,
-                    endPoint?.ToString() ?? "(unknown endpoint)",
-                    OwnsNoSlots(nodes, endPoint) ? "listed without slots" : "not listed, or an alias of a covered owner");
+                SafeLog.Try(
+                    (logger, purpose, endPoint, OwnsNoSlots: OwnsNoSlots(nodes, endPoint)),
+                    static s => s.logger.LogDebug(
+                        "{Purpose}: Redis endpoint {EndPoint} could not be asked, but every slot owner in the cluster's node table was; it is {Standing} and cannot hold anything the asked nodes missed.",
+                        s.purpose,
+                        s.endPoint?.ToString() ?? "(unknown endpoint)",
+                        s.OwnsNoSlots ? "listed without slots" : "not listed, or an alias of a covered owner"));
             }
         }
 

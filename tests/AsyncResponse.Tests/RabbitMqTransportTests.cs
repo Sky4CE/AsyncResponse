@@ -1066,7 +1066,8 @@ public class RabbitMqTransportTests
         // closed on every shutdown and each already-ACKed failure during the drain lost its DLX
         // record — a poison job that fails during every shutdown left only a log line. Kafka
         // orders the same two operations correctly ("leaving the await-using scope drains ...
-        // before the consumer commits"); RabbitMQ now drains before the closes too.
+        // before the consumer commits"); RabbitMQ now drains before the closes too. (Since round 69
+        // the copy has a connection of its own, opened here during the drain and closed after it.)
         var channel = new FakeRabbitMqChannel();
         var factory = new FakeConnectionFactory(channel);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1129,26 +1130,18 @@ public class RabbitMqTransportTests
     }
 
     [Theory]
-    [InlineData("dlx", null, null, true)]
-    [InlineData(null, "dead.q", null, true)]   // r1 S7#4: the DLX comes from a broker policy
-    [InlineData(null, null, "park.q", true)]   // r1 S7#4
-    [InlineData(null, null, null, false)]
-    public async Task Subscriber_ChannelRequestsPublisherConfirmations_ExactlyWhenItCanPublishADeadLetterCopyOrAPark(
+    [InlineData("dlx", null, null)]
+    [InlineData(null, "dead.q", null)] // the dead-letter exchange comes from a broker policy
+    [InlineData(null, null, "park.q")]
+    [InlineData(null, null, null)]
+    public async Task Subscriber_ItsOwnChannel_NeverRequestsPublisherConfirmations(
         string? deadLetterExchange,
         string? deadLetterQueue,
-        string? parkQueue,
-        bool expectConfirmations)
+        string? parkQueue)
     {
-        // Regression (round 31): the already-ACKed dead-letter copy publishes on the SUBSCRIBER
-        // channel, and without confirmation tracking an unroutable (mandatory) return raised only
-        // an unobserved basic.return — the publish "succeeded" and a successful burial was logged
-        // for a message the broker discarded. With a DLX configured the channel now requests
-        // confirmations so that publish throws and the failure is logged honestly; without one the
-        // channel keeps the lighter default.
-        // Regression (r1 S7#4): confirms were keyed on DeadLetterExchange alone, but the park at
-        // the cap publishes into ParkQueue/DeadLetterQueue on this channel too — with the DLX
-        // supplied by a broker policy (DeadLetterExchange null), a park into a missing queue was
-        // "parked", ACKed, and gone.
+        // Round 69: this channel publishes nothing any more. Parks and dead-letter copies, which it used to
+        // carry and requested the confirms for (round 31, r1 S7#4), go out on a connection of their own, and
+        // that channel always confirms: Round69RabbitMqPublishTests.
         var channel = new FakeRabbitMqChannel();
         var factory = new FakeConnectionFactory(channel);
         var subscriber = new RabbitMqWorkerSubscriber(
@@ -1170,7 +1163,8 @@ public class RabbitMqTransportTests
             await channel.WaitForConsumerAsync();
         }
 
-        Assert.Equal(expectConfirmations, factory.Connection.PublisherConfirmationsRequested);
+        Assert.False(factory.Connection.PublisherConfirmationsRequested);
+        Assert.Equal(1, factory.Connection.CreateChannelCalls); // and the one for the copies opens with the first copy
     }
 
     [Fact]
@@ -1206,7 +1200,7 @@ public class RabbitMqTransportTests
     // ---------- Round-1 fixpoint (G10) ----------
 
     [Fact]
-    public async Task Subscriber_EarlyAck_AChannelFaultDoesNotDrainTheQueue_AndBackgroundWorkRidesTheNextAttemptsChannel()
+    public async Task Subscriber_EarlyAck_AChannelFaultDoesNotDrainTheQueue_AndALaterFailureLeavesItsCopy()
     {
         // Regression (r1 S7#2, and S7#9 with it): the ACK-after-enqueue dispatcher was created
         // per supervised attempt, so a routine channel fault on a healthy host ran the STOP-time
@@ -1216,10 +1210,12 @@ public class RabbitMqTransportTests
         // (With automatic recovery re-registering the consumer on the old channel during that
         // drain, new deliveries hit a completed queue and NACK-requeued in a tight loop — S7#9.)
         // The dispatcher now belongs to the hosted service: the fault rebuilds at once, the queued
-        // work keeps running, and a background failure afterwards publishes on the NEW channel.
+        // work keeps running, and the copy of a background failure afterwards depends on neither
+        // attempt's channel (round 69).
         var firstChannel = new FakeRabbitMqChannel();
         var secondChannel = new FakeRabbitMqChannel();
-        var factory = new FakeConnectionFactory(firstChannel, secondChannel);
+        var copies = new FakeRabbitMqChannel();
+        var factory = new FakeConnectionFactory(firstChannel, secondChannel, copies);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var ingress = new Mock<IAsyncResponseIngress>();
@@ -1259,14 +1255,14 @@ public class RabbitMqTransportTests
         // Rebuilt at once — not after a 20 s stop-time drain parked behind the running handler.
         await secondChannel.WaitForConsumerAsync();
 
-        // The already-ACKed job was not interrupted, lapsed or buried; it fails only now, and its
-        // dead-letter copy goes through the live channel, not the dead one.
+        // The already-ACKed job was not interrupted, lapsed or buried; it fails only now.
         release.TrySetResult();
-        await WaitUntilAsync(() => secondChannel.Published.Count == 1);
-        var buried = Assert.Single(secondChannel.Published);
+        await WaitUntilAsync(() => copies.Published.Count == 1);
+        var buried = Assert.Single(copies.Published);
         Assert.Equal("dlx", buried.Exchange);
         Assert.Equal("m1", Encoding.UTF8.GetString(buried.Body.ToArray()));
         Assert.Empty(firstChannel.Published);
+        Assert.Empty(secondChannel.Published);
     }
 
     [Fact]

@@ -1,9 +1,8 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Text;
 using System.Text.Json;
 
 namespace AsyncResponse.Channels.NATS;
@@ -20,7 +19,7 @@ namespace AsyncResponse.Channels.NATS;
 /// callback with the materialized payload (or keeps the registration armed for a checkpoint).</description></item>
 /// </list>
 /// </summary>
-internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAsyncResponsePublisher, IRecoverableAsyncResponseSubscriber, IActiveSubscriberProbe
+internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAsyncResponsePublisher, IRecoverableAsyncResponseSubscriber, IActiveSubscriberProbe, IResponseChannelStartupProbe
 {
     private readonly INatsResponseChannelClient _client;
     private readonly IRecoveryStateStore _recoveryStateStore;
@@ -62,12 +61,12 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         if (!string.Equals(_options.SubjectPrefix, NatsAsyncResponseChannelOptions.DefaultSubjectPrefix, StringComparison.Ordinal)
             && string.Equals(_options.RecoveryBucket, NatsAsyncResponseChannelOptions.DefaultRecoveryBucket, StringComparison.Ordinal))
         {
-            _logger.LogWarning(
+            SafeLog.Try(() => _logger.LogWarning(
                 "The NATS channel's SubjectPrefix is '{SubjectPrefix}' but its RecoveryBucket is still the default '{RecoveryBucket}'. Recovery registrations are keyed by correlation id only, " +
                 "so every deployment sharing this bucket sees the others' registrations (their long waits reported as stale by each watchdog, a shared correlation id's registration consumed by the wrong one). " +
                 "Give each deployment its own RecoveryBucket as well.",
                 _options.SubjectPrefix,
-                _options.RecoveryBucket);
+                _options.RecoveryBucket));
         }
     }
 
@@ -95,6 +94,62 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
     }
 
     private int _warnedWaitOutlivesRegistration;
+
+    /// <summary>
+    /// Refuses the host start while a JetStream stream captures the channel's response subjects. Such a stream
+    /// stores every response, for its own consumers as well, and acknowledges it, so NATS never reports "no
+    /// responders": a response whose waiter is gone cannot be told from a delivered one, and is not
+    /// recovered. At the start and not at a wait, because a rollout then stops at its first host. (A plain
+    /// subscriber does similar harm, but the server does not tell clients about each other's subscriptions.)
+    /// </summary>
+    async Task IResponseChannelStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
+    {
+        NatsSubjectCapture? capture;
+        try
+        {
+            capture = await _client.FindCapturingStreamAsync(_subjects.AnyResponseSubject, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            SafeLog.Try(() => _logger.LogWarning(
+                ex,
+                "Could not ask NATS at startup whether a JetStream stream captures the channel's response subjects {Subject}; continuing. If one does, it is reported as soon as it answers a response, " +
+                "and responses whose waiters are gone are redelivered instead of recovered. The check needs a reachable server with JetStream, and a user that may publish to $JS.API.STREAM.LIST.",
+                _subjects.AnyResponseSubject));
+            return;
+        }
+
+        if (capture is not { } found)
+            return;
+
+        throw new InvalidOperationException(
+            $"JetStream stream '{found.Stream}' captures '{found.Subject}' and with it the NATS channel's response subjects '{_options.SubjectPrefix}.response.>'. " +
+            "It stores every response and answers in place of the waiters, so responses whose waiter is gone cannot be recovered. " +
+            $"Take these subjects out of the stream, or give the channel a {nameof(NatsAsyncResponseChannelOptions)}.{nameof(NatsAsyncResponseChannelOptions.SubjectPrefix)} that no stream captures.");
+    }
+
+    // The correlation ids that WarnNobodyAcknowledged has named. Forgotten all at once when there are
+    // many: a second line for one of them is no harm.
+    private const int MaxRememberedUnacknowledged = 1_000;
+    private readonly ConcurrentDictionary<string, bool> _warnedUnacknowledged = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Says that a response counts as delivered although nobody acknowledged it, once per correlation id.
+    /// The waiter may only be busy. If it is not there any more, nothing else will ever tell.
+    /// </summary>
+    private void WarnNobodyAcknowledged(string correlationId, string subject)
+    {
+        if (_warnedUnacknowledged.Count >= MaxRememberedUnacknowledged)
+            _warnedUnacknowledged.Clear();
+        if (!_warnedUnacknowledged.TryAdd(correlationId, true))
+            return;
+
+        SafeLog.Try((Logger: _logger, CorrelationId: correlationId, Subject: subject), static state => state.Logger.LogWarning(
+            "Nobody acknowledged the response for correlationId {CorrelationId}, although something listens on {Subject}, so it counts as delivered. That is right when the waiter is only busy. " +
+            "The response is lost when the waiter's host vanished without closing its connection, or when another subscriber (a wildcard subscription, an audit service) listens there. Reported once per correlation id.",
+            state.CorrelationId,
+            state.Subject));
+    }
 
     /// <summary>Longest excerpt of a remote failure message copied into the wait span's status.</summary>
     private const int MaxRemoteFailureStatusLength = 256;
@@ -609,11 +664,16 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
 
         // -------------------------------------------------------------------------
         // Local: ProcessResponseAsync — deserializes and handles a single envelope, completes the TCS when terminal.
-        async Task ProcessResponseAsync(string? payload)
+        async Task ProcessResponseAsync(string? payload, Exception? undecodable)
         {
             bool finished = false;
             try
             {
+                // Fails the wait like an envelope that does not parse: its publisher was told that it
+                // arrived, and nothing else is coming.
+                if (undecodable is not null)
+                    throw undecodable;
+
                 if (string.IsNullOrEmpty(payload))
                 {
                     // A non-probe message with no body cannot be a response; ignore it rather than fault.
@@ -699,12 +759,12 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         // Local: ProcessUnderCapturedContextAsync — restores the waiter's subscribe-time
         // ExecutionContext (app AsyncLocals) plus the correlation id before processing, since the
         // consume loop runs on a background thread that never had them.
-        Task ProcessUnderCapturedContextAsync(string? payload)
+        Task ProcessUnderCapturedContextAsync(string? payload, Exception? undecodable)
         {
             async Task Process()
             {
                 using var correlationScope = AsyncResponseContext.PushCorrelationId(storedCorrelationId);
-                await ProcessResponseAsync(payload).ConfigureAwait(false);
+                await ProcessResponseAsync(payload, undecodable).ConfigureAwait(false);
             }
 
             if (capturedContext is null)
@@ -737,7 +797,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                     if (message.IsProbe || Volatile.Read(ref overloaded) != 0)
                         continue;
 
-                    await ProcessUnderCapturedContextAsync(message.Payload).ConfigureAwait(false);
+                    await ProcessUnderCapturedContextAsync(message.Payload, message.Error).ConfigureAwait(false);
                 }
             }
             catch (Exception ex)
@@ -1204,7 +1264,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         var subject = _subjects.ResponseSubject(correlationId);
         try
         {
-            var json = SerializeRawSuccessEnvelope(responseJson);
+            var json = AsyncResponseEnvelopeJson.SerializeRawSuccess(responseJson);
             var outcome = await PublishAsync(activity, subject, json, correlationId, cancellationToken).ConfigureAwait(false);
 
             if (outcome == NatsDeliveryOutcome.NoResponders)
@@ -1399,7 +1459,8 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
     /// <summary>
     /// Publishes one envelope to the waiter's subject and reports how it was received. Throws when
     /// this process's own connection failed the publish: nothing says the server ever saw it, so
-    /// returning would settle a response that may exist nowhere else. The ingress hands
+    /// returning would settle a response that may exist nowhere else. Throws as well when others
+    /// answered in place of a waiter while a registration waits for the response. The ingress hands
     /// <see cref="RecoveryStateUnconfirmedException"/>, and whatever is marked as a
     /// <see cref="ChannelOutage"/>, back to the transport unchanged; any other exception it answers,
     /// once its retries are spent, by failing the waiter of a response the worker produced
@@ -1422,6 +1483,22 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         }
 
         activity?.SetTag("asyncresponse.delivery", outcome.ToString());
+        if (outcome == NatsDeliveryOutcome.NoReply)
+            WarnNobodyAcknowledged(correlationId, subject);
+
+        if (outcome == NatsDeliveryOutcome.AnsweredByOthers)
+        {
+            // The waiter is gone, or alive and busy: consuming its registration would be wrong in one
+            // case, acknowledging the response in the other. Without a registration there is no wait
+            // left that could miss the response, and a late duplicate must not come back for ever.
+            if ((await _recoveryStateStore.GetAllAsync(correlationId, cancellationToken).ConfigureAwait(false)).Count == 0)
+                return outcome;
+
+            throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
+                $"A JetStream stream or another service answered the publish for correlationId '{correlationId}', and no waiter did (the channel's log names who). NATS cannot tell whether the waiter is still there. " +
+                $"Nothing but the channel's waiters may listen on '{_options.SubjectPrefix}.response.>'."));
+        }
+
         if (outcome != NatsDeliveryOutcome.Unconfirmed)
             return outcome;
 
@@ -1535,26 +1612,6 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         }
 
         return subscribers > 0;
-    }
-
-    private static string SerializeRawSuccessEnvelope(string payloadJson)
-    {
-        JsonSafety.ThrowIfClearlyNotJson(payloadJson);
-
-        var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            writer.WriteStartObject();
-            writer.WriteNumber("SchemaVersion", AsyncResponseEnvelopeSchema.Current);
-            writer.WriteBoolean("Success", true);
-            writer.WritePropertyName("Payload");
-            writer.WriteRawValue(payloadJson);
-            writer.WriteNull("ExceptionMessage");
-            writer.WriteNull("ExceptionStackTrace");
-            writer.WriteEndObject();
-        }
-
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 }
 

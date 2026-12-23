@@ -87,6 +87,8 @@ internal static class MongoWriteConcerns
     /// Whether <paramref name="exception"/> is a lapsed replication bound and nothing else: the
     /// write succeeded on the primary, and only the wait for its majority acknowledgement timed
     /// out (<c>WriteConcernFailed</c>, code 64, <c>errInfo.wtimeout</c>). The driver reports it as
+    /// (<c>MaxTimeMSExpired</c>, code 50, in the same place means the same: the write's own time limit
+    /// ended the wait.) The driver reports it as
     /// a <see cref="MongoWriteConcernException"/> for command writes (<c>findAndModify</c>, which
     /// throws before the reply's document is read), and as a <see cref="MongoWriteException"/> or
     /// <see cref="MongoBulkWriteException"/> with a write-concern error and no write error for CRUD
@@ -108,11 +110,13 @@ internal static class MongoWriteConcerns
     };
 
     private static bool IsWTimeout(int code, BsonDocument? errInfo)
-        => code == WriteConcernFailed
+        => code is WriteConcernFailed or MaxTimeMSExpired
            || (errInfo is not null
                && errInfo.TryGetValue("wtimeout", out var wtimeout)
                && wtimeout is BsonBoolean { Value: true });
 
     /// <summary>The server's <c>WriteConcernFailed</c> error code, which a lapsed <c>wtimeout</c> reports.</summary>
     private const int WriteConcernFailed = 64;
+
+    private const int MaxTimeMSExpired = 50;
 }

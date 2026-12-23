@@ -30,9 +30,10 @@ it while iterating.
 Two startup lines, and one registration per flow:
 
 ```csharp
-// 1) Before the host starts (metadata is cached per type on first use), register JSON metadata
-//    for the types AsyncResponse serializes on your behalf: response payloads, flow inputs,
-//    step results, values-bag entries, and literal worker-call arguments.
+// 1) Before the host starts, register JSON metadata for the types AsyncResponse serializes on
+//    your behalf: response payloads, flow inputs, step results, values-bag entries, and literal
+//    worker-call arguments. A type is looked up once: one that was used before its context was
+//    registered stays unresolved until the process ends.
 AsyncResponseJsonSerialization.RegisterResolver(MyAppJsonContext.Default);
 
 // 2) Register each durable flow (this also adds it to DI, scoped) so the executor never
@@ -74,7 +75,8 @@ Non-trimmed (JIT) apps need neither: unregistered types fall back to reflection-
   the registration call to make.
 - **Registered flows** execute through a statically-typed route (no `MakeGenericType`, no
   `MethodInfo.Invoke`); unregistered flows fall back to the reflection path, which in a trimmed app
-  fails closed with guidance to add `WithDurableFlow`. `WithScheduledFlow` registers its flow the
+  fails closed with guidance to add `WithDurableFlow`. A registration covers one input type, so
+  register a flow class that accepts several once for each. `WithScheduledFlow` registers its flow the
   same way.
 
 ## The annotated dynamic surface
@@ -124,6 +126,7 @@ driver underneath. Current state (the first column says how it was exercised):
 | Verified natively in CI | NATS (NATS.Net), PostgreSQL (Npgsql) | Channel + transport pairs run as Native AOT SUTs against the real servers. |
 | Verified natively by hand, not in CI yet | Redis (StackExchange.Redis 3.6.0): channel and Redis Streams transport | A native two-host program ran 200 waits answered from the other host, 50 stream jobs and a durable flow against a real Redis 8.2, over RESP3 and RESP2 (macOS arm64). The `MissingFieldException` that 3.0.x clients threw in a native binary is gone: the client no longer reads the private `MulticastDelegate._invocationList` field. The Redis SUTs still run as JIT apps in the AOT integration pass. |
 | JIT-only today (observed in this harness) | SQL Server (Microsoft.Data.SqlClient), MongoDB (MongoDB.Driver) | SqlClient fails the TDS pre-login handshake in a native binary. MongoDB.Driver serializes BSON through reflection. Both run as JIT SUTs in the AOT pass, so their tests still execute. |
+| Not yet tried natively | The durable-flow stores: PostgreSQL, SQL Server, MySQL, SQLite, Oracle, MongoDB, Cosmos DB, DynamoDB, EF Core | The native apps in CI keep their ledgers in the in-memory store. The SQL Server and MongoDB stores use the two drivers above that do not work natively; for the others nothing is known yet, so run your app against yours before you rely on it. |
 | Not yet verified natively (harness pairing) | RabbitMQ, Kafka, SQS, Google Pub/Sub, Azure Service Bus | These transport SUTs pair with the Redis *channel*, and the harness still runs every Redis SUT as a JIT app. The broker SDKs carry no known AOT blockers (librdkafka is native code; AWS SDK v4, gRPC/protobuf, RabbitMQ.Client v7 and Azure.Messaging.ServiceBus are trim-friendly). |
 
 The AOT smoke app additionally proves the in-memory channel, transport, and durable-flow store

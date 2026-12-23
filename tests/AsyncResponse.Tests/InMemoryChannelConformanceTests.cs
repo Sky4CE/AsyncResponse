@@ -1,5 +1,6 @@
 using AsyncResponse.Conformance;
 using Microsoft.Extensions.DependencyInjection;
+using Xunit.Sdk;
 
 namespace AsyncResponse.Tests;
 
@@ -21,4 +22,7 @@ public sealed class InMemoryChannelConformanceTests : ChannelConformanceSuite
         services.AddAsyncResponse().WithInMemoryChannel(options => configureChannel?.Invoke(options));
         return Task.FromResult(new ChannelConformanceHarness(services.BuildServiceProvider()));
     }
+
+    protected override Task<IAsyncDisposable> AttachSecondListenerAsync(ChannelConformanceHarness harness)
+        => throw SkipException.ForSkip("There is no server in between, so nobody but the waiters of this process can listen.");
 }

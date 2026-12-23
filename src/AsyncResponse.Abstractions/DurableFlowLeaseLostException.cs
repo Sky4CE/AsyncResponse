@@ -17,11 +17,12 @@ namespace AsyncResponse;
 /// Context calls made after it keep throwing it, so a swallowed one cannot checkpoint anything.
 /// </para>
 /// <para>
-/// One case passes that filter although no step failed: a checkpoint the store could not write (a
-/// timeout, a dropped connection) surfaces as the store's own exception. The step's body has run,
-/// and this attempt has given the run up just the same. So run compensation inside
-/// <c>StepAsync</c>: on an attempt that lost the run, that call throws this exception instead of
-/// running its body. A direct call would undo work the replay then carries on from.
+/// Two kinds of failure pass that filter although no step failed: a checkpoint the store could not
+/// write (a timeout, a dropped connection), and a failed call the engine made on its own account, on a
+/// child's or a parent's ledger. Both surface as the store's own exception, and either way this
+/// attempt is over. So run compensation inside <c>StepAsync</c>: that call then throws (this exception,
+/// or the store's once more) instead of running its body. A direct call would undo work the replay
+/// then carries on from.
 /// </para>
 /// <para>
 /// It derives from <see cref="InvalidOperationException"/>, which lease loss surfaced as before

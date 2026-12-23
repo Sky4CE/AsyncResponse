@@ -18,7 +18,9 @@ namespace AsyncResponse;
 /// This is process-wide and additive, mirroring <see cref="AsyncResponseTypeResolution"/>:
 /// registered resolvers are consulted for types the library's own wire-type metadata does not
 /// cover, in registration order, before the reflection fallback. Register at startup, before the
-/// host begins waiting on responses — metadata is cached per type on first use.
+/// host starts: a type is looked up once, and the serializer remembers the answer even when there
+/// was none. In an app without the reflection fallback, a type that was published, waited for or
+/// stored before its resolver was registered stays unresolved until the process ends.
 /// </para>
 /// </summary>
 public static class AsyncResponseJsonSerialization

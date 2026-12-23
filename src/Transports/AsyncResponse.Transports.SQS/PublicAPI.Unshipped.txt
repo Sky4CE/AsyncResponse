@@ -53,8 +53,10 @@ AsyncResponse.Transports.SQS.SqsAsyncResponseOptions.WorkerQueue.get -> string!
 AsyncResponse.Transports.SQS.SqsAsyncResponseOptions.WorkerQueue.set -> void
 AsyncResponse.Transports.SQS.SqsAsyncResponseOptions.WorkerSubscriber.get -> AsyncResponse.Transports.SQS.SqsSubscriberOptions!
 AsyncResponse.Transports.SQS.SqsBackgroundFailureContext
+AsyncResponse.Transports.SQS.SqsBackgroundFailureContext.Body.get -> string!
 AsyncResponse.Transports.SQS.SqsBackgroundFailureContext.CorrelationId.get -> string?
 AsyncResponse.Transports.SQS.SqsBackgroundFailureContext.Exception.get -> System.Exception!
+AsyncResponse.Transports.SQS.SqsBackgroundFailureContext.MessageAttributes.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>!
 AsyncResponse.Transports.SQS.SqsBackgroundFailureContext.MessageId.get -> string!
 AsyncResponse.Transports.SQS.SqsBackgroundFailureContext.Queue.get -> string!
 AsyncResponse.Transports.SQS.SqsBackgroundFailureContext.ReceiveCount.get -> int

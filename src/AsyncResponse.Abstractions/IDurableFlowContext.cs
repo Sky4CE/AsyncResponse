@@ -18,8 +18,10 @@ namespace AsyncResponse;
 /// — start a child durable flow and suspend this run until the child reaches a terminal state,
 /// without occupying a worker while the child runs.</item>
 /// </list>
-/// Step names are persisted — keep them stable and unique within the flow. Inserting, reordering,
-/// or removing steps is an ordinary code edit; in-flight runs pick the changes up on resume.
+/// Step names are persisted — keep them stable and unique within the flow. A name with half a
+/// surrogate pair in it (an emoji cut in the middle) cannot be stored and is refused with an
+/// <see cref="ArgumentException"/>. Inserting, reordering, or removing steps is an ordinary code edit;
+/// in-flight runs pick the changes up on resume.
 /// </summary>
 public interface IDurableFlowContext
 {
@@ -57,6 +59,11 @@ public interface IDurableFlowContext
     /// value tuple has nothing else: it comes back with default values when JSON cannot write an item,
     /// and fails the re-run when JSON cannot read one back.
     /// </para>
+    /// <para>
+    /// A run that passed the step while it returned nothing has no result stored for it. Asked for one,
+    /// this throws an <see cref="InvalidOperationException"/> naming the step: when an edit makes a step
+    /// return something, give it a new name.
+    /// </para>
     /// </summary>
     Task<TResult> StepAsync<TResult>(string name, Func<Task<TResult>> step, CancellationToken cancellationToken = default);
 
@@ -68,7 +75,9 @@ public interface IDurableFlowContext
     /// the subscription, recovery callbacks, and the persisted breadcrumb exist — a crash at any
     /// point either re-attaches to the in-flight wait or restarts the step; the response can never
     /// arrive before someone is listening. On completion the terminal payload is memoized, so
-    /// re-runs return it without waiting again.
+    /// re-runs return it without waiting again. A trigger cannot suspend the run: a long timer or an
+    /// unfinished child flow inside it throws an <see cref="InvalidOperationException"/>, so await that in
+    /// a step of its own before.
     /// </para>
     /// </summary>
     Task<TResponse> AwaitStepAsync<TResponse>(

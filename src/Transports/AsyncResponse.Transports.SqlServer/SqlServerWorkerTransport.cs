@@ -71,13 +71,18 @@ public sealed class SqlServerWorkerTransport : IWorkerTransport, IDelayedWorkerT
             var messageId = Guid.NewGuid();
             if (delay is { } delayTag)
                 activity?.SetTag("asyncresponse.worker.delay_seconds", delayTag.TotalSeconds);
+            // As part of the caller's transaction it is tried once, and a failure is the caller's, who repeats
+            // the whole unit of work. A deadlock, say, has rolled that transaction back on the server already,
+            // while SqlClient still takes the connection for enlisted: a second attempt would commit the job on
+            // its own, and so would every later statement of a caller who was told that all is well.
+            var attempts = _store.PublishJoinsTheCaller ? 1 : _options.PublishMaxAttempts;
             await SqlServerTransportRetry.ExecuteAsync(
                 async token =>
                 {
                     await _store.PublishAsync(messageId, _options.WorkerQueue, payload, headers, token, delay).ConfigureAwait(false);
                     return true;
                 },
-                _options.PublishMaxAttempts,
+                attempts,
                 _options.PublishRetryBaseDelay,
                 _options.PublishRetryMaxDelay,
                 cancellationToken).ConfigureAwait(false);

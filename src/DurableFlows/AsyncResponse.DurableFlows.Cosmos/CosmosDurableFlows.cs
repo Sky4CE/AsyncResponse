@@ -8,6 +8,7 @@ using Microsoft.Extensions.Options;
 using Newtonsoft.Json;
 using System.Buffers;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace Microsoft.Extensions.DependencyInjection
@@ -89,7 +90,8 @@ public sealed class CosmosDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     /// <list type="bullet">
     /// <item>reads run below <b>Session</b> consistency (the <see cref="CosmosClient"/>'s own
     /// <c>ConsistencyLevel</c> override, else the account default, is Bounded Staleness, Consistent
-    /// Prefix or Eventual): a read then carries no session token, so
+    /// Prefix or Eventual, or the client's <c>ReadConsistencyStrategy</c>, which wins over both, is
+    /// <c>Eventual</c> or <c>LatestCommitted</c>): a read then carries no session token, so
     /// <see cref="IFlowStateStore.LoadCurrentAsync"/> can hand recovery, a failure signal or a
     /// resume a ledger older than the last acknowledged write — and the response, failure or resume
     /// is dropped on it;</item>
@@ -145,7 +147,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     // the lease window. (The server's own TTL sweep, by contrast, runs on the service clock.)
     private readonly CosmosClient _client;
     private readonly CosmosDurableFlowOptions _options;
-    private readonly SemaphoreSlim _ensureGate = new(1, 1);
+    private readonly FirstUseGate _firstUse = new();
     private readonly bool _ownsClient;
     private readonly ILogger<CosmosFlowStateStore>? _logger;
     private volatile bool _created;
@@ -261,7 +263,8 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
 
     /// <summary>
     /// Whether a read that follows a write-path round trip is current: the client's own consistency
-    /// override, else the account default, is Session or Strong. Established at provisioning
+    /// override, else the account default, is Session or Strong, and no read strategy of the client
+    /// weakens it (<see cref="WeakeningReadStrategy"/>). Established at provisioning
     /// (<see cref="EnsureAccountConfigurationAsync"/>); asked here only when provisioning was
     /// allowed to go ahead without the answer
     /// (<see cref="CosmosDurableFlowOptions.AllowUnsafeAccountConfiguration"/> and an account that
@@ -292,17 +295,39 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
 
     private bool RecordReadConsistency(ConsistencyLevel? level)
     {
-        var consistent = level is ConsistencyLevel.Session or ConsistencyLevel.Strong;
+        var consistent = (level is ConsistencyLevel.Session or ConsistencyLevel.Strong) && WeakeningReadStrategy(level) is null;
         Volatile.Write(ref _sessionConsistentReads, consistent ? 1 : 2);
         return consistent;
     }
+
+    /// <summary>
+    /// The client's <see cref="CosmosClientOptions.ReadConsistencyStrategy"/> when it takes reads below
+    /// what <paramref name="level"/> promises, else <c>null</c>. The SDK lets a strategy win over every
+    /// consistency level, the client's own included, for each read and query.
+    /// <list type="bullet">
+    /// <item><c>Eventual</c> reads any one replica; <c>LatestCommitted</c> is a Bounded Staleness read in
+    /// the region that answers. Neither sends the session token the write-path round trip obtained.</item>
+    /// <item><c>Session</c> is as good as its token, and in gateway mode the SDK sends one only where the
+    /// consistency level itself is Session. On a Strong account it would weaken the reads there.</item>
+    /// <item><c>GlobalStrong</c> and <c>LastCommittedSingleWriteRegion</c> (the latest version, read in
+    /// the write region) are at least as strong as Session.</item>
+    /// </list>
+    /// A strategy this list does not know counts as weakening. The strategy cannot be corrected per
+    /// request: a client with <c>AllowBulkExecution</c> rejects request options that carry one.
+    /// </summary>
+    private ReadConsistencyStrategy? WeakeningReadStrategy(ConsistencyLevel? level) => _client.ClientOptions?.ReadConsistencyStrategy switch
+    {
+        null or ReadConsistencyStrategy.GlobalStrong or ReadConsistencyStrategy.LastCommittedSingleWriteRegion => null,
+        ReadConsistencyStrategy.Session when level != ConsistencyLevel.Strong || _client.ClientOptions.ConnectionMode != ConnectionMode.Gateway => null,
+        var weakening => weakening
+    };
 
     /// <summary>
     /// Provisioning's check that the account and the client can honour the store's contract,
     /// made once and whatever the logging configuration. Two things are established, both from the
     /// account's own properties:
     /// <list type="bullet">
-    /// <item>reads run at Session or Strong consistency (the level
+    /// <item>reads run at Session or Strong consistency (the level and the client's read strategy
     /// <see cref="ReadsAreSessionConsistentAsync"/> decides on). Below Session a read carries no
     /// session token, so after the write-path round trip only ABSENCE is authoritative:
     /// <see cref="LoadCurrentAsync"/> can hand recovery, a failure signal or a resume a ledger
@@ -396,19 +421,28 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         }
 
         var level = _client.ClientOptions?.ConsistencyLevel ?? account?.Consistency?.DefaultConsistencyLevel;
+        var strategy = WeakeningReadStrategy(level);
         var writeRegions = account?.WritableRegions?.Select(static region => region.Name).ToArray() ?? [];
 
         List<string>? defects = null;
-        if (level is not null || account is not null)
+        if ((level is not null || strategy is not null || account is not null) && !RecordReadConsistency(level))
         {
-            if (!RecordReadConsistency(level))
+            var reads = strategy switch
             {
-                (defects ??= []).Add(
-                    $"its reads run at {level?.ToString() ?? "an unknown"} consistency, but the store needs Session or Strong. " +
-                    "Below Session a read can lag the store's own acknowledged writes: recovery, failure signals and resumes may act on an " +
-                    "older copy of a flow's ledger, and a ledger hidden by its server TTL fails as unreadable instead of reading as absent. " +
-                    "Run the account, or the CosmosClient's ConsistencyLevel, at Session or Strong");
-            }
+                null => $"its reads run at {level?.ToString() ?? "an unknown"} consistency",
+                ReadConsistencyStrategy.Session =>
+                    $"the CosmosClient's {nameof(CosmosClientOptions.ReadConsistencyStrategy)} is Session, which in gateway mode reads without a " +
+                    "session token on a Strong account and is then no better than Eventual",
+                _ => $"the CosmosClient's {nameof(CosmosClientOptions.ReadConsistencyStrategy)} is {strategy}, which wins over every consistency level"
+            };
+            var remedy = strategy is null
+                ? "Run the account, or the CosmosClient's ConsistencyLevel, at Session or Strong"
+                : "Leave it unset on the client, and set it on those of your own requests that can take an older copy";
+            (defects ??= []).Add(
+                $"{reads}, but the store needs Session or Strong. " +
+                "Below Session a read can lag the store's own acknowledged writes: recovery, failure signals and resumes may act on an " +
+                "older copy of a flow's ledger, and a ledger hidden by its server TTL fails as unreadable instead of reading as absent. " +
+                remedy);
         }
 
         if (writeRegions.Length > 1)
@@ -543,7 +577,10 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                         cancellationToken: cancellationToken).ConfigureAwait(false);
                     // Replaced only when its expiry is well-formed and elapsed: a document without
                     // one is a corrupt ledger that is still present, not a free slot (DynamoDB's
-                    // condition refuses the same create).
+                    // condition refuses the same create). A live one can also be this very ledger,
+                    // when the client sent a create again whose answer was lost. "Exists" is harmless
+                    // for it: every caller then loads the ledger, finds its own start in it, and goes
+                    // on as if it had just created it.
                     if (AsUtc(current.Resource).ExpiresAtUtc is not { } currentExpiry || currentExpiry > now)
                         return false;
 
@@ -588,11 +625,16 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         // whose stored revision differs from the one inside its JSON cannot be loaded again.
         var revision = state.Revision;
         var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
+        var sent = new StrongBox<bool>();
         return await RideOutMissingPrimaryAsync(
-            () => ReplaceLedgerAsync(container, flowId, stateJson, revision, expectedRevision, ttl, leaseId, cancellationToken),
+            () => ReplaceLedgerAsync(container, flowId, stateJson, revision, expectedRevision, ttl, leaseId, sent, cancellationToken),
             cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// One pass of a checkpoint. <paramref name="sent"/> outlives the pass: once a replace has left for
+    /// the service, the ledger a later read finds can be that replace (see <see cref="IsThisCheckpoint"/>).
+    /// </summary>
     private async Task<bool> ReplaceLedgerAsync(
         Container container,
         string flowId,
@@ -601,9 +643,10 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         long expectedRevision,
         TimeSpan ttl,
         string? leaseId,
+        StrongBox<bool> sent,
         CancellationToken cancellationToken)
     {
-        for (var attempt = 0; attempt < 4; attempt++)
+        for (var attempt = 0; ; attempt++)
         {
             var now = DateTime.UtcNow;
             try
@@ -613,6 +656,8 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                     new PartitionKey(flowId),
                     cancellationToken: cancellationToken).ConfigureAwait(false);
                 var document = AsUtc(current.Resource);
+                if (sent.Value && IsThisCheckpoint(document, stateJson, revision, leaseId))
+                    return true;
                 // Positive form, so a document without an expiry is not live either.
                 if (!(document.ExpiresAtUtc > now) || document.Revision != expectedRevision)
                     return false;
@@ -621,6 +666,8 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 // null deadline, so a document with a lease id and no expiry passed the fence.
                 if (leaseId is not null && !(document.LeaseId == leaseId && document.LeaseExpiresAtUtc > now))
                     return false;
+                if (attempt == MaxCheckpointAttempts)
+                    return false;
 
                 document.StateJson = stateJson;
                 document.ExpiresAtUtc = DurableFlowStoreShared.AddSaturating(now, ttl);
@@ -628,6 +675,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 document.Revision = revision;
                 document.Ttl = CosmosTtlSeconds(ttl);
                 ThrowIfDocumentTooLarge(flowId, document);
+                sent.Value = true;
                 await container.ReplaceItemAsync(
                     document,
                     flowId,
@@ -650,12 +698,34 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 // Lease acquire/renew/release patch the document's lease fields and change its
                 // ETag without changing the ledger revision. Re-read and retry so that benign
                 // race is not reported as a lost execution lease; a real state race fails the
-                // revision check above.
+                // revision check above. The write that moved the ETag can also be this one.
             }
         }
-
-        return false;
     }
+
+    /// <summary>
+    /// Replaces one checkpoint attempts before a run of lost ETag races ends it. The read behind the
+    /// last one still tells whether that replace was applied after all.
+    /// </summary>
+    private const int MaxCheckpointAttempts = 4;
+
+    /// <summary>
+    /// Whether the document found after a refused replace is what that replace sent. In gateway mode
+    /// the SDK sends a write again after a dropped connection, without knowing whether the service had
+    /// applied it, and the copy of an applied one meets the ETag its first copy moved. Taken for
+    /// another writer's ledger, that ended the execution, and after the checkpoint that marks a step as
+    /// waiting that meant before the step's request was sent: the next execution waited the whole step
+    /// timeout for an answer nobody had been asked for.
+    /// <para>
+    /// The JSON carries the revision and the time stamp of its own write, so an equal one is this
+    /// write. The lease has to be this execution's still: once another worker holds it, that worker
+    /// runs the flow on from this checkpoint.
+    /// </para>
+    /// </summary>
+    private static bool IsThisCheckpoint(CosmosFlowStateDocument document, string stateJson, long revision, string? leaseId)
+        => document.Revision == revision
+           && string.Equals(document.StateJson, stateJson, StringComparison.Ordinal)
+           && (leaseId is null || document.LeaseId == leaseId);
 
     /// <summary>
     /// Runs one request that only the partition's primary answers — a ledger write, or the question
@@ -739,23 +809,18 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 // A document without an expiry keeps its ttl untouched: there is no logical window
                 // to realign to, and collapsing it would have the purge destroy a corrupt ledger an
                 // operator still has to inspect.
-                await PatchLeaseAsync(
-                    container,
-                    flowId,
-                    current.ETag,
-                    current.ExpiresAtUtc is { } expiresAtUtc
-                        ?
-                        [
-                            PatchOperation.Set<string?>(LeaseIdPath, null),
-                            PatchOperation.Set<DateTime?>(LeaseExpiresAtPath, null),
-                            PatchOperation.Set(TtlPath, CosmosTtlSeconds(expiresAtUtc, DateTime.UtcNow))
-                        ]
-                        :
-                        [
-                            PatchOperation.Set<string?>(LeaseIdPath, null),
-                            PatchOperation.Set<DateTime?>(LeaseExpiresAtPath, null)
-                        ],
-                    cancellationToken).ConfigureAwait(false);
+                //
+                // The fields are removed, not set to null: the SDK writes a patch value through the
+                // host's serializer, and one that asks a value for its type fails on a null. It
+                // served every other write, so each release failed and the next wake-up waited the
+                // dead lease out. A remove fails on a path that is not there, so only what the
+                // ETag-fenced read has seen is removed.
+                List<PatchOperation> operations = [PatchOperation.Remove(LeaseIdPath)];
+                if (current.LeaseExpiresAtUtc is not null)
+                    operations.Add(PatchOperation.Remove(LeaseExpiresAtPath));
+                if (current.ExpiresAtUtc is { } expiresAtUtc)
+                    operations.Add(PatchOperation.Set(TtlPath, CosmosTtlSeconds(expiresAtUtc, DateTime.UtcNow)));
+                await PatchLeaseAsync(container, flowId, current.ETag, operations, cancellationToken).ConfigureAwait(false);
                 return;
             }
             catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound && ex.SubStatusCode == 0)
@@ -975,61 +1040,50 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         return _client.GetContainer(_options.DatabaseName, _options.ContainerName);
     }
 
-    private async Task EnsureCreatedAsync(CancellationToken cancellationToken)
+    private Task EnsureCreatedAsync(CancellationToken cancellationToken)
+        => _created ? Task.CompletedTask : _firstUse.RunAsync(() => _created, ProvisionAsync, cancellationToken);
+
+    private async Task ProvisionAsync(CancellationToken cancellationToken)
     {
-        if (_created)
-            return;
+        // First: an account the store refuses gets no database or container created on it.
+        await EnsureAccountConfigurationAsync(cancellationToken).ConfigureAwait(false);
 
-        await _ensureGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        ContainerResponse container;
+        if (_options.AutoCreateContainer)
         {
-            if (_created)
-                return;
+            var database = await _client.CreateDatabaseIfNotExistsAsync(
+                _options.DatabaseName,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            // First: an account the store refuses gets no database or container created on it.
-            await EnsureAccountConfigurationAsync(cancellationToken).ConfigureAwait(false);
-
-            ContainerResponse container;
-            if (_options.AutoCreateContainer)
+            // DefaultTimeToLive = -1 enables per-item TTL without a container-wide default.
+            var properties = new ContainerProperties(_options.ContainerName, _options.PartitionKeyPath)
             {
-                var database = await _client.CreateDatabaseIfNotExistsAsync(
-                    _options.DatabaseName,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
-
-                // DefaultTimeToLive = -1 enables per-item TTL without a container-wide default.
-                var properties = new ContainerProperties(_options.ContainerName, _options.PartitionKeyPath)
-                {
-                    DefaultTimeToLive = -1
-                };
-                container = await database.Database.CreateContainerIfNotExistsAsync(
-                    properties,
-                    _options.Throughput,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                container = await _client
-                    .GetContainer(_options.DatabaseName, _options.ContainerName)
-                    .ReadContainerAsync(cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            if (!string.Equals(container.Resource.PartitionKeyPath, _options.PartitionKeyPath, StringComparison.Ordinal))
-                throw new InvalidOperationException(
-                    $"Cosmos container '{_options.ContainerName}' uses partition key '{container.Resource.PartitionKeyPath}', " +
-                    $"but '{_options.PartitionKeyPath}' is required.");
-            if (container.Resource.DefaultTimeToLive is null)
-                throw new InvalidOperationException(
-                    $"Cosmos container '{_options.ContainerName}' does not have TTL enabled. " +
-                    "Enable container TTL (DefaultTimeToLive = -1) before using it for durable flows.");
-
-            ValidateHostSerializer();
-            _created = true;
+                DefaultTimeToLive = -1
+            };
+            container = await database.Database.CreateContainerIfNotExistsAsync(
+                properties,
+                _options.Throughput,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
         }
-        finally
+        else
         {
-            _ensureGate.Release();
+            container = await _client
+                .GetContainer(_options.DatabaseName, _options.ContainerName)
+                .ReadContainerAsync(cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
         }
+
+        if (!string.Equals(container.Resource.PartitionKeyPath, _options.PartitionKeyPath, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                $"Cosmos container '{_options.ContainerName}' uses partition key '{container.Resource.PartitionKeyPath}', " +
+                $"but '{_options.PartitionKeyPath}' is required.");
+        if (container.Resource.DefaultTimeToLive is null)
+            throw new InvalidOperationException(
+                $"Cosmos container '{_options.ContainerName}' does not have TTL enabled. " +
+                "Enable container TTL (DefaultTimeToLive = -1) before using it for durable flows.");
+
+        ValidateHostSerializer();
+        _created = true;
     }
 
     /// <summary>
@@ -1288,7 +1342,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// <summary>Disposes the Cosmos client when the store created (and therefore owns) it.</summary>
     public void Dispose()
     {
-        _ensureGate.Dispose();
+        _firstUse.Dispose();
         if (_ownsClient)
             _client.Dispose();
     }

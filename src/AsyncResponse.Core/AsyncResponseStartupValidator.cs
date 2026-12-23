@@ -51,6 +51,22 @@ internal sealed class AsyncResponseTransportMarker(string name)
 
     /// <summary>Response ack-mode option path, shown in the startup warning.</summary>
     public string? ResponseAckModePath { get; init; }
+
+    /// <summary>
+    /// The host's stop budget as the transport's options know it (<c>HostShutdownTimeout</c>, the mirror of
+    /// <c>HostOptions.ShutdownTimeout</c>, a type this package does not reference). The flow engine sizes by
+    /// it how long an awaited step may go on waiting once the host has begun to stop. <c>null</c> when it is
+    /// not known; the Generic Host's default of 30 seconds is assumed then.
+    /// </summary>
+    public TimeSpan? HostShutdownTimeout { get; init; }
+
+    /// <summary>
+    /// How long the transport's stop waits for a worker handler that is still running, where it does not
+    /// simply wait until the host gives up: the drain of a worker subscriber that ACKs early, and the waits of
+    /// RabbitMQ and Google Pub/Sub. <c>null</c> where it does. The flow engine lets an awaited step go on
+    /// waiting for half of it at most: a wait handed over after the transport has gone is not handed over.
+    /// </summary>
+    public TimeSpan? WorkerHandlerStopWait { get; init; }
 }
 
 /// <summary>Internal marker registered by each durable-flow state-store registration.</summary>
@@ -63,6 +79,9 @@ internal sealed class AsyncResponseDurableFlowStoreMarker(
 
     public Type StoreType { get; } = storeType;
     public string Name { get; } = storeType.FullName ?? storeType.Name;
+
+    /// <summary>Whether every scope gets the same store. <c>false</c> as well when it is not known.</summary>
+    public bool IsSingleton => forwardLifetime == ServiceLifetime.Singleton;
 
     /// <summary>
     /// The <see cref="IFlowStateStore"/> forward mirrors the concrete registration's lifetime as
@@ -377,7 +396,8 @@ internal sealed class AsyncResponseStartupValidator(
 
         ValidateWatchdogOptions(_options.Value.Watchdog);
         ValidateInboundMessageBudget(_options.Value);
-        await ValidateSingleCallbackAuthorizerAsync().ConfigureAwait(false);
+        await ValidateCallbackAuthorizerAsync().ConfigureAwait(false);
+        ValidateScheduledInputs();
         _observerAudit?.Validate();
 
         var channelNames = _channels.Select(c => c.Name).Distinct(StringComparer.Ordinal).ToArray();
@@ -446,8 +466,26 @@ internal sealed class AsyncResponseStartupValidator(
             // StartAsync publishes first and tolerates store faults after the publish, so every
             // start was accepted and its job failed in the workers until it dead-lettered. The
             // probe throws for the refusal only; an unreachable backend never fails the start.
-            if (store is IFlowStateStoreStartupProbe probe)
-                await probe.VerifyConfigurationAsync(cancellationToken).ConfigureAwait(false);
+            // The same for the channel. Only one that registers a probe is built here for it.
+            var channels = scope.ServiceProvider.GetServices<IResponseChannelStartupProbe>();
+            try
+            {
+                if (store is IFlowStateStoreStartupProbe probe)
+                    await probe.VerifyConfigurationAsync(cancellationToken).ConfigureAwait(false);
+                foreach (var channel in channels)
+                    await channel.VerifyConfigurationAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException refusal)
+            {
+                // Final, also when a hosted service of the application's is about to put it right: the
+                // subscribers start right after this one, and a host that takes jobs and then does not
+                // start costs each of them a delivery attempt, at every restart. So the refusal says
+                // where the application still has the time.
+                throw new InvalidOperationException(
+                    $"{refusal.Message} (An application that puts this right by itself has to do so earlier: before the host starts, in " +
+                    "IHostedLifecycleService.StartingAsync, or in a hosted service registered before AddAsyncResponse().)",
+                    refusal);
+            }
         }
     }
 
@@ -488,7 +526,7 @@ internal sealed class AsyncResponseStartupValidator(
     /// consume scoped service". (Null only in unit tests that construct the validator directly.)
     /// </para>
     /// </summary>
-    private async Task ValidateSingleCallbackAuthorizerAsync()
+    private async Task ValidateCallbackAuthorizerAsync()
     {
         if (_serviceProvider is null)
             return;
@@ -502,6 +540,66 @@ internal sealed class AsyncResponseStartupValidator(
                 "once (or an authorizer was also registered directly). Callback authorization consults only the last registration, so the " +
                 "targets allowed by the earlier ones are silently refused. Allow every target in one AuthorizeCallbacks call " +
                 "(e.g. a => a.Allow<IModuleService>().Allow<IAppService>()), or combine the rules in a single custom authorizer.");
+        }
+
+        if (registered.Length == 1 && scope.ServiceProvider.GetServices<DurableFlowRegistration>().Any())
+            ThrowIfFlowExecutorRefused(registered[0]);
+    }
+
+    /// <summary>
+    /// An application that registers flows needs its authorizer to allow the flow engine's own methods: every
+    /// start and wake-up is a worker job for one of them, every recovered response a callback to one. An
+    /// authorizer that refuses them passed the start-up; <c>StartAsync</c> then returned an id for every
+    /// flow, and each job was refused until it was dead-lettered.
+    /// </summary>
+    private void ThrowIfFlowExecutorRefused(IAsyncResponseCallbackAuthorizer authorizer)
+    {
+        var service = typeof(IDurableFlowExecutor).FullName!;
+        foreach (var method in new[]
+                 {
+                     nameof(IDurableFlowExecutor.CreateAndExecuteAsync),
+                     nameof(IDurableFlowExecutor.ExecuteAsync),
+                     nameof(IDurableFlowExecutor.RecoverAsync),
+                     nameof(IDurableFlowExecutor.FailAsync)
+                 })
+        {
+            bool allowed;
+            try
+            {
+                allowed = authorizer.IsAllowed(service, method);
+            }
+            catch (Exception ex)
+            {
+                // It may depend on something that starts later. That is not a refusal, so the host starts; a
+                // rule that goes on throwing fails the jobs themselves, with its own exception.
+                SafeLog.Try((Logger: _logger, Error: ex), static s => s.Logger?.LogWarning(
+                    s.Error,
+                    "The registered callback authorizer could not be asked at startup whether it allows the durable-flow executor; continuing. Flows run only if it does."));
+                return;
+            }
+
+            if (!allowed)
+            {
+                throw new InvalidOperationException(
+                    $"Durable flows are registered, but the registered {nameof(IAsyncResponseCallbackAuthorizer)} refuses '{service}.{method}'. " +
+                    "Starting, resuming and recovering a flow are calls to that service, so every start would be accepted and no flow would run. " +
+                    $"Allow it: leave {nameof(AsyncResponseCallbackAllowList)}.{nameof(AsyncResponseCallbackAllowList.AllowDurableFlowExecutor)} at true in AuthorizeCallbacks, " +
+                    "or let the custom authorizer allow every method of the service.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// A schedule's starts have no caller to see their refusal, so an input JSON cannot carry (see
+    /// <see cref="ValueTupleGuard"/>) fails the host start instead of every occurrence. Here rather than at the
+    /// registration, which may run before the application has registered its JSON metadata.
+    /// </summary>
+    private void ValidateScheduledInputs()
+    {
+        foreach (var schedule in _serviceProvider?.GetServices<ScheduledFlowRegistration>() ?? [])
+        {
+            if (schedule.InputType is { } inputType && ValueTupleGuard.FindIn(inputType) is { } tuple)
+                throw new InvalidOperationException(ValueTupleGuard.Refusal($"The input of scheduled flow '{schedule.Name}'", tuple));
         }
     }
 

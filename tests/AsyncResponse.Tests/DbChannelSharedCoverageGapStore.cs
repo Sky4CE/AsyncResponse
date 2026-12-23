@@ -71,6 +71,9 @@ public sealed partial class DbChannelSharedCoverageTests
 
         public Func<Guid, Task<bool?>> IsAcknowledged { get; set; } = _ => Task.FromResult<bool?>(false);
 
+        /// <summary>Whether the message table still holds the row, acknowledged or not.</summary>
+        public Func<Guid, Task<bool>> Exists { get; set; } = _ => Task.FromResult(true);
+
         /// <summary>The recovery-state scan and per-id loads: the stored JSON documents.</summary>
         public Func<Task<IReadOnlyList<string>>> RecoveryStates { get; set; } = () => Task.FromResult<IReadOnlyList<string>>([]);
 
@@ -274,6 +277,14 @@ public sealed partial class DbChannelSharedCoverageTests
                     : PgServer.Reply.Rows([("acked", PgServer.Bool)]);
             }
 
+            if (statement.Contains("SELECT 1 FROM"))
+            {
+                Record("exists");
+                return await Exists(statement.Uuid(0)).ConfigureAwait(false)
+                    ? PgServer.Reply.Rows([("found", PgServer.Int4)], [1])
+                    : PgServer.Reply.Rows([("found", PgServer.Int4)]);
+            }
+
             if (statement.Contains("count(*)"))
             {
                 Record("count");
@@ -424,6 +435,14 @@ public sealed partial class DbChannelSharedCoverageTests
                     : SqlServer.Reply.Rows([("acked", SqlServer.Type.Bit)]);
             }
 
+            if (statement.Contains("SELECT 1 FROM"))
+            {
+                Record("exists");
+                return await Exists((Guid)statement["id"]!).ConfigureAwait(false)
+                    ? SqlServer.Reply.Rows([("found", SqlServer.Type.Int)], [1])
+                    : SqlServer.Reply.Rows([("found", SqlServer.Type.Int)]);
+            }
+
             if (statement.Contains("COUNT_BIG(*)"))
             {
                 Record("count");
@@ -437,7 +456,7 @@ public sealed partial class DbChannelSharedCoverageTests
                 return SqlServer.Reply.Rows([("state_json", SqlServer.Type.NVarCharMax)], [.. states.Select(state => new object?[] { state })]);
             }
 
-            if (statement.Contains("USING (VALUES"))
+            if (statement.Contains("FROM (VALUES"))
                 return await SqlSubscriberAsync("heartbeat").ConfigureAwait(false);
             if (statement.Contains("DELETE FROM") && statement.Contains("asyncresponse_channel_subscribers") && statement.Contains("registration_id ="))
                 return await SqlSubscriberAsync("delete-subscriber").ConfigureAwait(false);

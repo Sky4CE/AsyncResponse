@@ -31,15 +31,23 @@ internal sealed class MongoDbChannelStore : IDisposable
     private readonly IMongoCollection<MongoRecoveryStateDocument> _recoveryAuthoritative;
     private readonly IMongoCollection<MongoChannelMessageDocument> _messages;
     private readonly IMongoCollection<MongoChannelSubscriberDocument> _subscribers;
+    private readonly IMongoCollection<MongoChannelSubscriberDocument> _subscribersHeartbeat;
     private readonly IMongoCollection<BsonDocument> _counters;
     private readonly IMongoCollection<MongoChannelMessageDocument> _messagesReadBack;
     private readonly IMongoCollection<BsonDocument> _countersReadBack;
     private readonly IMongoDatabase _database;
     private readonly MongoDbAsyncResponseChannelOptions _options;
-    private readonly SemaphoreSlim _ensureGate = new(1, 1);
+    private readonly FirstUseGate _firstUse = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
     private readonly IMongoClient? _ownedClient;
     private readonly ILogger _logger;
+    private readonly TimeSpan _replicationWait;
     private bool _created;
+
+    // The index work of the first use. It belongs to the store, not to the caller who came first, and
+    // goes on when that one leaves (see FirstUseAsync).
+    private Task? _indexWork;
 
     public MongoDbChannelStore(
         IMongoDatabase database,
@@ -85,6 +93,7 @@ internal sealed class MongoDbChannelStore : IDisposable
         // handle for the same parity (see MongoWriteConcerns): under an inherited w=1 a failover
         // rolled back an acknowledged response, recovery registration, or ack-sequence draw.
         var writeConcern = MongoWriteConcerns.BoundedMajority(database);
+        _replicationWait = writeConcern.WTimeout.GetValueOrDefault();
         _recovery = database.GetCollection<MongoRecoveryStateDocument>(_options.RecoveryStateCollection)
             .WithReadPreference(ReadPreference.Primary)
             .WithWriteConcern(writeConcern);
@@ -97,6 +106,7 @@ internal sealed class MongoDbChannelStore : IDisposable
         _subscribers = database.GetCollection<MongoChannelSubscriberDocument>(_options.SubscriberCollection)
             .WithReadPreference(ReadPreference.Primary)
             .WithWriteConcern(writeConcern);
+        _subscribersHeartbeat = _subscribers.WithWriteConcern(MongoWriteConcerns.PrimaryAcknowledged(database));
         // The monotonic ack sequence: delivery claims and subscription registrations draw from
         // this ONE counter, giving acked_seq and a subscription's start position a total order no
         // pair of same-tick timestamps has. Created on first upsert; no index needed (_id only).
@@ -110,123 +120,182 @@ internal sealed class MongoDbChannelStore : IDisposable
         _messagesReadBack = _messages.WithReadConcern(ReadConcern.Local);
         _countersReadBack = _counters.WithReadConcern(ReadConcern.Local);
         _ownedClient = ownedClient;
+        _lifetimeToken = _lifetime.Token;
     }
 
-    public async Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
-    {
-        if (_created)
-            return;
+    /// <summary>
+    /// Does the first use's work once: claims the collections, and creates or checks their indexes. Whoever
+    /// comes meanwhile waits for the same attempt and shares its failure (see <see cref="FirstUseGate"/>).
+    /// </summary>
+    public Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
+        => _created ? Task.CompletedTask : _firstUse.RunAsync(() => _created, FirstUseAsync, cancellationToken);
 
-        await _ensureGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+    private async Task FirstUseAsync(CancellationToken cancellationToken)
+    {
+        // Persisted cross-host ownership: the in-container registry cannot see other hosts
+        // or directly constructed stores, so claim the effective collections here — before
+        // any index DDL, and INDEPENDENTLY of AutoCreateIndexes (disabling index DDL must
+        // not disable collision protection) — and fail startup when another component
+        // already owns one.
+        if (_options.UseOwnershipLedger)
+        {
+            await ClaimCollectionAsync(_options.RecoveryStateCollection, nameof(_options.RecoveryStateCollection), cancellationToken).ConfigureAwait(false);
+            await ClaimCollectionAsync(_options.MessageCollection, nameof(_options.MessageCollection), cancellationToken).ConfigureAwait(false);
+            await ClaimCollectionAsync(_options.SubscriberCollection, nameof(_options.SubscriberCollection), cancellationToken).ConfigureAwait(false);
+            await ClaimCollectionAsync(CountersCollectionName(_options.MessageCollection), "derived ack-counter collection", cancellationToken).ConfigureAwait(false);
+        }
+
+        // Both branches: nothing else notices a folding default collation (see the method).
+        await WarnIfFoldingCollationAsync(cancellationToken).ConfigureAwait(false);
+
+        if (!_options.AutoCreateIndexes)
+        {
+            // Manually managed indexes get a one-time read-only check instead of DDL. There
+            // is no collection shape to verify (documents are schemaless), so the silent
+            // failure modes are all indexes — above all a missing TTL index, which means
+            // nothing ever reaps expired documents. Absence is a warning, never a startup
+            // failure: indexes degrade retention and performance, not correctness, and a
+            // least-privilege operator may provision them out of band.
+            await WarnIfManagedIndexesMissingAsync(cancellationToken).ConfigureAwait(false);
+            _created = true;
+            return;
+        }
+
+        // On a large collection an index takes as long as it takes, and nothing here needs to wait for that:
+        // without it a lookup is only slower, and an expired document stays longer. A failure that comes at
+        // once (no right to create indexes, another index in the way) still fails the first use.
+        if (_indexWork is not { IsCompleted: false } work)
+        {
+            work = _indexWork = CreateIndexesAsync(_lifetimeToken);
+            // Observed here, for a caller who leaves before it has failed.
+            _ = work.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
         try
         {
-            if (_created)
-                return;
-
-            // Persisted cross-host ownership: the in-container registry cannot see other hosts
-            // or directly constructed stores, so claim the effective collections here — before
-            // any index DDL, and INDEPENDENTLY of AutoCreateIndexes (disabling index DDL must
-            // not disable collision protection) — and fail startup when another component
-            // already owns one.
-            if (_options.UseOwnershipLedger)
-            {
-                await MongoOwnershipLedger.ClaimAsync(
-                    _database,
-                    "MongoDB channel",
-                    [
-                        (_options.RecoveryStateCollection, nameof(_options.RecoveryStateCollection)),
-                        (_options.MessageCollection, nameof(_options.MessageCollection)),
-                        (_options.SubscriberCollection, nameof(_options.SubscriberCollection)),
-                        (CountersCollectionName(_options.MessageCollection), "derived ack-counter collection"),
-                    ],
-                    cancellationToken).ConfigureAwait(false);
-            }
-
-            // Both branches: nothing else notices a folding default collation (see the method).
-            await WarnIfFoldingCollationAsync(cancellationToken).ConfigureAwait(false);
-
-            if (!_options.AutoCreateIndexes)
-            {
-                // Manually managed indexes get a one-time read-only check instead of DDL. There
-                // is no collection shape to verify (documents are schemaless), so the silent
-                // failure modes are all indexes — above all a missing TTL index, which means
-                // nothing ever reaps expired documents. Absence is a warning, never a startup
-                // failure: indexes degrade retention and performance, not correctness, and a
-                // least-privilege operator may provision them out of band.
-                await WarnIfManagedIndexesMissingAsync(cancellationToken).ConfigureAwait(false);
-                _created = true;
-                return;
-            }
-
-            // TTL indexes (expireAfterSeconds = 0 on the expiry timestamp) make MongoDB itself reap
-            // expired documents — no application-side pruning needed. Reads still filter on the
-            // expiry because the TTL monitor only runs periodically (~60s). A TTL index an earlier
-            // deployment created under the same name with different options is replaced in place;
-            // an equivalent index under another name — the one the AutoCreateIndexes = false
-            // warning prescribes — is accepted (see MongoIndexes).
-            //
-            // The DDL rides w=1 handles (the transport's EnsureCreated does the same): createIndexes
-            // carries the handle's write concern, and under the bounded majority even a no-op one —
-            // every index already exists — waits for the set's last optime to reach a majority. On a
-            // set that cannot acknowledge majority (a primary-secondary-arbiter set with its
-            // secondary down) each attempt held the gate for the whole wtimeout and then threw, so a
-            // host that started during the degradation could not publish, subscribe, or register a
-            // single response — every operation runs this first, and _created never latched — while
-            // every write path behind it rides the lapse out by reading back what the primary
-            // applied. Index DDL is idempotent, and a build a failover rolled back reruns at the
-            // next start.
-            var primaryAcknowledged = MongoWriteConcerns.PrimaryAcknowledged(_database);
-            var recoveryIndexes = _recovery.WithWriteConcern(primaryAcknowledged);
-            var messageIndexes = _messages.WithWriteConcern(primaryAcknowledged);
-            var subscriberIndexes = _subscribers.WithWriteConcern(primaryAcknowledged);
-            await CreateTtlIndexAsync(
-                recoveryIndexes,
-                Builders<MongoRecoveryStateDocument>.IndexKeys.Ascending(item => item.ExpiresAtUtc),
-                $"{_options.RecoveryStateCollection}_expires_idx",
-                cancellationToken).ConfigureAwait(false);
-            await MongoIndexes.CreateOrAcceptEquivalentAsync(
-                recoveryIndexes,
-                new CreateIndexModel<MongoRecoveryStateDocument>(
-                    Builders<MongoRecoveryStateDocument>.IndexKeys
-                        .Ascending(item => item.CorrelationId)
-                        .Ascending(item => item.RegisteredAtUtc),
-                    new CreateIndexOptions { Name = $"{_options.RecoveryStateCollection}_correlation_idx" }),
-                replaceConflicting: false,
-                cancellationToken).ConfigureAwait(false);
-
-            await CreateTtlIndexAsync(
-                messageIndexes,
-                Builders<MongoChannelMessageDocument>.IndexKeys.Ascending(item => item.ExpiresAtUtc),
-                $"{_options.MessageCollection}_expires_idx",
-                cancellationToken).ConfigureAwait(false);
-            await MongoIndexes.CreateOrAcceptEquivalentAsync(
-                messageIndexes,
-                new CreateIndexModel<MongoChannelMessageDocument>(
-                    Builders<MongoChannelMessageDocument>.IndexKeys
-                        .Ascending(item => item.CorrelationId)
-                        .Ascending(item => item.CreatedAtUtc),
-                    new CreateIndexOptions { Name = $"{_options.MessageCollection}_correlation_created_idx" }),
-                replaceConflicting: false,
-                cancellationToken).ConfigureAwait(false);
-
-            await CreateTtlIndexAsync(
-                subscriberIndexes,
-                Builders<MongoChannelSubscriberDocument>.IndexKeys.Ascending(item => item.ExpiresAtUtc),
-                $"{_options.SubscriberCollection}_expires_idx",
-                cancellationToken).ConfigureAwait(false);
-            await MongoIndexes.CreateOrAcceptEquivalentAsync(
-                subscriberIndexes,
-                new CreateIndexModel<MongoChannelSubscriberDocument>(
-                    Builders<MongoChannelSubscriberDocument>.IndexKeys.Ascending(item => item.CorrelationId),
-                    new CreateIndexOptions { Name = $"{_options.SubscriberCollection}_correlation_idx" }),
-                replaceConflicting: false,
-                cancellationToken).ConfigureAwait(false);
-
-            _created = true;
+            await work.WaitAsync(CommandTimeLimit, Clock, cancellationToken).ConfigureAwait(false);
         }
-        finally
+        catch (TimeoutException) when (!work.IsCompleted)
         {
-            _ensureGate.Release();
+            SafeLog.Try((Logger: _logger, Database: _database.DatabaseNamespace.DatabaseName, Limit: CommandTimeLimit), static state => state.Logger.LogWarning(
+                "The MongoDB channel's indexes in {Database} are still being built after {Limit}. The channel goes on meanwhile; until " +
+                "they are ready its lookups search whole collections, and expired documents are not removed.",
+                state.Database,
+                state.Limit));
+            // Before the report, which takes it back when the work fails. By now it may have failed already.
+            _created = true;
+            _ = ReportIndexWorkAsync(work);
+            return;
+        }
+
+        _created = true;
+    }
+
+    /// <summary>One collection at a time, each with the time of a write: on a set that cannot reach a majority every claim waits for its whole <c>wtimeout</c>.</summary>
+    private Task ClaimCollectionAsync(string collection, string purpose, CancellationToken cancellationToken)
+        => CallAsync(
+            async token =>
+            {
+                await MongoOwnershipLedger.ClaimAsync(_database, "MongoDB channel", [(collection, purpose)], token).ConfigureAwait(false);
+                return true;
+            },
+            WriteTimeLimit,
+            "The MongoDB channel's claim of a collection",
+            cancellationToken);
+
+    private async Task CreateIndexesAsync(CancellationToken cancellationToken)
+    {
+        // TTL indexes (expireAfterSeconds = 0 on the expiry timestamp) make MongoDB itself reap
+        // expired documents — no application-side pruning needed. Reads still filter on the
+        // expiry because the TTL monitor only runs periodically (~60s). A TTL index an earlier
+        // deployment created under the same name with different options is replaced in place;
+        // an equivalent index under another name — the one the AutoCreateIndexes = false
+        // warning prescribes — is accepted (see MongoIndexes).
+        //
+        // The DDL rides w=1 handles (the transport's EnsureCreated does the same): createIndexes
+        // carries the handle's write concern, and under the bounded majority even a no-op one —
+        // every index already exists — waits for the set's last optime to reach a majority. On a
+        // set that cannot acknowledge majority (a primary-secondary-arbiter set with its
+        // secondary down) each attempt held the gate for the whole wtimeout and then threw, so a
+        // host that started during the degradation could not publish, subscribe, or register a
+        // single response — every operation runs this first, and _created never latched — while
+        // every write path behind it rides the lapse out by reading back what the primary
+        // applied. Index DDL is idempotent, and a build a failover rolled back reruns at the
+        // next start.
+        var primaryAcknowledged = MongoWriteConcerns.PrimaryAcknowledged(_database);
+        var recoveryIndexes = _recovery.WithWriteConcern(primaryAcknowledged);
+        var messageIndexes = _messages.WithWriteConcern(primaryAcknowledged);
+        var subscriberIndexes = _subscribers.WithWriteConcern(primaryAcknowledged);
+        await CreateTtlIndexAsync(
+            recoveryIndexes,
+            Builders<MongoRecoveryStateDocument>.IndexKeys.Ascending(item => item.ExpiresAtUtc),
+            $"{_options.RecoveryStateCollection}_expires_idx",
+            cancellationToken).ConfigureAwait(false);
+        await MongoIndexes.CreateOrAcceptEquivalentAsync(
+            recoveryIndexes,
+            new CreateIndexModel<MongoRecoveryStateDocument>(
+                Builders<MongoRecoveryStateDocument>.IndexKeys
+                    .Ascending(item => item.CorrelationId)
+                    .Ascending(item => item.RegisteredAtUtc),
+                new CreateIndexOptions { Name = $"{_options.RecoveryStateCollection}_correlation_idx" }),
+            replaceConflicting: false,
+            cancellationToken).ConfigureAwait(false);
+
+        await CreateTtlIndexAsync(
+            messageIndexes,
+            Builders<MongoChannelMessageDocument>.IndexKeys.Ascending(item => item.ExpiresAtUtc),
+            $"{_options.MessageCollection}_expires_idx",
+            cancellationToken).ConfigureAwait(false);
+        await MongoIndexes.CreateOrAcceptEquivalentAsync(
+            messageIndexes,
+            new CreateIndexModel<MongoChannelMessageDocument>(
+                Builders<MongoChannelMessageDocument>.IndexKeys
+                    .Ascending(item => item.CorrelationId)
+                    .Ascending(item => item.CreatedAtUtc),
+                new CreateIndexOptions { Name = $"{_options.MessageCollection}_correlation_created_idx" }),
+            replaceConflicting: false,
+            cancellationToken).ConfigureAwait(false);
+
+        await CreateTtlIndexAsync(
+            subscriberIndexes,
+            Builders<MongoChannelSubscriberDocument>.IndexKeys.Ascending(item => item.ExpiresAtUtc),
+            $"{_options.SubscriberCollection}_expires_idx",
+            cancellationToken).ConfigureAwait(false);
+        await MongoIndexes.CreateOrAcceptEquivalentAsync(
+            subscriberIndexes,
+            new CreateIndexModel<MongoChannelSubscriberDocument>(
+                Builders<MongoChannelSubscriberDocument>.IndexKeys.Ascending(item => item.CorrelationId),
+                new CreateIndexOptions { Name = $"{_options.SubscriberCollection}_correlation_idx" }),
+            replaceConflicting: false,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Says how index work ended that the first use did not wait for. After a failure the next use tries again.</summary>
+    private async Task ReportIndexWorkAsync(Task work)
+    {
+        try
+        {
+            await work.ConfigureAwait(false);
+            SafeLog.Try((Logger: _logger, Database: _database.DatabaseNamespace.DatabaseName), static state => state.Logger.LogInformation(
+                "The MongoDB channel's indexes in {Database} are ready.",
+                state.Database));
+        }
+        catch (Exception) when (_lifetimeToken.IsCancellationRequested)
+        {
+            // The store was disposed; a build that has begun goes on without it.
+        }
+        catch (Exception ex)
+        {
+            _created = false;
+            SafeLog.Try((Logger: _logger, Error: ex, Database: _database.DatabaseNamespace.DatabaseName), static state => state.Logger.LogWarning(
+                state.Error,
+                "The MongoDB channel could not create its indexes in {Database}; the next operation tries again. Until they exist its " +
+                "lookups search whole collections, and expired documents are not removed.",
+                state.Database));
         }
     }
 
@@ -255,10 +324,18 @@ internal sealed class MongoDbChannelStore : IDisposable
         try
         {
             var names = new BsonArray { _options.RecoveryStateCollection, _options.MessageCollection, _options.SubscriberCollection };
-            using var cursor = await _database.ListCollectionsAsync(
-                new ListCollectionsOptions { Filter = new BsonDocument("name", new BsonDocument("$in", names)) },
+            var collections = await CallAsync(
+                async token =>
+                {
+                    using var cursor = await _database.ListCollectionsAsync(
+                        new ListCollectionsOptions { Filter = new BsonDocument("name", new BsonDocument("$in", names)) },
+                        token).ConfigureAwait(false);
+                    return await cursor.ToListAsync(token).ConfigureAwait(false);
+                },
+                CommandTimeLimit,
+                "The MongoDB channel's list of its collections",
                 cancellationToken).ConfigureAwait(false);
-            foreach (var collection in await cursor.ToListAsync(cancellationToken).ConfigureAwait(false))
+            foreach (var collection in collections)
             {
                 if (FoldingCollation(collection) is not { } collation)
                     continue;
@@ -318,8 +395,15 @@ internal sealed class MongoDbChannelStore : IDisposable
         List<BsonDocument> indexes;
         try
         {
-            using var cursor = await collection.Indexes.ListAsync(cancellationToken).ConfigureAwait(false);
-            indexes = await cursor.ToListAsync(cancellationToken).ConfigureAwait(false);
+            indexes = await CallAsync(
+                async token =>
+                {
+                    using var cursor = await collection.Indexes.ListAsync(token).ConfigureAwait(false);
+                    return await cursor.ToListAsync(token).ConfigureAwait(false);
+                },
+                CommandTimeLimit,
+                "The MongoDB channel's list of its indexes",
+                cancellationToken).ConfigureAwait(false);
         }
         catch (MongoCommandException ex) when (ex.Code == 26)
         {
@@ -364,10 +448,14 @@ internal sealed class MongoDbChannelStore : IDisposable
         // Upsert pipeline stamped with the server clock ($$NOW), matching the message-side
         // discipline (and the PG/SqlServer DB-clock discipline): app-clock expiry math would shift
         // the recovery window by whatever the client clock is skewed.
-        await _recovery.UpdateOneAsync(
-            Builders<MongoRecoveryStateDocument>.Filter.Eq(item => item.Id, RegistrationKey(correlationId, state.RegistrationId)),
-            BuildRecoveryStateUpsertPipeline(correlationId, state, ttl),
-            new UpdateOptions { IsUpsert = true },
+        await CallAsync(
+            token => _recovery.UpdateOneAsync(
+                Builders<MongoRecoveryStateDocument>.Filter.Eq(item => item.Id, RegistrationKey(correlationId, state.RegistrationId)),
+                BuildRecoveryStateUpsertPipeline(correlationId, state, ttl),
+                new UpdateOptions { IsUpsert = true },
+                token),
+            WriteTimeLimit,
+            "The MongoDB channel's save of a recovery registration",
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -429,13 +517,20 @@ internal sealed class MongoDbChannelStore : IDisposable
             var filter = Builders<MongoRecoveryStateDocument>.Filter.Eq(item => item.CorrelationId, correlationId)
                          & NotExpiredOnServerClock<MongoRecoveryStateDocument>();
 
-            using var session = await _database.Client.StartSessionAsync(AuthoritativeReadSession, cancellationToken).ConfigureAwait(false);
-            await RaiseRecoveryReadBarrierAsync(session, correlationId, cancellationToken).ConfigureAwait(false);
-            return await _recoveryAuthoritative
-                .Find(session, filter, new FindOptions { MaxTime = MongoWriteConcerns.DefaultMajorityTimeout })
-                .SortBy(item => item.RegisteredAtUtc)
-                .Project(item => item.StateJson)
-                .ToListAsync(cancellationToken).ConfigureAwait(false);
+            return await CallAsync(
+                async token =>
+                {
+                    using var session = await _database.Client.StartSessionAsync(AuthoritativeReadSession, token).ConfigureAwait(false);
+                    await RaiseRecoveryReadBarrierAsync(session, correlationId, token).ConfigureAwait(false);
+                    return await _recoveryAuthoritative
+                        .Find(session, filter, new FindOptions { MaxTime = MongoWriteConcerns.DefaultMajorityTimeout })
+                        .SortBy(item => item.RegisteredAtUtc)
+                        .Project(item => item.StateJson)
+                        .ToListAsync(token).ConfigureAwait(false);
+                },
+                WriteTimeLimit,
+                "The MongoDB channel's lookup of the recovery registrations",
+                cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -493,8 +588,12 @@ internal sealed class MongoDbChannelStore : IDisposable
     public async Task<bool> DeleteRecoveryStateAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        var single = await _recovery.DeleteOneAsync(
-            Builders<MongoRecoveryStateDocument>.Filter.Eq(item => item.Id, RegistrationKey(correlationId, registrationId)),
+        var single = await CallAsync(
+            token => _recovery.DeleteOneAsync(
+                Builders<MongoRecoveryStateDocument>.Filter.Eq(item => item.Id, RegistrationKey(correlationId, registrationId)),
+                token),
+            WriteTimeLimit,
+            "The MongoDB channel's removal of a recovery registration",
             cancellationToken).ConfigureAwait(false);
         return single.DeletedCount > 0;
     }
@@ -503,14 +602,24 @@ internal sealed class MongoDbChannelStore : IDisposable
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         var filter = NotExpiredOnServerClock<MongoRecoveryStateDocument>();
-        using var cursor = await _recovery.Find(filter)
-            .SortBy(item => item.RegisteredAtUtc)
-            .Project(item => item.StateJson)
-            .ToCursorAsync(cancellationToken).ConfigureAwait(false);
-        while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
+        const string what = "The MongoDB channel's scan of the recovery registrations";
+        var cursor = await CallAsync(
+            token => _recovery.Find(filter).SortBy(item => item.RegisteredAtUtc).Project(item => item.StateJson).ToCursorAsync(token),
+            ScanTimeLimit,
+            what,
+            cancellationToken).ConfigureAwait(false);
+        var read = Task.FromResult(true);
+        try
         {
-            foreach (var json in cursor.Current)
-                yield return json;
+            while (await CallAsync(token => read = cursor.MoveNextAsync(token), ScanTimeLimit, what, cancellationToken).ConfigureAwait(false))
+            {
+                foreach (var json in cursor.Current)
+                    yield return json;
+            }
+        }
+        finally
+        {
+            DisposeAfter(read, cursor);
         }
     }
 
@@ -520,15 +629,61 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// duplicating the response. Timestamps are stamped with the server clock (<c>$$NOW</c>) so
     /// dispatch watermarks never mix client and server clocks. The insert itself is the wake signal:
     /// every process's change stream observes it.
+    /// <para>
+    /// An insert that got no answer in time may have been applied, or may still be. Its repetition here
+    /// carries the same id, so it is the same message either way. A publish that fails is repeated by the
+    /// ingress or the transport under a new id, and if the first one did land the waiter would get its
+    /// response twice. So before such a publish fails, the store looks for the message.
+    /// </para>
     /// </summary>
-    public Task<MongoDbChannelMessage> InsertMessageAsync(Guid id, string correlationId, string envelopeJson, TimeSpan retention, CancellationToken cancellationToken)
-        => AsyncResponseRetry.ExecuteAsync(
-            token => InsertMessageOnceAsync(id, correlationId, envelopeJson, retention, token),
-            IsTransient,
-            _options.PublishMaxAttempts,
-            _options.PublishRetryBaseDelay,
-            _options.PublishRetryMaxDelay,
-            cancellationToken);
+    public async Task<MongoDbChannelMessage> InsertMessageAsync(Guid id, string correlationId, string envelopeJson, TimeSpan retention, CancellationToken cancellationToken)
+    {
+        var unanswered = false;
+        try
+        {
+            return await AsyncResponseRetry.ExecuteAsync(
+                async token =>
+                {
+                    try
+                    {
+                        return await InsertMessageOnceAsync(id, correlationId, envelopeJson, retention, token).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException ex) when (IsLapse(ex))
+                    {
+                        unanswered = true;
+                        throw;
+                    }
+                },
+                IsTransient,
+                _options.PublishMaxAttempts,
+                _options.PublishRetryBaseDelay,
+                _options.PublishRetryMaxDelay,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (unanswered && IsTransient(ex) && !cancellationToken.IsCancellationRequested)
+        {
+            if (await FindStoredAsync(id, cancellationToken).ConfigureAwait(false) is not { } stored)
+                throw;
+
+            return ToInsertedMessage(id, correlationId, envelopeJson, stored);
+        }
+    }
+
+    /// <summary>The message as the primary holds it now, or <c>null</c> when it is not there, or when that cannot be told either.</summary>
+    private async Task<MongoChannelMessageDocument?> FindStoredAsync(Guid id, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await ReadOnPrimaryAsync(
+                Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.Id, id),
+                WithoutEnvelopeProjection,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
 
     private async Task<MongoDbChannelMessage> InsertMessageOnceAsync(Guid id, string correlationId, string envelopeJson, TimeSpan retention, CancellationToken cancellationToken)
     {
@@ -542,16 +697,25 @@ internal sealed class MongoDbChannelStore : IDisposable
         MongoChannelMessageDocument? document;
         try
         {
-            document = await _messages.FindOneAndUpdateAsync(
-                Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.Id, id),
-                BuildInsertMessagePipeline(correlationId, envelopeJson, retention),
-                new FindOneAndUpdateOptions<MongoChannelMessageDocument>
-                {
-                    IsUpsert = true,
-                    ReturnDocument = ReturnDocument.After,
-                    // The caller already holds the envelope: only the stamps travel back.
-                    Projection = WithoutEnvelopeProjection
-                },
+            var timeLimit = WriteTimeLimit;
+            document = await CallAsync(
+                token => _messages.FindOneAndUpdateAsync(
+                    Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.Id, id),
+                    BuildInsertMessagePipeline(correlationId, envelopeJson, retention),
+                    new FindOneAndUpdateOptions<MongoChannelMessageDocument>
+                    {
+                        IsUpsert = true,
+                        ReturnDocument = ReturnDocument.After,
+                        // The caller already holds the envelope: only the stamps travel back.
+                        Projection = WithoutEnvelopeProjection,
+                        // The server carries a write through after its client has hung up. Told a limit that
+                        // ends before the client's, a slow one says that it did nothing instead of landing
+                        // after it was given up.
+                        MaxTime = timeLimit * 0.9
+                    },
+                    token),
+                timeLimit,
+                "The MongoDB channel's insert of a response",
                 cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex))
@@ -578,14 +742,17 @@ internal sealed class MongoDbChannelStore : IDisposable
         return document is null
             ? throw new InvalidOperationException(
                 $"MongoDB response upsert for message {id} returned no document despite IsUpsert + ReturnDocument.After; persistence is unknown.")
-            : new MongoDbChannelMessage(
-                id,
-                correlationId,
-                envelopeJson,
-                new DateTimeOffset(document.CreatedAtUtc, TimeSpan.Zero),
-                document.AckedAtUtc is { } acked ? new DateTimeOffset(acked, TimeSpan.Zero) : null,
-                document.AckedSeq);
+            : ToInsertedMessage(id, correlationId, envelopeJson, document);
     }
+
+    private static MongoDbChannelMessage ToInsertedMessage(Guid id, string correlationId, string envelopeJson, MongoChannelMessageDocument document)
+        => new(
+            id,
+            correlationId,
+            envelopeJson,
+            new DateTimeOffset(document.CreatedAtUtc, TimeSpan.Zero),
+            document.AckedAtUtc is { } acked ? new DateTimeOffset(acked, TimeSpan.Zero) : null,
+            document.AckedSeq);
 
     /// <summary>
     /// One message document as the primary holds it now (the handle is pinned to the primary and
@@ -598,7 +765,11 @@ internal sealed class MongoDbChannelStore : IDisposable
         FilterDefinition<MongoChannelMessageDocument> filter,
         ProjectionDefinition<MongoChannelMessageDocument, MongoChannelMessageDocument> projection,
         CancellationToken cancellationToken)
-        => await _messagesReadBack.Find(filter).Project(projection).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        => await CallAsync(
+            token => _messagesReadBack.Find(filter).Project(projection).FirstOrDefaultAsync(token),
+            CommandTimeLimit,
+            "The MongoDB channel's look at a stored response",
+            cancellationToken).ConfigureAwait(false);
 
     private void LogReplicationTimeout(Exception exception, string operation, Guid messageId)
         => SafeLog.Try(() => _logger.LogWarning(
@@ -665,7 +836,9 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// <summary>
     /// The sweep's filter: one correlation id's live messages created at or after
     /// <paramref name="sinceUtc"/>, past the keyset cursor (<paramref name="afterCreatedAtUtc"/>,
-    /// <paramref name="afterId"/>) when there is one. The instants render through the members'
+    /// <paramref name="afterId"/>) when there is one. The cursor is a disjunction, so the later of the
+    /// two instants is the one lower bound an index scan can start at; with the wait's start alone
+    /// every poll read all the documents the id had kept since then. The instants render through the members'
     /// pinned serializer (<see cref="UtcBsonDateSerializer"/>) as BSON dates, the type the
     /// <c>$$NOW</c>-stamped <c>created_at</c> holds — a comparison against any other BSON type
     /// never matches.
@@ -676,8 +849,9 @@ internal sealed class MongoDbChannelStore : IDisposable
         DateTimeOffset? afterCreatedAtUtc,
         Guid? afterId)
     {
+        var fromUtc = afterCreatedAtUtc > sinceUtc ? afterCreatedAtUtc.Value : sinceUtc;
         var filter = Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.CorrelationId, correlationId)
-                     & Builders<MongoChannelMessageDocument>.Filter.Gte(item => item.CreatedAtUtc, sinceUtc.UtcDateTime)
+                     & Builders<MongoChannelMessageDocument>.Filter.Gte(item => item.CreatedAtUtc, fromUtc.UtcDateTime)
                      & NotExpiredOnServerClock<MongoChannelMessageDocument>();
         if (afterCreatedAtUtc is not null)
         {
@@ -783,9 +957,11 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// <paramref name="onSending"/> runs right before the claim's command is sent, and
     /// <paramref name="cancellationToken"/> stops the claim only until then. A claim that fails
     /// earlier left the message as it was; one that fails later may have been applied.
+    /// <paramref name="givenUp"/> ends the claim after that too, for a caller that has given it up and
+    /// wants its connection back.
     /// </para>
     /// </summary>
-    public async Task<bool> TryClaimForDeliveryAsync(Guid messageId, CancellationToken cancellationToken, Action? onSending = null)
+    public async Task<bool> TryClaimForDeliveryAsync(Guid messageId, CancellationToken cancellationToken, Action? onSending = null, CancellationToken givenUp = default)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         // The sequence value is drawn BEFORE the claim lands, so its position reflects when this
@@ -801,7 +977,7 @@ internal sealed class MongoDbChannelStore : IDisposable
                 BuildDeliveryClaimFilter(messageId),
                 BuildDeliveryClaimUpdate(ackSeq),
                 new FindOneAndUpdateOptions<MongoChannelMessageDocument> { ReturnDocument = ReturnDocument.After, Projection = IdOnlyProjection },
-                CancellationToken.None).ConfigureAwait(false);
+                givenUp).ConfigureAwait(false);
         }
         catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex))
         {
@@ -815,7 +991,7 @@ internal sealed class MongoDbChannelStore : IDisposable
             // the claim, reported a response that expired in between as unclaimed although the
             // claim had stamped it — acknowledged and lost. The cost of reading the stamp instead
             // is at worst a re-dispatch of a fan-out response that expired before this claim.
-            claimed = await ReadOnPrimaryAsync(BuildDeliveryClaimReadBackFilter(messageId), IdOnlyProjection, CancellationToken.None).ConfigureAwait(false);
+            claimed = await ReadOnPrimaryAsync(BuildDeliveryClaimReadBackFilter(messageId), IdOnlyProjection, givenUp).ConfigureAwait(false);
             LogReplicationTimeout(ex, "delivery claim", messageId);
         }
 
@@ -895,10 +1071,14 @@ internal sealed class MongoDbChannelStore : IDisposable
         MongoChannelMessageDocument? claimed;
         try
         {
-            claimed = await _messages.FindOneAndUpdateAsync(
-                BuildRecoveryClaimFilter(messageId),
-                Builders<MongoChannelMessageDocument>.Update.Set(item => item.RecoveryClaimed, true),
-                new FindOneAndUpdateOptions<MongoChannelMessageDocument> { ReturnDocument = ReturnDocument.After, Projection = IdOnlyProjection },
+            claimed = await CallAsync(
+                token => _messages.FindOneAndUpdateAsync(
+                    BuildRecoveryClaimFilter(messageId),
+                    Builders<MongoChannelMessageDocument>.Update.Set(item => item.RecoveryClaimed, true),
+                    new FindOneAndUpdateOptions<MongoChannelMessageDocument> { ReturnDocument = ReturnDocument.After, Projection = IdOnlyProjection },
+                    token),
+                WriteTimeLimit,
+                "The MongoDB channel's recovery claim",
                 cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex))
@@ -923,14 +1103,29 @@ internal sealed class MongoDbChannelStore : IDisposable
         => Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.Id, messageId)
            & Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.AckedAtUtc, null);
 
+    /// <summary>
+    /// Whether the message is still stored, taken or not: tells a claim that matched no document because a
+    /// waiter was faster from one whose message is gone. Read on the primary at local concern, so that a
+    /// message whose majority acknowledgement is still outstanding counts as stored.
+    /// </summary>
+    public async Task<bool> MessageExistsAsync(Guid messageId, CancellationToken cancellationToken)
+    {
+        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadOnPrimaryAsync(
+            Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.Id, messageId),
+            IdOnlyProjection,
+            cancellationToken).ConfigureAwait(false) is not null;
+    }
+
     /// <summary>Returns the server's current UTC time, used as a clock-safe delivery watermark.</summary>
     public async Task<DateTimeOffset> GetServerTimeUtcAsync(CancellationToken cancellationToken)
     {
         // Primary, explicitly: the watermark must come from the clock whose $$NOW stamps the rows
         // it bounds — a secondary's localTime can lag or skew from the primary's.
-        var reply = await _database.RunCommandAsync<BsonDocument>(
-            new BsonDocument("hello", 1),
-            ReadPreference.Primary,
+        var reply = await CallAsync(
+            token => _database.RunCommandAsync<BsonDocument>(new BsonDocument("hello", 1), ReadPreference.Primary, token),
+            CommandTimeLimit,
+            "The MongoDB channel's look at the server's clock",
             cancellationToken).ConfigureAwait(false);
         return reply.TryGetValue("localTime", out var localTime) && localTime is BsonDateTime serverTime
             ? new DateTimeOffset(serverTime.ToUniversalTime(), TimeSpan.Zero)
@@ -949,10 +1144,14 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// </summary>
     public async Task<(DateTimeOffset ServerTimeUtc, long StartSeq)> GetSubscriptionStartAsync(CancellationToken cancellationToken)
     {
-        var counter = await _counters.FindOneAndUpdateAsync<BsonDocument>(
-            new BsonDocument("_id", "ack_seq"),
-            BuildSubscriptionStartPipeline(),
-            new FindOneAndUpdateOptions<BsonDocument, BsonDocument> { IsUpsert = true, ReturnDocument = ReturnDocument.After },
+        var counter = await CallAsync(
+            token => _counters.FindOneAndUpdateAsync<BsonDocument>(
+                new BsonDocument("_id", "ack_seq"),
+                BuildSubscriptionStartPipeline(),
+                new FindOneAndUpdateOptions<BsonDocument, BsonDocument> { IsUpsert = true, ReturnDocument = ReturnDocument.After },
+                token),
+            WriteTimeLimit,
+            "The MongoDB channel's start of a wait",
             cancellationToken).ConfigureAwait(false);
 
         // The pipeline stamps drawn_at from $$NOW unconditionally, so anything else is a driver
@@ -993,19 +1192,25 @@ internal sealed class MongoDbChannelStore : IDisposable
         // trim analysis rejects (Roslyn's analyzer skips compiler-lowered expression trees, so
         // only Native AOT publishes catch it). Missing document and unacked document both come
         // back as null, which is exactly the contract here.
-        var ackedAtUtc = await _messages.Find(filter)
-            .Project(item => item.AckedAtUtc)
-            .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        var ackedAtUtc = await CallAsync(
+            token => _messages.Find(filter).Project(item => item.AckedAtUtc).FirstOrDefaultAsync(token),
+            AcknowledgementPollTimeLimit,
+            "The MongoDB channel's look for an acknowledgement",
+            cancellationToken).ConfigureAwait(false);
         return ackedAtUtc is not null;
     }
 
     public async Task UpsertSubscriberAsync(string correlationId, Guid registrationId, string instanceId, TimeSpan ttl, CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await _subscribers.UpdateOneAsync(
-            Builders<MongoChannelSubscriberDocument>.Filter.Eq(item => item.Id, RegistrationKey(correlationId, registrationId)),
-            BuildSubscriberUpsertPipeline(correlationId, registrationId, instanceId, ttl),
-            new UpdateOptions { IsUpsert = true },
+        await CallAsync(
+            token => _subscribers.UpdateOneAsync(
+                Builders<MongoChannelSubscriberDocument>.Filter.Eq(item => item.Id, RegistrationKey(correlationId, registrationId)),
+                BuildSubscriberUpsertPipeline(correlationId, registrationId, instanceId, ttl),
+                new UpdateOptions { IsUpsert = true },
+                token),
+            WriteTimeLimit,
+            "The MongoDB channel's registration of a waiter",
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -1056,7 +1261,11 @@ internal sealed class MongoDbChannelStore : IDisposable
             });
         }
 
-        await _subscribers.BulkWriteAsync(
+        // Acknowledged by the primary alone, like the transport's lease writes: the row lives for seconds
+        // and is written again before it expires, so waiting for a majority buys nothing. On a set that
+        // cannot give one (a primary-secondary-arbiter set with its secondary down) every call would end in
+        // an error after the whole wtimeout, although the primary has renewed the rows.
+        await _subscribersHeartbeat.BulkWriteAsync(
             writes,
             new BulkWriteOptions { IsOrdered = false },
             cancellationToken).ConfigureAwait(false);
@@ -1065,8 +1274,12 @@ internal sealed class MongoDbChannelStore : IDisposable
     public async Task DeleteSubscriberAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await _subscribers.DeleteOneAsync(
-            Builders<MongoChannelSubscriberDocument>.Filter.Eq(item => item.Id, RegistrationKey(correlationId, registrationId)),
+        await CallAsync(
+            token => _subscribers.DeleteOneAsync(
+                Builders<MongoChannelSubscriberDocument>.Filter.Eq(item => item.Id, RegistrationKey(correlationId, registrationId)),
+                token),
+            WriteTimeLimit,
+            "The MongoDB channel's removal of a waiter",
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -1081,7 +1294,11 @@ internal sealed class MongoDbChannelStore : IDisposable
         // confirmation budget before recovery, and the watchdog never saw "ABC" as stale. A count
         // has no rows for the dispatch loop's ordinal re-check to screen. (A folding collection
         // loses index use for this query — the transport's documented trade-off.)
-        return await _subscribers.CountDocumentsAsync(filter, SimpleCollationCount, cancellationToken).ConfigureAwait(false);
+        return await CallAsync(
+            token => _subscribers.CountDocumentsAsync(filter, SimpleCollationCount, token),
+            CommandTimeLimit,
+            "The MongoDB channel's count of the live waiters",
+            cancellationToken).ConfigureAwait(false);
     }
 
     private static readonly CountOptions SimpleCollationCount = new() { Collation = Collation.Simple };
@@ -1098,23 +1315,144 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// Watches the message collection with a change stream and invokes
     /// <paramref name="onNotification"/> with the correlation id of every inserted response. One
     /// stream serves every local waiter — the caller routes the id to the right subscription — so
-    /// waiter count never multiplies server-side cursors. Runs until cancellation or a stream error;
-    /// <paramref name="onOpened"/> runs once the stream is open.
+    /// waiter count never multiplies server-side cursors. Runs until cancellation, a stream error or
+    /// a stream that no longer answers; <paramref name="onOpened"/> runs once the stream is open, and
+    /// <paramref name="onAnswered"/> whenever the server has answered, about once a second.
     /// </summary>
-    public async Task WatchMessagesAsync(Func<string?, Task> onNotification, CancellationToken cancellationToken, Action? onOpened = null)
+    public async Task WatchMessagesAsync(Func<string?, Task> onNotification, CancellationToken cancellationToken, Action? onOpened = null, Action? onAnswered = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        using var cursor = await _messages.WatchAsync(
-            BuildMessageWatchPipeline(),
-            new ChangeStreamOptions { FullDocument = ChangeStreamFullDocumentOption.UpdateLookup },
+        var cursor = await CallAsync(
+            token => _messages.WatchAsync(
+                BuildMessageWatchPipeline(),
+                new ChangeStreamOptions { FullDocument = ChangeStreamFullDocumentOption.UpdateLookup },
+                token),
+            CommandTimeLimit,
+            "Opening the MongoDB change stream",
             cancellationToken).ConfigureAwait(false);
-        onOpened?.Invoke();
-        while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
+        var read = Task.FromResult(true);
+        try
         {
-            foreach (var change in cursor.Current)
-                await onNotification(change.FullDocument?.CorrelationId).ConfigureAwait(false);
+            onOpened?.Invoke();
+            onAnswered?.Invoke();
+            while (await BoundedCall.RunAsync(
+                       token => read = cursor.MoveNextAsync(token),
+                       WatchReadLimit,
+                       "Reading the MongoDB change stream",
+                       cancellationToken,
+                       Clock).ConfigureAwait(false))
+            {
+                onAnswered?.Invoke();
+                foreach (var change in cursor.Current)
+                    await onNotification(change.FullDocument?.CorrelationId).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            DisposeAfter(read, cursor);
         }
     }
+
+    /// <summary>
+    /// Disposes a cursor whose last read is <paramref name="read"/>. Unless that went well, not on the
+    /// spot: it may still be using the cursor, and Dispose sends killCursors and waits up to 10 s for a
+    /// server that may be the reason, while the caller has to learn at once that it has no wake.
+    /// </summary>
+    private static void DisposeAfter(Task read, IDisposable cursor)
+    {
+        if (read.IsCompletedSuccessfully)
+            cursor.Dispose();
+        else
+            _ = DisposeAfterAsync(read, cursor);
+    }
+
+    private static async Task DisposeAfterAsync(Task read, IDisposable cursor)
+    {
+        await read.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ForceYielding);
+        try
+        {
+            cursor.Dispose();
+        }
+        catch
+        {
+            // The server closes a cursor nobody reads by itself.
+        }
+    }
+
+    /// <summary>
+    /// How long one read of the change stream may take. The server answers each one after a second
+    /// even when nothing was inserted, so a read that takes this long has lost its server without the
+    /// connection being closed: a host that vanished, a firewall that dropped the idle connection.
+    /// The driver notices the first after about 40 s and the second not at all, and until then the
+    /// channel counts on wakes that no longer come. Settable, like <see cref="Clock"/>, only so a test
+    /// can shorten it.
+    /// </summary>
+    internal TimeSpan WatchReadLimit { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>The clock <see cref="WatchReadLimit"/> and the time limits of the calls run on (test seam).</summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
+
+    /// <summary>
+    /// The time limit of a call: what the SQL channels get from their drivers. This driver waits for a
+    /// reply without one unless the application configures it (<c>socketTimeoutMS</c>), and on a
+    /// connection that ended without a word, as behind a firewall that forgot it, that is until the
+    /// operating system gives up, about 15 minutes on Linux. A publish would stand still for as long, and
+    /// the response handler it runs in with it; so would the registration of a waiter.
+    /// <para>
+    /// The driver drops the connection of a call that is given up, so the next one is not handed the dead
+    /// one. Not covered: the index work of the first use, which may take long for good reason and is waited
+    /// for no longer than this, and what the shared channel base limits itself, the dispatch loop's reads,
+    /// the delivery claim and the heartbeat. Settable only so a test can shorten it.
+    /// </para>
+    /// </summary>
+    internal TimeSpan CommandTimeLimit { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>The limit of a write, which also waits for its replication.</summary>
+    private TimeSpan WriteTimeLimit => CommandTimeLimit + _replicationWait;
+
+    /// <summary>
+    /// The limit of a step of the watchdog's scan. The first one sorts all the registrations there are, and
+    /// nobody waits for it: a limit that a large collection cannot keep would end every scan.
+    /// </summary>
+    private TimeSpan ScanTimeLimit => 10 * CommandTimeLimit;
+
+    /// <summary>
+    /// The limit of a poll for an acknowledgement: half of the time its publisher waits, so that one
+    /// without an answer does not use up the time for the next, but a second at least, which a healthy
+    /// server under load may need.
+    /// </summary>
+    private TimeSpan AcknowledgementPollTimeLimit
+    {
+        get
+        {
+            var half = _options.DeliveryConfirmationTimeout / 2;
+            var atLeast = TimeSpan.FromSeconds(1);
+            return half < atLeast ? atLeast : half < CommandTimeLimit ? half : CommandTimeLimit;
+        }
+    }
+
+    /// <summary>
+    /// Runs one call of the driver under <paramref name="limit"/>. When that lapses, the error also says
+    /// what the driver knows of the servers: for a deployment that cannot be reached the driver reports it
+    /// itself, but not before its own server selection timeout, 30 s by default.
+    /// </summary>
+    private async Task<T> CallAsync<T>(Func<CancellationToken, Task<T>> call, TimeSpan limit, string what, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await BoundedCall.RunAsync(call, limit, what, cancellationToken, Clock).ConfigureAwait(false);
+        }
+        catch (TimeoutException ex) when (IsLapse(ex) && _database.Client?.Cluster?.Description is { } servers)
+        {
+            throw new TimeoutException($"{ex.Message} The driver's view of the servers is {servers}.", ex.InnerException);
+        }
+    }
+
+    /// <summary>
+    /// Whether the limit of <see cref="CallAsync"/> ended the call, so that nobody knows what became of it.
+    /// The driver throws the same type, without a cause, when it found no server to send the command to.
+    /// </summary>
+    private static bool IsLapse(TimeoutException exception) => exception.InnerException is TimeoutException;
 
     /// <summary>
     /// Change-stream pipeline for response wakes: a <c>$match</c> on insert events. The correlation
@@ -1181,7 +1519,12 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// <summary>Disposes the Mongo client when the store created (and therefore owns) it.</summary>
     public void Dispose()
     {
-        _ensureGate.Dispose();
+        if (_lifetime.IsCancellationRequested)
+            return;
+
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+        _firstUse.Dispose();
         (_ownedClient as IDisposable)?.Dispose();
     }
 }

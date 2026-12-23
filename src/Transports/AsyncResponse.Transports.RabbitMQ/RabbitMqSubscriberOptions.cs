@@ -1,3 +1,5 @@
+using RabbitMQ.Client;
+
 namespace AsyncResponse.Transports.RabbitMQ;
 
 /// <summary>
@@ -21,24 +23,33 @@ public enum RabbitMqAckMode
 
 /// <summary>
 /// Describes a handler failure that happened after a RabbitMQ delivery was already ACKed by
-/// <see cref="RabbitMqAckMode.AckAfterEnqueue"/>.
+/// <see cref="RabbitMqAckMode.AckAfterEnqueue"/>. The broker has forgotten the message by then, so the
+/// context carries all of it: <see cref="Body"/>, <see cref="Headers"/> and <see cref="BasicProperties"/>
+/// published to <see cref="Exchange"/> with <see cref="RoutingKey"/> are the job again.
 /// </summary>
 public sealed class RabbitMqBackgroundFailureContext
 {
     internal RabbitMqBackgroundFailureContext(
         string queue,
         string subscriberRole,
-        string exchange,
-        string routingKey,
-        ulong deliveryTag,
+        RabbitMqDelivery delivery,
         Exception exception)
     {
         Queue = queue;
         SubscriberRole = subscriberRole;
-        Exchange = exchange;
-        RoutingKey = routingKey;
-        DeliveryTag = deliveryTag;
+        Exchange = delivery.Exchange;
+        RoutingKey = delivery.RoutingKey;
+        DeliveryTag = delivery.DeliveryTag;
         Exception = exception;
+
+        // Nothing here is the client's any more: the adapter copied the body before the client took its memory
+        // back, and the properties are decoded. The headers are copied so that a callback cannot change them
+        // for a dead-letter copy still being written.
+        Body = delivery.Body;
+        BasicProperties = delivery.BasicProperties;
+        Headers = delivery.BasicProperties.Headers is { } headers
+            ? new Dictionary<string, object?>(headers, StringComparer.Ordinal)
+            : new Dictionary<string, object?>(StringComparer.Ordinal);
     }
 
     /// <summary>The queue whose background worker was handling the delivery.</summary>
@@ -58,6 +69,18 @@ public sealed class RabbitMqBackgroundFailureContext
 
     /// <summary>The exception thrown by the background handler.</summary>
     public Exception Exception { get; }
+
+    /// <summary>
+    /// The message body as it arrived, the callback's to keep. It holds the job's arguments or the response,
+    /// so treat it as confidential: write it to a store meant for that, not to a log.
+    /// </summary>
+    public ReadOnlyMemory<byte> Body { get; }
+
+    /// <summary>The message headers; empty when it had none. RabbitMQ hands text values over as their UTF-8 bytes.</summary>
+    public IReadOnlyDictionary<string, object?> Headers { get; }
+
+    /// <summary>The message's basic properties, such as its message id, correlation id and content type.</summary>
+    public IReadOnlyBasicProperties BasicProperties { get; }
 }
 
 /// <summary>
@@ -85,22 +108,43 @@ public sealed class RabbitMqSubscriberOptions
 
     /// <summary>
     /// Maximum number of times a delivery may be attempted in <see cref="RabbitMqAckMode.AckAfterHandlerCompletes"/>
-    /// mode before a failing handler rejects it without requeue (dead-lettering it via
-    /// <see cref="RabbitMqAsyncResponseOptions.DeadLetterExchange"/> when configured, otherwise dropping it).
+    /// mode. A failing handler's last attempt is rejected without requeue (dead-lettered via
+    /// <see cref="RabbitMqAsyncResponseOptions.DeadLetterExchange"/> when configured, otherwise dropped).
     /// Default: <c>0</c>, meaning unlimited — a failing handler requeues forever, which can hot-loop on a poison
-    /// message. Set a positive cap (with a dead-letter exchange) to bound retries. The attempt count is read from
-    /// the broker's <c>x-death</c> header and the <c>redelivered</c> flag; because <c>basic.nack</c> requeue does
-    /// not increment <c>x-death</c>, the resolved attempt never exceeds 2 on its own, so values above 2 only take
-    /// effect when the dead-letter path forms a TTL-retry cycle that re-delivers the message (each dead-letter
-    /// hop increments <c>x-death</c>). A value above 2 without such a cycle behaves like 2 and logs a startup
-    /// warning. Negative values fail startup. On RabbitMQ 4.0-4.2 quorum queues the broker's own
-    /// <c>delivery-limit</c> (20 by default) also bounds these requeues: past the limit the broker dead-letters
-    /// the message, or drops it when no dead-letter exchange is set. From RabbitMQ 4.3 a <c>basic.nack</c> requeue
-    /// no longer counts toward that limit, so <c>0</c> really is unlimited there: set a positive cap. Ignored for
-    /// <see cref="RabbitMqAckMode.AckAfterEnqueue"/>, which acknowledges before handling, so the broker never
-    /// redelivers a failed handler's message; its dead-letter copy, if it comes back through the dead-letter
+    /// message. Set a positive cap (with a dead-letter exchange) to bound retries. Negative values fail startup.
+    /// <para>
+    /// The cap is only as good as the queue's count. A <em>quorum queue</em> counts every delivery, so there a
+    /// failing handler gets exactly this many attempts. It counts what it hands out: a delivery that a deploy or a
+    /// lost connection ended before the job started is an attempt too, so prefer a cap of 5 or more. A
+    /// <em>classic queue</em> only marks a message as <c>redelivered</c>: there a failing handler is rejected at
+    /// its second delivery whatever a higher cap says (and startup warns).
+    /// </para>
+    /// <para>
+    /// A job that kills its process, or outlives <c>consumer_timeout</c>, fails without an exception: the broker
+    /// just hands it out again. A quorum queue ends that after ten returns, or as many as a higher cap says; the
+    /// message is then dead-lettered or dropped without running. Fewer returns are not held against it, because a
+    /// few deploys return healthy jobs in the same way. On a classic queue it is started again every time, for any
+    /// cap but 1.
+    /// </para>
+    /// <para>
+    /// A dead-letter path that brings the message back after a delay (a TTL-retry cycle) counts on both queue
+    /// types, because every hop adds to the <c>x-death</c> header; only the entries of this queue count, so a
+    /// delay queue of the producer's costs no attempt. Set <see cref="RabbitMqAsyncResponseOptions.ParkQueue"/>
+    /// with such a cycle: a failing job then enters it at its second delivery on a quorum queue too. Otherwise it
+    /// gets all its attempts there as immediate requeues first, and up to as many again from the cycle.
+    /// </para>
+    /// <para>
+    /// On RabbitMQ 4.0-4.2 quorum queues the broker's own <c>delivery-limit</c> (20 by default) also bounds these
+    /// requeues: past the limit the broker dead-letters the message, or drops it when no dead-letter exchange is
+    /// set. From RabbitMQ 4.3 a <c>basic.nack</c> requeue no longer counts toward that limit, so <c>0</c> really is
+    /// unlimited there: set a positive cap.
+    /// </para>
+    /// <para>
+    /// Ignored for <see cref="RabbitMqAckMode.AckAfterEnqueue"/>, which acknowledges before handling, so the broker
+    /// never redelivers a failed handler's message; its dead-letter copy, if it comes back through the dead-letter
     /// exchange (a TTL-retry cycle) and fails again, is parked instead of copied into that cycle a second time
     /// (a host-stop hand-back or a drain lapse of it is no failure and goes to the dead-letter exchange again).
+    /// </para>
     /// </summary>
     public int MaxDeliveryAttempts { get; set; }
 
@@ -133,12 +177,12 @@ public sealed class RabbitMqSubscriberOptions
 
     /// <summary>
     /// Optional callback invoked when a background handler fails after the delivery was already ACKed.
-    /// Use it to publish to a dead-letter path, increment operator-visible metrics, or alert on
-    /// already-ACKed work that RabbitMQ cannot redeliver. It runs after the dead-letter copy (when
-    /// <see cref="RabbitMqAsyncResponseOptions.DeadLetterExchange"/> is set) was written. For the
-    /// deliveries the stop itself settles once the drain budget lapses, every copy is written first
-    /// and each callback is then awaited only for what is left of the reserved quarter of
-    /// <see cref="BackgroundDrainTimeout"/>.
+    /// Use it to publish to a dead-letter path (the context carries the whole message), increment
+    /// operator-visible metrics, or alert on already-ACKed work that RabbitMQ cannot redeliver. It runs
+    /// after the dead-letter copy (when <see cref="RabbitMqAsyncResponseOptions.DeadLetterExchange"/> is
+    /// set) was written. For the deliveries the stop itself settles once the drain budget lapses, every
+    /// copy is written first and each callback is then awaited only for what is left of the reserved
+    /// quarter of <see cref="BackgroundDrainTimeout"/>.
     /// </summary>
     public Func<RabbitMqBackgroundFailureContext, ValueTask>? OnBackgroundFailure { get; set; }
 

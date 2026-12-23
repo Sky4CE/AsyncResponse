@@ -171,17 +171,33 @@ public sealed class CoreUncoveredPathTests
         }
     }
 
-    /// <summary>Retiring a subscription the registry never saw is a no-op, not a throw.</summary>
+    /// <summary>
+    /// Retiring a subscription the registry never saw is a no-op, not a throw, and the count does not go
+    /// below zero: the next registration would then not be seen. What the count decides is whether work is
+    /// still accepted once the channel's executor has been retired, so that is what is asked here.
+    /// </summary>
     [Fact]
-    public void OnSubscriptionRetired_IgnoresAnUnknownChannel()
+    public async Task OnSubscriptionRetired_IgnoresAnUnknownChannel()
     {
         var registry = new SerialExecutorRegistry(NullLogger.Instance);
-        registry.OnSubscriptionRetired("never-registered");
+        registry.OnSubscriptionRetired("channel");
 
-        // Registration counting still works afterwards.
         registry.OnSubscriptionRegistered("channel");
+        Assert.True(await AcceptsWorkAfterRetirementAsync());
+
         registry.OnSubscriptionRetired("channel");
         registry.OnSubscriptionRetired("channel");
+        Assert.False(await AcceptsWorkAfterRetirementAsync());
+
+        registry.OnSubscriptionRegistered("channel");
+        Assert.True(await AcceptsWorkAfterRetirementAsync());
+
+        async Task<bool> AcceptsWorkAfterRetirementAsync()
+        {
+            await registry.EnqueueAsync("channel", () => Task.CompletedTask);
+            await registry.RemoveAsync("channel");
+            return await registry.EnqueueAsync("channel", () => Task.CompletedTask);
+        }
     }
 
     /// <summary>

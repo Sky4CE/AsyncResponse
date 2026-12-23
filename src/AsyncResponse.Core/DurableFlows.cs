@@ -39,7 +39,13 @@ internal sealed class DurableFlowService : IDurableFlows
         CancellationToken cancellationToken = default)
         where TFlow : class, IDurableFlow<TInput>
     {
+        // Before the first await: a scope without async flow is current on the caller's thread only.
+        var callers = CallersTransaction.Current;
+
         ArgumentNullException.ThrowIfNull(input);
+        if (ValueTupleGuard.FindIn(typeof(TInput)) is { } tuple)
+            throw new ArgumentException(ValueTupleGuard.Refusal($"The input of flow '{typeof(TFlow).Name}'", tuple), nameof(input));
+
         cancellationToken.ThrowIfCancellationRequested();
         var explicitId = flowId is not null;
         if (flowId is null)
@@ -51,7 +57,7 @@ internal sealed class DurableFlowService : IDurableFlows
         // commit point, and a job for an id every store would reject must never leave the process.
         FlowStateConcurrency.EnsurePortableFlowId(flowId);
 
-        await using var scope = _scopeFactory.CreateAsyncScope();
+        await using var scope = new FlowServiceScope(_scopeFactory, flowId, _logger);
         var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
 
         var now = _timeProvider.GetUtcNow().UtcDateTime;
@@ -90,18 +96,38 @@ internal sealed class DurableFlowService : IDurableFlows
         // created the run the caller had just been told was refused (a caller that reacted by
         // retrying under another id then ran the work twice). Best-effort: a read that fails
         // publishes anyway, and the post-publish check still covers the create race.
-        if (explicitId && await TryLoadBeforePublishAsync(store, flowId, cancellationToken).ConfigureAwait(false) is { } bound)
+        if (explicitId)
         {
-            // A current read that finds no ledger (the older run expired) binds nothing: the start
-            // proceeds like a fresh one.
-            if (await ConfirmDifferentStartAsync<TFlow, TInput>(store, bound, inputJson, flowId, cancellationToken).ConfigureAwait(false) is { } current)
-                EnsureIdempotentStart<TFlow, TInput>(current, inputJson, flowId);
+            // Outside the caller's transaction: it is about the runs that exist, and a read that fails inside
+            // would abort the transaction, which swallowing the failure does not undo.
+            await callers.RunOutsideAsync(async () =>
+            {
+                // A current read that finds no ledger (the older run expired) binds nothing: the start
+                // proceeds like a fresh one.
+                if (await TryLoadBeforePublishAsync(store, id, cancellationToken).ConfigureAwait(false) is { } bound
+                    && await ConfirmDifferentStartAsync<TFlow, TInput>(store, bound, inputJson, id, cancellationToken).ConfigureAwait(false) is { } current)
+                {
+                    EnsureIdempotentStart<TFlow, TInput>(current, inputJson, id);
+                }
+            }).ConfigureAwait(false);
         }
 
         await PublishStartAsync(
             executor => executor.CreateAndExecuteAsync(id, initialStateJson),
             id,
+            callers,
             cancellationToken).ConfigureAwait(false);
+
+        // Inside the caller's transaction the job is all there is until that commits, so the starter does not
+        // write the ledger itself: it would describe a run whose job may yet be rolled back, and losing
+        // the create to a faster worker aborts the whole transaction on PostgreSQL, the caller's own writes with
+        // it. The worker creates the ledger from the job.
+        if (callers.Exists)
+        {
+            SafeLog.Try((Logger: _logger, FlowId: flowId, FlowType: typeof(TFlow).Name), static s => s.Logger.LogInformation(
+                "Published the start of durable flow {FlowId} ({FlowType}) in the caller's transaction; the worker that receives the job creates the run.", s.FlowId, s.FlowType));
+            return flowId;
+        }
 
         // Normally the starter's own create makes state immediately queryable and reports an
         // explicit-id conflict to this caller. Losing the race to the executor or an identical
@@ -200,10 +226,17 @@ internal sealed class DurableFlowService : IDurableFlows
     /// persisted, so the caller simply retries the start (idempotent with the same id). The
     /// caller's own cancellation surfaces as an <see cref="OperationCanceledException"/> that
     /// carries the id too (message and <c>Data["FlowId"]</c>).
+    /// <para>
+    /// Inside the caller's transaction there is one attempt. What failed there is the transaction's as much as
+    /// the publish's: PostgreSQL refuses everything after an error, and SQL Server has rolled the
+    /// transaction back when it picks a deadlock victim, so a second attempt would commit the job without
+    /// the writes it belongs to. The caller repeats both together.
+    /// </para>
     /// </summary>
     private async Task PublishStartAsync(
         System.Linq.Expressions.Expression<Func<IDurableFlowExecutor, Task>> job,
         string flowId,
+        CallersTransaction callers,
         CancellationToken cancellationToken)
     {
         try
@@ -211,7 +244,7 @@ internal sealed class DurableFlowService : IDurableFlows
             await AsyncResponseRetry.ExecuteAsync(
                 async token =>
                 {
-                    await _builder.EnqueueWorkerAsync(job, token).ConfigureAwait(false);
+                    await callers.RunInsideAsync(() => _builder.EnqueueWorkerAsync(job, token)).ConfigureAwait(false);
                     return true;
                 },
                 // Only the CALLER's cancellation ends the ladder. An OperationCanceledException
@@ -223,7 +256,7 @@ internal sealed class DurableFlowService : IDurableFlows
                 // length): no attempt can succeed, so it is not retried either.
                 isTransient: ex => ex is not WorkerJobTooLargeException
                     && (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested),
-                maxAttempts: 4,
+                maxAttempts: callers.Exists ? 1 : 4,
                 baseDelay: TimeSpan.FromMilliseconds(250),
                 maxDelay: TimeSpan.FromSeconds(2),
                 cancellationToken,
@@ -269,6 +302,15 @@ internal sealed class DurableFlowService : IDurableFlows
             // Through SafeLog: a failed attempt may have landed all the same, and the exception
             // below is the only thing that hands the caller the id to retry with — a logging
             // provider that throws here replaced it with its own.
+            if (callers.Exists)
+            {
+                SafeLog.Try((Logger: _logger, Error: ex, FlowId: flowId), static s => s.Logger.LogError(
+                    s.Error,
+                    "Durable flow {FlowId} could not be started: its worker job was not published in the caller's transaction, where a publish is not repeated. Roll the transaction back and repeat the whole unit of work.",
+                    s.FlowId));
+                throw DurableFlowNotDispatchedException.InTransaction(flowId, ex);
+            }
+
             SafeLog.Try((Logger: _logger, Error: ex, FlowId: flowId), static s => s.Logger.LogError(
                 s.Error,
                 "Durable flow {FlowId} could not be started: its worker job was not published after retries. Nothing was persisted; retry the start (idempotent with this id).",
@@ -282,7 +324,7 @@ internal sealed class DurableFlowService : IDurableFlows
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
 
-        await using var scope = _scopeFactory.CreateAsyncScope();
+        await using var scope = new FlowServiceScope(_scopeFactory, flowId, _logger);
         var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
 
         var state = await store.LoadAsync(flowId, cancellationToken).ConfigureAwait(false);
@@ -319,7 +361,7 @@ internal sealed class DurableFlowService : IDurableFlows
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
 
-        await using var scope = _scopeFactory.CreateAsyncScope();
+        await using var scope = new FlowServiceScope(_scopeFactory, flowId, _logger);
         var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
         return await store.LoadAsync(flowId, cancellationToken).ConfigureAwait(false);
     }

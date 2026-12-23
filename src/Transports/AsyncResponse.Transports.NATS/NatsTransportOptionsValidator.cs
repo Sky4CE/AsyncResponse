@@ -162,9 +162,10 @@ internal static class NatsTransportOptionsValidator
         EnsureNameLength(options.WorkerConsumer, nameof(options.WorkerConsumer));
         EnsureNameLength(options.ResponseConsumer, nameof(options.ResponseConsumer));
 
-        // Worker, response, and dead-letter traffic must never share a subject or a stream: the
-        // durable consumers are unfiltered, so a shared stream feeds every role every message (and
-        // a dead-letter republish landing back in the worker stream loops poison forever). Compare
+        // Worker, response, and dead-letter traffic must never share a subject or a stream: a
+        // consumer an earlier version created has no subject filter, so a shared stream feeds every
+        // role every message (and a dead-letter republish landing back in the worker stream loops
+        // poison forever). Compare
         // the RESOLVED names, as the Redis sibling does: stream defaulting sanitizes every
         // non-[A-Za-z0-9-_] char to '_', so even distinct subjects ('a.b' vs 'a_b') can collide on
         // one stream — which EnsureStreamAsync would then silently repoint to whichever role ran

@@ -133,6 +133,7 @@ public sealed class MongoWriteConcernTests
                     It.IsAny<UpdateOptions>(),
                     It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new UpdateResult.Acknowledged(1, 1, BsonNull.Value));
+            typed.Setup(WriteCall()).ReturnsAsync((BsonDocument)null!);
             typed.Setup(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new DeleteResult.Acknowledged(1));
         }
@@ -160,10 +161,13 @@ public sealed class MongoWriteConcernTests
         Assert.True(await delivery.DeadLetterAsync(new InvalidOperationException("poison"), true, CancellationToken.None));
 
         typedLease.Verify(UpdateCall(), Times.Exactly(2));
-        typedMajority.Verify(UpdateCall(), Times.Exactly(2));
+        typedLease.Verify(WriteCall(), Times.Never);
+        typedMajority.Verify(UpdateCall(), Times.Never);
+        typedMajority.Verify(WriteCall(), Times.Exactly(2));
         typedLease.Verify(DeleteCall(), Times.Exactly(2));
         typedMajority.Verify(DeleteCall(), Times.Never);
         typedPrimary.Verify(UpdateCall(), Times.Never);
+        typedPrimary.Verify(WriteCall(), Times.Never);
         typedPrimary.Verify(DeleteCall(), Times.Never);
 
         // The index DDL every claim runs first (EnsureCreated) rides the w=1 handle too: under the
@@ -193,6 +197,13 @@ public sealed class MongoWriteConcernTests
                 It.IsAny<UpdateOptions>(),
                 It.IsAny<CancellationToken>());
 
+        static System.Linq.Expressions.Expression<Func<IMongoCollection<MongoTransportMessageDocument>, Task<BsonDocument>>> WriteCall()
+            => c => c.FindOneAndUpdateAsync(
+                It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
+                It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
+                It.IsAny<CancellationToken>());
+
         static System.Linq.Expressions.Expression<Func<IMongoCollection<MongoTransportMessageDocument>, Task<DeleteResult>>> DeleteCall()
             => c => c.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>());
     }
@@ -207,12 +218,12 @@ public sealed class MongoWriteConcernTests
     {
         var database = DatabaseInheriting(WriteConcern.WMajority.With(journal: true));
         var typed = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
-        typed.Setup(c => c.UpdateOneAsync(
+        typed.Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<UpdateOptions>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new UpdateResult.Acknowledged(1, 1, BsonNull.Value));
+            .ReturnsAsync((BsonDocument)null!);
         database
             .Setup(d => d.GetCollection<MongoTransportMessageDocument>(It.IsAny<string>(), It.IsAny<MongoCollectionSettings>()))
             .Returns(typed.Object);
@@ -282,6 +293,8 @@ public sealed class MongoWriteConcernTests
     {
         Assert.True(IsReplicationTimeout(anchor, MongoReplicationTimeouts.Command()));
         Assert.True(IsReplicationTimeout(anchor, MongoReplicationTimeouts.Command(code: 91, wtimeout: true)));
+        // MaxTimeMSExpired in that place: the write was applied, and its own time limit ended the wait.
+        Assert.True(IsReplicationTimeout(anchor, MongoReplicationTimeouts.Command(code: 50, wtimeout: false)));
         Assert.True(IsReplicationTimeout(anchor, MongoReplicationTimeouts.Write()));
 
         Assert.False(IsReplicationTimeout(anchor, MongoReplicationTimeouts.Command(code: 100, wtimeout: false)));

@@ -94,6 +94,15 @@ public sealed class WorkerJobEnvelope
 /// in-memory queue (<c>AddAsyncResponse().WithInMemoryTransport()</c>) for development and
 /// single-node deployments. Application hosts should select a full transport package rather than
 /// raw-registering this interface directly.
+/// <para>
+/// A consumer of your own must stop taking worker messages at
+/// <c>IHostApplicationLifetime.ApplicationStopping</c>, not only at its own stop, as the subscribers of the
+/// transport packages do. While a host stops, the flow engine publishes the wake-ups of the runs that were
+/// waiting there, for another host or the next process. A consumer that goes on taking messages gets them
+/// straight back; the engine refuses them (see
+/// <see cref="IAsyncResponseIngress.HandleWorkerMessageAsync"/>), and every round costs the wake-up a
+/// delivery attempt.
+/// </para>
 /// </summary>
 public interface IWorkerTransport
 {

@@ -659,7 +659,7 @@ public sealed class Round68KafkaTests
     /// librdkafka's in-process mock cluster: real protocol, one broker on loopback, failures injected
     /// per request type. Driven through the exports of the very library build the .NET client runs on.
     /// </summary>
-    private sealed class MockCluster : IDisposable
+    internal sealed class MockCluster : IDisposable
     {
         /// <summary>Kafka protocol request types.</summary>
         public const short Produce = 0;

@@ -19,7 +19,8 @@ namespace AsyncResponse;
 /// </summary>
 /// <typeparam name="TInput">
 /// The flow's input, persisted as JSON with the flow state and handed to every (re-)execution.
-/// Use one serializable record; capture nothing through closures.
+/// Use one serializable record; capture nothing through closures. Not a value tuple: JSON does not
+/// store its items, and a start with one is refused.
 /// </typeparam>
 public interface IDurableFlow<in TInput>
 {
@@ -89,17 +90,39 @@ public sealed class DurableFlowIdConflictException : InvalidOperationException
 /// surfaces as an <see cref="OperationCanceledException"/> instead. It is just as ambiguous, so it
 /// carries the id the same way: named in its message and stored in <c>Exception.Data["FlowId"]</c>.
 /// </para>
+/// <para>
+/// Inside the caller's transaction (a <c>TransactionScope</c>) a failed publish is not repeated. Do not repeat
+/// the start in the same transaction either, which the database may already have rolled back: roll it back and
+/// repeat the whole unit of work. <see cref="Exception.InnerException"/> is the transport's own error. If it
+/// says that the transport cannot take part in the transaction, as Azure Service Bus cannot next to a
+/// database, start the flow after it.
+/// </para>
 /// </summary>
 public sealed class DurableFlowNotDispatchedException : InvalidOperationException
 {
     /// <summary>Creates the failure for <paramref name="flowId"/>.</summary>
     public DurableFlowNotDispatchedException(string flowId, Exception? innerException = null)
-        : base(
+        : this(
+            flowId,
             $"Durable flow '{flowId}' could not be started: its worker job was not published, so nothing " +
             $"was persisted and nothing is scheduled to execute it. Retry the start with this same flow id — an " +
             $"identical start is idempotent, so a job that did land is not duplicated.",
             innerException)
+    {
+    }
+
+    private DurableFlowNotDispatchedException(string flowId, string message, Exception? innerException)
+        : base(message, innerException)
         => FlowId = flowId;
+
+    /// <summary>The failure of a start inside the caller's transaction, where only that can be repeated.</summary>
+    internal static DurableFlowNotDispatchedException InTransaction(string flowId, Exception innerException)
+        => new(
+            flowId,
+            $"Durable flow '{flowId}' could not be started: its worker job was not published in the ambient transaction. " +
+            "The database may have rolled that back already, so do not repeat the start inside it: roll it back and repeat the whole " +
+            "unit of work. If the transport cannot take part in the transaction at all (see the inner exception), start the flow after it.",
+            innerException);
 
     /// <summary>The id the start would have used, so a caller can retry idempotently with it.</summary>
     public string FlowId { get; }

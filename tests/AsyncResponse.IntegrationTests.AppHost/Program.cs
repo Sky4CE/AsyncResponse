@@ -187,6 +187,15 @@ IResourceBuilder<RedisResource> AddRedisContainer()
     return redis;
 }
 
+// One node of a Redis Cluster, for the Redis channel's cluster paths (Round69RedisIntegrationTests). It owns
+// no slots and announces no address of its own: the test gives it both, because only the test knows the port
+// this container is mapped to. The same image as above.
+IResourceBuilder<ContainerResource> AddRedisClusterContainer()
+    => builder.AddContainer("redis-cluster", "redis", "8.6")
+        .WithImageSHA256("2f07354308a997554f9d676888ca927ada1293c7c2154dd01ae77f57dd9c6d5f")
+        .WithArgs("redis-server", "--cluster-enabled", "yes")
+        .WithEndpoint(targetPort: 6379, scheme: "tcp", name: "redis");
+
 IResourceBuilder<IResourceWithEnvironment> AddRedisTransportApp(IResourceBuilder<RedisResource> redis, string name, bool earlyAck)
 {
     var keyPrefix = earlyAck ? RedisTransportEarlyAckKeyPrefix : RedisTransportKeyPrefix;
@@ -790,6 +799,7 @@ switch (Env("ASYNCRESPONSE_ITEST_BATCH", "").ToLowerInvariant())
         var nats = AddNatsContainer();
         var localstack = AddLocalStackContainer();
         AddMySqlContainer(); // store contract only — no sample app uses MySQL
+        AddRedisClusterContainer(); // driver-level Redis channel tests only
 
         AddPubSubApps(redis, AddPubSubContainer(), earlyAck: false);
         AddPostgreSqlApps(postgres);

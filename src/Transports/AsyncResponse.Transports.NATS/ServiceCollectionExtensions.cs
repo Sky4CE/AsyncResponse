@@ -53,6 +53,10 @@ public static class NatsAsyncResponseTransportServiceCollectionExtensions
             var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<NatsAsyncResponseTransportOptions>>().Value;
             return new AsyncResponseTransportMarker(NatsAsyncResponseTransportOptions.TransportName)
             {
+                HostShutdownTimeout = options.HostShutdownTimeout,
+                WorkerHandlerStopWait = options.WorkerSubscriber.AckMode == NatsAckMode.AckAfterEnqueue
+                    ? options.WorkerSubscriber.BackgroundDrainTimeout
+                    : null,
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == NatsAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(NatsAsyncResponseTransportOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == NatsAckMode.AckAfterEnqueue,

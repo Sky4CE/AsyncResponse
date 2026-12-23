@@ -251,6 +251,13 @@ public sealed class VirtualTimeProvider : TimeProvider
         }
     }
 
+    /// <summary>How many armed timers are attributed to <paramref name="owner"/> (<see cref="StartAttributed"/>).</summary>
+    internal int CountTimersOf(object owner)
+    {
+        lock (_gate)
+            return _armed.Count(timer => ReferenceEquals(timer.Owner, owner));
+    }
+
     /// <inheritdoc/>
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {

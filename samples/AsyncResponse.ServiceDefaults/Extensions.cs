@@ -30,6 +30,8 @@ public static class Extensions
 
         builder.Services.AddOpenTelemetry()
             .WithMetrics(metrics => metrics
+                // AsyncResponseDiagnostics.MeterName: without it none of the asyncresponse.* metrics is exported.
+                .AddMeter("AsyncResponse")
                 .AddAspNetCoreInstrumentation()
                 .AddHttpClientInstrumentation()
                 .AddRuntimeInstrumentation())

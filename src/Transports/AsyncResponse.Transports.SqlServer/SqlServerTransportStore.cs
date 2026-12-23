@@ -117,7 +117,10 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// </summary>
     public event Action<string?>? MessagePublished;
 
-    /// <summary>The clock of the startup-DDL retry-after window (test seam; see <see cref="DdlLockTimeoutBackoff"/>).</summary>
+    /// <summary>
+    /// The clock of the startup-DDL retry-after window (see <see cref="DdlLockTimeoutBackoff"/>) and of the
+    /// time limits on a settlement (test seam).
+    /// </summary>
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     /// <summary>
@@ -760,7 +763,7 @@ internal sealed class SqlServerTransportStore : IDisposable
     {
         // Read here, before the first await (see DbAmbientTransaction.Current).
         var ambient = DbAmbientTransaction.Current;
-        await InsertAsync(id, queue, payload, headers, deadLetterReason: null, notify: WakesSubscribers(delay), cancellationToken, delay).ConfigureAwait(false);
+        await InsertAsync(id, queue, payload, headers, deadLetterReason: null, notify: WakesSubscribers(delay), cancellationToken, delay, IfJoined(ambient)).ConfigureAwait(false);
 
         // The row is committed: nothing after this line may fail the publish. A prune that threw
         // (a 1205 deadlock victim, a 1222 lock timeout, the caller's token firing mid-DELETE)
@@ -779,6 +782,17 @@ internal sealed class SqlServerTransportStore : IDisposable
             _lifetimeToken,
             cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Whether a publish that begins here and now becomes part of the caller's own transaction. To be
+    /// asked before the first <c>await</c> (see <see cref="DbAmbientTransaction.Current"/>).
+    /// </summary>
+    internal bool PublishJoinsTheCaller => IfJoined(DbAmbientTransaction.Current).Exists;
+
+    // With Enlist=false the driver keeps the store's connections out of every ambient transaction, and a
+    // publish commits by itself.
+    private DbAmbientTransaction IfJoined(DbAmbientTransaction ambient)
+        => ambient.Exists && new SqlConnectionStringBuilder(_connectionString).Enlist ? ambient : default;
 
     /// <summary>
     /// Whether a publish raises <see cref="MessagePublished"/>: only when its row is claimable at
@@ -847,14 +861,15 @@ internal sealed class SqlServerTransportStore : IDisposable
         // The claim predicate matches the queue exactly (see ExactQueueMatch), so the claimed row's
         // queue IS the requested one — no post-claim re-check, and therefore no row that gets
         // claimed, rejected, and released back to the head of the same ordering on every poll.
+        var limits = new DbSettlementLimits(lockTimeout);
         return new SqlServerTransportDelivery(
             id,
             queue,
             payload,
             headers,
             attempt,
-            () => AckAsync(id, lockId),
-            delay => NakAsync(id, lockId, delay),
+            () => SettleAsync(token => AckAsync(id, lockId, token), limits.Next(), "The SQL Server transport's ACK"),
+            delay => SettleAsync(token => NakAsync(id, lockId, delay, token), limits.Next(), "The SQL Server transport's release of a claim"),
             (exception, deleteOriginal, token) => DeadLetterAsync(id, lockId, queue, payload, headers, exception, deleteOriginal, token),
             token => RenewLeaseAsync(id, lockId, lockTimeout, token));
     }
@@ -882,14 +897,19 @@ internal sealed class SqlServerTransportStore : IDisposable
         string? deadLetterReason,
         bool notify,
         CancellationToken cancellationToken,
-        TimeSpan? delay = null)
+        TimeSpan? delay = null,
+        DbAmbientTransaction caller = default)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await caller.OpenJoinedAsync(
+            this, static (store, token) => store.OpenConnectionAsync(token), cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        // Insert-if-absent keeps a retried publish idempotent. The UPDLOCK/HOLDLOCK hints make the
-        // existence check and the insert atomic; a concurrent same-id insert that still slips through
-        // surfaces as a duplicate-key error, which is treated as success below.
+        // Insert-if-absent: a publish that is repeated because its reply was lost finds its own row and adds
+        // nothing. The check reads at READ COMMITTED whatever the isolation level of the caller's
+        // transaction, or the one its last user left on the pooled session: under SERIALIZABLE, as with
+        // HOLDLOCK, it would lock the next key of the id index until the caller's transaction ends, which in
+        // a nearly empty queue is most of it, and every other publish, ACK and renewal would wait. Between
+        // two attempts that both find the id free the primary key decides; the loser is the success below.
         // Native delayed delivery: available_at gates the claim query, computed on the DATABASE
         // clock (SYSUTCDATETIME + delay) so client clock skew cannot shift the due time.
         command.CommandText =
@@ -897,18 +917,18 @@ internal sealed class SqlServerTransportStore : IDisposable
                 ? $"""
                   INSERT INTO {MessageTable} (id, queue, payload_json, headers_json, dead_letter_reason)
                   SELECT @id, @queue, @payload_json, @headers_json, @dead_letter_reason
-                  WHERE NOT EXISTS (SELECT 1 FROM {MessageTable} WITH (UPDLOCK, HOLDLOCK) WHERE id = @id);
+                  WHERE NOT EXISTS (SELECT 1 FROM {MessageTable} WITH (READCOMMITTED) WHERE id = @id);
                   """
                 : $"""
                   INSERT INTO {MessageTable} (id, queue, payload_json, headers_json, dead_letter_reason, available_at)
                   SELECT @id, @queue, @payload_json, @headers_json, @dead_letter_reason, {AddMilliseconds("@available_delay_ms")}
-                  WHERE NOT EXISTS (SELECT 1 FROM {MessageTable} WITH (UPDLOCK, HOLDLOCK) WHERE id = @id);
+                  WHERE NOT EXISTS (SELECT 1 FROM {MessageTable} WITH (READCOMMITTED) WHERE id = @id);
                   """;
         command.Parameters.AddWithValue("@id", id);
         command.Parameters.AddWithValue("@queue", queue);
-        command.Parameters.AddWithValue("@payload_json", payload);
-        command.Parameters.AddWithValue("@headers_json", AsyncResponseJson.Serialize(headers ?? EmptyHeaders));
-        command.Parameters.AddWithValue("@dead_letter_reason", (object?)deadLetterReason ?? DBNull.Value);
+        AddText(command, "@payload_json", payload);
+        AddText(command, "@headers_json", AsyncResponseJson.Serialize(headers ?? EmptyHeaders));
+        AddText(command, "@dead_letter_reason", (object?)deadLetterReason ?? DBNull.Value);
         if (delay is { } pending)
             command.Parameters.AddWithValue("@available_delay_ms", (long)pending.TotalMilliseconds);
 
@@ -924,14 +944,26 @@ internal sealed class SqlServerTransportStore : IDisposable
             MessagePublished?.Invoke(queue);
     }
 
-    private async ValueTask AckAsync(Guid id, Guid lockId)
+    /// <summary>
+    /// Binds a text of any length. Left to itself SqlClient declares a text by the length of its value, and
+    /// SQL Server compiles and keeps a plan for every declaration it has not seen before.
+    /// </summary>
+    private static void AddText(SqlCommand command, string name, object value)
+        => command.Parameters.Add(name, System.Data.SqlDbType.NVarChar, -1).Value = value;
+
+    // On a connection that has died without a word a statement takes until SqlClient's command timeout, 30 s,
+    // and by then the lease is over (see DbSettlementLimits).
+    private async ValueTask SettleAsync(Func<CancellationToken, Task> call, TimeSpan limit, string what)
+        => await BoundedCall.RunAsync(call, limit, what, CancellationToken.None, Clock).ConfigureAwait(false);
+
+    private async Task AckAsync(Guid id, Guid lockId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenConnectionAsync(CancellationToken.None).ConfigureAwait(false);
+        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText = $"DELETE FROM {MessageTable} WHERE id = @id AND lock_id = @lock_id;";
         command.Parameters.AddWithValue("@id", id);
         command.Parameters.AddWithValue("@lock_id", lockId);
-        await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // The token is the heartbeat's per-attempt bound: a renew hung on a black-holed pooled
@@ -962,9 +994,9 @@ internal sealed class SqlServerTransportStore : IDisposable
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int renewed && renewed > 0;
     }
 
-    private async ValueTask NakAsync(Guid id, Guid lockId, TimeSpan delay)
+    private async Task NakAsync(Guid id, Guid lockId, TimeSpan delay, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenConnectionAsync(CancellationToken.None).ConfigureAwait(false);
+        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText =
             $"""
@@ -977,7 +1009,7 @@ internal sealed class SqlServerTransportStore : IDisposable
         command.Parameters.AddWithValue("@id", id);
         command.Parameters.AddWithValue("@lock_id", lockId);
         command.Parameters.AddWithValue("@delay_ms", (long)delay.TotalMilliseconds);
-        await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<bool> DeadLetterAsync(
@@ -993,7 +1025,7 @@ internal sealed class SqlServerTransportStore : IDisposable
         if (!_options.DeadLetterEnabled)
         {
             if (deleteOriginal)
-                await AckAsync(id, lockId).ConfigureAwait(false);
+                await AckAsync(id, lockId, CancellationToken.None).ConfigureAwait(false);
             return true;
         }
 
@@ -1052,9 +1084,9 @@ internal sealed class SqlServerTransportStore : IDisposable
                 """;
             command.Parameters.AddWithValue("@id", Guid.NewGuid());
             command.Parameters.AddWithValue("@queue", _options.DeadLetterQueue);
-            command.Parameters.AddWithValue("@payload_json", payload);
-            command.Parameters.AddWithValue("@headers_json", AsyncResponseJson.Serialize(deadHeaders));
-            command.Parameters.AddWithValue("@dead_letter_reason", reason);
+            AddText(command, "@payload_json", payload);
+            AddText(command, "@headers_json", AsyncResponseJson.Serialize(deadHeaders));
+            AddText(command, "@dead_letter_reason", reason);
             command.Parameters.AddWithValue("@source_id", id);
             command.Parameters.AddWithValue("@lock_id", lockId);
             var buried = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int and 1;
@@ -1103,7 +1135,7 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// lock hints make it skip the rows another session has locked, so that a publish waiting for its
     /// prune is not held up by somebody else's open transaction. They do not cover every wait:
     /// READPAST applies to finding the rows, not to the index keys a delete then takes with them, and
-    /// the insert of a publish keeps the next key of the id index locked until its transaction ends.
+    /// an open transaction may hold one of those (a SERIALIZABLE read locks the next key as well).
     /// That is why a publish inside a transaction does not wait for the prune at all.
     /// </summary>
     private async Task<int> PruneDeadLetterBatchAsync(TimeSpan retention, CancellationToken cancellationToken)

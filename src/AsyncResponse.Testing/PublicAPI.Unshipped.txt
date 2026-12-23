@@ -93,3 +93,5 @@ AsyncResponse.Testing.AsyncResponseTestHarnessOptions.AbandonLingeringExecutions
 AsyncResponse.Testing.AsyncResponseTestHarnessOptions.AbandonLingeringExecutionsOnRestart.set -> void
 AsyncResponse.Testing.AsyncResponseTestHarnessOptions.MaxStateBytes.get -> long?
 AsyncResponse.Testing.AsyncResponseTestHarnessOptions.MaxStateBytes.set -> void
+AsyncResponse.Testing.AsyncResponseTestHarnessOptions.DropAmbientContext.get -> bool
+AsyncResponse.Testing.AsyncResponseTestHarnessOptions.DropAmbientContext.set -> void

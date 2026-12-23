@@ -6,8 +6,9 @@ namespace AsyncResponse;
 /// <see cref="IAsyncResponsePayload.OnRecovery"/> returning <see cref="RecoveryAction.Fail"/> —
 /// that it should <em>not</em> resume the flow, and no subscriber was listening on the correlation channel
 /// (typically after a redeploy/restart). Also raised for a response that could not be resumed
-/// although it did not decline: its payload could not be classified (for example because the payload
-/// type no longer resolves), or no resume callback is registered. The message says which.
+/// although it did not decline: its payload could not be classified (the payload type no longer
+/// resolves, or the payload cannot be read as that type), or no resume callback is registered. The
+/// message says which, and <see cref="Exception.InnerException"/> is what reading the payload threw.
 /// <para>
     /// Instances of this exception are passed to the failure callback registered through
     /// <see cref="IRecoverableAsyncResponseBuilder"/>, so a failed domain response takes the same
@@ -31,16 +32,19 @@ public sealed class AsyncResponseDomainFailureException : Exception
 
     /// <summary>
     /// For a response that did not decline to resume and still cannot be resumed.
-    /// <paramref name="reason"/> completes "arrived while no subscriber was listening and …".
+    /// <paramref name="reason"/> completes "arrived while no subscriber was listening and …";
+    /// <paramref name="fault"/> is what reading the payload threw, if that is the reason.
     /// </summary>
     internal AsyncResponseDomainFailureException(
         string? correlationId,
         string? payloadTypeFullName,
         string? payloadJson,
-        string reason)
+        string reason,
+        Exception? fault = null)
         : base($"Async response for correlationId '{correlationId}' (payload type '{payloadTypeFullName}') " +
                $"arrived while no subscriber was listening and {reason}. " +
-               "See the PayloadJson property for the response payload.")
+               "See the PayloadJson property for the response payload.",
+               fault)
     {
         CorrelationId = correlationId;
         PayloadTypeFullName = payloadTypeFullName;

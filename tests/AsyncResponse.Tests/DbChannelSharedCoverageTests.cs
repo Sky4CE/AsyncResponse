@@ -713,7 +713,10 @@ public sealed partial class DbChannelSharedCoverageTests
                     CorrelationId = correlationId,
                     RegistrationId = Guid.NewGuid(),
                     RegisteredAtUtc = DateTime.UtcNow,
-                    PayloadTypeFullName = typeof(SlicedDerivedPayload).FullName
+                    PayloadTypeFullName = typeof(SlicedDerivedPayload).FullName,
+                    // Only a registration with a callback is dispatched; that nothing serves this one does
+                    // not matter here, because the payload is classified before it is called.
+                    FailureCallback = new ReflectionCallDto { ServiceInterfaceFullName = "Flow", MethodName = "FailAsync", Params = [] }
                 }
             ]);
 

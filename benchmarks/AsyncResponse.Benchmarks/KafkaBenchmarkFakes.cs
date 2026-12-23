@@ -55,7 +55,8 @@ internal sealed class BenchmarkKafkaProducerClient : IKafkaProducerClient
         string? key,
         byte[] payload,
         IReadOnlyList<KafkaTransportHeader> headers,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? partition = null)
         => Task.FromResult(new KafkaPublishResult(topic, 0, Interlocked.Increment(ref _publishes)));
 
     public void Dispose()

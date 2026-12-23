@@ -338,15 +338,34 @@ internal static class StressRunner
     //     subscriber callback dispatcher directly: every ACKed message must be processed exactly once.
     private static async Task<int> GooglePubSubAckAfterEnqueueDispatchStorm(int concurrency, int count)
     {
+        const string idPrefix = "stress-";
         var workerCount = Math.Clamp(Environment.ProcessorCount, 1, 16);
+        var seen = new int[count];
         var processed = 0;
+        var duplicates = 0;
+        var outOfRange = 0;
         var nacks = 0;
         var allProcessed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var dispatcher = GooglePubSubMessageDispatcher.Create(
-            (_, _) =>
+            (message, _) =>
             {
-                if (Interlocked.Increment(ref processed) == count)
+                var index = message.MessageId.StartsWith(idPrefix, StringComparison.Ordinal)
+                    && int.TryParse(message.MessageId.AsSpan(idPrefix.Length), out var parsed)
+                        ? parsed
+                        : -1;
+                if ((uint)index >= (uint)seen.Length)
+                {
+                    Interlocked.Increment(ref outOfRange);
+                }
+                else if (Interlocked.Exchange(ref seen[index], 1) == 1)
+                {
+                    Interlocked.Increment(ref duplicates);
+                }
+                else if (Interlocked.Increment(ref processed) == count)
+                {
                     allProcessed.TrySetResult();
+                }
+
                 return Task.CompletedTask;
             },
             new GooglePubSubAsyncResponseOptions
@@ -365,7 +384,7 @@ internal static class StressRunner
         {
             var reply = await dispatcher.HandleAsync(new PubsubMessage
             {
-                MessageId = $"stress-{i}",
+                MessageId = $"{idPrefix}{i}",
                 Data = ByteString.CopyFromUtf8("{}")
             }, CancellationToken.None).ConfigureAwait(false);
 
@@ -380,6 +399,8 @@ internal static class StressRunner
         return Check(
             "google-pubsub-ack-after-enqueue-dispatch-storm",
             ("nacks", nacks),
+            ("duplicates", duplicates),
+            ("outOfRange", outOfRange),
             ("notDrained", drained ? 0 : 1),
             ("missing", count - Volatile.Read(ref processed)));
     }
@@ -1153,7 +1174,6 @@ internal static class StressRunner
         using var provider = BuildProvider();
         var subscriber = provider.GetRequiredService<IAsyncResponseSubscriber>();
         var publisher = provider.GetRequiredService<IAsyncResponsePublisher>();
-        var missed = 0;
         var wrongException = 0;
         var faults = 0;
 
@@ -1199,7 +1219,7 @@ internal static class StressRunner
 
         metrics.Print();
         metrics.Emit("exception-fanout");
-        return Check("exception-fanout", ("missed", missed), ("wrongException", wrongException), ("faults", faults));
+        return Check("exception-fanout", ("wrongException", wrongException), ("faults", faults));
     }
 
     // 8) Short-timeout waiters must fault promptly and leave no active subscribers or recovery
