@@ -113,6 +113,7 @@ public sealed class Round69KafkaPollLoopTests
         // a stop that did not wait for this run cut it off in the middle, with the host's budget unused.
         var librdkafka = new RebalancingKafkaConsumer(Topic, 0, 1);
         librdkafka.Enqueue(partition: 0, offset: 10, "long job");
+        var started = NewSignal();
         var finish = NewSignal();
         var finished = new ConcurrentQueue<string>();
         var logger = new CollectingLogger();
@@ -120,12 +121,14 @@ public sealed class Round69KafkaPollLoopTests
             librdkafka.Adapter,
             async job =>
             {
+                started.TrySetResult();
                 await finish.Task;
                 finished.Enqueue(job);
             },
             logger: logger);
         await subscriber.StartAsync(CancellationToken.None);
         await KafkaTestData.WaitUntilAsync(() => librdkafka.IsPaused(0), HangGuard); // detached
+        await started.Task.WaitAsync(HangGuard); // a job that has not begun is not started once its partition is gone
 
         var stopping = beforeTheStop ? Task.CompletedTask : subscriber.StopAsync(CancellationToken.None);
         try
@@ -157,6 +160,7 @@ public sealed class Round69KafkaPollLoopTests
         var failing = new FakeKafkaConsumerClient();
         failing.Enqueue(KafkaTestData.Message(Topic, offset: 10, "long job"));
         var rebuilt = new FakeKafkaConsumerClient();
+        var started = NewSignal();
         var finish = NewSignal();
         var finished = new ConcurrentQueue<string>();
         var logger = new CollectingLogger();
@@ -164,6 +168,7 @@ public sealed class Round69KafkaPollLoopTests
             failing,
             async job =>
             {
+                started.TrySetResult();
                 await finish.Task;
                 finished.Enqueue(job);
             },
@@ -172,6 +177,7 @@ public sealed class Round69KafkaPollLoopTests
             rebuilt: rebuilt);
         await subscriber.StartAsync(CancellationToken.None);
         await KafkaTestData.WaitUntilAsync(() => failing.IsPartitionPaused(0), HangGuard); // detached
+        await started.Task.WaitAsync(HangGuard); // a job that has not begun is not started once its partition is gone
         failing.NextConsumeException = new InvalidOperationException("the client reported an error");
         await KafkaTestData.WaitUntilAsync(() => rebuilt.Subscriptions.Count > 0, HangGuard);
 
@@ -195,11 +201,20 @@ public sealed class Round69KafkaPollLoopTests
         // The process ends under it then, and nothing else would say which job that cut off.
         var librdkafka = new RebalancingKafkaConsumer(Topic, 0);
         librdkafka.Enqueue(partition: 0, offset: 10, "long job");
+        var started = NewSignal();
         var finish = NewSignal();
         var logger = new CollectingLogger();
-        using var subscriber = CreateWorkerSubscriber(librdkafka.Adapter, _ => finish.Task, logger: logger);
+        using var subscriber = CreateWorkerSubscriber(
+            librdkafka.Adapter,
+            _ =>
+            {
+                started.TrySetResult();
+                return finish.Task;
+            },
+            logger: logger);
         await subscriber.StartAsync(CancellationToken.None);
         await KafkaTestData.WaitUntilAsync(() => librdkafka.IsPaused(0), HangGuard); // detached
+        await started.Task.WaitAsync(HangGuard);
 
         using var hostBudget = new CancellationTokenSource();
         var stopping = subscriber.StopAsync(hostBudget.Token);

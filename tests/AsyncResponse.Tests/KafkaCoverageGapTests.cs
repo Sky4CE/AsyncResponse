@@ -488,9 +488,11 @@ public class KafkaCoverageGapTests
         var options = KafkaTestData.NewOptions();
         options.PublishMaxAttempts = 1;
         using var session = new CancellationTokenSource();
+        var started = 0;
         await using var dispatcher = KafkaMessageDispatcher.Create(
             async (delivery, _) =>
             {
+                Interlocked.Increment(ref started);
                 await releases[delivery.Partition].Task;
                 switch (delivery.Partition)
                 {
@@ -517,6 +519,8 @@ public class KafkaCoverageGapTests
         for (var partition = 0; partition < 3; partition++)
             dispatcher.Accept(KafkaTestData.Delivery(Topic, 10 + partition, partition: partition), session.Token);
         Assert.Equal(3, Assert.IsType<AwaitingKafkaMessageDispatcher>(dispatcher).DetachedCount);
+        // The teardown gives up a message whose handler has not begun: that one is not started any more.
+        await KafkaTestData.WaitUntilAsync(() => Volatile.Read(ref started) == 3, Wait);
 
         await dispatcher.TeardownAfterFaultAsync();
         Assert.False(dispatcher.HasDetachedWork);

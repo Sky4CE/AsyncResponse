@@ -1826,6 +1826,7 @@ public class KafkaDispatcherTests
         // the settlement finished, so the old assertion ran ahead of the path it was pinning.
         var consumer = new FakeKafkaConsumerClient();
         var logger = new ListLogger();
+        var staleStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseStale = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var freshHandled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var dispatcher = CreateDispatcher(
@@ -1833,6 +1834,7 @@ public class KafkaDispatcherTests
             {
                 if (delivery.Offset == 500)
                 {
+                    staleStarted.TrySetResult();
                     await releaseStale.Task;
                     return;
                 }
@@ -1847,6 +1849,7 @@ public class KafkaDispatcherTests
         {
             dispatcher.Accept(KafkaTestData.Delivery(Topic, offset: 500, partition: 3), CancellationToken.None);
             Assert.True(dispatcher.HasDetachedWork);
+            await staleStarted.Task.WaitAsync(TimeSpan.FromSeconds(30)); // not started any more once its partition is gone
 
             consumer.Revoke(3); // P3 moved to a peer, which committed up to 621, then came back
             dispatcher.Accept(KafkaTestData.Delivery(Topic, offset: 621, partition: 3), CancellationToken.None);

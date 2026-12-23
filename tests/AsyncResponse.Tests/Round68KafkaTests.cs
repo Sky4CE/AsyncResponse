@@ -566,13 +566,13 @@ public sealed class Round68KafkaTests
         {
             Librdkafka.Enqueue(partition: 0, offset: 10, "job");
             await _subscriber.StartAsync(CancellationToken.None);
-            await KafkaTestData.WaitUntilAsync(() => Librdkafka.IsPaused(0), HangGuard); // detached
+            await KafkaTestData.WaitUntilAsync(() => Librdkafka.IsPaused(0) && Started.Contains("job"), HangGuard); // detached, and running
         }
 
         public async Task StartOtherJobAsync(int partition, long offset)
         {
             Librdkafka.Enqueue(partition, offset, OtherJob);
-            await KafkaTestData.WaitUntilAsync(() => Librdkafka.IsPaused(partition), HangGuard); // detached
+            await KafkaTestData.WaitUntilAsync(() => Librdkafka.IsPaused(partition) && Started.Contains(OtherJob), HangGuard);
         }
 
         public void FinishJob() => _finish.TrySetResult();
