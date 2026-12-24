@@ -107,6 +107,34 @@ public sealed partial class DbChannelSharedCoverageTests
         }
 
         /// <summary>
+        /// Nobody is counted for a wait without callbacks, so its responses are only stored, one right after the other. The
+        /// waiter takes them in the order of the server's times, and that clock stands still for up to 16 ms at a time: two
+        /// with the same time would be in no order.
+        /// </summary>
+        [Theory]
+        [InlineData(Provider.PostgreSql)]
+        [InlineData(Provider.SqlServer)]
+        public async Task ResponsesThatAreOnlyStored_GetDifferentTimes_FromAClockThatTicks(Provider provider)
+        {
+            await using var fixture = GapFixture.Create(provider, LongPoll);
+            var harness = fixture.Harness;
+            Registered(harness, Registration(resume: false, failure: false));
+            var times = new ConcurrentQueue<DateTimeOffset>();
+            fixture.Store!.Insert = (_, _) =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                times.Enqueue(now.AddTicks(-(now.Ticks % TimeSpan.FromMilliseconds(16).Ticks)));
+                return Task.FromResult<DateTimeOffset?>(times.Last());
+            };
+
+            for (var part = 1; part <= 6; part++)
+                await PublishAsync(harness, OperationStatus.Running, $"part {part}").WaitAsync(HangGuard);
+
+            Assert.Equal(6, times.Count);
+            Assert.Equal(times.Distinct(), times);
+        }
+
+        /// <summary>
         /// The wait that a failure was stored for ends without it, and the application tries again under the same id. The
         /// second wait registers while the publisher still waits for the first. No callback takes the failure, and it is
         /// not stored anew: the second wait would be given the error of the first.

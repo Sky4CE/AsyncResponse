@@ -292,7 +292,9 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
       had it. It now completes that wait, or goes to the next one or to the recovery callback.
     - **Database channels: a busy waiter gets progress and failures meant for it.** Progress, or a failure without a
       failure callback, was lost when it was published while the `Until` predicate was still busy and the wait had
-      recovery callbacks. It is stored for the waiter now.
+      recovery callbacks. It is stored for the waiter now. Such a publish takes 50 ms longer, and so does one for a
+      waiter that is cut off from the database: the next response must not get the same time from the server's clock,
+      which SQL Server moves only every few milliseconds, or the waiter could get the last one first.
     - **Database channels: an outage no longer runs a live waiter's callback.** When the database goes away while a
       response waits for its waiter, the waiter gets `DeliveryConfirmationTimeout` again once the database is back, so a
       publish can take up to three times as long. A wait that could not be registered counts as a sign of the outage

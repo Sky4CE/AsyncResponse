@@ -1053,7 +1053,16 @@ internal abstract class DbAsyncResponseChannelBase :
             static state => state.Logger.LogWarning(
                 "No waiter took the {Provider} response for correlationId {CorrelationId}, and its wait has no recovery callback that takes it. The response is kept for {MessageRetention}, in case the waiter is only busy or cut off from the database.",
                 state.Provider, state.CorrelationId, state.Retention));
+
+        // A waiter takes its responses in the order of the server's times. Nobody has waited for this one to be taken,
+        // so the next one of the same publisher can follow at once, and within one tick of the server's clock both
+        // would get the same time. Chance would decide which comes first, and a waiter that has got its last response
+        // looks at no other. Without the token: the response is stored, and a publish that fails now is made again.
+        await Task.Delay(LongerThanAServersClockTick, CancellationToken.None).ConfigureAwait(false);
     }
+
+    /// <summary>SQL Server's clock advances by about 4 ms at a time on Linux and by up to 16 on Windows, MongoDB's by one.</summary>
+    private static readonly TimeSpan LongerThanAServersClockTick = TimeSpan.FromMilliseconds(50);
 
     /// <summary>
     /// The store's live-subscriber count, for a publish.

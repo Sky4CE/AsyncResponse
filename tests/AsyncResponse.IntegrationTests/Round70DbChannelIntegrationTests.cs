@@ -111,6 +111,60 @@ public sealed class Round70DbChannelIntegrationTests(DataBatchFixture fixture) :
     }
 
     /// <summary>
+    /// The waiter is cut off from the database for longer than its row lasts, and meanwhile its responses are only stored,
+    /// one right after the other. The server's clock advances by some milliseconds at a time, and responses with the same
+    /// time are in no order. The waiter gets all of them, in the order in which they were published.
+    /// </summary>
+    [Theory]
+    [InlineData(Database.PostgreSql)]
+    [InlineData(Database.SqlServer)]
+    [InlineData(Database.MongoDb)]
+    public async Task ResponsesStoredWhileTheWaiterIsCutOff_ReachItInTheirOrder(Database database)
+    {
+        var name = $"itest_order_{Guid.NewGuid():N}";
+        var correlationId = NewId("order");
+        var spy = new ConformanceRecoverySpy();
+        var seen = new ConcurrentQueue<string?>();
+        string[] published = [.. Enumerable.Range(1, 15).Select(static part => $"part {part}"), "done"];
+        await using var waiterLink = LinkTo(database);
+        await using var publisherLink = LinkTo(database);
+        try
+        {
+            await using var waiterProcess = StartProcess(database, waiterLink, name, spy, heartbeatTimeout: TimeSpan.FromSeconds(4));
+            await using var publisherProcess = StartProcess(database, publisherLink, name, spy, heartbeatTimeout: TimeSpan.FromSeconds(4));
+            await using var waiter = await waiterProcess.GetRequiredService<IRecoverableAsyncResponseSubscriber>()
+                .CreateRecoverableResponseWaiter<ConformanceResult>(
+                    correlationId,
+                    null,
+                    null,
+                    payload =>
+                    {
+                        seen.Enqueue(payload.Message);
+                        return ValueTask.FromResult(payload.Status == ConformanceStatus.Completed);
+                    },
+                    timeout: TimeSpan.FromMinutes(5));
+
+            waiterLink.Cut();
+            await UntilAsync(async () => await LiveSubscriberRowsAsync(database, name) == 0);
+            var publisher = publisherProcess.GetRequiredService<IAsyncResponsePublisher>();
+            foreach (var message in published)
+                await publisher.SetResponse(Result(message == "done" ? ConformanceStatus.Completed : ConformanceStatus.Running, message), correlationId).WaitAsync(HangGuard);
+            Assert.Empty(seen);
+            waiterLink.Restore();
+
+            Assert.Equal("done", (await waiter.ResponseTask.WaitAsync(HangGuard)).Message);
+            Assert.Equal(published, seen);
+            Assert.Empty(spy.Resumed);
+            Assert.Empty(spy.Failures);
+        }
+        finally
+        {
+            waiterLink.Restore();
+            await DropAsync(database, name);
+        }
+    }
+
+    /// <summary>
     /// The database goes away right after a response has been stored for a waiter in another process, and the
     /// publisher's process gets through again first, before its confirmation timeout ends. The waiter's process is back
     /// after that. It gets the response, and the callback of a waiter that is alive does not run.
