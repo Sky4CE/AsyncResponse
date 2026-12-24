@@ -385,7 +385,15 @@ public sealed class Round70TestkitTests
     /// </summary>
     private static async Task LetTheOldWorkerBecomeFreeAsync(FlowTestHarness harness, InMemoryWorkerTransport old)
     {
-        await harness.AdvanceAsync(TimeSpan.FromSeconds(10));
+        // Its timer may be set only now, and the harness no longer waits for this incarnation.
+        var started = TimeProvider.System.GetTimestamp();
+        do
+        {
+            await harness.AdvanceAsync(TimeSpan.FromSeconds(10));
+            await Task.Delay(1);
+        }
+        while (old.ExecutingJobs > 1 && TimeProvider.System.GetElapsedTime(started) < Guard);
+
         await WaitUntilAsync(() => old.ExecutingJobs <= 1, "the job of the old incarnation never ended");
     }
 

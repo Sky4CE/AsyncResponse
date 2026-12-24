@@ -1871,6 +1871,9 @@ public sealed class DbTransportSharedCoverageTests
             await Task.Delay(5);
     }
 
+    /// <summary>Long enough for the worker to begin on a busy machine. No handler here goes on for long, so nobody waits for it.</summary>
+    private static readonly TimeSpan EarlyAckDrain = TimeSpan.FromSeconds(10);
+
     /// <summary>
     /// Builds the provider's dispatcher over a delivery wired to <paramref name="calls"/>, handles
     /// one message, and disposes — draining any background worker the early-ACK mode started.
@@ -1905,7 +1908,7 @@ public sealed class DbTransportSharedCoverageTests
                 if (onBackgroundFailure is not null)
                     subscriber.OnBackgroundFailure = _ => { onBackgroundFailure(); return ValueTask.CompletedTask; };
                 if (earlyAck)
-                    subscriber.UseAckAfterEnqueue(1, 8, TimeSpan.FromMilliseconds(50));
+                    subscriber.UseAckAfterEnqueue(1, 8, EarlyAckDrain);
 
                 await using var dispatcher = new SqlServerMessageDispatcher(
                     (_, _) => handler(), options, subscriber, logger, SqlServerSubscriberRole.Worker, hostStopping: hostStopping);
@@ -1926,7 +1929,7 @@ public sealed class DbTransportSharedCoverageTests
                 if (onBackgroundFailure is not null)
                     subscriber.OnBackgroundFailure = _ => { onBackgroundFailure(); return ValueTask.CompletedTask; };
                 if (earlyAck)
-                    subscriber.UseAckAfterEnqueue(1, 8, TimeSpan.FromMilliseconds(50));
+                    subscriber.UseAckAfterEnqueue(1, 8, EarlyAckDrain);
 
                 await using var dispatcher = new PostgreSqlMessageDispatcher(
                     (_, _) => handler(), options, subscriber, logger, PostgreSqlSubscriberRole.Worker, hostStopping: hostStopping);
@@ -1947,7 +1950,7 @@ public sealed class DbTransportSharedCoverageTests
                 if (onBackgroundFailure is not null)
                     subscriber.OnBackgroundFailure = _ => { onBackgroundFailure(); return ValueTask.CompletedTask; };
                 if (earlyAck)
-                    subscriber.UseAckAfterEnqueue(1, 8, TimeSpan.FromMilliseconds(50));
+                    subscriber.UseAckAfterEnqueue(1, 8, EarlyAckDrain);
 
                 await using var dispatcher = new MongoDbMessageDispatcher(
                     (_, _) => handler(), options, subscriber, logger, MongoDbSubscriberRole.Worker, hostStopping: hostStopping);

@@ -1934,7 +1934,7 @@ public sealed partial class DbChannelSharedCoverageTests
     public async Task Publish_ALiveLocalWaiter_IsDeliveredEvenWhenItsSubscriberRowHasLapsed()
     {
         await using var harness = Harness.Create(Provider.MongoDb, failing: false, pollInterval: TimeSpan.FromSeconds(30));
-        harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromSeconds(5), pollInterval: TimeSpan.FromMilliseconds(50));
+        harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromSeconds(30), pollInterval: TimeSpan.FromSeconds(30)); // the waiter confirms, and nobody asks the database
         var startedAt = DateTimeOffset.UtcNow;
         var (waiter, completion) = harness.Subscription("corr", startedAt);
         harness.AddSubscription("corr", waiter);
@@ -1960,7 +1960,7 @@ public sealed partial class DbChannelSharedCoverageTests
     public async Task SetException_ALiveLocalWaiter_IsFailedLiveEvenWhenItsSubscriberRowHasLapsed()
     {
         await using var harness = Harness.Create(Provider.MongoDb, failing: false, pollInterval: TimeSpan.FromSeconds(30));
-        harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromSeconds(5), pollInterval: TimeSpan.FromMilliseconds(50));
+        harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromSeconds(30), pollInterval: TimeSpan.FromSeconds(30)); // the waiter confirms, and nobody asks the database
         var startedAt = DateTimeOffset.UtcNow;
         var (waiter, completion) = harness.Subscription("corr", startedAt);
         harness.AddSubscription("corr", waiter);

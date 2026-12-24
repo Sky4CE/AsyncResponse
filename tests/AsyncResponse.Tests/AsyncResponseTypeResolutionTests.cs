@@ -310,22 +310,16 @@ public class AsyncResponseTypeResolutionTests : IDisposable
     }
 
     [Fact]
-    public void CollectibleContextTypes_AreNotPinnedByResolutionCaches()
+    public async Task CollectibleContextTypes_AreNotPinnedByResolutionCaches()
     {
         // Every type cache on the resolution paths — override detection, conversion plans,
         // invocation plans, and both string→Type resolver caches — must skip types from a
         // collectible AssemblyLoadContext: one strong cache entry pins the unloaded plugin's
         // assemblies until process exit. The proof is the unload itself: exercise every cache
         // site with collectible twins, then demand the context is actually collected.
-        var weakContext = ExerciseEveryCacheSiteWithCollectibleTypes();
-
-        for (var i = 0; i < 10 && weakContext.IsAlive; i++)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-        }
-
-        Assert.False(weakContext.IsAlive, "The collectible AssemblyLoadContext was pinned by a resolution cache.");
+        Assert.True(
+            await Released.EventuallyAsync(ExerciseEveryCacheSiteWithCollectibleTypes),
+            "The collectible AssemblyLoadContext was pinned by a resolution cache.");
     }
 
     [Fact]

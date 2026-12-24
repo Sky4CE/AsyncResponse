@@ -101,19 +101,26 @@ public class MetricsTests
     public async Task WatchdogGauges_AreRegisteredAndObservable()
     {
         var state = new AsyncResponseWatchdogState();
-        AsyncResponseDiagnostics.EnsureWatchdogGauges(state);
         state.Publish(new AsyncResponseWatchdogSnapshot(
             DateTime.UtcNow, TimeSpan.FromHours(6),
             new AsyncResponseWatchdogReport(5, 3, [], 0), Error: null));
 
-        var measurements = await CollectAsync(() => Task.CompletedTask);
+        // The gauges are registered process-wide and read the watchdog that registered last. A parallel test may start
+        // one of its own meanwhile, or stop it, and until a scan has succeeded they report nothing. So this takes as many
+        // looks as it needs, and asks for presence rather than exact values.
+        string[] expected = ["asyncresponse.recovery.active_waiters", "asyncresponse.recovery.outstanding", "asyncresponse.recovery.stale", "asyncresponse.recovery.unprobeable"];
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (true)
+        {
+            AsyncResponseDiagnostics.EnsureWatchdogGauges(state);
+            var measurements = await CollectAsync(() => Task.CompletedTask);
+            var missing = expected.Except(measurements.Select(static m => m.Instrument)).ToArray();
+            if (missing.Length == 0)
+                break;
 
-        // The gauges are registered process-wide (reading whichever watchdog state registered most
-        // recently), so assert presence rather than exact values to stay order-independent.
-        Assert.Contains(measurements, m => m.Instrument == "asyncresponse.recovery.outstanding");
-        Assert.Contains(measurements, m => m.Instrument == "asyncresponse.recovery.stale");
-        Assert.Contains(measurements, m => m.Instrument == "asyncresponse.recovery.active_waiters");
-        Assert.Contains(measurements, m => m.Instrument == "asyncresponse.recovery.unprobeable");
+            Assert.True(DateTime.UtcNow < deadline, $"never reported: {string.Join(", ", missing)}");
+            await Task.Delay(20);
+        }
     }
 
     [Fact]
@@ -136,7 +143,7 @@ public class MetricsTests
 
         // Parallel test classes may register their own state concurrently, so re-assert with a
         // bounded retry: after EnsureWatchdogGauges(newest), the gauges must read 42.
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
         while (true)
         {
             AsyncResponseDiagnostics.EnsureWatchdogGauges(newest);

@@ -1309,17 +1309,8 @@ public sealed class Round69PluginCommand;
 public sealed class Round69CorePluginTests
 {
     [Fact]
-    public void AGenericHostTypeOverAPluginType_DoesNotKeepThePluginLoaded()
-    {
-        var plugin = UseThePluginThroughGenericHostTypes();
-        for (var i = 0; i < 10 && plugin.IsAlive; i++)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-        }
-
-        Assert.False(plugin.IsAlive, "a cache keeps a type of the plugin");
-    }
+    public async Task AGenericHostTypeOverAPluginType_DoesNotKeepThePluginLoaded()
+        => Assert.True(await Released.EventuallyAsync(UseThePluginThroughGenericHostTypes), "a cache keeps a type of the plugin");
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference UseThePluginThroughGenericHostTypes()

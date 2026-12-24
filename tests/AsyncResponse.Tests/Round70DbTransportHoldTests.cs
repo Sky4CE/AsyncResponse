@@ -104,8 +104,7 @@ public sealed class Round70DbTransportHoldTests
             });
 
             await table.EventuallyAsync(() => host.Started.Length == 1, "the flow has begun to wait");
-            table.Clock.Advance(TimeSpan.FromSeconds(1));
-            await table.EventuallyAsync(() => table["flow"]!.Attempts == kill - 1, "the row no longer counts this delivery");
+            await table.PassUntilAsync(() => table["flow"]!.Attempts == kill - 1, "the row no longer counts this delivery");
             table.Clock.Advance(TimeSpan.FromSeconds(15)); // past a renewal of the lease
             waited.SetResult();
             await table.EventuallyAsync(() => host.IsDead, $"the flow has killed host {kill}");
@@ -139,8 +138,7 @@ public sealed class Round70DbTransportHoldTests
                 return host.Over;
             });
             await table.EventuallyAsync(() => host.Started.Length == 1, "the flow has begun to wait");
-            table.Clock.Advance(TimeSpan.FromSeconds(1));
-            await table.EventuallyAsync(() => table["flow"]!.Attempts == 0, "the row no longer counts this delivery");
+            await table.PassUntilAsync(() => table["flow"]!.Attempts == 0, "the row no longer counts this delivery");
             host.Kill();
             table.Clock.Advance(Lease + TimeSpan.FromSeconds(1));
         }
@@ -267,9 +265,12 @@ public sealed class Round70DbTransportHoldTests
         var stopping = host.StopAsync();
 
         await table.EventuallyAsync(() => table.Events.Contains("release second after 00:00:00"), "the second one has gone back");
-        Assert.Equal(0, table["second"]!.Attempts);
         host.LetGo();
         await stopping.WaitAsync(DbQueueRig.HangGuard);
+
+        // A claim that was on its way at the stop may have taken it once more, and gives it back as well.
+        await table.EventuallyAsync(() => table["second"]!.LockId is null, "nobody holds the second one");
+        Assert.Equal(0, table["second"]!.Attempts);
     }
 
     // ---------------------------------------------------------------- the claim's way
@@ -413,6 +414,7 @@ public sealed class Round70DbTransportHoldTests
 
         host.LoseTheDatabase();
         await table.PassAsync(TimeSpan.FromSeconds(40));
+        await table.PassUntilAsync(() => table["flow"]!.LockedUntil <= table.Clock.GetUtcNow(), "the lease is over");
         table.LetAPeerHave("flow");
         host.FindTheDatabase();
         await table.PassAsync(TimeSpan.FromSeconds(12));
@@ -657,6 +659,19 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
         }
     }
 
+    /// <summary>Like <see cref="EventuallyAsync"/>, for what takes some time by the clock of the table as well.</summary>
+    public Task PassUntilAsync(Func<bool> condition, string what)
+        => EventuallyAsync(
+            () =>
+            {
+                if (condition())
+                    return true;
+
+                Clock.Advance(TimeSpan.FromMilliseconds(100));
+                return false;
+            },
+            what);
+
     public async Task EventuallyAsync(Func<bool> condition, string what)
     {
         var deadline = DateTime.UtcNow + DbQueueRig.HangGuard;
@@ -748,6 +763,7 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
         private TaskCompletionSource? _connects;
         private TaskCompletionSource? _claimIsHeld;
         private TaskCompletionSource? _answersTheClaim;
+        private Action? _duringTheNextClaim;
         private Task? _stopped;
         private volatile bool _dead;
         private volatile bool _databaseIsAway;
@@ -808,14 +824,19 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
         /// <summary>
         /// Takes the connections away, as an outage does, and waits until somebody asks for a new one, which only connects when
-        /// the result is set. That is the next claim, as long as the clock stands still.
+        /// the result is set. That is the next claim, as long as the clock stands still. The outage begins while the server
+        /// still answers the claim before it. At any other moment it might catch one between its look for a server and its
+        /// statement, which is made by then.
         /// </summary>
         public async Task<TaskCompletionSource> HoldTheNextConnectionAsync()
         {
             var connects = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _connectionIsHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            Volatile.Write(ref _connects, connects);
-            _dropIdleConnections();
+            Volatile.Write(ref _duringTheNextClaim, () =>
+            {
+                Volatile.Write(ref _connects, connects);
+                _dropIdleConnections();
+            });
             await _connectionIsHeld.Task.WaitAsync(DbQueueRig.HangGuard);
             return connects;
         }
@@ -870,6 +891,7 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
                 await answers.Task;
             }
 
+            Interlocked.Exchange(ref _duringTheNextClaim, null)?.Invoke();
             var taken = _dead ? null : _table.Claim(queue, lockId, lease, except);
             if (taken is null)
                 Interlocked.Increment(ref _emptyClaims);

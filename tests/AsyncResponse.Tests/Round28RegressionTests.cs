@@ -384,22 +384,20 @@ public sealed class Round28RegressionTests
     }
 
     [Fact]
-    public void DisposingAResolver_ReleasesItEvenWhileTheHandleIsRetained()
+    public async Task DisposingAResolver_ReleasesItEvenWhileTheHandleIsRetained()
     {
-        var (weakTarget, handle) = RegisterResolverCapturingAThrowawayTarget();
-
-        handle.Dispose();
-
-        for (var i = 0; i < 10 && weakTarget.IsAlive; i++)
+        IDisposable? handle = null;
+        var released = await Released.EventuallyAsync(() =>
         {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-        }
+            (var weakTarget, handle) = RegisterResolverCapturingAThrowawayTarget();
+            handle.Dispose();
+            return weakTarget;
+        });
 
-        // The handle is still rooted by this stack frame — deliberately, because that is exactly
+        // The handle is still rooted by this method — deliberately, because that is exactly
         // how a plugin host keeps one. It must not be a path back to the closure.
         GC.KeepAlive(handle);
-        Assert.False(weakTarget.IsAlive, "The disposed handle still held its resolver delegate.");
+        Assert.True(released, "The disposed handle still held its resolver delegate.");
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]

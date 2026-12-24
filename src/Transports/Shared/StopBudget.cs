@@ -7,7 +7,8 @@ namespace AsyncResponse.Transports;
 
 /// <summary>
 /// One <c>ShutdownTimeout</c>, shared by the steps of a subscriber's stop that startup validation counts
-/// as a single term. Its clock starts at the first step drawing from it; a later step gets what is left.
+/// as a single term. Its clock starts at the first step drawing from it, or at the stop if one is waiting then;
+/// a later step gets what is left.
 /// Deliveries that end side by side may share one (<see cref="Restart"/>).
 /// </summary>
 internal sealed class StopBudget(TimeSpan budget, TimeProvider clock)
@@ -57,7 +58,12 @@ internal sealed class StopBudget(TimeSpan budget, TimeProvider clock)
         }
 
         var pending = settlement.AsTask();
-        await pending.WaitAsync(stopping).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+        // The clock starts with the stop itself, on the thread that stops the subscriber. Another thread may get
+        // round to this wait only later, and then the stop would last that much longer than startup validation counts.
+        using (stopping.UnsafeRegister(static budget => ((StopBudget)budget!).Remaining(), this))
+            await pending.WaitAsync(stopping).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
         if (pending.IsCompleted)
         {
             await pending.ConfigureAwait(false);

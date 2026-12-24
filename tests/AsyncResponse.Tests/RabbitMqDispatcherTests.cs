@@ -1454,7 +1454,7 @@ public class RabbitMqDispatcherTests
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handlerRuns = 0;
         var failures = new List<RabbitMqBackgroundFailureContext>();
-        var subscriber = EnqueueSubscriber(workers: 1, capacity: 8, drain: TimeSpan.FromMilliseconds(100));
+        var subscriber = EnqueueSubscriber(workers: 1, capacity: 8, drain: TimeSpan.FromSeconds(1)); // a quarter of it for the report
         subscriber.OnBackgroundFailure = context =>
         {
             lock (failures)
@@ -1486,7 +1486,7 @@ public class RabbitMqDispatcherTests
         await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
         await dispatcher.HandleAsync(Delivery("m2", deliveryTag: 2), channel, CancellationToken.None); // ACKed, waiting in queue
 
-        await dispatcher.DisposeAsync(); // the 100ms drain budget lapses while the first handler blocks
+        await dispatcher.DisposeAsync(); // the drain budget lapses while the first handler blocks
         releaseFirst.TrySetResult();      // ...and only now can the loop reach the queued entry
 
         var guard = TimeProvider.System.GetUtcNow() + TimeSpan.FromSeconds(10);

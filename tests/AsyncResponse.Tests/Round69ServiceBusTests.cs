@@ -56,8 +56,9 @@ public sealed class Round69ServiceBusTests
             });
 
         await subscriber.StartAsync(CancellationToken.None);
-        await UntilAsync(() => queue.Receives >= 2, "the job was never tried"); // it has failed and waits, or is tried again already
-        clock.Advance(RedeliveryDelay);
+        await UntilAsync(() => !tries.IsEmpty && queue.Receives >= 2, "the job was never tried"); // it has failed and waits, or is tried again already
+        if (queue.Steps.Length == 1)
+            await clock.AdvanceToTimerAsync(start + RedeliveryDelay, "the job that has failed does not wait");
         await UntilAsync(
             () => queue.Steps.Any(step => step.StartsWith("complete", StringComparison.Ordinal) || step.StartsWith("dead-letter", StringComparison.Ordinal)),
             () => $"the job is neither done nor given up: [{string.Join(", ", queue.Steps)}]");

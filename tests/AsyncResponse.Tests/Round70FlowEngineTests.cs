@@ -739,6 +739,7 @@ public sealed class Round70FlowEngineTests
         private readonly TaskCompletionSource _otherEnds = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<Exception?> _wakeUp = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly DeliverySlots _slots = new(places: 1, waitingLimit: 10);
+        private DeliverySlot? _slot;
         private ServiceProvider _provider = null!;
         private IDurableFlowExecutor _executor = null!;
 
@@ -782,7 +783,8 @@ public sealed class Round70FlowEngineTests
         /// <summary>Takes the wake-up into the place, and completes once it has left that again: over, or waiting.</summary>
         public Task TakeTheWakeUpAsync(bool isRedelivery = false) => _slots.RunAsync(async () =>
         {
-            DeliverySlot.Current!.IsRedelivery = isRedelivery;
+            _slot = DeliverySlot.Current!;
+            _slot.IsRedelivery = isRedelivery;
             await DeliverySlot.TakeTurnAsync();
             _wakeUp.SetResult(await Record.ExceptionAsync(() => _executor.ExecuteAsync(FlowId)));
         }).WaitAsync(HangGuard);
@@ -830,6 +832,29 @@ public sealed class Round70FlowEngineTests
             Clock.Advance(TimeSpan.FromSeconds(2));
             await WaitForArmedTimerAsync(Clock, new DurableFlowOptions().ExecutionLeaseRenewInterval); // the lease is held, and renewed
             Assert.NotNull((await Store.ObserveLeaseAsync(FlowId))!.LeaseId);
+        }
+
+        /// <summary>
+        /// Lets so much time go by, or as much as the wake-up's delivery needs to end. Never faster than the run renews its
+        /// lease: on a busy machine it would lose that otherwise.
+        /// </summary>
+        public async Task PassAsync(TimeSpan time)
+        {
+            var end = Clock.GetUtcNow() + time;
+            using var guard = new CancellationTokenSource(HangGuard);
+            while (Clock.GetUtcNow() < end && !_wakeUp.Task.IsCompleted)
+            {
+                var renewalDue = (await Store.ObserveLeaseAsync(FlowId))?.ExpiresAtUtc - new DurableFlowOptions().ExecutionLeaseRenewInterval;
+                if (Clock.NextTimerDueAt is { } next && !(next.UtcDateTime > renewalDue))
+                {
+                    var isTheEngines = next != Clock.NextWaitDueAt;
+                    Clock.AdvanceTo(next < end ? next : end);
+                    if (!isTheEngines)
+                        await GoesOnAsync(() => !_slot!.OnlyWaits || _wakeUp.Task.IsCompleted);
+                }
+
+                await Task.Delay(1, guard.Token);
+            }
         }
 
         /// <summary>The job that has the place ends.</summary>
@@ -1501,11 +1526,12 @@ public sealed class Round70FlowEngineTests
 
         private Task<T> WhileAlive<T>(Func<Task<T>> call) => _dead ? new TaskCompletionSource<T>().Task : call();
 
-        private async Task<bool> HoldAsync(Task<bool> lease)
+        private async Task<bool> HoldAsync(Func<Task<bool>> lease)
         {
-            var held = await lease;
+            var asked = clock.GetUtcNow();
+            var held = await lease();
             if (held)
-                RenewalDue = clock.GetUtcNow() + 2 * new DurableFlowOptions().ExecutionLeaseRenewInterval;
+                RenewalDue = asked + 2 * new DurableFlowOptions().ExecutionLeaseRenewInterval;
             return held;
         }
 
@@ -1517,10 +1543,10 @@ public sealed class Round70FlowEngineTests
             => WhileAlive(() => Inner.TryUpdateAsync(flowId, state, expectedRevision, ttl, leaseId, cancellationToken));
 
         public override Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
-            => WhileAlive(() => HoldAsync(Inner.TryAcquireLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken)));
+            => WhileAlive(() => HoldAsync(() => Inner.TryAcquireLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken)));
 
         public override Task<bool> TryRenewLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
-            => WhileAlive(() => HoldAsync(Inner.TryRenewLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken)));
+            => WhileAlive(() => HoldAsync(() => Inner.TryRenewLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken)));
 
         public override Task ReleaseLeaseAsync(string flowId, string leaseId, CancellationToken cancellationToken = default)
         {
@@ -1532,9 +1558,24 @@ public sealed class Round70FlowEngineTests
     }
 
     /// <summary>
+    /// The time of a wait is up. The clock stands still until the run has noticed, unless that was the wait of a process that
+    /// is long dead.
+    /// </summary>
+    private static async Task GoesOnAsync(Func<bool> hasNoticed)
+    {
+        var started = TimeProvider.System.GetTimestamp();
+        while (!hasNoticed() && TimeProvider.System.GetElapsedTime(started) < TimeSpan.FromSeconds(1))
+            await Task.Delay(1);
+    }
+
+    /// <summary>
     /// A broker that counts every delivery of its only message, and one process after the other that takes it and dies: when
     /// the flow kills it, or after a while. An attempt that fails is delivered again after a pause. After five deliveries the
     /// message goes to the dead letters.
+    /// <para>
+    /// The engine runs beside this clock, and on a busy machine behind it. So time passes only while the delivery waits, and
+    /// a process that nobody kills ends only there.
+    /// </para>
     /// </summary>
     private sealed class CrashLoop : IAsyncDisposable
     {
@@ -1545,6 +1586,7 @@ public sealed class Round70FlowEngineTests
         private WorkerJobEnvelope _message = null!;
         private int _deliveries;
         private volatile bool _killed;
+        private volatile bool _comesToItsLastWait = true;
 
         public VirtualTimeProvider Clock { get; } = new();
 
@@ -1559,6 +1601,9 @@ public sealed class Round70FlowEngineTests
 
         /// <summary>The request that is answered as soon as the run waits for that.</summary>
         public string? AnswerTo { get; set; }
+
+        /// <summary>For the flow: what comes next is its last wait. A process that has begun to execute it lives until then.</summary>
+        public bool ComesToItsLastWait { get => _comesToItsLastWait; set => _comesToItsLastWait = value; }
 
         private CrashLoop(bool tellsRedeliveries, bool canDelay)
             => (_tellsRedeliveries, _canDelay, Ledgers) = (tellsRedeliveries, canDelay, new InMemoryFlowStateStore(Clock));
@@ -1627,24 +1672,47 @@ public sealed class Round70FlowEngineTests
                 MostDeliveries = Math.Max(MostDeliveries, ++_deliveries);
                 var published = broker.Count;
                 var waits = false;
+                var waitsBegun = 0;
+                var answered = false;
+                DeliverySlot? delivery = null;
                 var handled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var job = JsonSafety.SafeDeserialize<WorkerJobEnvelope>(AsyncResponseJson.Serialize(_message))!; // as it comes off the wire
                 _ = slots.RunAsync(async () =>
                 {
                     var slot = DeliverySlot.Current!;
                     slot.IsRedelivery = _tellsRedeliveries && _deliveries > 1;
-                    slot.BeginsToWait = () => Volatile.Write(ref waits, slot.ExecutesRun);
+                    slot.BeginsToWait = () =>
+                    {
+                        Volatile.Write(ref waits, slot.ExecutesRun);
+                        Interlocked.Increment(ref waitsBegun);
+                    };
+                    Volatile.Write(ref delivery, slot);
                     await DeliverySlot.TakeTurnAsync();
                     handled.SetResult(await Record.ExceptionAsync(() => worker.ExecuteAsync(job)) is null);
                 });
-                while (!handled.Task.IsCompleted && !_killed && Clock.GetUtcNow() < end)
+                while (!handled.Task.IsCompleted && !_killed)
                 {
-                    // Not past a renewal that has yet to come: this thread would have overtaken the heartbeat then.
-                    if (Clock.NextTimerDueAt is { } next && !(next > store.RenewalDue))
-                        Clock.AdvanceTo(next < end ? next : end);
+                    if (!answered && Volatile.Read(ref delivery) is { OnlyWaits: true } waiting)
+                    {
+                        var lives = Clock.GetUtcNow() < end;
+                        if (!lives && (ComesToItsLastWait || !waiting.ExecutesRun))
+                            break;
+
+                        // Not past a renewal that has yet to come: this thread would have overtaken the heartbeat then.
+                        if (Clock.NextTimerDueAt is { } next && !(next > store.RenewalDue))
+                        {
+                            var isTheEngines = next != Clock.NextWaitDueAt; // a heartbeat, or a look at a lease
+                            var begun = Volatile.Read(ref waitsBegun);
+                            Clock.AdvanceTo(lives && next > end ? end : next);
+                            if (!isTheEngines)
+                                await GoesOnAsync(() => !waiting.OnlyWaits || Volatile.Read(ref waitsBegun) != begun || handled.Task.IsCompleted || _killed);
+                        }
+                    }
+
                     if (Volatile.Read(ref waits) && AnswerTo is { } request)
                     {
                         AnswerTo = null;
+                        answered = true;
                         await process.GetRequiredService<IAsyncResponsePublisher>().SetResponse(new OperationResult { Status = OperationStatus.Completed }, request);
                     }
 
@@ -1720,8 +1788,10 @@ public sealed class Round70FlowEngineTests
         var requests = new ConcurrentQueue<string>();
         loop.Script.Body = async flow =>
         {
+            loop.ComesToItsLastWait = false;
             if (afterAFailedStep)
                 await Assert.ThrowsAsync<TimeoutException>(() => flow.AwaitStepAsync<OperationResult>("best effort", static _ => Task.CompletedTask, TimeSpan.FromMinutes(1)));
+            loop.ComesToItsLastWait = true;
             await flow.AwaitStepAsync<OperationResult>("ask", request =>
             {
                 requests.Enqueue(request);
@@ -1840,7 +1910,6 @@ public sealed class Round70FlowEngineTests
         var letGo = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         scene.Script.Body = async flow =>
         {
-            using var patience = new CancellationTokenSource(TimeSpan.FromMinutes(1), scene.Clock);
             switch (what)
             {
                 case "completes a step": await flow.StepAsync("new", static () => Task.CompletedTask); break;
@@ -1852,8 +1921,9 @@ public sealed class Round70FlowEngineTests
                 case "waits again until its time is up": await flow.AwaitStepAsync<OperationResult>("asked", static _ => Task.CompletedTask); break;
                 case "waits again for a timer": await flow.DelayAsync("naps", TimeSpan.FromSeconds(5)); break;
                 case "waits again and gives up":
-                    await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                        () => flow.AwaitStepAsync<OperationResult>("asked", static _ => Task.CompletedTask, cancellationToken: patience.Token));
+                    using (var patience = new CancellationTokenSource(TimeSpan.FromMinutes(1), scene.Clock))
+                        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                            () => flow.AwaitStepAsync<OperationResult>("asked", static _ => Task.CompletedTask, cancellationToken: patience.Token));
                     goesOn.SetResult(); // the run's own code, which may do anything from here on
                     await letGo.Task;
                     break;
@@ -1873,19 +1943,19 @@ public sealed class Round70FlowEngineTests
             case "begins to wait" or "waits again" or "waits again for a timer":
                 break;
             case "waits again and gives up":
-                scene.Clock.Advance(TimeSpan.FromMinutes(1));
+                await scene.PassAsync(TimeSpan.FromMinutes(1));
                 await goesOn.Task.WaitAsync(HangGuard);
                 break;
             default:
                 if (what.StartsWith("waits again", StringComparison.Ordinal))
-                    scene.Clock.Advance(TimeSpan.FromMinutes(10));
+                    await scene.PassAsync(TimeSpan.FromMinutes(20)); // 10 until its time is up
                 Assert.Equal(what == "ends", await scene.OutcomeAsync() is null);
                 break;
         }
 
         Assert.Equal(expected, (await scene.Store.LoadAsync(FlowId))!.AttemptsWithoutProgress);
         letGo.SetResult();
-        scene.Clock.Advance(TimeSpan.FromMinutes(10));
+        await scene.PassAsync(TimeSpan.FromMinutes(20));
         await scene.OutcomeAsync();
     }
 

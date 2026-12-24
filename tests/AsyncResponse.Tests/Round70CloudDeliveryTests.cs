@@ -262,6 +262,9 @@ public sealed class Round70CloudDeliveryTests
         {
             clock.Advance(TimeSpan.FromSeconds(10));
             await Task.Delay(5);
+
+            // While a look at a message lasts, that comes back as well.
+            await UntilAsync(() => broker.Count("take") <= broker.Count("done") + 1, () => $"a look at the message of the waiting flow does not end: {broker}");
             most = Math.Max(most, broker.Left);
         }
 

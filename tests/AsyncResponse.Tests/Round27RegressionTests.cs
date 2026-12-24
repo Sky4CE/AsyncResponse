@@ -698,18 +698,10 @@ public sealed class Round27CollectibleUnloadTests
     // -----------------------------------------------------------------------------------------
 
     [Fact]
-    public void DisposingAResolverRegistration_LetsItsCollectibleContextUnload()
+    public async Task DisposingAResolverRegistration_LetsItsCollectibleContextUnload()
     {
-        var weakContext = RegisterPluginAssemblyAndDisposeTheHandle();
-
-        for (var i = 0; i < 10 && weakContext.IsAlive; i++)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-        }
-
-        Assert.False(
-            weakContext.IsAlive,
+        Assert.True(
+            await Released.EventuallyAsync(RegisterPluginAssemblyAndDisposeTheHandle),
             "The registration held the plugin's AssemblyLoadContext after its handle was disposed.");
     }
 

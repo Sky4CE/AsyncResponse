@@ -827,6 +827,7 @@ public sealed class Round70NatsTransportTests
 
         string[] left = burial ? ["queued-1", "queued-2"] : ["queued-1", "queued-2", "last"];
         var reported = new ConcurrentQueue<string?>();
+        var runs = NewSignal();
         var release = NewSignal();
         foreach (var id in new[] { "running", "queued-1", "queued-2" })
             Enqueue(id, id);
@@ -836,7 +837,11 @@ public sealed class Round70NatsTransportTests
             return Never.WaitAsync(token);
         };
         _jetStream.EnqueueDelivery(new NatsJobDelivery("subj", "last", new Dictionary<string, string> { ["AR-Correlation-Id"] = "last" }, burial ? 6 : 1, Ask, _ => new ValueTask(Never), Ask));
-        var worker = Worker(_ => release.Task, options =>
+        var worker = Worker(_ =>
+        {
+            runs.TrySetResult();
+            return release.Task;
+        }, options =>
         {
             // The heartbeat gets a third of this for its last step, which must not be mistaken for a step of the stop.
             options.AckWait = TimeSpan.FromHours(1);
@@ -850,6 +855,7 @@ public sealed class Round70NatsTransportTests
 
         await worker.StartAsync(CancellationToken.None);
         await asked.Task.WaitAsync(HangGuard);
+        await runs.Task.WaitAsync(HangGuard); // until then the first job is a queued one as well
         var stop = worker.StopAsync(CancellationToken.None);
 
         // The drain budget is 20 s, and startup validation counts no more: 5 for the answer that does not come, 10
@@ -864,6 +870,30 @@ public sealed class Round70NatsTransportTests
         Assert.Equal(left, reported);
         release.TrySetResult();
         worker.Dispose();
+    }
+
+    [Fact]
+    public async Task TheTimeOfAStop_CountsFromTheStop_AlsoWhenNoThreadIsFreeThen()
+    {
+        // The handlers of early ACK may hold every thread of the process. What the stop still has to do begins late
+        // then, but startup validation allows for no more time than from the stop on.
+        using var clock = new ClockReadLate(_clock);
+        var options = new NatsAsyncResponseTransportOptions { AckWait = TimeSpan.FromHours(1) };
+        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 1, backgroundQueueCapacity: 1, TimeSpan.FromSeconds(20));
+        var release = NewSignal();
+        var dispatcher = new NatsMessageDispatcher(
+            (_, _) => release.Task, _jetStream, options, options.WorkerSubscriber, new NatsTransportSubjectSchema(options), _log, NatsSubscriberRole.Worker, "workers", timeProvider: clock);
+        using var stopping = new CancellationTokenSource();
+        var settled = dispatcher.HandleAsync(Delivery(Settlement.EarlyAck, static () => new ValueTask(Never)), stopping.Token);
+
+        clock.StopWhileNoThreadIsFree(stopping, TimeSpan.FromSeconds(5));
+        await settled.WaitAsync(HangGuard);
+        var drained = dispatcher.DisposeAsync().AsTask();
+
+        // 20 s in all: 5 have gone by, and 5 are kept for the reports.
+        await AdvanceToTimerAsync(TimeSpan.FromSeconds(15));
+        release.SetResult();
+        await drained.WaitAsync(HangGuard);
     }
 
     // ---------------------------------------------------------------- the consumer
@@ -1177,6 +1207,54 @@ public sealed class Round70NatsTransportTests
 
         await call;
         return _clock.GetUtcNow() - started;
+    }
+
+    /// <summary>A clock in a process whose threads are all taken for a while.</summary>
+    private sealed class ClockReadLate(VirtualTimeProvider clock) : TimeProvider, IDisposable
+    {
+        private readonly ManualResetEventSlim _threadsAreFree = new(initialState: true);
+        private volatile int _stoppingThread;
+
+        /// <summary>
+        /// Trips <paramref name="stopping"/> on this thread. Whatever that leaves to the other ones, they get to only after
+        /// <paramref name="late"/>.
+        /// </summary>
+        public void StopWhileNoThreadIsFree(CancellationTokenSource stopping, TimeSpan late)
+        {
+            _stoppingThread = Environment.CurrentManagedThreadId;
+            _threadsAreFree.Reset();
+            var before = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(new NothingRunsInline());
+            try
+            {
+                stopping.Cancel();
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(before);
+            }
+
+            clock.Advance(late);
+            _threadsAreFree.Set();
+        }
+
+        public override long TimestampFrequency => clock.TimestampFrequency;
+
+        public override long GetTimestamp()
+        {
+            if (Environment.CurrentManagedThreadId != _stoppingThread)
+                Assert.True(_threadsAreFree.Wait(HangGuard));
+            return clock.GetTimestamp();
+        }
+
+        public override DateTimeOffset GetUtcNow() => clock.GetUtcNow();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) => clock.CreateTimer(callback, state, dueTime, period);
+
+        public void Dispose() => _threadsAreFree.Dispose();
+
+        /// <summary>With a context of its own on the thread that completes a task, .NET leaves the continuations to the pool.</summary>
+        private sealed class NothingRunsInline : SynchronizationContext;
     }
 
     private sealed class ScriptedIngress : IAsyncResponseIngress
