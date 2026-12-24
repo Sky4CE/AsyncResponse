@@ -45,28 +45,29 @@ internal sealed class PostgreSqlDdlGuard
 
     /// <summary>
     /// The shortest retry-after window a failed attempt latches; the actual window is jittered up to
-    /// twice this (30–60 s). Without it every operation on the host started the next attempt at
-    /// once, and a lock held for minutes or hours (the holders named on <see cref="DdlLockTimeout"/>)
-    /// stalled the table — every host's statements, parked behind each attempt's lock request — in
-    /// back-to-back 5 s cycles, the k-th caller queued on the store's gate waiting k × 5 s to fail;
-    /// and a long-running step that failed for another reason (a <c>statement_timeout</c> it
-    /// outran, a dependent view, a full disk) re-ran, lock and all, on every operation. 30 s keeps
-    /// one host's attempts to a small fraction of the table's time; the jitter keeps a fleet started
-    /// together from retrying in lockstep (the advisory lock would chain their waits back to back),
-    /// and the 60 s ceiling bounds how long this host stays unable to operate once the cause is gone.
+    /// twice this (30–60 s). Without it every operation on the host would start the next attempt at
+    /// once. A lock held for minutes or hours (by the holders named on <see cref="DdlLockTimeout"/>)
+    /// would then stall the table in back-to-back 5 s cycles, every host's statements parked behind
+    /// each attempt's lock request, and the k-th caller queued on the store's gate would wait k × 5 s
+    /// to fail. A long-running step that fails for another reason (a <c>statement_timeout</c> it
+    /// outruns, a dependent view, a full disk) would run again, lock and all, on every operation.
+    /// 30 s keeps one host's attempts to a small fraction of the table's time; the jitter keeps a
+    /// fleet started together from retrying in lockstep (the advisory lock would chain their waits
+    /// back to back), and the 60 s ceiling bounds how long this host stays unable to operate once the
+    /// cause is gone.
     /// </summary>
     internal static readonly TimeSpan RetryAfter = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// The command timeout of DDL whose run time grows with the table — a jsonb → text rewrite, the
     /// first build of an index on an existing table — in seconds. Not the data source's (30 s by
-    /// default): each is one-time, and one that outran it was rolled back and retried by EVERY later
-    /// operation (EnsureCreated runs until it succeeds), each attempt holding its ACCESS EXCLUSIVE
-    /// or SHARE lock for another full timeout and never finishing. Not unbounded either: Npgsql
-    /// sends no keepalive by default, so a socket black-holed mid-rewrite (a failover to a new
-    /// address, a NAT or load-balancer drop) would leave it waiting forever, with every later
-    /// operation on the host waiting behind it. An hour is an order of magnitude past what these
-    /// tables' rewrites take; a larger one is converted ahead of the rollout (docs/postgresql.md).
+    /// default): a step that outruns it is rolled back, and EVERY later operation would start it
+    /// again (EnsureCreated runs until it succeeds), each attempt holding its ACCESS EXCLUSIVE or
+    /// SHARE lock for another full timeout and never finishing. Not unbounded either: Npgsql sends
+    /// no keepalive by default, so a socket black-holed mid-rewrite (a failover to a new address, a
+    /// NAT or load-balancer drop) would leave it waiting forever, with every later operation on the
+    /// host waiting behind it. An hour is an order of magnitude past what these tables' rewrites
+    /// take; a larger one is converted ahead of the rollout (docs/postgresql.md).
     /// </summary>
     internal const int LongRunningDdlCommandTimeoutSeconds = 3600;
 
@@ -97,9 +98,9 @@ internal sealed class PostgreSqlDdlGuard
     /// <summary>
     /// Opens a DDL transaction holding the advisory key <paramref name="lockKey"/>, with every lock
     /// wait in it bounded by <see cref="DdlLockTimeout"/>. The bound is set FIRST: <c>lock_timeout</c>
-    /// applies to advisory locks too, and the key's holder may be another host running its own DDL —
-    /// taken first, that wait was bounded only by the command timeout (30 s by default), after which
-    /// the next operation queued for it again.
+    /// applies to advisory locks too, and the key's holder may be another host running its own DDL.
+    /// Asked for before the bound, the key would be waited for until the command timeout (30 s by
+    /// default), and the next operation would queue for it again.
     /// </summary>
     public static async Task<NpgsqlTransaction> BeginLockedTransactionAsync(NpgsqlConnection connection, long lockKey, CancellationToken cancellationToken)
     {
@@ -165,17 +166,22 @@ internal sealed class PostgreSqlDdlGuard
     /// <summary>
     /// Runs DDL whose run time grows with the table through <see cref="LongRunningDdlCommand"/>. Lock
     /// WAITS stay bounded by the transaction's <see cref="DdlLockTimeout"/>; a <c>statement_timeout</c>
-    /// the operator configured still applies (overriding it is not the library's call). ANY server
-    /// error it raises latches the retry-after window, not just a lock timeout: a rewrite that outran
-    /// a role's <c>statement_timeout</c> (57014), one blocked by a view, rule or index on the column
-    /// (0A000), a full disk (53100) — each held its ACCESS EXCLUSIVE or SHARE lock for as long as it
-    /// ran, and without the latch every later operation of every host re-ran it at once. A caller's
-    /// cancellation surfaces as <see cref="OperationCanceledException"/>, not a server error, and
-    /// latches nothing; nor does a name collision (42809 wrong object type, 42703 undefined column —
-    /// the statement hit another component's relation), which fails at once without holding the
-    /// table, and which the store reports as the configuration error it is on every attempt; nor a
-    /// transient fault that ends the statement at once — a deadlock, a serialization failure, a
-    /// server shutdown, a broken connection (see <see cref="LatchesOnFailure"/>).
+    /// the operator configured still applies (overriding it is not the library's call).
+    /// <para>
+    /// ANY server error it raises latches the retry-after window, not just a lock timeout: a rewrite
+    /// that outruns a role's <c>statement_timeout</c> (57014), one blocked by a view, rule or index on
+    /// the column (0A000), a full disk (53100). Each holds its ACCESS EXCLUSIVE or SHARE lock for as
+    /// long as it runs, and without the latch every later operation of every host would run it again at
+    /// once.
+    /// </para>
+    /// <para>
+    /// Three kinds of failure latch nothing. A caller's cancellation surfaces as
+    /// <see cref="OperationCanceledException"/>, not a server error. A name collision (42809 wrong
+    /// object type, 42703 undefined column: the statement hit another component's relation) fails at
+    /// once without holding the table, and the store reports it as the configuration error it is on
+    /// every attempt. And a transient fault ends the statement at once: a deadlock, a serialization
+    /// failure, a server shutdown, a broken connection (see <see cref="LatchesOnFailure"/>).
+    /// </para>
     /// </summary>
     public async Task ExecuteLongRunningAsync(string sql, NpgsqlConnection connection, NpgsqlTransaction? transaction, CancellationToken cancellationToken)
     {
@@ -205,15 +211,15 @@ internal sealed class PostgreSqlDdlGuard
         => failure is not PostgresException && failure.InnerException is TimeoutException;
 
     /// <summary>
-    /// Whether a long-running step that failed with <paramref name="failure"/> latches the
-    /// retry-after window: anything but a name collision or a transient fault that ends the
-    /// statement as soon as the server detects it — a deadlock or serialization failure (class 40),
-    /// an administrator or crash shutdown or a server not accepting connections yet (57P0x), a
-    /// broken connection (class 08). Those (transient to the driver, <c>NpgsqlException.IsTransient</c>,
-    /// the classification <c>PostgreSqlTransientFaults</c> wraps) are worth retrying at once;
-    /// latching one cost the host 30–60 s of failed operations. The driver's other transient codes
-    /// keep latching: a lock wait lost (55P03, the latch's reason) and what a step reaches only by
-    /// running, holding its lock — a full disk or exhausted memory (class 53), an I/O error.
+    /// Whether a long-running step that failed with <paramref name="failure"/> latches the retry-after
+    /// window: anything but a name collision or a transient fault that ends the statement as soon as the
+    /// server detects it — a deadlock or serialization failure (class 40), an administrator or crash
+    /// shutdown or a server not accepting connections yet (57P0x), a broken connection (class 08). Those
+    /// (transient to the driver, <c>NpgsqlException.IsTransient</c>, the classification
+    /// <c>PostgreSqlTransientFaults</c> wraps) are worth retrying at once; a latch would only add
+    /// 30–60 s of failed operations on this host. The driver's other transient codes do latch: a lock
+    /// wait lost (55P03, the latch's reason) and what a step reaches only by running, holding its lock —
+    /// a full disk or exhausted memory (class 53), an I/O error.
     /// </summary>
     internal static bool LatchesOnFailure(PostgresException failure)
         => failure.SqlState is not (PostgresErrorCodes.WrongObjectType or PostgresErrorCodes.UndefinedColumn)

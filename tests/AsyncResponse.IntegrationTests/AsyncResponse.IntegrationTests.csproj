@@ -2,6 +2,11 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <!-- ASYNCRESPONSE_ITEST_TFM=net8.0, in the environment of the build and of the run, puts the test process
+         on .NET 8, and with it every host that a test builds in this process: that is how the packages'
+         net8.0 assemblies meet real servers. The AppHost and the crash worker follow it. The sample apps
+         stay on .NET 10, so what the tests see of them over HTTP is the same as without it. -->
+    <TargetFramework Condition="'$(ASYNCRESPONSE_ITEST_TFM)' != ''">$(ASYNCRESPONSE_ITEST_TFM)</TargetFramework>
     <IsPackable>false</IsPackable>
 
     <!-- Microsoft.Testing.Platform host (xUnit.net v3), matching the unit-test project. -->
@@ -26,7 +31,15 @@
     <!-- EF Core provider for the EFCore durable-flow store test against the containerized SQL Server. -->
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" />
     <!-- In-process WebApplicationFactory hosting for the no-Docker in-memory end-to-end tests. -->
-    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Condition="'$(TargetFramework)' == 'net10.0'" />
+  </ItemGroup>
+
+  <!-- The sample targets .NET 10 only. On another framework the tests that host it in this process are left
+       out, and the types that the others share with it come in as source. -->
+  <ItemGroup Condition="'$(TargetFramework)' != 'net10.0'">
+    <Compile Remove="InMemoryEndToEndTests.cs;Round69SampleTests.cs;Round70CoreIntegrationTests.cs;SampleTestEndpointGateTests.cs" />
+    <Compile Include="..\..\samples\AsyncResponse.Sample\SampleModels.cs" Link="Sample\SampleModels.cs" />
+    <Using Include="Microsoft.Extensions.Logging" />
   </ItemGroup>
 
   <!-- Channel-contract conformance suite shared with AsyncResponse.Tests (mirrors the
@@ -55,12 +68,14 @@
          SUT: it provides the shared DTO types (OperationResult / OperationStatus / FlowCall) and its Program entry
          point for the in-process WebApplicationFactory tests. -->
     <ProjectReference Include="..\AsyncResponse.IntegrationTests.AppHost\AsyncResponse.IntegrationTests.AppHost.csproj" />
-    <ProjectReference Include="..\..\samples\AsyncResponse.Sample\AsyncResponse.Sample.csproj" />
+    <ProjectReference Include="..\..\samples\AsyncResponse.Sample\AsyncResponse.Sample.csproj" Condition="'$(TargetFramework)' == 'net10.0'" />
     <!-- The abrupt-crash suite's subprocess (DurableFlowAbruptCrashRecoveryTests). Referenced for the
          build order and for CrashWorkerContract (env vars, crash points, table names), which the tests
          share with it. The suite does NOT launch the copy this reference drops next to the test
          assembly — see EmbedCrashWorkerPath below. -->
     <ProjectReference Include="..\AsyncResponse.IntegrationTests.CrashWorker\AsyncResponse.IntegrationTests.CrashWorker.csproj" />
+    <!-- Its virtual clock takes the hosts of a schedule test to the next occurrence. -->
+    <ProjectReference Include="..\..\src\AsyncResponse.Testing\AsyncResponse.Testing.csproj" />
     <ProjectReference Include="..\..\src\Channels\AsyncResponse.Channels.MongoDB\AsyncResponse.Channels.MongoDB.csproj" />
     <ProjectReference Include="..\..\src\Channels\AsyncResponse.Channels.NATS\AsyncResponse.Channels.NATS.csproj" />
     <ProjectReference Include="..\..\src\Channels\AsyncResponse.Channels.PostgreSQL\AsyncResponse.Channels.PostgreSQL.csproj" />

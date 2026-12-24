@@ -1,7 +1,7 @@
 namespace AsyncResponse.Transports;
 
 // Shared source for the transports whose subscriber renews a hold the broker lets lapse (an SQS
-// visibility timeout, a Service Bus lock): each csproj pulls this file in via
+// visibility timeout, a Service Bus lock, a NATS ACK wait, a Redis idle time): each csproj pulls this file in via
 // <Compile Include="..\Shared\HoldRenewalPace.cs" />, so it compiles INTO each provider assembly, like
 // SubscriberSupervisor.cs.
 
@@ -17,6 +17,9 @@ internal static class HoldRenewalPace
 
     /// <summary>The floor of an attempt, and the first pause after a failed one.</summary>
     private static readonly TimeSpan Second = TimeSpan.FromSeconds(1);
+
+    /// <summary>The longest wait for a turn under a hold that nobody renews: a third of the 30 seconds an SQS queue holds a message by default.</summary>
+    private static readonly TimeSpan LongestUnrenewedWait = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// The limit of one attempt: a renewal <paramref name="interval"/>, but at most half of what is
@@ -36,6 +39,14 @@ internal static class HoldRenewalPace
         var first = tenth < Second ? tenth : Second;
         return AtMostHalf(AsyncResponseRetry.Backoff(failures, first, interval), left, first);
     }
+
+    /// <summary>
+    /// How long a message whose hold is not renewed may wait for its turn before it is given back: a third of
+    /// what is <paramref name="left"/> of the hold (<c>null</c> when that is not known), and at most ten
+    /// seconds. Its handler needs the rest, and one that started later would run beside the next delivery.
+    /// </summary>
+    public static TimeSpan LongestWaitForTurn(TimeSpan? left)
+        => left is { } hold && hold > TimeSpan.Zero && hold / 3 < LongestUnrenewedWait ? hold / 3 : LongestUnrenewedWait;
 
     private static TimeSpan AtMostHalf(TimeSpan time, TimeSpan? left, TimeSpan floor)
     {

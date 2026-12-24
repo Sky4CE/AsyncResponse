@@ -498,7 +498,7 @@ public class RabbitMqDispatcherTests
         await using var dispatcher = RabbitMqMessageDispatcher.Create(
             (_, _) => throw new InvalidOperationException("handler boom"),
             new RabbitMqAsyncResponseOptions(),
-            new RabbitMqSubscriberOptions { AckMode = RabbitMqAckMode.AckAfterHandlerCompletes },
+            new RabbitMqSubscriberOptions { AckMode = RabbitMqAckMode.AckAfterHandlerCompletes, RedeliveryDelay = TimeSpan.Zero },
             NullLogger.Instance,
             "worker.q",
             RabbitMqSubscriberRole.Worker);
@@ -528,7 +528,7 @@ public class RabbitMqDispatcherTests
                 throw new InvalidOperationException("handler boom");
             },
             new RabbitMqAsyncResponseOptions(),
-            new RabbitMqSubscriberOptions { AckMode = RabbitMqAckMode.AckAfterHandlerCompletes },
+            new RabbitMqSubscriberOptions { AckMode = RabbitMqAckMode.AckAfterHandlerCompletes, RedeliveryDelay = TimeSpan.Zero },
             logger,
             "worker.q",
             RabbitMqSubscriberRole.Worker);
@@ -559,7 +559,7 @@ public class RabbitMqDispatcherTests
         await using var dispatcher = RabbitMqMessageDispatcher.Create(
             (_, _) => throw new InvalidOperationException("handler boom"),
             new RabbitMqAsyncResponseOptions(),
-            new RabbitMqSubscriberOptions { AckMode = RabbitMqAckMode.AckAfterHandlerCompletes },
+            new RabbitMqSubscriberOptions { AckMode = RabbitMqAckMode.AckAfterHandlerCompletes, RedeliveryDelay = TimeSpan.Zero },
             logger,
             "worker.q",
             RabbitMqSubscriberRole.Worker);
@@ -606,7 +606,7 @@ public class RabbitMqDispatcherTests
         await using var dispatcher = RabbitMqMessageDispatcher.Create(
             (_, _) => throw new InvalidOperationException("handler boom"),
             new RabbitMqAsyncResponseOptions(),
-            new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 3 },
+            new RabbitMqSubscriberOptions { MaxDeliveryAttempts = 3, RedeliveryDelay = TimeSpan.Zero },
             NullLogger.Instance,
             "worker.q",
             RabbitMqSubscriberRole.Worker);

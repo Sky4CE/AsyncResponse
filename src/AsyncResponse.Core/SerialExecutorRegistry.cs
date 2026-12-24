@@ -16,9 +16,9 @@ namespace AsyncResponse;
 /// executor finishes draining on its own, alongside a fresh one for the new subscription.
 /// </para>
 /// <para>
-/// This replaces an earlier <c>ConcurrentDictionary</c> + fire-and-forget <c>Task.Run(remove)</c>
-/// scheme in which a new waiter reusing a correlation id mid-drain could observe a second executor
-/// for the same channel, briefly violating the per-channel ordering guarantee.
+/// A <c>ConcurrentDictionary</c> with a fire-and-forget removal would not do: a new waiter reusing
+/// a correlation id mid-drain could reach a second admitting executor for the same channel, and the
+/// per-channel ordering guarantee would be broken for that moment.
 /// </para>
 /// </summary>
 internal sealed class SerialExecutorRegistry(
@@ -46,9 +46,8 @@ internal sealed class SerialExecutorRegistry(
 
     private readonly TimeSpan _disposeDrainLimit = disposeDrainLimit ?? DisposeDrainLimit;
 
-    // Overridable alongside _disposeDrainLimit: RemoveAsync waits on BOTH budgets in sequence, so
-    // a caller that could shorten only one still paid the other's full 30 seconds — and the
-    // worst-case retirement became "the value I passed, plus 30s" rather than the value passed.
+    // Overridable alongside _disposeDrainLimit: RemoveAsync waits on BOTH budgets in sequence, so a
+    // caller that could shorten only one would still pay the other's full 30 seconds.
     private readonly TimeSpan _enqueueDrainLimit = enqueueDrainLimit ?? EnqueueDrainLimit;
 
     // Tombstone expiry runs on the injected clock so a virtual-clock harness can advance past
@@ -56,10 +55,10 @@ internal sealed class SerialExecutorRegistry(
     // branch in EnqueueAsync (and tombstone pruning) could not be covered deterministically.
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
 
-    // Tombstone deadlines are MONOTONIC timestamps, not wall-clock instants: a tombstone bounds
-    // how long an in-flight enqueue may still arrive, which is elapsed time. On the wall clock a
-    // forward step (NTP, a resumed VM) expired a fresh tombstone early, and the straggler it
-    // exists to drop recreated an executor that nothing would ever retire.
+    // Tombstone deadlines are MONOTONIC timestamps, not wall-clock instants: a tombstone bounds how
+    // long an in-flight enqueue may still arrive, which is elapsed time. On the wall clock a
+    // forward step (NTP, a resumed VM) would expire a fresh tombstone early, and the straggler it
+    // exists to drop would recreate an executor that nothing ever retires.
     private long Now => _timeProvider.GetTimestamp();
 
     private long TombstoneLifetimeTicks => (long)(TombstoneLifetime.TotalSeconds * _timeProvider.TimestampFrequency);
@@ -69,10 +68,10 @@ internal sealed class SerialExecutorRegistry(
 
     /// <summary>
     /// Expiry-ordered index over <see cref="_tombstones"/> (constant lifetime, so insertion order
-    /// is expiry order). Pruning pops expired heads instead of scanning the whole dictionary —
-    /// the scan ran per retired waiter under <see cref="_gate"/>, the same lock every dispatched
-    /// message's enqueue takes, so its cost grew quadratically with throughput. Entries can be
-    /// stale (the channel was re-tombstoned later, or the tombstone was cleared); the dictionary
+    /// is expiry order). Pruning pops expired heads instead of scanning the whole dictionary: a
+    /// scan would run per retired waiter under <see cref="_gate"/>, the same lock every dispatched
+    /// message's enqueue takes, and its cost would grow quadratically with throughput. Entries can
+    /// be stale (the channel was re-tombstoned later, or the tombstone was cleared); the dictionary
     /// stays the source of truth and each popped head is validated against it.
     /// </summary>
     private readonly Queue<(string Channel, long ExpiresAt)> _tombstoneOrder = new();
@@ -86,13 +85,13 @@ internal sealed class SerialExecutorRegistry(
     /// sibling's cleanup does not retire the executor at all (see <see cref="RetireIfUnreferencedAsync"/>).
     /// <para>
     /// A subscription arriving while the channel's executor is already retiring — a re-attached
-    /// waiter on the id a departed waiter's cleanup is still draining — detaches that executor
-    /// from the map, so its first delivery creates a successor. Left in place, the retiring entry
+    /// waiter on the id a departed waiter's cleanup is still draining — detaches that executor from
+    /// the map, so its first delivery creates a successor. Left in place, the retiring entry would
     /// read as <see cref="TryEnqueueOutcome.Full"/> for the whole drain (up to the dispose budget
-    /// behind a wedged predicate): the Redis channel faulted the new wait as overloaded and the DB
-    /// channels routed its response to recovery. The detached executor stopped admitting when it
-    /// began retiring, so it holds only departed subscriptions' work (which no longer touches the
-    /// new one), and its retirement removes the map entry only by reference.
+    /// behind a wedged predicate): the Redis channel would fault the new wait as overloaded, and
+    /// the DB channels would route its response to recovery. The detached executor stopped
+    /// admitting when it began retiring, so it holds only departed subscriptions' work (which no
+    /// longer touches the new one), and its retirement removes the map entry only by reference.
     /// </para>
     /// </summary>
     public void OnSubscriptionRegistered(string channel)
@@ -224,11 +223,11 @@ internal sealed class SerialExecutorRegistry(
     /// <summary>
     /// Non-blocking counterpart of <see cref="EnqueueAsync"/>: never waits for queue capacity or
     /// for a retirement to finish. Built for the DB channels' process-wide dispatch sweep, which
-    /// walks every subscribed correlation id in turn: awaiting one correlation id's capacity there
-    /// parked the whole loop — a single waiter wedged in a slow completion predicate, fed a
-    /// backlog of NEW progress messages, stopped every other correlation id's delivery until its
-    /// executor drained. A <see cref="TryEnqueueOutcome.Full"/> result leaves the message
-    /// unclaimed in the store for a later rescan of that one correlation id.
+    /// walks every subscribed correlation id in turn. Awaiting one correlation id's capacity there
+    /// would park the whole loop: a single waiter wedged in a slow completion predicate, fed a
+    /// backlog of NEW progress messages, would stop every other correlation id's delivery until its
+    /// executor drained. A <see cref="TryEnqueueOutcome.Full"/> result leaves the message unclaimed
+    /// in the store for a later rescan of that one correlation id.
     /// <para>
     /// The Redis channel has no store to come back to: a <see cref="TryEnqueueOutcome.Full"/> there
     /// faults the wait as overloaded. A mid-retirement executor reads as full too, which is why
@@ -287,9 +286,9 @@ internal sealed class SerialExecutorRegistry(
     /// Retires the channel's serial executor only when no subscription is registered for it any
     /// more — the per-waiter cleanup's retirement. The executor is keyed by channel, not by waiter:
     /// two waiters on one correlation id (fan-out, or a re-attached waiter overlapping the old one)
-    /// share it, and one waiter's cleanup retiring it unconditionally left the survivor's
+    /// share it. Retired unconditionally by one waiter's cleanup, it would leave the survivor's
     /// deliveries meeting a retiring executor for the whole drain — up to the dispose budget when
-    /// the departed waiter's predicate was wedged. Each cleanup retires its registration BEFORE it
+    /// the departed waiter's predicate is wedged. Each cleanup retires its registration BEFORE it
     /// calls this, and the check runs under the same lock as the retirement itself, so the last
     /// cleanup always sees zero and retires; an earlier one leaves the executor to it.
     /// </summary>
@@ -349,8 +348,9 @@ internal sealed class SerialExecutorRegistry(
             }
             catch (TimeoutException)
             {
-                // Guarded: a throwing logging provider escaping here skipped the disposal below,
-                // so the executor's writer was never completed and its reader loop parked forever.
+                // Guarded: an exception of the logging provider would skip the disposal below, so
+                // the executor's writer would never be completed and its reader loop would park
+                // forever.
                 SafeLog.Try((Logger: _logger, Limit: _enqueueDrainLimit, Channel: channel), static state => state.Logger.LogWarning(
                     "Timed out after {DrainLimit} waiting for in-flight enqueues on channel {Channel} to drain; disposing the executor anyway.",
                     state.Limit,
@@ -382,7 +382,7 @@ internal sealed class SerialExecutorRegistry(
                     _executors.Remove(channel);
 
                 // Tombstone the retired channel so an enqueue that raced this retirement cannot
-                // recreate a leaked executor; ClearTombstone lifts it the moment a new
+                // recreate a leaked executor; OnSubscriptionRegistered lifts it the moment a new
                 // subscription legitimately reuses the channel.
                 var tombstoneExpiresAt = Now + TombstoneLifetimeTicks;
                 _tombstones[channel] = tombstoneExpiresAt;

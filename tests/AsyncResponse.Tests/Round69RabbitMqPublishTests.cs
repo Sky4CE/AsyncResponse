@@ -907,6 +907,7 @@ public sealed class Round69RabbitMqPublishTests
             options.WorkerSubscriber.UseAckAfterEnqueue(1, 8);
         else
             options.WorkerSubscriber.MaxDeliveryAttempts = 2;
+        options.WorkerSubscriber.RedeliveryDelay = TimeSpan.Zero;
         return options;
     }
 

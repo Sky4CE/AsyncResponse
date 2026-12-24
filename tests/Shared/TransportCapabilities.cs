@@ -104,6 +104,19 @@ public sealed record TransportCapabilities
     /// </summary>
     public bool JoinsCallersTransaction { get; init; }
 
+    /// <summary>What becomes of the jobs behind a durable flow that waits inside its own job.</summary>
+    public JobsBehindAWaitingFlow BehindAWaitingFlow { get; init; } = JobsBehindAWaitingFlow.TakeItsPlace;
+
+    /// <summary>What ends a host's hold on a delivery that the host never settles.</summary>
+    public DeliveryHold Hold { get; init; } = DeliveryHold.ATimeTheHolderRenews;
+
+    /// <summary>
+    /// The response queue hands its messages out in the order in which they were sent, so several answers to
+    /// one wait can keep theirs. SQS standard queues, Service Bus queues without sessions, and Pub/Sub
+    /// promise no order.
+    /// </summary>
+    public bool OrderedResponses { get; init; }
+
     /// <summary>The capability set for one transport.</summary>
     public static TransportCapabilities For(MatrixTransport transport) => transport switch
     {
@@ -118,7 +131,8 @@ public sealed record TransportCapabilities
             EarlyAck = false,
             ReplyTarget = false,
             DurableWhileConsumerIsDown = false,
-            NativeDelayedDelivery = true
+            NativeDelayedDelivery = true,
+            Hold = DeliveryHold.TheHostItself
         },
 
         MatrixTransport.Redis or MatrixTransport.Nats or MatrixTransport.PostgreSql or
@@ -133,7 +147,14 @@ public sealed record TransportCapabilities
                 // The database queues gate claims on an available_at column; the log/stream brokers
                 // (Redis streams, NATS JetStream, Kafka) have no per-message visibility delay.
                 NativeDelayedDelivery = transport is MatrixTransport.PostgreSql or MatrixTransport.SqlServer or MatrixTransport.MongoDb,
-                JoinsCallersTransaction = transport is MatrixTransport.PostgreSql or MatrixTransport.SqlServer
+                JoinsCallersTransaction = transport is MatrixTransport.PostgreSql or MatrixTransport.SqlServer,
+                OrderedResponses = true,
+                BehindAWaitingFlow = transport is MatrixTransport.Kafka
+                    ? JobsBehindAWaitingFlow.WaitInItsPartition
+                    : JobsBehindAWaitingFlow.TakeItsPlace,
+                Hold = transport is MatrixTransport.Kafka
+                    ? DeliveryHold.TheAssignmentOfItsPartition
+                    : DeliveryHold.ATimeTheHolderRenews
             },
 
         // RabbitMQ bounds redelivery in the library but dead-letters through a dead-letter exchange
@@ -145,7 +166,9 @@ public sealed record TransportCapabilities
             MaxCountableDeliveryAttempts = 2,
             EarlyAck = true,
             ReplyTarget = true,
-            DurableWhileConsumerIsDown = true
+            DurableWhileConsumerIsDown = true,
+            OrderedResponses = true,
+            Hold = DeliveryHold.TheConnection
         },
 
         // Service Bus counts deliveries itself against the queue's MaxDeliveryCount and moves the
@@ -199,9 +222,51 @@ public sealed record TransportCapabilities
             MinDeliveryAttempts = 5,
             EarlyAck = true,
             ReplyTarget = true,
-            DurableWhileConsumerIsDown = true
+            DurableWhileConsumerIsDown = true,
+            BehindAWaitingFlow = JobsBehindAWaitingFlow.RunBesideIt
         },
 
         _ => throw new ArgumentOutOfRangeException(nameof(transport), transport, null)
     };
+}
+
+/// <summary>What a worker subscriber does with its next jobs while a durable flow waits inside its own one.</summary>
+public enum JobsBehindAWaitingFlow
+{
+    /// <summary>
+    /// One job runs at a time. A flow that only waits gives its place to the next job, and takes one back
+    /// before its own code goes on.
+    /// </summary>
+    TakeItsPlace,
+
+    /// <summary>Jobs run side by side in any case, as many as the client's flow control lets out.</summary>
+    RunBesideIt,
+
+    /// <summary>
+    /// A partition is worked off strictly in order, so what is behind the flow in its partition waits until the
+    /// flow has ended. Other partitions go on.
+    /// </summary>
+    WaitInItsPartition
+}
+
+/// <summary>What keeps a delivery with the host that took it, until the host settles it.</summary>
+public enum DeliveryHold
+{
+    /// <summary>
+    /// A lock, a lease or an ack deadline, which the host renews for as long as it works on the delivery. The
+    /// delivery of a host that is gone comes back once that time has run out.
+    /// </summary>
+    ATimeTheHolderRenews,
+
+    /// <summary>The connection it came on. The broker gives the delivery to somebody else as soon as that is gone.</summary>
+    TheConnection,
+
+    /// <summary>
+    /// The assignment of its partition. When that moves, to a peer that has joined or because the host is gone,
+    /// the new owner reads the partition again from the last stored offset.
+    /// </summary>
+    TheAssignmentOfItsPartition,
+
+    /// <summary>Nothing outside the host: the delivery exists only in its memory and is gone with it.</summary>
+    TheHostItself
 }

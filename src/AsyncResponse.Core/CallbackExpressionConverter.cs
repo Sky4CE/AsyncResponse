@@ -39,9 +39,9 @@ internal static class CallbackExpressionConverter
         // its NAME and ARITY — the wire contract every deployment reading it shares. Validate here,
         // where the caller's stack is, that name + arity still select exactly this one method (no
         // overload set sharing both, no by-ref or open-generic parameters). Without this an
-        // interface such as `Run(int)` / `Run(string)` accepted `svc => svc.Run(1)` and every
-        // dispatch of the job then failed as ambiguous — after publication, on a worker, burning
-        // the transport's retries or stranding a recovery registration.
+        // interface such as `Run(int)` / `Run(string)` would accept `svc => svc.Run(1)`, and every
+        // dispatch of the job would fail as ambiguous — after publication, on a worker, burning the
+        // transport's retries or stranding a recovery registration.
         ReflectionExtensions.EnsureBindable(typeof(TService), call.Method.Name, args.Length);
 
         return new ReflectionCallDto
@@ -96,12 +96,11 @@ internal static class CallbackExpressionConverter
             return constant.Value;
         }
 
-        // The dominant non-constant shape is a C# closure capture — a field read off the
-        // compiler's display class (a ConstantExpression), or a static field. Read it directly:
-        // building and interpreting a lambda for it cost ~60x in time and allocations, per
-        // argument, per enqueue. Fields cannot throw, so behavior is identical to the
-        // interpreted read. Anything deeper (nested members, properties, new/array) falls
-        // through to the interpreter below.
+        // The dominant non-constant shape is a C# closure capture — a field read off the compiler's
+        // display class (a ConstantExpression), or a static field. Read it directly: building and
+        // interpreting a lambda for it costs many times the time and allocations, per argument, per
+        // enqueue. Fields cannot throw, so the result is that of the interpreted read. Anything
+        // deeper (nested members, properties, new/array) falls through to the interpreter below.
         if (expression is MemberExpression { Member: FieldInfo field } fieldAccess)
         {
             if (fieldAccess.Expression is ConstantExpression closure)

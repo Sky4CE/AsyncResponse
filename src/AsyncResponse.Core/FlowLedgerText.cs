@@ -7,10 +7,10 @@ namespace AsyncResponse;
 /// The one bound on operator-facing text entering a ledger (<see cref="FlowState.LastMessage"/>,
 /// <see cref="FlowStepState.Message"/>). That text comes from exceptions — a remote system's
 /// message, an <see cref="AggregateException"/> joining thousands of inner ones — and nothing else
-/// limits it. Stored whole, a message larger than the store's size budget made the write that
-/// records a failure the write the store refuses: the run never reached
-/// <see cref="FlowRunStatus.Failed"/>, its parent kept waiting, and every redelivery failed the same
-/// way. The full message still reaches the logs and the execution's activity.
+/// limits it. Stored whole, a message larger than the store's size budget would make the write that
+/// records a failure the write the store refuses: the run would never reach
+/// <see cref="FlowRunStatus.Failed"/>, its parent would keep waiting, and every redelivery would
+/// fail the same way. The full message still reaches the logs and the execution's activity.
 /// </summary>
 internal static class FlowLedgerText
 {
@@ -53,4 +53,23 @@ internal static class FlowLedgerText
     /// </summary>
     internal static string Describe(Exception exception)
         => Cap(AsyncResponseDiagnostics.SafeDescription(exception, exception.GetType().Name));
+
+    /// <summary>
+    /// The first half of <paramref name="text"/>, marked as cut, or <c>null</c> where so little would say nothing.
+    /// For the record of a failure in a ledger that has reached its store's size limit: refused like any other
+    /// write, it would leave the run <see cref="FlowRunStatus.Running"/>. So it is offered again with less and less
+    /// text, and in the end with none. The log has the whole of it.
+    /// </summary>
+    internal static string? Halve(string text) => Cut(text, text.Length / 2);
+
+    /// <summary>
+    /// The beginning of a <paramref name="text"/> that is longer than <paramref name="length"/> UTF-16 code units, cut
+    /// to that many and marked. <c>null</c> where so few would say nothing.
+    /// </summary>
+    internal static string? Cut(string text, int length)
+    {
+        const string cut = "...";
+        const int shortest = 16;
+        return length < shortest ? null : PortableText.TruncateWellFormed(text, length - cut.Length) + cut;
+    }
 }

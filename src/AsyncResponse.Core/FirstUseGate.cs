@@ -6,10 +6,10 @@ namespace AsyncResponse;
 /// Lets one caller at a time do a store's first-use work (connect, create or verify the table), and
 /// ends the callers that queued behind a failed attempt with that attempt's failure.
 /// <para>
-/// With a plain gate each of them started the next attempt as soon as the one before it had failed.
-/// While the server was unreachable the k-th caller therefore waited k connect timeouts, one after
-/// another, and everything that arrived meanwhile queued up behind it. An attempt that fails while a
-/// caller waits for it answers that caller too; the next call starts a new attempt.
+/// Behind a plain gate each of them would start the next attempt as soon as the one before it has
+/// failed. While the server is unreachable, the k-th caller would then wait k connect timeouts, one
+/// after another, and everything that arrives meanwhile would queue up behind it. An attempt that
+/// fails while a caller waits for it answers that caller too; the next call starts a new attempt.
 /// </para>
 /// </summary>
 internal sealed class FirstUseGate : IDisposable

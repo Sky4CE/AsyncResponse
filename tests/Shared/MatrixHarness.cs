@@ -127,6 +127,12 @@ public sealed class MatrixHarness : IAsyncDisposable
     /// </summary>
     private bool TeardownNamespaces { get; init; } = true;
 
+    /// <summary>
+    /// What tells the host's services that it is about to stop, before any of them is stopped. Null for a
+    /// host without one: its flows learn of the stop only when their subscriber does.
+    /// </summary>
+    private MatrixHostLifetime? Lifetime { get; init; }
+
     /// <summary>The built host. Valid from <see cref="CreateAsync"/> returning until disposal.</summary>
     public ServiceProvider Provider =>
         _provider ?? throw new InvalidOperationException("The harness has not finished building.");
@@ -142,6 +148,9 @@ public sealed class MatrixHarness : IAsyncDisposable
     /// before the AsyncResponse registration so a suite can add its own flows, handlers, and probes;
     /// <paramref name="configureDurableFlows"/> runs last on the shared durable-flow options so a fact
     /// can tighten a knob (lease duration, early-ACK acceptance) on any cell.
+    /// <paramref name="withLifetime"/> gives the host an <see cref="IHostApplicationLifetime"/>, as the Generic
+    /// Host does. A test that stops a host while a flow waits needs one: its ApplicationStopping is what makes
+    /// the engine hand the wait over to the next host.
     /// </summary>
     public static async Task<MatrixHarness> CreateAsync(
         MatrixCell cell,
@@ -153,6 +162,7 @@ public sealed class MatrixHarness : IAsyncDisposable
         MatrixNames? sharedNames = null,
         bool startSubscribers = true,
         bool teardownNamespaces = true,
+        bool withLifetime = false,
         CancellationToken cancellationToken = default)
     {
         // sharedNames lets two hosts address the same queue — which is how the durability contract
@@ -162,7 +172,8 @@ public sealed class MatrixHarness : IAsyncDisposable
         {
             Tuning = tuning ?? new MatrixTransportTuning(),
             StartSubscribers = startSubscribers,
-            TeardownNamespaces = teardownNamespaces
+            TeardownNamespaces = teardownNamespaces,
+            Lifetime = withLifetime ? new MatrixHostLifetime() : null
         };
         try
         {
@@ -194,6 +205,8 @@ public sealed class MatrixHarness : IAsyncDisposable
         services.AddSingleton(Diagnostics);
         services.AddSingleton<ILoggerProvider>(new MatrixLoggerProvider(Diagnostics));
         services.AddLogging(logging => logging.SetMinimumLevel(LogLevel.Warning));
+        if (Lifetime is not null)
+            services.AddSingleton<IHostApplicationLifetime>(Lifetime);
 
         // The readiness probe is its own service so its jobs never land in a suite's own counters.
         services.AddSingleton<MatrixReadinessProbe>();
@@ -254,7 +267,8 @@ public sealed class MatrixHarness : IAsyncDisposable
     /// <para>
     /// The probe re-publishes rather than publishing once: for the transports whose subscriber
     /// establishes its position at startup, a message sent into the gap can legitimately never be
-    /// delivered, so a single unlucky publish would hang the whole harness.
+    /// delivered, so a single unlucky publish would hang the whole harness. It publishes one more each
+    /// time: a peer on the same queue may be quicker at every single job, but not at a handful of them.
     /// </para>
     /// </summary>
     private async Task WaitForTransportReadyAsync(CancellationToken cancellationToken)
@@ -264,12 +278,12 @@ public sealed class MatrixHarness : IAsyncDisposable
         var deadline = DateTime.UtcNow + ReadinessBudget;
         Exception? lastPublishFailure = null;
 
-        while (DateTime.UtcNow < deadline)
+        for (var jobs = 1; DateTime.UtcNow < deadline; jobs = Math.Min(jobs + 1, 10))
         {
             try
             {
-                await builder.EnqueueWorkerAsync<IMatrixReadinessProbe>(
-                    service => service.PingAsync(), cancellationToken);
+                for (var job = 0; job < jobs; job++)
+                    await builder.EnqueueWorkerAsync<IMatrixReadinessProbe>(service => service.PingAsync(), cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -628,7 +642,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                     options.BootstrapServers = backends.Require(backends.Kafka, "kafka");
                     options.TopicPrefix = Names.KafkaTopicPrefix;
                     options.CreateTopics = true;
-                    options.TopicNumPartitions = 1;
+                    options.TopicNumPartitions = Tuning.Partitions;
                     options.TopicReplicationFactor = 1;
                     options.WorkerConsumerGroup = Names.KafkaGroup("worker");
                     options.ResponseConsumerGroup = Names.KafkaGroup("response");
@@ -637,6 +651,12 @@ public sealed class MatrixHarness : IAsyncDisposable
                         options.WorkerSubscriber.MaxDeliveryAttempts = attempts;
                     if (Tuning.EarlyAck)
                         options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                    if (Tuning.RedeliveryDelay is { } kafkaRedelivery)
+                    {
+                        // Retried in the process, so this is the pause between two attempts. Capped like the in-memory one.
+                        options.WorkerSubscriber.HandlerRetryBaseDelay = kafkaRedelivery;
+                        options.WorkerSubscriber.HandlerRetryMaxDelay = kafkaRedelivery;
+                    }
                     if (Tuning.HostShutdownTimeout is { } kafkaShutdown)
                         options.HostShutdownTimeout = kafkaShutdown;
                 });
@@ -667,6 +687,8 @@ public sealed class MatrixHarness : IAsyncDisposable
                     }
                     if (Tuning.EarlyAck)
                         options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                    if (Tuning.RedeliveryDelay is { } rabbitRedelivery)
+                        options.WorkerSubscriber.RedeliveryDelay = rabbitRedelivery;
                     if (Tuning.HostShutdownTimeout is { } rabbitShutdown)
                         options.HostShutdownTimeout = rabbitShutdown;
                 });
@@ -707,9 +729,10 @@ public sealed class MatrixHarness : IAsyncDisposable
                 // Resolve the backend BEFORE leasing, and register the release IMMEDIATELY after:
                 // Require throws on a wrong-shard cell, and a lease taken with no release
                 // registered would pin the pool's semaphore at 0 for the process lifetime — every
-                // later ASB cell then blocks forever in the untimed Lease() wait.
+                // later ASB cell then blocks forever in the untimed Lease() wait. Hosts that share
+                // their names share the pair, like every other destination.
                 var serviceBusConnection = backends.Require(backends.AzureServiceBus, "servicebus");
-                var lease = AzureServiceBusQueuePool.Lease();
+                var lease = AzureServiceBusQueuePool.Lease(Names);
                 _always.Add(async () =>
                 {
                     // Drain worker/response queues AND their dead-letter sub-queues before the
@@ -727,7 +750,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                     }
                     finally
                     {
-                        AzureServiceBusQueuePool.Release(lease);
+                        AzureServiceBusQueuePool.Release(Names);
                     }
                 });
                 builder.WithAzureServiceBusTransport(options =>
@@ -884,8 +907,11 @@ public sealed class MatrixHarness : IAsyncDisposable
                 throw new ArgumentOutOfRangeException(nameof(Cell), Cell.Store, null);
         }
 
-        if (Cell.Store == MatrixStore.EFCore)
+        if (Cell.Store == MatrixStore.EFCore && !Names.HasEFCoreTable)
+        {
             await CreateEFCoreTableAsync(backends, cancellationToken);
+            Names.HasEFCoreTable = true;
+        }
     }
 
     private async Task CreateEFCoreTableAsync(MatrixBackends backends, CancellationToken cancellationToken)
@@ -1032,6 +1058,15 @@ public sealed class MatrixHarness : IAsyncDisposable
             return;
 
         var failures = new List<string>();
+        try
+        {
+            Lifetime?.StopApplication();
+        }
+        catch (Exception ex)
+        {
+            failures.Add($"a service failed when it heard of the stop: {ex}");
+        }
+
         foreach (var hosted in Enumerable.Reverse(_started))
         {
             if (await StopAsync(hosted, StopBudget) is { } failure)
@@ -1139,7 +1174,7 @@ public sealed class MatrixHarness : IAsyncDisposable
         var context = new NATS.Client.JetStream.NatsJSContext(connection);
         await foreach (var stream in context.ListStreamNamesAsync())
         {
-            if (!stream.Contains(Cell.Token, StringComparison.Ordinal))
+            if (!stream.Contains(Names.Token, StringComparison.Ordinal))
                 continue;
 
             try
@@ -1306,6 +1341,12 @@ public sealed record MatrixTransportTuning
 
     /// <summary>Shortens the transport's shutdown budget so a drain assertion does not wait it out.</summary>
     public TimeSpan? HostShutdownTimeout { get; init; }
+
+    /// <summary>
+    /// How many partitions the topics have. Kafka only, whose subscribers work on one message per partition.
+    /// One by default, so that everything a test sends is handled in the order in which it was sent.
+    /// </summary>
+    public int Partitions { get; init; } = 1;
 
     /// <summary>
     /// How long a delivery that was taken but never settled stays invisible before another consumer
@@ -1505,11 +1546,51 @@ internal sealed class MatrixModelCacheKeyFactory : IModelCacheKeyFactory
             : (object)(context.GetType(), designTime);
 }
 
+/// <summary>Lets a test stand between the engine and a service that the engine was given.</summary>
+internal static class MatrixServices
+{
+    /// <summary>
+    /// Puts <paramref name="around"/> around the <typeparamref name="TService"/> that is registered last. For the
+    /// services that AsyncResponse registers through a factory, as it does with the flow store and the ingress.
+    /// </summary>
+    internal static void Wrap<TService>(this IServiceCollection services, Func<TService, TService> around) where TService : class
+    {
+        var registered = services.Last(service => service.ServiceType == typeof(TService));
+        services.Remove(registered);
+        services.Add(ServiceDescriptor.Describe(
+            typeof(TService),
+            provider => around((TService)registered.ImplementationFactory!(provider)),
+            registered.Lifetime));
+    }
+}
+
+/// <summary>
+/// The lifetime a Generic Host would give its services. Only the stop means anything here: a test calls
+/// it by disposing its harness.
+/// </summary>
+internal sealed class MatrixHostLifetime : IHostApplicationLifetime
+{
+    private readonly CancellationTokenSource _stopping = new();
+
+    /// <inheritdoc />
+    public CancellationToken ApplicationStarted => new(canceled: true);
+
+    /// <inheritdoc />
+    public CancellationToken ApplicationStopping => _stopping.Token;
+
+    /// <inheritdoc />
+    public CancellationToken ApplicationStopped => CancellationToken.None;
+
+    /// <inheritdoc />
+    public void StopApplication() => _stopping.Cancel();
+}
+
 /// <summary>
 /// A fixed pool of Service Bus queue pairs, leased per cell. The emulator provisions entities only
 /// from its static config file — it exposes no management API — so unlike every other transport the
 /// matrix cannot create a queue per cell. The pool is declared in
-/// <c>servicebus-emulator-config.json</c> and this type hands out one pair at a time.
+/// <c>servicebus-emulator-config.json</c> and this type hands out one pair at a time, to all hosts that
+/// share their names.
 /// </summary>
 internal static class AzureServiceBusQueuePool
 {
@@ -1524,20 +1605,45 @@ internal static class AzureServiceBusQueuePool
 
     private static readonly SemaphoreSlim Available = new(Size, Size);
     private static readonly Stack<int> Free = new(Enumerable.Range(0, Size));
+    private static readonly Dictionary<MatrixNames, (AzureServiceBusQueueLease Lease, int Hosts)> Leased = new(ReferenceEqualityComparer.Instance);
 
-    internal static AzureServiceBusQueueLease Lease()
+    /// <summary>The pair of the hosts that share <paramref name="names"/>. The first of them takes it from the pool, and waits until one is free.</summary>
+    internal static AzureServiceBusQueueLease Lease(MatrixNames names)
     {
-        Available.Wait();
-        int index;
         lock (Free)
-            index = Free.Pop();
-        return new AzureServiceBusQueueLease(index);
+        {
+            if (Leased.TryGetValue(names, out var shared))
+            {
+                Leased[names] = shared with { Hosts = shared.Hosts + 1 };
+                return shared.Lease;
+            }
+        }
+
+        Available.Wait();
+        lock (Free)
+        {
+            var lease = new AzureServiceBusQueueLease(Free.Pop());
+            Leased[names] = (lease, 1);
+            return lease;
+        }
     }
 
-    internal static void Release(AzureServiceBusQueueLease lease)
+    /// <summary>One of the hosts that share <paramref name="names"/> is gone. The last one gives the pair back.</summary>
+    internal static void Release(MatrixNames names)
     {
         lock (Free)
-            Free.Push(lease.Index);
+        {
+            var shared = Leased[names];
+            if (shared.Hosts > 1)
+            {
+                Leased[names] = shared with { Hosts = shared.Hosts - 1 };
+                return;
+            }
+
+            Leased.Remove(names);
+            Free.Push(shared.Lease.Index);
+        }
+
         Available.Release();
     }
 }

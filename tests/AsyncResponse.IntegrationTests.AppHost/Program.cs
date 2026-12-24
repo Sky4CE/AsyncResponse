@@ -240,9 +240,27 @@ if (string.Equals(Env("ASYNCRESPONSE_ITEST_PROFILE", ""), "redis-compat", String
     return;
 }
 
+// A container whose image the environment can replace, to run the suite against another version of the server or
+// against one that speaks its protocol: <variable>_IMAGE, with the tag as part of it or in <variable>_TAG
+// (default: latest), and <variable>_REGISTRY, as for Redis above. Like there, such an image is not pinned.
+IResourceBuilder<ContainerResource> AddReplaceableContainer(string name, string variable, string image, string tag, string sha256)
+{
+    if (Env($"{variable}_IMAGE", "") is not { Length: > 0 } other)
+        return builder.AddContainer(name, image, tag).WithImageSHA256(sha256);
+
+    // A colon before the last slash belongs to the port of a registry.
+    var colon = other.LastIndexOf(':');
+    var container = colon > other.LastIndexOf('/')
+        ? builder.AddContainer(name, other[..colon], other[(colon + 1)..])
+        : builder.AddContainer(name, other, Env($"{variable}_TAG", "latest"));
+    return Env($"{variable}_REGISTRY", "") is { Length: > 0 } registry ? container.WithImageRegistry(registry) : container;
+}
+
+// ASYNCRESPONSE_ITEST_RABBITMQ_IMAGE needs a "-management" image: the tests use its HTTP API.
 IResourceBuilder<ContainerResource> AddRabbitMqContainer()
-    => builder.AddContainer("rabbitmq", "rabbitmq", "3.13-management")
-        .WithImageSHA256("e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69")
+    => AddReplaceableContainer(
+            "rabbitmq", "ASYNCRESPONSE_ITEST_RABBITMQ",
+            "rabbitmq", "3.13-management", "e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69")
         .WithEndpoint(targetPort: 5672, scheme: "tcp", name: "amqp")
         .WithEndpoint(targetPort: 15672, scheme: "http", name: "management");
 
@@ -286,9 +304,33 @@ IResourceBuilder<ContainerResource> AddPostgresContainer()
         .WithArgs("-c", "max_connections=400")
         .WithEndpoint(targetPort: 5432, scheme: "tcp", name: "postgres");
 
+// Two PostgreSQL servers in one container, the second a streaming standby of the first, for the test that lets the
+// first fail over to the second. One container for both: the orchestrator would start a stopped server again on an
+// empty disk, and here each server can stop and start the other one for the test (COPY ... TO PROGRAM runs a
+// command as the server's own user). "first" is a primary, "second" its standby; the test drives everything else.
+IResourceBuilder<ContainerResource> AddPostgresPairContainer()
+    => builder.AddContainer("postgres-pair", "postgres", "16-alpine")
+        .WithImageSHA256("721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea")
+        .WithContainerRuntimeArgs("--user", "postgres")
+        .WithEntrypoint("bash")
+        .WithArgs(
+            "-c",
+            "initdb -D /tmp/first -U postgres -A trust --no-sync > /dev/null && " +
+            "printf \"listen_addresses = '*'\\nmax_connections = 200\\nfsync = off\\n\" >> /tmp/first/postgresql.conf && " +
+            "printf 'host all all all trust\\n' >> /tmp/first/pg_hba.conf && " +
+            "pg_ctl -D /tmp/first -l /tmp/first.log -w start && " +
+            "pg_basebackup -h 127.0.0.1 -U postgres -D /tmp/second -R -X stream --checkpoint=fast --no-sync && " +
+            "echo 'port = 5433' >> /tmp/second/postgresql.conf && " +
+            "pg_ctl -D /tmp/second -l /tmp/second.log -w start || exit 1; " +
+            // The servers run in the background. The shell stays for them, and ends at once when it is told to.
+            "trap 'exit 0' TERM INT; while :; do sleep 1 & wait $!; done")
+        .WithEndpoint(targetPort: 5432, scheme: "tcp", name: "first")
+        .WithEndpoint(targetPort: 5433, scheme: "tcp", name: "second");
+
 IResourceBuilder<ContainerResource> AddMySqlContainer()
-    => builder.AddContainer("mysql", "mysql", "8.4")
-        .WithImageSHA256("6ea90827b1100f8f2ae306a539f86d2c264a26ed435a2a9f75551dd5c3aeb242")
+    => AddReplaceableContainer(
+            "mysql", "ASYNCRESPONSE_ITEST_MYSQL",
+            "mysql", "8.4", "6ea90827b1100f8f2ae306a539f86d2c264a26ed435a2a9f75551dd5c3aeb242")
         .WithEnvironment("MYSQL_DATABASE", "asyncresponse")
         .WithEnvironment("MYSQL_ROOT_PASSWORD", "mysql")
         .WithEndpoint(targetPort: 3306, scheme: "tcp", name: "mysql");
@@ -800,6 +842,7 @@ switch (Env("ASYNCRESPONSE_ITEST_BATCH", "").ToLowerInvariant())
         var localstack = AddLocalStackContainer();
         AddMySqlContainer(); // store contract only — no sample app uses MySQL
         AddRedisClusterContainer(); // driver-level Redis channel tests only
+        AddPostgresPairContainer(); // the failover test only
 
         AddPubSubApps(redis, AddPubSubContainer(), earlyAck: false);
         AddPostgreSqlApps(postgres);

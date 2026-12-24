@@ -29,8 +29,8 @@ public sealed class Round69DocumentStoreIntegrationTests(DataBatchFixture fixtur
     // ------------------------------------------------------------------------------ DynamoDB
 
     /// <summary>
-    /// The server applies the checkpoint, its answer is lost on the way, and the SDK sends it again. Red
-    /// before: the store answers "lost race" for the ledger it has just written.
+    /// The server applies the checkpoint, its answer is lost on the way, and the SDK sends it again: that is the
+    /// store's own write, not a lost race.
     /// </summary>
     [Fact]
     public async Task DynamoDb_ACheckpointWhoseAnswerWasLost_IsReportedAsWritten()
@@ -53,9 +53,15 @@ public sealed class Round69DocumentStoreIntegrationTests(DataBatchFixture fixtur
 
             Assert.Equal(2, network.Updates - before);
             Assert.Equal("breadcrumb", (await store.LoadAsync("resent"))!.LastMessage);
-            if (!written && !await ReturnsTheItemOfAFailedConditionAsync(client, table, "resent"))
-                Assert.Skip("This DynamoDB endpoint does not return the item with a failed condition (ReturnValuesOnConditionCheckFailure), which DynamoDB itself does.");
-            Assert.True(written, "the store reported its own stored checkpoint as a lost race");
+            if (!written)
+            {
+                // The store knows its own write by the item that comes back with the failed condition.
+                var returned = await ReturnsTheItemOfAFailedConditionAsync(client, table, "resent");
+                Assert.Fail(
+                    "the store reported its own stored checkpoint as a lost race; this DynamoDB endpoint "
+                    + (returned ? "returns" : "does not return")
+                    + " the item with a failed condition (ReturnValuesOnConditionCheckFailure), as DynamoDB itself does");
+            }
 
             // The execution goes on from it, and another writer's ledger still is a lost race.
             ledger.Revision = 2;

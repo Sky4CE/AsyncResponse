@@ -8,26 +8,26 @@ namespace AsyncResponse;
 /// <para>
 /// A persisted name is <c>typeof(T).FullName</c>, and for a closed generic that string carries every
 /// argument's assembly-qualified name — <c>List`1[[System.Int32, System.Private.CoreLib,
-/// Version=8.0.0.0, Culture=neutral, PublicKeyToken=…]]</c>. An ordinal comparison therefore
-/// changed its verdict whenever an argument's assembly version did (an application release, a .NET
+/// Version=8.0.0.0, Culture=neutral, PublicKeyToken=…]]</c>. An ordinal comparison would therefore
+/// change its verdict whenever an argument's assembly version does (an application release, a .NET
 /// major upgrade), although resolution (<see cref="AsyncResponseTypeResolution"/>) matches loaded
 /// assemblies by simple name and still finds the same type: every in-flight run of a flow with a
-/// generic input stranded on its next wake-up, and an allowlisted generic callback target was
-/// refused. <see cref="Normalize"/> drops the <c>Version</c>, <c>Culture</c> and
-/// <c>PublicKeyToken</c> parts of the assembly names inside generic-argument brackets, at any
-/// depth. Persisted names are never rewritten — only compared through this — so the ledger format
-/// and older replicas are unaffected.
+/// generic input would strand on its next wake-up, and an allowlisted generic callback target would
+/// be refused. <see cref="Normalize"/> drops the <c>Version</c>, <c>Culture</c> and
+/// <c>PublicKeyToken</c> parts of the assembly names inside generic-argument brackets, at any depth.
+/// Persisted names are never rewritten, only compared through this, so the ledger format does not
+/// depend on it.
 /// </para>
 /// <para>
 /// All three, because resolution ignores all three: it binds an assembly-qualified argument to the
 /// loaded assembly with the same SIMPLE name (<c>AssemblyName.ReferenceMatchesDefinition</c>
-/// compares nothing else), so every spelling of the key resolves to the same type. Keeping the key
-/// in the identity only refused what the reflection path resolves and runs: after a deploy that
-/// strong-named or re-signed an argument's assembly, a registered flow's run, a child replay, an
-/// idempotent restart and an allowlisted callback were all refused. The simple name stays, so a
-/// type moved to another assembly behind a <c>[TypeForwardedTo]</c> is still a different type here
-/// although resolution follows the forwarder — telling the two apart needs resolving the name,
-/// which the statically-typed flow path deliberately never does.
+/// compares nothing else), so every spelling of the key resolves to the same type. With the key in
+/// the identity, a deploy that strong-names or re-signs an argument's assembly would have what the
+/// reflection path resolves and runs refused here: a registered flow's run, a child replay, an
+/// idempotent restart, an allowlisted callback. The simple name stays, so a type moved to another
+/// assembly behind a <c>[TypeForwardedTo]</c> is still a different type here although resolution
+/// follows the forwarder — telling the two apart needs resolving the name, which the
+/// statically-typed flow path deliberately never does.
 /// </para>
 /// <para>
 /// Only well-formed values are dropped: a <c>Version=</c> that is not dotted decimal, a

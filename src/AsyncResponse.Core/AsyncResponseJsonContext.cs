@@ -11,10 +11,11 @@ namespace AsyncResponse;
 /// <see cref="AsyncResponseJson"/>).
 /// <para>
 /// Metadata-only generation: serialization behavior (naming, null handling, case sensitivity) is
-/// governed by the consuming <see cref="JsonSerializerOptions"/> at runtime, exactly like the
-/// reflection-based serializer these types were previously written with — the wire format must not
-/// change (<see cref="FlowStateSchema"/>, <see cref="RecoveryStateSchema"/>,
-/// <see cref="WorkerJobEnvelopeSchema"/> stay at their current versions).
+/// governed by the consuming <see cref="JsonSerializerOptions"/> at runtime, exactly as with the
+/// reflection-based serializer. The two must write the same JSON: stored ledgers, registrations and
+/// queued jobs are read across deployments, and a difference would be a new wire schema
+/// (<see cref="FlowStateSchema"/>, <see cref="RecoveryStateSchema"/>,
+/// <see cref="WorkerJobEnvelopeSchema"/>).
 /// </para>
 /// <para>
 /// <see cref="object"/>, <see cref="JsonElement"/>, and the primitives are registered because
@@ -35,8 +36,8 @@ namespace AsyncResponse;
 [JsonSerializable(typeof(AsyncResponseReplyTarget))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 // The transport stores serialize message headers through the interface-typed parameter, and
-// source-generated metadata is looked up by the STATIC type — the concrete Dictionary
-// registration above does not satisfy it (reflection did; this must stay registered).
+// source-generated metadata is looked up by the STATIC type — the concrete Dictionary registration
+// above does not satisfy it, so this one must stay registered.
 [JsonSerializable(typeof(IReadOnlyDictionary<string, string>))]
 [JsonSerializable(typeof(JsonElement))]
 [JsonSerializable(typeof(object))]

@@ -140,18 +140,13 @@ public sealed class TestingHarnessParkedRestartTests
     [Fact]
     public async Task SimulateRestart_WithAJobQueuedBehindAParkedFlow_CarriesItOverWithoutWaitingOutTheGuard()
     {
-        // Regression (fixpoint r1): the stop's "only parks are left" check and the restart's
-        // lingering check both counted QUEUED jobs as running user code. With the only worker
-        // held by a park, a job queued behind it can never start: the check (2 outstanding vs 1
-        // parked) never passed, the stop burned the whole real-time guard, and the restart then
-        // refused with "1 execution still running user code" — for a job that never started.
-        // And (fixpoint r1 pre-commit review): that job then died with the old incarnation in
-        // silence. It never started, so nothing can run it twice: it is carried over like a
-        // message a broker still holds — a queued flow start has no ledger yet, so nothing else
-        // could ever recover it.
+        // Past MaxWaitingJobs a parked flow keeps the only worker, and a job queued behind it cannot
+        // start. That is no user code still running, so the stop does not wait for it and the restart
+        // does not refuse. Nothing has run it, so it is carried over like a message a broker still
+        // holds: a queued flow start may have nothing else that could ever recover it.
         var harness = await FlowTestHarness.StartAsync(options =>
         {
-            options.Transport = transport => transport.WorkerCount = 1;
+            options.Transport = transport => transport.MaxWaitingJobs = 0;
             options.ConfigureAsyncResponse = builder => builder.WithDurableFlow<ParkedOnReplyFlow, ParkedRestartInput>();
         });
         await using var _ = harness;
@@ -214,7 +209,7 @@ public sealed class TestingHarnessParkedRestartTests
         var recorder = new AmbientRecorder();
         var harness = await FlowTestHarness.StartAsync(options =>
         {
-            options.Transport = transport => transport.WorkerCount = 1;
+            options.Transport = transport => transport.MaxWaitingJobs = 0;
             options.ConfigureServices = services => services
                 .AddSingleton(recorder)
                 .AddSingleton<IAmbientWork, AmbientWork>();

@@ -2,7 +2,11 @@ namespace AsyncResponse;
 
 internal static class AsyncResponseRetry
 {
-    /// <summary>Runs this background operation until cancellation is requested.</summary>
+    /// <summary>
+    /// Runs <paramref name="action"/>, and again after a failure that
+    /// <paramref name="isTransient"/> accepts, up to <paramref name="maxAttempts"/> times in all,
+    /// with a <see cref="Backoff"/> pause in between.
+    /// </summary>
     public static async Task<T> ExecuteAsync<T>(
         Func<CancellationToken, Task<T>> action,
         Func<Exception, bool> isTransient,
@@ -73,11 +77,11 @@ internal static class AsyncResponseRetry
 
     /// <summary>
     /// The longest delay <see cref="Backoff"/> can ever produce for this policy:
-    /// <c>min(maxDelay, baseDelay × 1024)</c>. <paramref name="maxDelay"/> alone is only a ceiling —
-    /// with a small base and a large maximum (10 ms / 60 s, which every validator accepts) the
+    /// <c>min(maxDelay, baseDelay × 1024)</c>. <paramref name="maxDelay"/> alone is only a ceiling.
+    /// With a small base and a large maximum (10 ms / 60 s, which every validator accepts) the
     /// doubling stops at about 10 s, and a threshold judged against the 60 s maximum ("the run
-    /// outlived the longest delay the policy can impose") waited for a length of run the policy
-    /// never makes anyone wait. Saturating: a base whose ×1024 would overflow is capped at the
+    /// outlived the longest delay the policy can impose") would ask for a longer run than the policy
+    /// ever makes anyone wait. Saturating: a base whose ×1024 would overflow is capped at the
     /// maximum before the multiplication.
     /// </summary>
     public static TimeSpan MaxAttainableDelay(TimeSpan baseDelay, TimeSpan maxDelay)

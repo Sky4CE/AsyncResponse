@@ -993,6 +993,7 @@ public sealed class AzureServiceBusTransportTests
     [Fact]
     public async Task WorkerSubscriber_LockRenewalDisabled_NeverRenews()
     {
+        var clock = new VirtualTimeProvider();
         var receiver = new FakeReceiver();
         var client = new FakeServiceBusClient { Receiver = receiver };
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1016,22 +1017,22 @@ public sealed class AzureServiceBusTransportTests
             Options.Create(options),
             client,
             ingress.Object,
-            NullLogger<AzureServiceBusWorkerSubscriber>.Instance);
+            NullLogger<AzureServiceBusWorkerSubscriber>.Instance)
+        {
+            Clock = clock
+        };
 
         await subscriber.StartAsync(CancellationToken.None);
         receiver.Enqueue(Delivery(calls, queue: "workers"));
 
-        // Hold the batch open long enough to span several beats of any plausible small renewal
-        // interval and require that no renewal ever fires: with interval = null no renewal loop may
-        // be started at all. (A regression to the 30s default interval is inherently unobservable
-        // in-test without a clock abstraction; the blocked-handler window is the strongest signal
-        // available — an instantly settled message would assert nothing.)
-        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        await Task.Delay(300);
+        // The renewal of a delivery is armed before its handler starts. While the handler runs, more time
+        // passes than any interval lasts that could beat a lock, the default of ten seconds included.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        clock.Advance(TimeSpan.FromMinutes(5));
         Assert.Equal(0, Volatile.Read(ref calls.RenewLock));
 
         release.TrySetResult();
-        await calls.Completed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await calls.Completed.Task.WaitAsync(TimeSpan.FromSeconds(30));
         await subscriber.StopAsync(CancellationToken.None);
 
         Assert.Equal(0, calls.RenewLock);
@@ -1422,7 +1423,9 @@ public sealed class AzureServiceBusTransportTests
         var stopping = subscriber.StopAsync(CancellationToken.None);
         releaseFirst.TrySetResult();
 
-        // Handing m2 back stalls on the namespace for the whole ShutdownTimeout...
+        // Handing m2 back stalls on the namespace for the whole ShutdownTimeout, which counts from the
+        // return of the last handler...
+        await firstCalls.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await secondCalls.Abandoned.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await WaitUntilAsync(() => clock.NextTimerDueAt is not null);
         clock.Advance(TimeSpan.FromSeconds(5));
@@ -1452,7 +1455,8 @@ public sealed class AzureServiceBusTransportTests
             {
                 WorkerQueue = "workers",
                 ResponseQueue = "responses",
-                ReceiveWaitTime = TimeSpan.FromMilliseconds(10)
+                ReceiveWaitTime = TimeSpan.FromMilliseconds(10),
+                MaxMessagesPerReceive = 8 // fewer than there are places, also while this response still has one
             }),
             client,
             ingress.Object,
@@ -1463,7 +1467,7 @@ public sealed class AzureServiceBusTransportTests
         await calls.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await subscriber.StopAsync(CancellationToken.None);
 
-        Assert.Equal(16, receiver.LastMaxMessages);
+        Assert.Equal(8, receiver.LastMaxMessages);
     }
 
     [Fact]

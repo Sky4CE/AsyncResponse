@@ -70,8 +70,8 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
 
         // Revision-conditioned read-modify-write: two waiters registering the same correlation id
         // concurrently must both survive. A loser pauses before it tries again (see
-        // RecoveryStateContention): retried at once, the losers of a burst collided again and all
-        // but a handful gave up.
+        // RecoveryStateContention): retried at once, the losers of a burst would collide again and all
+        // but a handful give up.
         for (var attempt = 0; attempt < RecoveryStateContention.MaxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -81,11 +81,10 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
             var entry = await _store.GetAsync(key, cancellationToken).ConfigureAwait(false);
             var stored = entry is { } existing ? TryDeserialize(existing.Value, key) : null;
 
-            // The rewrite path must refuse, not overwrite: an unparseable envelope deserializing
-            // to "no entries" would make this save commit just the new registration over a blob
-            // whose registrations it could not even ENUMERATE, destroying every armed callback it
-            // held — "unreadable" read as "missing", which is exactly what GetAllAsync was
-            // hardened to refuse.
+            // The rewrite path must refuse, not overwrite: an unparseable envelope deserializing to "no
+            // entries" would make this save commit just the new registration over a blob whose
+            // registrations it could not even ENUMERATE, destroying every armed callback it held.
+            // "Unreadable" is not "missing", here as in GetAllAsync.
             if (entry is not null && stored is null)
                 throw new RecoveryStateUnreadableException(correlationId, 1);
 
@@ -94,19 +93,18 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
 
             var now = _timeProvider.GetUtcNow();
             List<(RecoveryState? State, DateTimeOffset ExpiresAtUtc)> entries = stored is not null ? EntriesFrom(stored) : [];
-            // Deliberately NOT pruned by readability: a registration this build cannot INTERPRET
-            // (a newer schema version written by a host mid-rolling-upgrade) must be carried
-            // through untouched, whatever it holds (see UnknownRegistrationMembers). Rewriting the
-            // shared envelope from the readable subset silently deleted that sibling — the write path
-            // treating "unreadable" as "missing", which is exactly what GetAllAsync was hardened to
-            // refuse.
+            // Deliberately NOT pruned by readability: a registration this build cannot INTERPRET (a
+            // newer schema version written by a host mid-rolling-upgrade) must be carried through
+            // untouched, whatever it holds (see UnknownRegistrationMembers). An envelope rewritten from
+            // the readable subset would silently delete that sibling: "unreadable" read as "missing",
+            // which GetAllAsync refuses too.
             //
-            // Per-registration expiry, though, IS pruned: a sibling keeps its OWN stamp rather
-            // than inheriting this save's fresh TTL. Re-stamping the shared envelope kept a dead
-            // waiter's registration recoverable for as long as anything else registered under the
-            // correlation id — its stale callback then fired into a flow that lapsed days
-            // earlier. An entry past its own stamp is dropped exactly like a relational store's
-            // per-row expires_at drops it.
+            // Per-registration expiry, though, IS pruned: a sibling keeps its OWN stamp rather than
+            // inheriting this save's fresh TTL. Re-stamped with every save, a dead waiter's
+            // registration would stay recoverable for as long as anything else registers under the
+            // correlation id, and its stale callback would fire into a flow that lapsed days earlier.
+            // An entry past its own stamp is dropped exactly like a relational store's per-row
+            // expires_at drops it.
             entries.RemoveAll(existingEntry => existingEntry.ExpiresAtUtc <= now);
             entries.RemoveAll(existingEntry => existingEntry.State is { } existingState && existingState.RegistrationId == state.RegistrationId);
 
@@ -231,15 +229,14 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
             states.Add(state!);
         }
 
-        // A live registration this build cannot INTERPRET refuses the whole lookup, readable
-        // siblings or not. An empty list reads as "no recovery callback was ever armed" and the
-        // readable rest as "these are all of them": either way the dispatcher consumed the response
-        // and the transport acknowledged it while the unreadable registration stayed armed with no
-        // payload left to deliver. Refused before any callback runs, redelivery or dead-lettering
-        // keeps the payload for a build or an operator that can resolve it (see
-        // RecoveryStateUnreadableException). A row rejected for carrying ANOTHER correlation id
-        // does not count: it is readable and simply belongs elsewhere, so for the id actually asked
-        // about it is absence, not corruption.
+        // A live registration this build cannot INTERPRET refuses the whole lookup, readable siblings
+        // or not. An empty list reads as "no recovery callback was ever armed" and the readable rest as
+        // "these are all of them": either way the dispatcher would consume the response and the
+        // transport acknowledge it while the unreadable registration stays armed with no payload left
+        // to deliver. Refused before any callback runs, redelivery or dead-lettering keeps the payload
+        // for a build or an operator that can resolve it (see RecoveryStateUnreadableException). A row
+        // rejected for carrying ANOTHER correlation id does not count: it is readable and simply
+        // belongs elsewhere, so for the id actually asked about it is absence, not corruption.
         if (unreadable > 0)
             throw new RecoveryStateUnreadableException(correlationId, unreadable);
 
@@ -276,9 +273,8 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         if (targets.Count == 0)
             return 0;
 
-        // One read and one revision-conditioned rewrite for the whole set: deleting the
-        // registrations one at a time re-read, re-parsed and re-wrote everything that remained
-        // each time.
+        // One read and one revision-conditioned rewrite for the whole set: one at a time, each delete
+        // would re-read, re-parse and re-write everything that remains.
         //
         // With a limit, unlike a waiter's own delete above: a publish waits for this one. The delete
         // of a wait that has ended is worth the wait for the reconnect, and nobody is held by it.
@@ -331,9 +327,9 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
 
             var entries = EntriesFrom(stored);
             // Same rule as SaveAsync: remove only the targeted registrations, never a sibling this
-            // build merely cannot read — dropping those here also let the key be deleted outright
-            // when they were the only survivors. Entries past their own expiry go too (they are
-            // already invisible to every read), and the survivors keep their own stamps.
+            // build merely cannot read. With those dropped, the key would even be deleted outright when
+            // they are the only survivors. Entries past their own expiry go too (they are already
+            // invisible to every read), and the survivors keep their own stamps.
             var removed = entries.RemoveAll(candidate => candidate.State is { } candidateState && isTarget(candidateState.RegistrationId));
             if (removed == 0)
                 return 0;
@@ -390,21 +386,20 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
 
         // The watchdog scan reports; it does not settle a delivery, so an unreadable envelope or
         // registration does not stop the scan — but it is not absence either. Skipped silently, it
-        // left the scan "complete" and the recovery health check Healthy while GetAllAsync — the
-        // path whose answer decides whether a terminal response is acknowledged — refused those
+        // would leave the scan "complete" and the recovery health check Healthy while GetAllAsync — the
+        // path whose answer decides whether a terminal response is acknowledged — refuses those
         // registrations. Reported once every readable registration has been yielded.
         if (unreadable > 0)
             throw new RecoveryStateScanUnreadableException(unreadable);
     }
 
     /// <summary>
-    /// Values read concurrently per scan batch. Each envelope used to be awaited before the next
-    /// read was even issued — one KV round trip per key, so a 100,000-key bucket at 5 ms spent
-    /// over eight minutes on latency alone before the first liveness probe (and ProbeConcurrency,
-    /// which applies to the probes after the scan, could not help). The reads are independent
-    /// requests on one connection, so a batch is issued together and awaited together; the bound
-    /// keeps the scan streaming instead of holding the bucket's values in memory (the Redis
-    /// scanner's batch, for the same reason).
+    /// Values read concurrently per scan batch. One after the other, each read waits out a KV round
+    /// trip: at 5 ms, a 100,000-key bucket takes over eight minutes on latency alone before the first
+    /// liveness probe (and ProbeConcurrency, which applies to the probes after the scan, cannot help).
+    /// The reads are independent requests on one connection, so a batch is issued together and awaited
+    /// together; the bound keeps the scan streaming instead of holding the bucket's values in memory
+    /// (the Redis scanner's batch, for the same reason).
     /// </summary>
     internal const int ScanReadBatchSize = 128;
 
@@ -462,12 +457,12 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     }
 
     /// <summary>
-    /// Starts the delete-marker maintenance pass alongside the watchdog scan (one pass in flight
-    /// per store). Every waiter that completes leaves a KV delete marker the bucket keeps for its
-    /// whole MaxAge, so without this pass storage, server subject state and the cost of every scan
-    /// grew with throughput × RecoveryStateExpiry. Off the scan's path, so a large backlog never
-    /// delays the staleness report; maintenance, not inspection, so a failure is logged and retried
-    /// by the next scan instead of failing this one.
+    /// Starts the delete-marker maintenance pass alongside the watchdog scan (one pass in flight per
+    /// store). Every waiter that completes leaves a KV delete marker the bucket keeps for its whole
+    /// MaxAge, so without this pass storage, server subject state and the cost of every scan would grow
+    /// with throughput × RecoveryStateExpiry. Off the scan's path, so a large backlog never delays the
+    /// staleness report; maintenance, not inspection, so a failure is logged and retried by the next
+    /// scan instead of failing this one.
     /// </summary>
     private void StartDeleteMarkerPurge(CancellationToken cancellationToken)
     {
@@ -524,14 +519,14 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     }
 
     /// <summary>
-    /// The package-local envelope metadata CHAINED behind the library's resolver, not used alone.
-    /// A callback argument is <see cref="CallbackParam"/>.Value, typed <c>object</c>, so it
-    /// serializes by runtime type — and the source generator only emitted what this envelope
-    /// references transitively (string, int, Guid, DateTime). On its own the context therefore
-    /// threw NotSupportedException at waiter registration for a perfectly ordinary literal
-    /// (a bool, a long, an enum, a DTO), on this channel and Redis only, and bypassed
-    /// AsyncResponseJsonSerialization.RegisterResolver — the documented trim/AOT seam — entirely.
-    /// The wire format is unchanged: the envelope's own metadata still resolves first.
+    /// The package-local envelope metadata with the library's resolver CHAINED behind it, not used
+    /// alone. A callback argument is <see cref="CallbackParam"/>.Value, typed <c>object</c>, so it
+    /// serializes by runtime type — and the source generator only emits what this envelope references
+    /// transitively (string, int, Guid, DateTime). On its own the context would throw
+    /// NotSupportedException at waiter registration for a perfectly ordinary literal (a bool, a long,
+    /// an enum, a DTO), and leave out AsyncResponseJsonSerialization.RegisterResolver, the documented
+    /// trim/AOT seam. The envelope's own metadata resolves first, so its wire format does not depend on
+    /// what the application registers.
     /// </summary>
     private static readonly JsonSerializerOptions _envelopeOptions = new()
     {
@@ -574,10 +569,10 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     }
 
     /// <summary>
-    /// Pairs each stored registration with its own expiry. Envelopes written before
-    /// <see cref="StoredRecoveryState.StateExpiries"/> existed carry only the shared stamp, which
-    /// those registrations inherit — the old behavior, applied to old data only. Only envelopes
-    /// that passed <see cref="ExpiryDefect"/> get here, so both stamps are present and consistent.
+    /// Pairs each stored registration with its own expiry. An envelope from a version without
+    /// <see cref="StoredRecoveryState.StateExpiries"/> carries only the shared stamp, which its
+    /// registrations inherit. Only envelopes that passed <see cref="ExpiryDefect"/> get here, so the
+    /// stamps they carry are complete and consistent.
     /// </summary>
     private static List<(RecoveryState? State, DateTimeOffset ExpiresAtUtc)> EntriesFrom(StoredRecoveryState stored)
     {
@@ -603,14 +598,13 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
 
     /// <summary>
     /// Why an envelope's expiry metadata cannot be trusted, or <c>null</c> when it is complete and
-    /// consistent. Every build that wrote this envelope stamped the shared expiry, and the current
-    /// one stamps it as the latest of the per-registration expiries, which it writes one per
-    /// registration. A missing field deserializes to nothing rather than failing the parse, and
-    /// was read as <see cref="DateTimeOffset.MinValue"/>: already expired, so a lookup reported
-    /// the registrations absent and deleted the key — the watchdog scan too — while their own
-    /// expiries were still in the future. Only the direction that can hide a live registration is
-    /// refused for the shared stamp: one later than every registration's own merely keeps the
-    /// whole-key fast path from firing early.
+    /// consistent. Every version stamps the shared expiry, and this one stamps it as the latest of the
+    /// per-registration expiries, which it writes one per registration. A missing field deserializes to
+    /// nothing rather than failing the parse. Read as <see cref="DateTimeOffset.MinValue"/> it would
+    /// mean "already expired": a lookup — the watchdog scan too — would report the registrations absent
+    /// and delete the key while their own expiries are still in the future. Only the direction that can
+    /// hide a live registration is refused for the shared stamp: one later than every registration's
+    /// own merely keeps the whole-key fast path from firing early.
     /// </summary>
     internal static string? ExpiryDefect(StoredRecoveryState stored)
     {
@@ -636,10 +630,10 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     }
 
     /// <summary>
-    /// Readability check that also counts rows this build could not INTERPRET. A row carrying
-    /// another correlation id is deliberately NOT counted: it is readable and belongs elsewhere.
-    /// Guarded log lines, here and in <see cref="TryDeserialize"/>: a logging provider's exception in
-    /// place of <see cref="RecoveryStateUnreadableException"/> made the ingress fail the waiter.
+    /// Readability check that also counts rows this build could not INTERPRET. A row carrying another
+    /// correlation id is deliberately NOT counted: it is readable and belongs elsewhere. Guarded log
+    /// lines, here and in <see cref="TryDeserialize"/>: a logging provider's exception in place of
+    /// <see cref="RecoveryStateUnreadableException"/> would make the ingress fail the waiter.
     /// </summary>
     private bool IsStateReadable(RecoveryState? state, string key, string correlationId, ref int unreadable)
     {
@@ -664,9 +658,12 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         if (string.Equals(state.CorrelationId, correlationId, StringComparison.Ordinal))
             return true;
 
+        // Both can be another writer's text: a scan reads the expected id from the key.
         SafeLog.Try(() => _logger.LogWarning(
             "Recovery state at key {RecoveryKey} has correlationId {StoredCorrelationId}, expected {CorrelationId}; rejecting it.",
-            key, state.CorrelationId, correlationId));
+            key,
+            DiagnosticText.EscapedExcerpt(state.CorrelationId ?? string.Empty, AsyncResponseChannelOptions.MaxCorrelationIdLength),
+            DiagnosticText.EscapedExcerpt(correlationId, AsyncResponseChannelOptions.MaxCorrelationIdLength)));
         return false;
     }
 
@@ -676,9 +673,9 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         try
         {
             // Through JsonSafety, not the raw reader: the exception logged below is the body-free
-            // rebuild (size and position). The reader's own appends `Path: $.States[0].Context['<key>']`
-            // built from the stored registration's context keys — tenant and auth baggage — which
-            // this warning then carried into the application log.
+            // rebuild (size and position). The reader's own appends
+            // `Path: $.States[0].Context['<key>']` built from the stored registration's context keys —
+            // tenant and auth baggage — which this warning would carry into the application log.
             stored = JsonSafety.SafeDeserialize(json, _envelopeTypeInfo);
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
@@ -729,18 +726,18 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         public List<RecoveryState>? States { get; set; }
 
         /// <summary>
-        /// Per-registration absolute expiries, parallel to <see cref="States"/> by index.
-        /// Additive wire property: envelopes written before it existed carry only the shared
-        /// <see cref="ExpiresAtUtc"/>, which those registrations inherit on read.
+        /// Per-registration absolute expiries, parallel to <see cref="States"/> by index. Additive wire
+        /// property: an envelope from a version without it carries only the shared
+        /// <see cref="ExpiresAtUtc"/>, which its registrations inherit on read.
         /// </summary>
         public List<DateTimeOffset>? StateExpiries { get; set; }
 
         /// <summary>
         /// The envelope-level expiry — the maximum of <see cref="StateExpiries"/>. Kept for the
-        /// whole-key fast path (every registration expired ⇒ the key is deletable) and for
-        /// downgrade compatibility with builds that read only this stamp. Nullable so that a
-        /// missing stamp is seen as missing: every build writes it, and an envelope without it
-        /// is refused as unreadable (see <see cref="ExpiryDefect"/>). The wire form is unchanged.
+        /// whole-key fast path (every registration expired ⇒ the key is deletable) and for downgrade
+        /// compatibility with builds that read only this stamp. Nullable so that a missing stamp is
+        /// seen as missing: every version writes it, and an envelope without it is refused as
+        /// unreadable (see <see cref="ExpiryDefect"/>).
         /// </summary>
         public DateTimeOffset? ExpiresAtUtc { get; set; }
 
@@ -751,9 +748,8 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
 }
 
 /// <summary>
-/// Source-generated metadata for the package-local KV envelope (trim/AOT-safe; the wire format is
-/// unchanged — Metadata-mode generation with default options matches the previous reflection-based
-/// serialization exactly).
+/// Source-generated metadata for the package-local KV envelope (trim/AOT-safe). Metadata-mode
+/// generation with default options writes the same wire format as reflection-based serialization.
 /// </summary>
 [JsonSourceGenerationOptions(GenerationMode = JsonSourceGenerationMode.Metadata)]
 [JsonSerializable(typeof(NatsRecoveryStateStore.StoredRecoveryState))]

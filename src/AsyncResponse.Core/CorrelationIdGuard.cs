@@ -13,13 +13,13 @@ namespace AsyncResponse;
 /// ids ordinally — a response stored under it can surface at another waiter.
 /// <para>
 /// Two failures, told apart because callers can do different things about them. A BLANK id carries
-/// no information to act on, so it is logged and skipped wherever it appears — that has always been
-/// the behaviour and an inbound message with no id can only be dropped. A NON-BLANK id that breaks
-/// the contract is a caller bug: the library throws it back at every public entry point, because
-/// swallowing it turns a typo into a waiter that simply times out much later, with nothing at the
-/// call site to explain why. Only the untrusted edge — <see cref="IAsyncResponseIngress"/> and the
-/// raw publish path it drives — downgrades that to a drop, since a broker message that throws comes
-/// straight back around on redelivery, forever.
+/// no information to act on, so a publish with one is logged and skipped: an inbound message with
+/// no id can only be dropped. (A wait with one is refused, see <see cref="ThrowIfUnusable"/>.) A
+/// NON-BLANK id that breaks the contract is a caller bug: the library throws it back at every
+/// public entry point, because swallowing it turns a typo into a waiter that simply times out much
+/// later, with nothing at the call site to explain why. Only the untrusted edge —
+/// <see cref="IAsyncResponseIngress"/> and the raw publish path it drives — downgrades that to a
+/// drop, since a broker message that throws comes straight back around on redelivery, forever.
 /// </para>
 /// </summary>
 internal static class CorrelationIdGuard

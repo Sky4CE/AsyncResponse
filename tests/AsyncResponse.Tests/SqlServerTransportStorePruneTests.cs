@@ -395,7 +395,7 @@ public sealed class SqlServerTransportStorePruneTests
     [Fact]
     public void Claim_OrdersByTheDequeueIndexKey_WhichTheIndexItselfServes()
     {
-        var claim = Literals(AsyncBody(typeof(SqlServerTransportStore), "TryClaimAsync"));
+        var claim = Literals(AsyncBody(typeof(SqlServerTransportStore), "ClaimAsync"));
         Assert.Contains(claim, literal => literal.Contains("ORDER BY available_at, created_at", StringComparison.Ordinal));
 
         var build = SqlServerTransportStore.IndexBuildSql("[dbo].[jobs]", "jobs_ready_idx", "jobs_created_idx");
@@ -419,7 +419,7 @@ public sealed class SqlServerTransportStorePruneTests
             .ToArray();
 
         Assert.DoesNotContain(calls, method => method.Name == nameof(Action.Invoke) && method.DeclaringType == typeof(Action<string?>));
-        Assert.Contains(calls, method => method.Name == "ExecuteNonQueryAsync");
+        Assert.Contains(calls, method => method.Name == "ChangedRowsAsync");
     }
 
     internal static string[] Literals(MethodBase method)

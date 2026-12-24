@@ -21,6 +21,11 @@ public interface IAsyncResponseBuilder
     /// use <see cref="For{T}()"/>, where the builder generates the correlation id and the
     /// trigger is required.
     /// </para>
+    /// <para>
+    /// Several waiters may share an id. A response that one of them takes live counts as delivered, so
+    /// it does not reach the recovery callbacks of those that are lost: give operations that must each be
+    /// recovered ids of their own.
+    /// </para>
     /// </summary>
     /// <typeparam name="T">The expected response payload type.</typeparam>
     /// <param name="correlationId">The unique identifier of the in-flight operation to attach to.</param>

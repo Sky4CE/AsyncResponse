@@ -31,7 +31,7 @@ public sealed class SqlServerAsyncResponseTransportOptions
     public string ResponseQueue { get; set; } = "response";
 
     /// <summary>Response queue handling options.</summary>
-    public SqlServerSubscriberOptions ResponseSubscriber { get; } = new();
+    public SqlServerSubscriberOptions ResponseSubscriber { get; } = new() { MaxConcurrency = 16 };
 
     /// <summary>Logical queue name that receives poison messages and already-ACKed background failures.</summary>
     public string DeadLetterQueue { get; set; } = "deadletter";
@@ -46,7 +46,11 @@ public sealed class SqlServerAsyncResponseTransportOptions
     /// </summary>
     public TimeSpan? DeadLetterRetention { get; set; }
 
-    /// <summary>How long a claimed row remains locked before another subscriber may retry it.</summary>
+    /// <summary>
+    /// How long a claimed row remains locked before another subscriber may retry it. For as long, an ACK or a
+    /// release that does not get through is repeated, and so is the dead-letter copy of a job already ACKed at
+    /// enqueue.
+    /// </summary>
     public TimeSpan LockTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>The logical reply target name used by <c>WithReplyTarget()</c>. Default: <c>default</c>.</summary>
@@ -79,9 +83,8 @@ public sealed class SqlServerAsyncResponseTransportOptions
     ];
 
     /// <summary>
-    /// Maximum attempts for SQL Server publish commands, and for writing the dead-letter copy of a job
-    /// already ACKed at enqueue. Set to 1 to disable these retries. A publish that is part of the caller's
-    /// transaction is tried once, whatever this says.
+    /// Maximum attempts for SQL Server publish commands. Set to 1 to disable these retries. A publish that is part
+    /// of the caller's transaction is tried once, whatever this says.
     /// </summary>
     public int PublishMaxAttempts { get; set; } = 3;
 
@@ -98,12 +101,12 @@ public sealed class SqlServerAsyncResponseTransportOptions
     public TimeSpan SubscriberRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// The hosting shutdown budget that must contain
+    /// The hosting shutdown budget that must contain the last ACK or release (5 seconds, or a third of
+    /// <see cref="LockTimeout"/> if that is shorter) plus
     /// <see cref="SqlServerSubscriberOptions.BackgroundDrainTimeout"/> when a subscriber uses
-    /// <see cref="SqlServerAckMode.AckAfterEnqueue"/> — the sum of both subscribers'
-    /// <see cref="SqlServerSubscriberOptions.BackgroundDrainTimeout"/> when both use it, since the host
-    /// stops them one after the other. Defaults to the Generic Host default of 30 seconds. Set to
-    /// <c>null</c> only when this budget is validated externally.
+    /// <see cref="SqlServerAckMode.AckAfterEnqueue"/> — the sum of both for both subscribers when both use it,
+    /// since the host stops them one after the other. Defaults to the Generic Host default of 30 seconds. Set
+    /// to <c>null</c> only when this budget is validated externally.
     /// </summary>
     public TimeSpan? HostShutdownTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -154,12 +157,21 @@ public enum SqlServerAckMode
 /// <summary>Describes a handler failure that happened after a SQL Server row was already acknowledged.</summary>
 public sealed class SqlServerBackgroundFailureContext
 {
-    internal SqlServerBackgroundFailureContext(string queue, string subscriberRole, int attempt, string? correlationId, Exception exception)
+    internal SqlServerBackgroundFailureContext(
+        string queue,
+        string subscriberRole,
+        int attempt,
+        string? correlationId,
+        string payload,
+        IReadOnlyDictionary<string, string> headers,
+        Exception exception)
     {
         Queue = queue;
         SubscriberRole = subscriberRole;
         Attempt = attempt;
         CorrelationId = correlationId;
+        Payload = payload;
+        Headers = headers;
         Exception = exception;
     }
 
@@ -175,6 +187,16 @@ public sealed class SqlServerBackgroundFailureContext
     /// <summary>The AsyncResponse correlation id, when one was available.</summary>
     public string? CorrelationId { get; }
 
+    /// <summary>
+    /// The row's payload, as it was published. When no dead-letter copy could be written, this report is the
+    /// job's last record: with <see cref="Headers"/> it can be stored and published again. The payload can hold
+    /// personal data, so it does not belong in a log.
+    /// </summary>
+    public string Payload { get; }
+
+    /// <summary>The row's headers. As confidential as <see cref="Payload"/>.</summary>
+    public IReadOnlyDictionary<string, string> Headers { get; }
+
     /// <summary>The exception thrown by the background handler.</summary>
     public Exception Exception { get; }
 }
@@ -186,13 +208,41 @@ public sealed class SqlServerSubscriberOptions
     public SqlServerAckMode AckMode { get; set; } = SqlServerAckMode.AckAfterHandlerCompletes;
 
     /// <summary>
-    /// Maximum rows claimed per subscriber loop pass. In the default
-    /// <see cref="SqlServerAckMode.AckAfterHandlerCompletes"/> mode the claimed rows are handled
-    /// one at a time, so this bounds claim round-trips, not handler concurrency. Use
-    /// <see cref="SqlServerAckMode.AckAfterEnqueue"/> (or run multiple subscriber instances) to
-    /// process messages in parallel. Default: <c>16</c>.
+    /// Maximum rows claimed per subscriber loop pass. They are claimed one by one, each when there is a place
+    /// for it, so this does not decide how many are handled at once: see <see cref="MaxConcurrency"/>, and
+    /// <see cref="SqlServerAckMode.AckAfterEnqueue"/>. Default: <c>16</c>.
     /// </summary>
     public int BatchSize { get; set; } = 16;
+
+    /// <summary>
+    /// How many rows this subscriber works on at once in
+    /// <see cref="SqlServerAckMode.AckAfterHandlerCompletes"/>. At least <c>1</c>. Default: <c>1</c>, and <c>16</c> on
+    /// <see cref="SqlServerAsyncResponseTransportOptions.ResponseSubscriber"/>.
+    /// <para>
+    /// On the worker subscriber: raise it only when jobs may run beside each other in one process. A durable
+    /// flow that only waits does not count (<see cref="MaxWaitingJobs"/>). On the response subscriber: each
+    /// response waits until its waiter has confirmed it, so this bounds how many responses per second one
+    /// replica delivers to waiters elsewhere. Within one replica, responses with the same correlation id keep
+    /// their order. The recovery callback of a response whose waiter is gone runs as part of its delivery, so
+    /// callbacks for different correlation ids run side by side; with <c>1</c> they run one at a time. Ignored in <see cref="SqlServerAckMode.AckAfterEnqueue"/>, where
+    /// <see cref="BackgroundWorkerCount"/> decides.
+    /// </para>
+    /// </summary>
+    public int MaxConcurrency { get; set; } = 1;
+
+    /// <summary>
+    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the
+    /// lease of their run) without keeping the worker subscriber from its next job, in
+    /// <see cref="SqlServerAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every wait holds up the
+    /// queue. Default: <c>256</c>. The response subscriber does not use it.
+    /// <para>
+    /// A waiting flow keeps its row claimed, because that is what wakes the run up again when the process
+    /// dies. That costs one renewal of the lease every third of
+    /// <see cref="SqlServerAsyncResponseTransportOptions.LockTimeout"/>. Past the limit the next waiting flow holds
+    /// up the jobs behind it, and a warning says so.
+    /// </para>
+    /// </summary>
+    public int MaxWaitingJobs { get; set; } = 256;
 
     /// <summary>
     /// Maximum delivery attempts before a failing row is deleted and written to the dead-letter

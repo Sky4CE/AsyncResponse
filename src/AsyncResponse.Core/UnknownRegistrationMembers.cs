@@ -8,11 +8,11 @@ namespace AsyncResponse;
 /// Lets a recovery store write back what it does not know. The Redis and NATS channels keep all
 /// registrations of a correlation id in one value, so a host that adds or removes its own writes the
 /// others back as well. In a rolling upgrade some of them come from a newer version, and whatever that
-/// version has added to a registration was lost on the way.
+/// version has added to a registration would be lost on the way.
 /// <para>
 /// A store adds <see cref="Keep"/> to the resolver it reads and writes that value with. The members then
 /// stay with the object they were read into, and are written again after the ones this version knows. A
-/// registration without such members is written byte for byte as before.
+/// registration without such members is written byte for byte as it would be without the modifier.
 /// </para>
 /// <para>
 /// Not a <c>[JsonExtensionData]</c> member on the types themselves: it would have to be internal, and an

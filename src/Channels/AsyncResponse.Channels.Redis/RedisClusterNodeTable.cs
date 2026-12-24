@@ -81,11 +81,11 @@ internal static class RedisClusterNodeTable
             }
             else if (Array.Exists(flags, static flag => flag == "myself") && HostAndPort(origin) is ({ } originHost, var originPort))
             {
-                // A node that was never MEET-ed and has no cluster-announce-ip prints its OWN line
-                // with an empty IP (":6379@16379"). That line is the node the reply came from, so
-                // it is reachable at the endpoint that was asked (StackExchange.Redis maps it the
-                // same way). Kept as "no address", the only slot owner of a one-node cluster
-                // matched no endpoint, and the coverage check failed every scan.
+                // A node that was never MEET-ed and has no cluster-announce-ip prints its OWN line with
+                // an empty IP (":6379@16379"). That line is the node the reply came from, so it is
+                // reachable at the endpoint that was asked (StackExchange.Redis maps it the same way).
+                // Kept as "no address", the only slot owner of a one-node cluster would match no
+                // endpoint, and the coverage check would fail every scan.
                 (host, port) = (originHost, originPort);
             }
             else
@@ -112,10 +112,10 @@ internal static class RedisClusterNodeTable
     }
 
     /// <summary>
-    /// Reads and parses <paramref name="clusterNode"/>'s view of the node table, or <c>null</c>
-    /// when it cannot be read or lists nothing — which every caller treats as "unknown", never as
-    /// "no slot owners". Whatever the read runs into ends that way: an exception that got out of here
-    /// failed the scan of a healthy cluster, and the publish of a response that had lost its waiter.
+    /// Reads and parses <paramref name="clusterNode"/>'s view of the node table, or <c>null</c> when it
+    /// cannot be read or lists nothing — which every caller treats as "unknown", never as "no slot
+    /// owners". Whatever the read runs into ends that way: an exception that got out of here would fail
+    /// the scan of a healthy cluster, and the publish of a response that has lost its waiter.
     /// </summary>
     internal static async Task<List<Node>?> TryReadAsync(IServer clusterNode, ILogger logger)
     {

@@ -1178,11 +1178,17 @@ public sealed class DbTransportSharedCoverageTests
             await firstRunning.Task.WaitAsync(TimeSpan.FromSeconds(30));
             await handle(CancellationToken.None);
 
-            // The park's first beat (10 s) wedges in the store; then the lease runs out from under it.
+            // Every beat wedges in the store. The first one (10 s) is given up after another 10 s, and the lease runs
+            // out from under the second one, before that is given up as well and the heartbeat looks at the lease.
+            var start = clock.GetUtcNow();
             var parked = handle(CancellationToken.None);
             clock.Advance(TimeSpan.FromSeconds(10));
             await Eventually(() => Volatile.Read(ref calls.Renew) == 1);
-            clock.Advance(TimeSpan.FromSeconds(21));
+            clock.Advance(TimeSpan.FromSeconds(10));
+            await Eventually(() => clock.NextTimerDueAt is not null);
+            clock.AdvanceTo(clock.NextTimerDueAt!.Value);
+            await Eventually(() => Volatile.Read(ref calls.Renew) == 2);
+            clock.AdvanceTo(start + TimeSpan.FromSeconds(30));
             Assert.False(parked.IsCompleted);
 
             // A slot frees: the park judges the lease's age before writing.

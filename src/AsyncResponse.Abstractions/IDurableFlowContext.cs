@@ -22,6 +22,17 @@ namespace AsyncResponse;
 /// surrogate pair in it (an emoji cut in the middle) cannot be stored and is refused with an
 /// <see cref="ArgumentException"/>. Inserting, reordering, or removing steps is an ordinary code edit;
 /// in-flight runs pick the changes up on resume.
+/// <para>
+/// Await every call before the flow returns. A local step that is still running then is waited for, and its
+/// failure is the attempt's. An awaited step or a timer is given up with a warning, and an answer that comes
+/// later is ignored. A call that is made or still running once the run has ended throws
+/// <see cref="DurableFlowLeaseLostException"/>.
+/// </para>
+/// <para>
+/// A cancellation token stops <em>this execution</em>, which counts as a failed attempt. Where the token is the
+/// host's own (<c>ApplicationStopping</c>) or cancelled along with it, the delivery is handed back instead
+/// (<see cref="DurableFlowInterruptedException"/>), and the run goes on in the next process.
+/// </para>
 /// </summary>
 public interface IDurableFlowContext
 {
@@ -75,9 +86,14 @@ public interface IDurableFlowContext
     /// the subscription, recovery callbacks, and the persisted breadcrumb exist — a crash at any
     /// point either re-attaches to the in-flight wait or restarts the step; the response can never
     /// arrive before someone is listening. On completion the terminal payload is memoized, so
-    /// re-runs return it without waiting again. A trigger cannot suspend the run: a long timer or an
-    /// unfinished child flow inside it throws an <see cref="InvalidOperationException"/>, so await that in
-    /// a step of its own before.
+    /// re-runs return it without waiting again. While the trigger runs, the id is ambient too
+    /// (<see cref="AsyncResponseContext.CorrelationId"/>).
+    /// </para>
+    /// <para>
+    /// The trigger is there to send the request, and runs again under a new correlation id when the step has timed
+    /// out. A local step inside it does not: never send the request in one. An awaited step, a timer longer than
+    /// <c>DurableFlowOptions.TimerInProcessThreshold</c> and an unfinished child flow throw an
+    /// <see cref="InvalidOperationException"/> there: await them in a step of their own before this one.
     /// </para>
     /// </summary>
     Task<TResponse> AwaitStepAsync<TResponse>(
@@ -89,7 +105,10 @@ public interface IDurableFlowContext
     /// <summary>
     /// Triggers a remote operation and awaits the first response for which <paramref name="until"/>
     /// returns <c>true</c>; responses for which it returns <c>false</c> are progress messages and
-    /// keep the wait open.
+    /// keep the wait open. The predicate runs once per message, repeated ones included. A local step inside it runs
+    /// once for the whole wait. An awaited step, a timer and an unfinished child flow throw an
+    /// <see cref="InvalidOperationException"/> there, and the message in hand then counts as progress, so an answer
+    /// is lost by it.
     /// </summary>
     Task<TResponse> AwaitStepAsync<TResponse>(
         string name,
@@ -100,7 +119,8 @@ public interface IDurableFlowContext
 
     /// <summary>
     /// Triggers a remote operation and awaits the first response for which <paramref name="until"/>
-    /// returns <c>true</c>, with an asynchronous predicate (e.g. to report progress).
+    /// returns <c>true</c>, with an asynchronous predicate (e.g. to report progress). What the predicate may do is
+    /// the same as for the synchronous one.
     /// </summary>
     Task<TResponse> AwaitStepAsync<TResponse>(
         string name,

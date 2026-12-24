@@ -46,13 +46,16 @@ internal abstract class SqlServerSubscriberService : BackgroundService
     protected abstract SqlServerSubscriberRole Role { get; }
     protected abstract Task HandleMessageAsync(SqlServerTransportDelivery delivery, CancellationToken cancellationToken);
 
+    /// <summary>The correlation id of a response: those with the same one stay in order. <c>null</c> for a job.</summary>
+    protected virtual string? KeyOf(SqlServerTransportDelivery delivery) => null;
+
     /// <inheritdoc />
     /// <summary>
-    /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
-    /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
-    /// background-exception handling — or never, when a fast stop discards the queued work —
-    /// instead of failing host startup synchronously.
+    /// Validates the subscriber options here, so that a bad one fails the host's start. At the top
+    /// of <c>ExecuteAsync</c> it would not: from Microsoft.Extensions.Hosting.Abstractions 10.0.0
+    /// on, <c>BackgroundService.StartAsync</c> only queues that method, and a throw there surfaces
+    /// only through the host's background-exception handling, or never, when a fast stop discards
+    /// the queued work.
     /// </summary>
     public override Task StartAsync(CancellationToken cancellationToken)
     {
@@ -66,18 +69,20 @@ internal abstract class SqlServerSubscriberService : BackgroundService
         // the host stopping disposes it. In early-ACK mode it owns the queued and running work
         // whose queue items the ACK already deleted, and its DisposeAsync IS the stop-time drain:
         // wait out BackgroundDrainTimeout, then cancel and dead-letter whatever is still queued.
-        // Built inside the attempt, every poll fault — a claim timeout, a deadlock victim, a
-        // failover: routine for a loop that polls the database several times a second — ran that
-        // drain on a host that was NOT stopping: consumption paused for the whole budget, then
-        // healthy already-ACKed work was dead-lettered as "drain budget lapsed" — or, when the
-        // dead-letter write needed the same failing database, survived only as an Error log line.
+        // Built inside the attempt, it would run that drain on every poll fault of a host that is
+        // NOT stopping (a claim timeout, a deadlock victim, a failover: routine for a loop that
+        // polls the database several times a second). Consumption would pause for the whole budget,
+        // and healthy already-ACKed work would then be dead-lettered as "drain budget lapsed", or,
+        // when the dead-letter write needs the same failing database, survive only as an Error log
+        // line.
         await using var dispatcher = new SqlServerMessageDispatcher(
             HandleMessageAsync,
             Options,
             SubscriberOptions,
             Logger,
             Role,
-            hostStopping: _intakeGate?.HostStopping ?? CancellationToken.None);
+            _store.Clock,
+            _intakeGate?.HostStopping ?? CancellationToken.None);
 
         await SubscriberSupervisor.RunAsync(
             attemptToken => RunSubscriberAsync(dispatcher, attemptToken),
@@ -92,9 +97,8 @@ internal abstract class SqlServerSubscriberService : BackgroundService
         await _store.EnsureCreatedAsync(stoppingToken).ConfigureAwait(false);
 
         // Same-process wake: publishes to this queue signal the loop directly since SQL Server has
-        // no LISTEN/NOTIFY (a null queue still wakes every subscriber, though the store no longer
-        // raises one); cross-process publishes and NAK releases are picked up by the
-        // EmptyPollDelay poll below.
+        // no LISTEN/NOTIFY (a null queue wakes every subscriber, though the store raises none);
+        // cross-process publishes and NAK releases are picked up by the EmptyPollDelay poll below.
         Action<string?> onPublished = queue =>
         {
             if (queue is null || string.Equals(queue, Queue, StringComparison.Ordinal))
@@ -109,8 +113,8 @@ internal abstract class SqlServerSubscriberService : BackgroundService
         {
             _store.MessagePublished += onPublished;
 
-            // SafeLog: a throwing logging provider here failed every supervised attempt before its
-            // first claim, so the queue was never consumed.
+            // SafeLog: a throwing logging provider here would fail every supervised attempt before
+            // its first claim, and the queue would never be consumed.
             SafeLog.Try(() => Logger.LogInformation(
                 "SQL Server subscriber started. Queue: {Queue}. Role: {Role}. AckMode: {AckMode}.",
                 Queue,
@@ -119,14 +123,18 @@ internal abstract class SqlServerSubscriberService : BackgroundService
 
             while (!stoppingToken.IsCancellationRequested)
             {
+                // A claim starts the lease of its row and counts as an attempt, so there is one only when there is a
+                // place for it: after a restart of this loop, earlier ones can still be in hand.
+                await dispatcher.WaitForRoomAsync(stoppingToken).ConfigureAwait(false);
+
                 // Worker intake stops at host stop (WorkerIntakeGate): once ApplicationStopping has
-                // fired, claim nothing more — the rows stay in the table for a live replica — and
-                // wait for this subscriber's own stop. Claiming on through the stop window took the
-                // very wake-ups this host's own flow hand-overs had just published (the same-process
-                // wake above claims them before any peer has polled) and handed them back: an
-                // attempt spent and the row locked until its lease lapsed (or, under early ACK, a
-                // settled wake-up turned into a dead-letter copy), where a live peer would have run
-                // it at once.
+                // fired, claim nothing more (the rows stay in the table for a live replica) and wait
+                // for this subscriber's own stop. Claiming on through the stop window would take the
+                // very wake-ups this host's own flow hand-overs have just published (the
+                // same-process wake above claims them before any peer has polled) and hand them
+                // back: an attempt spent and the row locked until its lease lapses (or, under early
+                // ACK, a settled wake-up turned into a dead-letter copy), where a live peer would
+                // run it at once.
                 if (_intakeGate?.IsClosed == true)
                 {
                     await ParkAtHostStopAsync(stoppingToken).ConfigureAwait(false);
@@ -134,16 +142,17 @@ internal abstract class SqlServerSubscriberService : BackgroundService
                 }
 
                 var claimed = 0;
-                await foreach (var delivery in _store.ClaimBatchAsync(Queue, SubscriberOptions.BatchSize, Options.LockTimeout, stoppingToken).ConfigureAwait(false))
+                await foreach (var delivery in _store.ClaimBatchAsync(Queue, SubscriberOptions.BatchSize, Options.LockTimeout, stoppingToken, dispatcher.RowsInDoubt).ConfigureAwait(false))
                 {
                     claimed++;
-                    await dispatcher.HandleAsync(delivery, stoppingToken).ConfigureAwait(false);
+                    await dispatcher.DispatchAsync(delivery, KeyOf, stoppingToken).ConfigureAwait(false);
 
                     // The batch claims lazily, one row per step, so leaving it here claims nothing more.
                     if (_intakeGate?.IsClosed == true)
                         break;
                 }
 
+                dispatcher.DatabaseAnswers();
                 if (claimed > 0)
                     continue;
 
@@ -234,10 +243,11 @@ internal sealed class SqlServerResponseIngressSubscriber : SqlServerSubscriberSe
     protected override SqlServerSubscriberRole Role => SqlServerSubscriberRole.ResponseIngress;
 
     protected override Task HandleMessageAsync(SqlServerTransportDelivery delivery, CancellationToken cancellationToken)
-    {
-        var correlationId = !_ingress.IsOverInboundBudget(delivery.Payload)
-            ? SqlServerCorrelationIdExtractor.Extract(delivery.Headers, delivery.Payload, Options)
-            : null;
-        return _ingress.HandleResponseMessageAsync(delivery.Payload, correlationId);
-    }
+        => _ingress.HandleResponseMessageAsync(delivery.Payload, KeyOf(delivery));
+
+    protected override string? KeyOf(SqlServerTransportDelivery delivery)
+        => (delivery.CorrelationId ??= new DbCorrelationId(
+            _ingress.IsOverInboundBudget(delivery.Payload)
+                ? null
+                : SqlServerCorrelationIdExtractor.Extract(delivery.Headers, delivery.Payload, Options))).Value;
 }

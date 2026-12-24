@@ -218,15 +218,26 @@ public sealed class MongoDbFlowStateStoreTests
         Assert.True(await harness.Store.TryCreateAsync("flow", CreateState("flow"), TimeSpan.FromMinutes(5)));
         indexes.Verify(m => m.DropOneAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
 
-        // A conflict that is NOT an equivalent reaper still fails startup, loudly.
+        // A plain index on the expiry removes nothing and keeps the reaper out: refused by its name.
         using var conflicting = new MongoHarness(new BsonDocument { ["ok"] = 1 }, autoCreateIndexes: true);
         conflicting.IndexesConflicting(code: 85, listed: new BsonDocument
         {
             ["name"] = "expires_at_utc_1",
             ["key"] = new BsonDocument("expires_at_utc", 1)
         });
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => conflicting.Store.TryCreateAsync("flow", CreateState("flow"), TimeSpan.FromMinutes(5)));
+        Assert.Contains("'expires_at_utc_1' can keep one from being created", refused.Message, StringComparison.Ordinal);
+
+        // A conflict the listing does not foretell (the index came after it) still fails startup, loudly.
+        using var unforeseen = new MongoHarness(new BsonDocument { ["ok"] = 1 }, autoCreateIndexes: true);
+        unforeseen.IndexesConflicting(code: 85, listed: new BsonDocument
+        {
+            ["name"] = "revision_1",
+            ["key"] = new BsonDocument("revision", 1)
+        });
         Assert.Equal(85, (await Assert.ThrowsAsync<MongoCommandException>(
-            () => conflicting.Store.TryCreateAsync("flow", CreateState("flow"), TimeSpan.FromMinutes(5)))).Code);
+            () => unforeseen.Store.TryCreateAsync("flow", CreateState("flow"), TimeSpan.FromMinutes(5)))).Code);
     }
 
     /// <summary>

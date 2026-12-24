@@ -11,13 +11,11 @@ namespace AsyncResponse;
 internal static class RecoveryRegistrationLimit
 {
     /// <summary>
-    /// The default bound, set from measurement (RecoveryRegistrationGrowthBenchmarks, with a
-    /// registration of about 750 bytes — both callbacks, one argument, a trace context): 64 waiters
-    /// on one id write about 1.5 MB in total, end with a 47 KB value, and allocate about 8 MB with a
-    /// gen-2 collection every few fan-outs; 256 write about 24 MB and allocate about 124 MB, with
-    /// eleven gen-2 collections per fan-out, since each rewrite's strings then sit on the
-    /// large-object heap. The 1 MB NATS payload leaves room for registrations of up to about 16 KB
-    /// each at this bound.
+    /// The default bound. With a registration of about 750 bytes (both callbacks, one argument, a
+    /// trace context), 64 waiters on one id write about 1.5 MB in total and end with a 47 KB value;
+    /// 256 write about 24 MB, and each rewrite's strings then sit on the large-object heap
+    /// (RecoveryRegistrationGrowthBenchmarks measures it). The 1 MB NATS payload leaves room for
+    /// registrations of up to about 16 KB each at this bound.
     /// </summary>
     public const int Default = 64;
 

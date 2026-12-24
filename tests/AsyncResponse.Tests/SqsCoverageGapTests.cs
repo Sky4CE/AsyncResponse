@@ -199,7 +199,7 @@ public sealed class SqsCoverageGapTests
     }
 
     [Fact]
-    public async Task QueuedDispatcher_DrainLapse_SlowCallbackCutsSurfacingShort_ThenAFreedWorkerSurfacesTheRest()
+    public async Task QueuedDispatcher_DrainLapse_AReportThatDoesNotEndKeepsNoOtherFromBeingMade_AndAFreedWorkerRunsNothing()
     {
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -237,13 +237,13 @@ public sealed class SqsCoverageGapTests
             await dispatcher.HandleAsync(Delivery("m3", receiveCount: 4), CancellationToken.None);
 
             await dispatcher.DisposeAsync().AsTask().WaitAsync(Wait);
+            var third = await thirdSurfaced.Task.WaitAsync(Wait);
 
-            Assert.Equal(["m2"], surfaced.ToArray());
-            Assert.Contains(logger.Messages, message => message.Contains("Surfaced 1 via OnBackgroundFailure", StringComparison.Ordinal)
-                && message.Contains("1 could not be surfaced", StringComparison.Ordinal));
+            Assert.Equal(["m2", "m3"], surfaced.ToArray());
+            Assert.Contains(logger.Messages, message => message.Contains("lapsed with 2 already-deleted message(s) never handled", StringComparison.Ordinal));
 
             releaseFirst.TrySetResult();
-            var third = await thirdSurfaced.Task.WaitAsync(Wait);
+            await WaitUntilAsync(() => dispatcher.RunningCount == 0);
 
             Assert.Equal(4, third.ReceiveCount);
             Assert.IsType<OperationCanceledException>(third.Exception);

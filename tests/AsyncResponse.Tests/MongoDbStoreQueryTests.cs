@@ -59,16 +59,21 @@ public sealed class MongoDbStoreQueryTests
 
     /// <summary>
     /// Fenced renewal extends locked_until from the server clock, so a renewal can never be stamped
-    /// from a skewed app clock the way a client-side timestamp would be.
+    /// from a skewed app clock the way a client-side timestamp would be. It says how often the job counts as
+    /// attempted, and moves the document in the order of the claims only while the job's flow waits.
     /// </summary>
-    [Fact]
-    public void TransportRenewUpdate_ExtendsTheLeaseFromTheServerClock()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TransportRenewUpdate_ExtendsTheLeaseFromTheServerClock(bool onlyWaits)
     {
-        var rendered = MongoDbTransportStore.BuildRenewUpdate(TimeSpan.FromSeconds(30))
+        var rendered = MongoDbTransportStore.BuildRenewUpdate(TimeSpan.FromSeconds(30), attempts: 2, onlyWaits)
             .Render(TransportRenderArgs());
 
         var set = rendered.AsBsonArray[0]["$set"].AsBsonDocument;
         Assert.Equal(new BsonArray { "$$NOW", 30000d }, set["locked_until"]["$add"].AsBsonArray);
+        Assert.Equal(2, set["attempts"].AsInt32);
+        Assert.Equal(onlyWaits ? set["locked_until"] : null, set.GetValue("available_at", null));
     }
 
     [Fact]
@@ -96,14 +101,19 @@ public sealed class MongoDbStoreQueryTests
         var rendered = MongoDbTransportStore.BuildClaimUpdate(lockId, TimeSpan.FromSeconds(30))
             .Render(RenderArgsFor<BsonDocument>());
 
-        // attempts through $convert (onError/onNull 0), not a bare $add: a foreign producer's
-        // non-numeric attempts made the server-side update itself fail, so the document was never
-        // locked, stayed at the head of the claim order, and every claim of the queue failed.
+        // attempts through $convert (onError/onNull 0), not a bare $add: with a foreign producer's
+        // non-numeric attempts the server-side update itself would fail, the document would stay at the
+        // head of the claim order, and every claim of the queue would fail on it. And from 0 for a
+        // negative count, which would never reach its cap.
         var set = rendered.AsBsonArray[0]["$set"].AsBsonDocument;
         Assert.Equal(
             new BsonArray
             {
-                new BsonDocument("$convert", new BsonDocument { ["input"] = "$attempts", ["to"] = "int", ["onError"] = 0, ["onNull"] = 0 }),
+                new BsonDocument("$max", new BsonArray
+                {
+                    0,
+                    new BsonDocument("$convert", new BsonDocument { ["input"] = "$attempts", ["to"] = "int", ["onError"] = 0, ["onNull"] = 0 })
+                }),
                 1
             },
             set["attempts"]["$add"].AsBsonArray);
@@ -114,13 +124,14 @@ public sealed class MongoDbStoreQueryTests
     [Fact]
     public void TransportNakUpdate_ReleasesLockAndDelaysAvailability()
     {
-        var rendered = MongoDbTransportStore.BuildNakUpdate(TimeSpan.FromSeconds(5))
+        var rendered = MongoDbTransportStore.BuildNakUpdate(TimeSpan.FromSeconds(5), attempts: 2)
             .Render(TransportRenderArgs());
 
         var set = rendered.AsBsonArray[0]["$set"].AsBsonDocument;
         Assert.Equal(new BsonArray { "$$NOW", 5_000d }, set["available_at"]["$add"].AsBsonArray);
         Assert.Equal(BsonNull.Value, set["locked_until"]);
         Assert.Equal(BsonNull.Value, set["lock_id"]);
+        Assert.Equal(2, set["attempts"].AsInt32);
     }
 
     /// <summary>

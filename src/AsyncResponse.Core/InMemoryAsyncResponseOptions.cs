@@ -10,7 +10,7 @@ namespace AsyncResponse;
 // so tests exercise the same failure shape production sees — including these two policy knobs.
 public sealed class InMemoryAsyncResponseOptions : DurableAsyncResponseChannelOptions
 {
-    /// <summary>Runs the InMemoryAsyncResponseOptions operation.</summary>
+    /// <summary>Creates the options with their defaults.</summary>
     public InMemoryAsyncResponseOptions()
     {
         // Process-local recovery state is not durable (entries are lost on exit), so a short default
@@ -26,8 +26,9 @@ public sealed class InMemoryAsyncResponseOptions : DurableAsyncResponseChannelOp
     internal void Validate()
     {
         ValidateShared(nameof(InMemoryAsyncResponseOptions));
-        // RemoteStackTrace.Cap treats a non-positive cap as "no cap", so without this the bound
-        // on remote traces was silently disabled here while all five wire channels reject it.
+        // RemoteStackTrace.Cap treats a non-positive cap as "no cap", so without this the bound on
+        // remote traces would be silently disabled here, while all five wire channels reject such a
+        // value.
         if (MaxRemoteStackTraceLength < 0)
             throw new InvalidOperationException($"{nameof(InMemoryAsyncResponseOptions)}.{nameof(MaxRemoteStackTraceLength)} must not be negative.");
     }

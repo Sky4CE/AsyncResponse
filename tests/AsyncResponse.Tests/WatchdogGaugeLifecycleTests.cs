@@ -58,11 +58,12 @@ public sealed class WatchdogGaugeLifecycleTests
     }
 
     [Fact]
-    public async Task StoppedWatchdog_ReleasesTheGaugeHolder_SoGaugesReadZero()
+    public async Task StoppedWatchdog_ReleasesTheGaugeHolder_SoGaugesReportNothing()
     {
         // After the last host stops there is no live scan to attest; the still-registered gauges
-        // must read zero rather than exporting the disposed host's final snapshot (and keeping
-        // its stale-entry list GC-rooted) for process lifetime.
+        // must fall silent rather than export the disposed host's final snapshot (and keep its
+        // stale-entry list GC-rooted) for process lifetime. Silent and not zero: a zero would say
+        // that somebody has looked and found nothing.
         var state = new AsyncResponseWatchdogState();
         var watchdog = Build(state, Options(enabled: true), new FakeScanner(Entries(2)), new FakeProbe(1));
         await StartAndAwaitFirstSnapshotAsync(watchdog, state);
@@ -72,7 +73,7 @@ public sealed class WatchdogGaugeLifecycleTests
         await watchdog.StopAsync(CancellationToken.None);
         watchdog.Dispose();
 
-        Assert.Equal(0, ReadGauge("asyncresponse.recovery.outstanding"));
+        Assert.Null(ReadGauge("asyncresponse.recovery.outstanding"));
     }
 
     [Fact]
@@ -101,27 +102,31 @@ public sealed class WatchdogGaugeLifecycleTests
             second.Dispose();
         }
 
-        Assert.Equal(0, ReadGauge("asyncresponse.recovery.outstanding"));
+        Assert.Null(ReadGauge("asyncresponse.recovery.outstanding"));
     }
 
-    /// <summary>Reads the current value of one AsyncResponse observable gauge.</summary>
-    private static long ReadGauge(string instrumentName)
+    /// <summary>Reads the current value of one AsyncResponse observable gauge, or <c>null</c> when it reports none.</summary>
+    private static long? ReadGauge(string instrumentName)
     {
+        var registered = false;
         long? value = null;
         using var listener = new MeterListener
         {
             InstrumentPublished = (instrument, l) =>
             {
                 if (instrument.Meter.Name == AsyncResponseDiagnostics.MeterName && instrument.Name == instrumentName)
+                {
+                    registered = true;
                     l.EnableMeasurementEvents(instrument);
+                }
             }
         };
         listener.SetMeasurementEventCallback<long>((_, measurement, _, _) => value = measurement);
         listener.Start();
         listener.RecordObservableInstruments();
 
-        Assert.NotNull(value); // the gauge is registered once a watchdog begins scanning
-        return value!.Value;
+        Assert.True(registered); // the gauge is registered once a watchdog begins scanning
+        return value;
     }
 
     private static AsyncResponseWatchdog Build(

@@ -425,23 +425,20 @@ public sealed class Round69FlowHostStopTests
     }
 
     /// <summary>
-    /// A wait inside the trigger is not handed over: the next execution would find the outer step waiting
+    /// The timer of a trigger is not handed over: the next execution would find the outer step waiting
     /// for the answer to a request that has yet to be sent. The delivery is handed back, and the next
-    /// execution waits the rest out and sends the request. Before, it waited until the outer step's timeout.
+    /// execution waits the rest out and sends the request.
     /// </summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AWaitInsideATrigger_IsHandedBack_AndTheTriggerRunsAgain(bool forAnAnswer)
+    [Fact]
+    public async Task ATimerInsideATrigger_IsHandedBack_AndTheTriggerRunsAgain()
     {
         var world = await World.StartAsync();
-        world.Script.BeforeSending = forAnAnswer
-            ? static flow => flow.AwaitStepAsync<OperationResult>("clearance", _ => Task.CompletedTask, timeout: StepTimeout)
-            : static flow => flow.DelayAsync("cooling-off", TimeSpan.FromDays(1));
+        world.Script.BeforeSending = static flow => flow.DelayAsync("cooling-off", TimeSpan.FromSeconds(10));
         await using (var process = world.Deploy())
         {
             var delivery = process.DeliverAsync();
             await world.WaitingStepAsync();
+            await WaitForArmedTimerAsync(world.Clock, TimeSpan.FromSeconds(10));
             process.StopAndLetTheMomentPass();
             await EndsAsync(delivery);
             Assert.IsType<DurableFlowInterruptedException>(await Record.ExceptionAsync(() => delivery));
@@ -452,10 +449,8 @@ public sealed class Round69FlowHostStopTests
         await using var next = world.Deploy();
         var redelivery = next.DeliverAsync();
         await world.WaitingStepAsync();
-        if (forAnAnswer)
-            await next.AnswerAsync("cleared", "clearance");
-        else
-            world.Clock.Advance(TimeSpan.FromDays(1));
+        await WaitForArmedTimerAsync(world.Clock, TimeSpan.FromSeconds(10));
+        world.Clock.Advance(TimeSpan.FromSeconds(10));
         await world.WaitingStepAsync();
         Assert.Equal(1, world.Script.Sent);
         await next.AnswerAsync("approved");

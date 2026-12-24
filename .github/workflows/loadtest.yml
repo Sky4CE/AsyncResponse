@@ -6,8 +6,6 @@ name: Load test
 # rabbitmq/redis/nats/postgresql/sqlserver/kafka/sqs/mongodb/recovery profiles. Extra CLI args and
 # AppHost env overrides keep workflow_dispatch below GitHub's 25-input limit as new transports/channels
 # are added.
-# It is Docker-backed, so it shares a concurrency group with the benchmarks workflow to avoid racing
-# on the gh-pages history.
 on:
   push:
     branches: [main]
@@ -37,9 +35,10 @@ on:
         description: 'Optional KEY=VALUE Aspire SUT env overrides, newline or shell-space separated'
         default: ''
 
-# github-action-benchmark commits the results history to gh-pages.
+# The measuring job runs code from many packages and containers, so its token can only read. Only `publish`,
+# which runs none of it, can write.
 permissions:
-  contents: write
+  contents: read
 
 # Of the pushes that wait, only the newest runs: it contains the older ones. A manual run has a group
 # of its own and is never dropped.
@@ -51,14 +50,10 @@ jobs:
   loadtest:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # `queue: max`, as in the benchmarks workflow and the coverage job of ci.yml: without it, the second
-    # one to wait cancels the first, and an evicted coverage job leaves the CI run "cancelled".
-    concurrency:
-      group: benchmark-publish
-      cancel-in-progress: false
-      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -156,12 +151,60 @@ jobs:
 
           dotnet run -c Release --project benchmarks/AsyncResponse.LoadTests -- "${args[@]}"
 
+      - name: Upload NBomber report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          retention-days: 14
+          name: nbomber-report
+          path: nbomber-report/**
+
+      - name: Upload chart data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          retention-days: 14
+          name: loadtest-charts
+          overwrite: true
+          path: |
+            loadtest.bigger.json
+            loadtest.smaller.json
+          if-no-files-found: error
+
+  publish:
+    needs: loadtest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # github-action-benchmark commits the results history to gh-pages. It gets the token as an input, and
+    # nothing else in this job needs it.
+    permissions:
+      contents: write
+    # Shared with the publishing jobs of the benchmarks workflow and of ci.yml, so that they never race on the
+    # gh-pages history. `queue: max` in all three: without it, the second one to wait cancels the first, and
+    # an evicted coverage job leaves the CI run "cancelled".
+    concurrency:
+      group: benchmark-publish
+      cancel-in-progress: false
+      queue: max
+    steps:
+      # The action switches this working copy to gh-pages and back.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Into a folder of its own: unpacked over the working copy, a file from the measuring job could become a
+      # git hook that runs next to the token.
+      - name: Download chart data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: loadtest-charts
+          path: results
+
       - name: Publish load-test throughput (bigger is better)
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: AsyncResponse Load test - throughput
           tool: customBiggerIsBetter
-          output-file-path: loadtest.bigger.json
+          output-file-path: results/loadtest.bigger.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
           gh-pages-branch: gh-pages
@@ -186,7 +229,7 @@ jobs:
         with:
           name: AsyncResponse Load test - latency
           tool: customSmallerIsBetter
-          output-file-path: loadtest.smaller.json
+          output-file-path: results/loadtest.smaller.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
           gh-pages-branch: gh-pages
@@ -196,11 +239,3 @@ jobs:
           comment-on-alert: false
           fail-on-alert: false
           summary-always: true
-
-      - name: Upload NBomber report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          retention-days: 14
-          name: nbomber-report
-          path: nbomber-report/**

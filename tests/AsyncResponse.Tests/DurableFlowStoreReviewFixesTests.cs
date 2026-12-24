@@ -36,18 +36,16 @@ public sealed class DurableFlowStoreReviewFixesTests
     // ---------------------------------------------------------------------------------------
 
     [Fact]
-    public void SqlServerStore_EveryRowCountedStatement_TurnsNocountOffForItself()
+    public void SqlServerStore_EveryRowCountedStatement_AsksTheServerForItsCount()
     {
-        // Regression: with NOCOUNT on by default (`sp_configure 'user options', 512`, re-applied to
-        // every pooled connection by sp_reset_connection) ExecuteNonQuery returns -1. The store
-        // decides create, checkpoint, lease and delete from `> 0`, so every create read as "exists",
-        // every checkpoint as a lost revision race and every acquire as contended although it took
-        // the lease — flows churned through lease contention into the dead-letter queue. Every
-        // statement whose count the store reads now turns the count back on for itself.
+        // With NOCOUNT on by default (`sp_configure 'user options', 512`, re-applied to every pooled
+        // connection by sp_reset_connection) ExecuteNonQuery returns -1, and with a trigger on the
+        // table it returns the trigger's rows too. The store decides create, checkpoint, lease and
+        // delete from the count, so it asks the server, right behind the statement.
         var store = new SqlServerFlowStateStore(Options.Create(new SqlServerDurableFlowOptions { ConnectionString = "Server=unused" }));
 
         foreach (var sql in new[] { store.CreateSql, store.UpdateSql, store.DeleteSql, store.PruneSql, store.LeaseSql(acquire: true), store.LeaseSql(acquire: false) })
-            Assert.StartsWith("SET NOCOUNT OFF;", sql, StringComparison.Ordinal);
+            Assert.Matches(@"(MERGE|UPDATE|DELETE)\b[^;]*;\s*SELECT @@ROWCOUNT;", sql);
     }
 
     [Fact]

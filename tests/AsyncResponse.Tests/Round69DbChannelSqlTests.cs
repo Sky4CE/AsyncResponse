@@ -1362,8 +1362,9 @@ public sealed class Round69DbChannelSqlTests
     }
 
     /// <summary>
-    /// SQL Server joined a heartbeat of many waiters to a scan of the whole subscriber table, and under
-    /// HOLDLOCK a scan locks every row of every host. A loop join reads the statement's own rows.
+    /// SQL Server joins a heartbeat of many waiters to a scan of the whole subscriber table if it is left to
+    /// choose, and such a scan waits for every row another host is writing. A loop join reads the
+    /// statement's own rows.
     /// </summary>
     [Fact]
     public async Task SqlServer_TheHeartbeat_ReadsItsOwnRowsOnly()

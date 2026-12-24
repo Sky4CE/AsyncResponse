@@ -217,7 +217,7 @@ public static class ProviderMatrix
 /// build a cell whose backend is missing throws with the backend named, which is the signal that a
 /// cell landed in the wrong shard.
 /// </summary>
-public sealed class MatrixBackends
+public sealed record MatrixBackends
 {
     public string? Redis { get; init; }
     public string? Nats { get; init; }
@@ -268,6 +268,15 @@ public sealed class MatrixNames(MatrixCell cell, string? discriminator = null)
           Convert.ToHexString(
               System.Security.Cryptography.SHA256.HashData(
                   System.Text.Encoding.UTF8.GetBytes(discriminator)), 0, 3).ToLowerInvariant();
+
+    /// <summary>What every name here contains.</summary>
+    internal string Token => _token;
+
+    /// <summary>
+    /// Whether a host has created the EF Core store's table. That store runs no DDL, so the first of the hosts
+    /// that share these names creates it for all of them.
+    /// </summary>
+    internal bool HasEFCoreTable { get; set; }
 
     /// <summary>PostgreSQL/SQL Server schema for the channel's tables. Well inside the 63-byte limit.</summary>
     public string ChannelSchema => $"armc_{_token}";

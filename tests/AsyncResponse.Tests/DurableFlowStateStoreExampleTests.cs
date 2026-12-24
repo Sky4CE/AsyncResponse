@@ -345,7 +345,7 @@ public sealed class DurableFlowStateStoreExampleTests
                 (_, builder) => builder.WithSqliteDurableFlows(options =>
                 {
                     ConfigureCommonOptions(options);
-                    options.ConnectionString = "Data Source=:memory:";
+                    options.ConnectionString = "Data Source=unused;Mode=Memory;Cache=Shared";
                     options.AutoCreateSchema = false;
                 })
             },

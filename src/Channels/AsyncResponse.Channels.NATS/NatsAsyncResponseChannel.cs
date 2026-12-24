@@ -72,13 +72,13 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
 
     /// <summary>
     /// Reports — once per channel — a wait that outlives its own registration. The registration is
-    /// saved once and never refreshed, and the KV bucket's <c>MaxAge</c> (= RecoveryStateExpiry,
-    /// fixed when the bucket was created) removes it then whatever expiry it carries, so the tail
-    /// of a longer wait has no recovery: a response landing there after the waiter's process died
-    /// finds no registration and is acknowledged and dropped. Warned rather than refused: a live
-    /// waiter still receives its response, and refusing broke durable-flow steps whose own timeout
-    /// (DefaultStepTimeout, an explicit step timeout) is longer than the expiry — they ran before,
-    /// losing only recovery of their tail.
+    /// saved once and never refreshed, and the KV bucket's <c>MaxAge</c> (= RecoveryStateExpiry, fixed
+    /// when the bucket was created) removes it then whatever expiry it carries, so the tail of a longer
+    /// wait has no recovery: a response landing there after the waiter's process died finds no
+    /// registration and is acknowledged and dropped. Warned rather than refused: a live waiter still
+    /// receives its response, and a refusal would break durable-flow steps whose own timeout
+    /// (DefaultStepTimeout, an explicit step timeout) is longer than the expiry, although only the
+    /// recovery of their tail is at stake.
     /// </summary>
     private void WarnIfWaitOutlivesRegistration(TimeSpan timeout)
     {
@@ -104,6 +104,21 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
     /// </summary>
     async Task IResponseChannelStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
     {
+        if (_client.IsDeafToItself)
+        {
+            throw new InvalidOperationException(
+                "NatsOpts.Echo is false on the connection that the NATS channel uses, so the server keeps the responses this process publishes from its own waiters: it reports that nobody listens, and the recovery callback runs beside the live waiter. " +
+                "Leave Echo at true, its default, and give code that needs false a connection of its own.");
+        }
+
+        if (_client.InboxPrefix is { Length: > 0 } prefix && !prefix.StartsWith("_INBOX", StringComparison.Ordinal))
+        {
+            SafeLog.Try((Logger: _logger, Prefix: prefix), static state => state.Logger.LogWarning(
+                "The connection that the NATS channel uses has the InboxPrefix {InboxPrefix}. Hosts of this application whose connections have another one do not take it for an inbox, and do not acknowledge the responses that this host publishes: " +
+                "each takes DeliveryConfirmationTimeout and up to 2 more seconds, and counts as delivered without a proof. Let the prefix begin with _INBOX_, for example _INBOX_worker. This does not matter when every host has this very prefix.",
+                state.Prefix));
+        }
+
         NatsSubjectCapture? capture;
         try
         {
@@ -126,6 +141,25 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             $"JetStream stream '{found.Stream}' captures '{found.Subject}' and with it the NATS channel's response subjects '{_options.SubjectPrefix}.response.>'. " +
             "It stores every response and answers in place of the waiters, so responses whose waiter is gone cannot be recovered. " +
             $"Take these subjects out of the stream, or give the channel a {nameof(NatsAsyncResponseChannelOptions)}.{nameof(NatsAsyncResponseChannelOptions.SubjectPrefix)} that no stream captures.");
+    }
+
+    private readonly Throttle _endedSubscriptions = new(TimeSpan.FromMinutes(1));
+
+    /// <summary>
+    /// For a wait whose subscription the server has ended (its permission was withdrawn, or is missing since a
+    /// reconnect), and which has callbacks. Its request has been sent, so it does not fail: that would delete the
+    /// registration, and make a flow undo the step or send the request again. The response is recovered instead.
+    /// </summary>
+    private void ReportEndedSubscription(string correlationId, Exception refusal)
+    {
+        if (!_endedSubscriptions.TryPass())
+            return;
+
+        SafeLog.Try((Logger: _logger, Refusal: refusal.Message, CorrelationId: correlationId), static state => state.Logger.LogError(
+            "{Refusal} The server has ended the subscription of a wait (correlationId {CorrelationId}), so this process does not hear its response any more. The wait goes on, and whoever publishes the response recovers it through the wait's callbacks. " +
+            "Reported once a minute, for all waits.",
+            state.Refusal,
+            state.CorrelationId));
     }
 
     // The correlation ids that WarnNobodyAcknowledged has named. Forgotten all at once when there are
@@ -154,6 +188,9 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
     /// <summary>Longest excerpt of a remote failure message copied into the wait span's status.</summary>
     private const int MaxRemoteFailureStatusLength = 256;
 
+    /// <summary>The longest wait for one round trip to the server when a wait is handed over.</summary>
+    private static readonly TimeSpan LongestDrain = TimeSpan.FromSeconds(2);
+
     // ---------------------------------------------------------------------------------------
     // IAsyncResponseSubscriber / IRecoverableAsyncResponseSubscriber
 
@@ -175,8 +212,8 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
 
     /// <summary>
     /// The public <c>ResponseTask</c> surface: internal loop-fault settlements are marked with
-    /// <see cref="NatsConsumeLoopException"/> so registration can abort atomically, but callers
-    /// observe the original exception exactly as before.
+    /// <see cref="NatsConsumeLoopException"/> so registration can abort atomically, but callers observe
+    /// the original exception.
     /// </summary>
     private static async Task<T> UnwrapConsumeLoopFaults<T>(Task<T> task) where T : IAsyncResponsePayload
     {
@@ -223,10 +260,10 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         // anyway. Timing out routes the flow through its normal failure handling instead of
         // leaving it stuck forever.
         timeout ??= _options.DefaultTimeout ?? _options.RecoveryStateExpiry;
-        // BEFORE any side effect: an unsupported resolved timeout (non-positive, or past the
-        // ~49.7-day BCL timer ceiling) used to throw only at timer arming — after the
-        // subscription and recovery state existed, leaking both — and zero used to slip through
-        // on some channels entirely, insta-timing-out a fully registered waiter.
+        // BEFORE any side effect: an unsupported resolved timeout (non-positive, or past the ~49.7-day
+        // BCL timer ceiling) would otherwise surface only when the timer is armed, after the
+        // subscription and the recovery state exist, and leak both. A zero would time out a fully
+        // registered waiter at once.
         AsyncResponseChannelOptions.EnsureWaiterTimeoutSupported(timeout.Value);
         WarnIfWaitOutlivesRegistration(timeout.Value);
 
@@ -259,11 +296,11 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         INatsChannelSubscription? subscription = null;
 
         // The subscription's lifetime, deliberately NOT the timeout source: NATS.Net ends a
-        // subscription the moment its subscribe token is cancelled, so a subscription bound to
-        // the timeout lost its server-side interest at CancelAfter — before the drain below had
-        // deleted the recovery registration. A publish landing in that window saw "no responders,
-        // registration present" and fired a recovery callback while the waiter reported a
-        // timeout. Cancelled only as the teardown backstop.
+        // subscription the moment its subscribe token is cancelled, so a subscription bound to the
+        // timeout would lose its server-side interest at CancelAfter — before the drain below has
+        // deleted the recovery registration. A publish landing in that window would see "no responders,
+        // registration present" and run a recovery callback while the waiter reports a timeout.
+        // Cancelled only as the teardown backstop.
         var subscriptionLifetime = new CancellationTokenSource();
 
         // -------------------------------------------------------------------------
@@ -283,14 +320,13 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         Task? streamEndTask = null;
         var consumeLoop = Task.CompletedTask;
 
-        // The ONE place the server-side subscription is disposed — the drain and the latched
-        // cleanup both need the stream ended (whichever runs first), and having each dispose it
-        // independently doubled the teardown for no benefit. TASK-latched and NEVER-faulting:
-        // its failure is logged here exactly once, no matter how many latched callers observe
-        // the task — and a caller that abandoned its bounded wait still gets the late outcome
-        // recorded instead of it dying as a TaskScheduler.UnobservedTaskException. Callers read
-        // "completed with subscriptionTornDown false" as teardown failure and backstop-cancel
-        // (the cleanup core's finally, safe only after the timeout registration is gone).
+        // The ONE place the server-side subscription is disposed: the drain and the latched cleanup
+        // both need the stream ended (whichever runs first), and one teardown serves both. TASK-latched
+        // and NEVER-faulting: its failure is logged here exactly once, no matter how many latched
+        // callers observe the task — and a caller that abandoned its bounded wait still gets the late
+        // outcome recorded instead of it dying as a TaskScheduler.UnobservedTaskException. Callers read
+        // "completed with subscriptionTornDown false" as teardown failure and backstop-cancel (the
+        // cleanup core's finally, safe only after the timeout registration is gone).
         Task EndStreamOnce()
         {
             lock (streamEndGate)
@@ -306,7 +342,12 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
 
             try
             {
-                await subscription.DisposeAsync().ConfigureAwait(false);
+                // Handed over, the wait goes on elsewhere. A response that the server had sent here before it read the
+                // UNSUB counts as delivered with its publisher, so it is still waited for.
+                if (Volatile.Read(ref recoveryKept) != 0)
+                    await subscription.DrainAsync(_options.DisposalDrainTimeout / 2 < LongestDrain ? _options.DisposalDrainTimeout / 2 : LongestDrain).ConfigureAwait(false);
+                else
+                    await subscription.DisposeAsync().ConfigureAwait(false);
                 subscriptionTornDown = true;
                 SafeLog.Try((_logger, subject), static state => state._logger.LogDebug("Unsubscribed from subject {Subject}.", state.subject));
             }
@@ -316,13 +357,13 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             }
         }
 
-        // Task-latched so EVERY caller completes only when the one real cleanup has finished —
-        // the previous fire-once int latch let a second caller (a disposing waiter racing the
-        // timeout) return before the task was settled. The core itself never waits on the consume
-        // loop: draining happens BEFORE the latch (DrainThenCleanupAsync), because the loop's own
-        // finally also enters this latch — a join inside the core would make the loop await a core
-        // that is joining the loop. answered: a delivery ended the wait, so its registration goes
-        // even where the wait was being given up with recovery kept.
+        // Task-latched so EVERY caller completes only when the one real cleanup has finished: a
+        // fire-once int latch would let a second caller (a disposing waiter racing the timeout) return
+        // before the task is settled. The core itself never waits on the consume loop: draining happens
+        // BEFORE the latch (DrainThenCleanupAsync), because the loop's own finally also enters this
+        // latch — a join inside the core would make the loop await a core that is joining the loop.
+        // answered: a delivery ended the wait, so its registration goes even where the wait was being
+        // given up with recovery kept.
         ValueTask CleanupOnceAsync(bool answered = false)
         {
             Task task;
@@ -334,24 +375,23 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             return task.IsCompletedSuccessfully ? ValueTask.CompletedTask : new ValueTask(task);
         }
 
-        // Dispose-path cleanup: DRAINS the in-flight delivery before settling. The consume loop
-        // may be mid Until-predicate holding a claimed terminal message; ending the stream and
-        // joining the loop guarantees that by the time the latched core cancels, the task is
-        // either settled by that delivery or genuinely undelivered. Never called from the loop
-        // itself — loop-invoked cleanup uses CleanupOnceAsync directly, its task already settled
-        // by the terminal dispatch.
+        // Dispose-path cleanup: DRAINS the in-flight delivery before settling. The consume loop may be
+        // mid Until-predicate holding a terminal message it has acknowledged; ending the stream and
+        // joining the loop guarantees that by the time the latched core cancels, the task is either
+        // settled by that delivery or genuinely undelivered. Never called from the loop itself —
+        // loop-invoked cleanup uses CleanupOnceAsync directly, its task already settled by the terminal
+        // dispatch.
         //
-        // One DisposalDrainTimeout budget covers BOTH steps — a wedged client library can hang
-        // the subscription dispose just as a wedged Until predicate can hang the loop join. The
-        // core's cancel is only truthful once the JOIN below has proven the loop ended; any
-        // drain outcome short of that — budget lapse, anything unforeseen — leaves a delivery
-        // possibly mid-predicate holding a message already consumed from the stream, and
-        // "canceled" would tell a re-attaching caller nothing was delivered. Those paths fault
-        // the task with the explicit indeterminate contract instead (routing durable flows to a
-        // fresh idempotent restart) and cancel the subscription token so the loop still ends
-        // once the predicate returns. (A teardown FAILURE no longer throws — the latched
-        // teardown logs it and leaves subscriptionTornDown false — so it backstop-cancels and
-        // still proves settlement through the join.)
+        // One DisposalDrainTimeout budget covers BOTH steps — a wedged client library can hang the
+        // subscription dispose just as a wedged Until predicate can hang the loop join. The core's
+        // cancel is only truthful once the JOIN below has proven the loop ended; any drain outcome
+        // short of that — budget lapse, anything unforeseen — leaves a delivery possibly mid-predicate
+        // holding a message already consumed from the stream, and "canceled" would tell a re-attaching
+        // caller nothing was delivered. Those paths fault the task with the explicit indeterminate
+        // contract instead (routing durable flows to a fresh idempotent restart) and cancel the
+        // subscription token so the loop still ends once the predicate returns. (A teardown FAILURE
+        // does not throw: the latched teardown logs it and leaves subscriptionTornDown false, so the
+        // drain backstop-cancels and still proves settlement through the join.)
         //
         // waiterHandedOut is false only on the two registration-failure paths: no waiter was ever
         // returned, so nothing observes the task. There a lapse must not fault it indeterminate —
@@ -368,24 +408,26 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                 {
                     using var budget = new CancellationTokenSource(drainTimeout);
 
-                    // Delete the recovery registration FIRST, while the subscription is still
-                    // live — the same "delete before unsubscribe" order the cleanup core keeps,
-                    // for the same reason. This drain ends the stream before the core runs, so
-                    // leaving the delete to the core reopened the window on the timeout and
-                    // dispose paths: a publish landing after the UNSUB but before the delete saw
-                    // "no responders, registration present" and fired a recovery callback while
-                    // this waiter reported a timeout (or was cancelled). A response landing now
-                    // reaches the live subscription instead. Inside the drain budget: during an
-                    // outage the KV delete waits for the connection to come back, and awaited
-                    // unbounded it held a timed-out waiter's ResponseTask pending for the whole
-                    // outage. On a lapse registrationDeleted stays unset, and the cleanup core
-                    // waits a bounded while more on THIS attempt — never a second delete beside
-                    // it — after the waiter is settled, before the stream ends (the attempt never
-                    // faults: it logs its own failure). A second drain — a dispose arriving while
-                    // the timeout's drain still waits here, with cleanup not yet started — joins
-                    // the same attempt too (see DeleteRegistrationOnceAsync). Not deleted at all
-                    // when recovery is kept: a publish landing after the UNSUB is meant to find it.
-                    // Nor here when nobody is to wait for it: the cleanup core issues it then.
+                    // Delete the recovery registration FIRST, while the subscription is still live —
+                    // the same "delete before unsubscribe" order the cleanup core keeps, for the same
+                    // reason. This drain ends the stream before the core runs, so a delete left to the
+                    // core would come after the UNSUB: a publish landing in between would see "no
+                    // responders, registration present" and run a recovery callback while this waiter
+                    // reports a timeout (or is cancelled). In this order the response reaches the live
+                    // subscription instead.
+                    //
+                    // Inside the drain budget: during an outage the KV delete waits for the connection
+                    // to come back, and awaited unbounded it would hold a timed-out waiter's
+                    // ResponseTask pending for the whole outage. On a lapse registrationDeleted stays
+                    // unset, and the cleanup core waits a bounded while more on THIS attempt — never a
+                    // second delete beside it — after the waiter is settled, before the stream ends
+                    // (the attempt never faults: it logs its own failure). A second drain — a dispose
+                    // arriving while the timeout's drain still waits here, with cleanup not yet started
+                    // — joins the same attempt too (see DeleteRegistrationOnceAsync).
+                    //
+                    // Not deleted at all when recovery is kept: a publish landing after the UNSUB is
+                    // meant to find it. Nor here when nobody is to wait for it: the cleanup core issues
+                    // it then.
                     if (Volatile.Read(ref recoveryKept) == 0 && Volatile.Read(ref deleteUnawaited) == 0)
                     {
                         var deleteAttempt = DeleteRegistrationOnceAsync();
@@ -393,18 +435,18 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                     }
 
                     // ONE budget for the whole disposal: the latched cleanup below skips its own
-                    // teardown wait when a drain already spent this budget on the same latched
-                    // teardown task — a second full wait there made disposal cost double the
-                    // configured DisposalDrainTimeout.
+                    // teardown wait when a drain already spent this budget on the same latched teardown
+                    // task — a second full wait there would make disposal take double the configured
+                    // DisposalDrainTimeout.
                     Volatile.Write(ref teardownBudgetSpent, 1);
                     streamEndStarted = true;
                     await EndStreamOnce().WaitAsync(budget.Token).ConfigureAwait(false);
 
                     // A failed teardown surfaces as "completed, subscriptionTornDown false" (the
                     // latched core logged it): backstop-cancel so the loop still ends, then FALL
-                    // THROUGH to the join — a failed teardown proves nothing about a delivery
-                    // mid-predicate, and skipping the join here let cleanup cancel a response the
-                    // stream had already handed over.
+                    // THROUGH to the join. A failed teardown proves nothing about a delivery
+                    // mid-predicate, and without the join the cleanup could cancel a response the
+                    // stream has already handed over.
                     if (!subscriptionTornDown && subscription is not null)
                         await DisarmThenCancelSubscriptionTokenAsync().ConfigureAwait(false);
 
@@ -461,12 +503,11 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                 }
             }
 
-            // Settle AFTER the drain, never before it. The consume loop may already hold a message
-            // the subscription received — the publisher was told "delivered", so it exists nowhere
-            // else. Faulting first let a timeout beat that in-flight delivery and report a consumed
-            // response as a timeout; TrySet loses here if the delivery won, which is the whole
-            // point. (A lapsed drain budget has already faulted the task as indeterminate above,
-            // and TrySet is a no-op behind it.)
+            // Settle AFTER the drain, never before it. The consume loop may already hold a message the
+            // subscription received — the publisher was told "delivered", so it exists nowhere else.
+            // Faulted first, a timeout could beat that in-flight delivery and report a consumed
+            // response as a timeout; here TrySet loses if the delivery won. (A lapsed drain budget has
+            // already faulted the task as indeterminate above, and TrySet is a no-op behind it.)
             if (terminalIfUndelivered is not null && tcs.TrySetException(terminalIfUndelivered))
                 onTerminalSettled?.Invoke();
 
@@ -530,11 +571,10 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
 
         // At most ONE registration delete in flight, whichever path asks — the timeout's drain, a
         // dispose's drain that overlaps it (the drain is not latched: cleanupStarted stays 0 for as
-        // long as the first one waits on its delete), and the cleanup core all join the attempt
-        // already running. The overlap used to issue a second KV delete beside the first: one
-        // more round trip parked on the connection per disposal during an outage. An attempt that
-        // completed without deleting may be retried by the next caller; a delete that succeeded
-        // is never repeated.
+        // long as the first one waits on its delete), and the cleanup core all join the attempt already
+        // running. A second KV delete beside the first would park one more round trip on the connection
+        // per disposal during an outage. An attempt that completed without deleting may be retried by
+        // the next caller; a delete that succeeded is never repeated.
         Task DeleteRegistrationOnceAsync()
         {
             while (true)
@@ -583,13 +623,13 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                 // late or duplicate terminal message is droppable; a resurrected recovery callback
                 // is not. (A drain that preceded this core already deleted it, the same way.)
                 //
-                // Bounded: during a NATS outage the KV delete waits for the connection to come
-                // back, and awaited unbounded here it held every disposing waiter — a flow step
-                // holding its delivery and lease among them — for the whole outage. A drain whose
-                // delete is still in flight is waited on, never duplicated; past the bound the
-                // teardown goes ahead (the ordering is moot while disconnected: the server has
-                // already dropped this client's interest), the abandoned attempt logs its own
-                // outcome, and the entry's TTL plus the recovery watchdog back it.
+                // Bounded: during a NATS outage the KV delete waits for the connection to come back,
+                // and awaited unbounded here it would hold every disposing waiter — a flow step holding
+                // its delivery and lease among them — for the whole outage. A drain whose delete is
+                // still in flight is waited on, never duplicated; past the bound the teardown goes
+                // ahead (the ordering is moot while disconnected: the server has already dropped this
+                // client's interest), the abandoned attempt logs its own outcome, and the entry's TTL
+                // plus the recovery watchdog back it.
                 if (Volatile.Read(ref registrationDeleted) == 0 && (answered || Volatile.Read(ref recoveryKept) == 0))
                 {
                     var deletion = DeleteRegistrationOnceAsync();
@@ -607,26 +647,26 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                     }
                 }
 
-                // End the stream if the drain has not already — dispatch-triggered cleanup (a
-                // terminal delivery, a loop fault) reaches here without a drain. The task-latch
-                // keeps the teardown single no matter which path got here first. Bounded like the
-                // drain: this latched core is what a disposing waiter awaits when terminal
-                // delivery started cleanup first (the drain skips itself on cleanupStarted), so
-                // an unbudgeted teardown here let a wedged client library hold DisposeAsync
-                // hostage past DisposalDrainTimeout. On the bound lapsing, the catch below logs
-                // and the finally's backstop cancel still ends the consume loop; the abandoned
-                // teardown task never faults (it logs its own late outcome). When a DRAIN
-                // preceded this core, it already spent that budget on this same latched task —
-                // waiting a second one here made disposal cost double the configured bound, so
-                // the wait is skipped (the teardown is running and self-logging regardless).
+                // End the stream if the drain has not already — dispatch-triggered cleanup (a terminal
+                // delivery, a loop fault) reaches here without a drain. The task-latch keeps the
+                // teardown single no matter which path got here first.
+                //
+                // Bounded like the drain: this latched core is what a disposing waiter awaits when
+                // terminal delivery started cleanup first (the drain skips itself on cleanupStarted),
+                // so without a budget a wedged client library would hold DisposeAsync hostage past
+                // DisposalDrainTimeout. On the bound lapsing, the catch below logs and the finally's
+                // backstop cancel still ends the consume loop; the abandoned teardown task never faults
+                // (it logs its own late outcome). A DRAIN that preceded this core has already spent
+                // that budget on this same latched task: a second wait would double the configured
+                // bound, so it is skipped (the teardown is running and self-logging regardless).
                 if (Volatile.Read(ref teardownBudgetSpent) == 0)
                 {
                     var teardown = EndStreamOnce();
 
-                    // The delete above can spend the whole budget (an outage): the teardown is
-                    // started all the same and logs its own outcome, and the finally's backstop
-                    // cancel ends the consume loop. Waiting on the spent budget threw at once and
-                    // logged every waiter disposed during the outage as a cleanup Error.
+                    // The delete above can spend the whole budget (an outage): the teardown is started
+                    // all the same and logs its own outcome, and the finally's backstop cancel ends the
+                    // consume loop. A wait on the spent budget would throw at once and log every waiter
+                    // disposed during the outage as a cleanup Error.
                     if (!coreBudget.IsCancellationRequested)
                         await teardown.WaitAsync(coreBudget.Token).ConfigureAwait(false);
                 }
@@ -786,9 +826,9 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                     // Ack first so the publisher's request resolves quickly (delivery/liveness
                     // confirmed) even if processing the payload is slow — but never WAIT on it: the
                     // reply is a publish, and while the connection is reconnecting it waits for the
-                    // reconnect. Awaited here, a response already received sat behind the outage,
-                    // the waiter timed out (indeterminate), and the response was then processed
-                    // into an already-settled wait and dropped. A failed ack must not abort the wait.
+                    // reconnect. Awaited here, a response already received would sit behind the outage
+                    // until the waiter times out (indeterminate), and would then be processed into an
+                    // already-settled wait and dropped. A failed ack must not abort the wait.
                     AcknowledgeWithoutWaiting(message);
 
                     // Past an overload fault the wait is settled as indeterminate: what is still
@@ -803,18 +843,18 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             catch (Exception ex)
             {
                 // Every log line on this path goes through SafeLog: a throwing logging provider here
-                // ended the loop before it failed the waiter, so a dead subscription surfaced only
-                // at the timeout, as indeterminate.
+                // would end the loop before it fails the waiter, and a dead subscription would surface
+                // only at the timeout, as indeterminate.
                 SafeLog.Try(() => _logger.LogError(ex, "Response subscription loop failed for subject {Subject}.", subject));
                 AsyncResponseDiagnostics.SetError(activity, ex);
-                // The settlement itself carries its source: a loop death is a TRANSPORT failure,
-                // not a delivered response, and the registration path must tell the two kinds of
-                // faulted task apart ATOMICALLY — a side-band flag raced the settlement in both
-                // directions (set-then-lose aborted a registration whose response had already
-                // been delivered; set-after-win left a window that returned a dead waiter). Only
-                // a loop fault that actually WINS the settlement marks the task; a fault that
-                // loses to a terminal payload changes nothing. The wrapper never escapes: the
-                // public ResponseTask unwraps it back to the original exception.
+                // The settlement itself carries its source: a loop death is a TRANSPORT failure, not a
+                // delivered response, and the registration path must tell the two kinds of faulted task
+                // apart ATOMICALLY. A side-band flag would race the settlement in both directions: set
+                // before a settlement that then loses, it aborts a registration whose response has been
+                // delivered; set after one that wins, it leaves a window that returns a dead waiter.
+                // Only a loop fault that actually WINS the settlement marks the task; a fault that
+                // loses to a terminal payload changes nothing. The wrapper never escapes: the public
+                // ResponseTask unwraps it back to the original exception.
                 if (!tcs.TrySetException(new NatsConsumeLoopException(ex)))
                     SafeLog.Try(() => _logger.LogWarning(ex, "TaskCompletionSource already completed for correlationId {CorrelationId}.", correlationId));
                 await CleanupOnceAsync().ConfigureAwait(false);
@@ -867,10 +907,9 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             {
                 try
                 {
-                    // Guarded (Redis parity): a throwing logging provider here skipped the drain
-                    // below, and a waiter whose timeout never settles it waits forever.
                     // Reported only once the timeout actually wins the settle (Redis parity): a
-                    // delivery mid-predicate can still win inside the drain.
+                    // delivery mid-predicate can still win inside the drain. Guarded: a throwing
+                    // logging provider would skip the cleanup that follows the settle.
                     await DrainThenCleanupAsync(
                         new TimeoutException($"Timed out waiting for response for correlationId {correlationId}."),
                         onTerminalSettled: () =>
@@ -896,18 +935,21 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             => tcs.Task.IsCompletedSuccessfully
                || (tcs.Task.IsFaulted && tcs.Task.Exception!.InnerException is not (NatsConsumeLoopException or AsyncResponseIndeterminateDeliveryException));
 
+        NatsConsumeLoopException? LoopFault()
+            => tcs.Task.IsFaulted ? tcs.Task.Exception!.InnerException as NatsConsumeLoopException : null;
+
         void LogSettledRegistrationFailure(Exception ex)
             => SafeLog.Try(() => _logger.LogWarning(ex,
                 "Registration step failed after a delivery settled correlationId {CorrelationId}; returning the completed waiter.",
                 correlationId));
 
-        // Registration budget: the resolved waiter timeout. While the NATS connection is
-        // reconnecting, subscribe, flush and the KV save all wait for it to reopen (NATS.Net
-        // retries the reconnect forever) and the waiter timeout is only armed AFTER registration
-        // — so an outage held CreateResponseWaiter for its whole duration, past any caller budget.
-        // The subscribe is NOT handed this token: NATS.Net binds a subscribe token to the
-        // subscription's lifetime, so a registration token there would end the live subscription
-        // the moment the budget lapsed. It is bounded from outside instead.
+        // Registration budget: the resolved waiter timeout. While the NATS connection is reconnecting,
+        // subscribe, flush and the KV save all wait for it to reopen (NATS.Net retries the reconnect
+        // forever), and the waiter timeout is only armed AFTER registration: without a budget an outage
+        // would hold CreateResponseWaiter for its whole duration. The subscribe is NOT handed this
+        // token: NATS.Net binds a subscribe token to the subscription's lifetime, so a registration
+        // token there would end the live subscription the moment the budget lapsed. It is bounded from
+        // outside instead.
         var lifetimeToken = subscriptionLifetime.Token;
         using var registrationBudget = new CancellationTokenSource(timeout.Value, _timeProvider);
         using var registrationCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken, registrationBudget.Token);
@@ -920,16 +962,16 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             subscription = await pendingSubscribe.WaitAsync(registrationBudget.Token).ConfigureAwait(false);
             consumeLoop = Task.Run(() => ConsumeLoopAsync(subscription));
 
-            // Round-trip to the server so the subscription is guaranteed registered BEFORE the
-            // recovery state is saved (and before the caller's trigger publishes the remote
-            // request — closing the subscribe/trigger race). The order is the DB channels'
-            // invariant: "recovery state visible ⇒ subscription visible". Saved first, a publish
-            // landing in the window found the registration, probed the not-yet-visible
-            // subscription, and consumed a live waiter's recovery arm — the waiter then resumed
-            // twice (recovery callback now, live delivery to its timeout). Skipped once cleanup
-            // started: the wait already settled terminally, so there is no trigger race left to
-            // close — and cleanup may already have torn the subscription down (or backstop-
-            // cancelled the lifetime this flush is linked to), so attempting it would be for nothing.
+            // Round-trip to the server so the subscription is guaranteed registered BEFORE the recovery
+            // state is saved (and before the caller's trigger publishes the remote request — closing
+            // the subscribe/trigger race). The order is the DB channels' invariant: "recovery state
+            // visible ⇒ subscription visible". In the reverse order a publish could find the
+            // registration, probe the not-yet-visible subscription, and consume a live waiter's
+            // recovery arm: the recovery callback would resume the flow while the waiter runs to its
+            // timeout. Skipped once cleanup started: the wait already settled terminally, so there is
+            // no trigger race left to close — and cleanup may already have torn the subscription down
+            // (or backstop-cancelled the lifetime this flush is linked to), so attempting it would be
+            // for nothing.
             if (Volatile.Read(ref cleanupStarted) == 0)
                 await _client.FlushAsync(registrationCancellation.Token).ConfigureAwait(false);
 
@@ -941,13 +983,13 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                 CorrelationId = correlationId,
                 PayloadTypeFullName = typeof(T).FullName,
                 // The engine's clock, not the ambient one. The watchdog judges staleness as
-                // "utcNow - RegisteredAtUtc" from whichever host scans, so an unsubstitutable
-                // app-clock stamp made a skewed host's registrations either never age (skew ahead:
-                // a genuinely stuck flow stays invisible and the health check stays green) or age
-                // instantly (skew behind: healthy waits page the operator every scan). The DB
-                // channels stamp the SERVER clock for exactly this reason; this at least puts the
-                // stamp and the watchdog's "now" on one substitutable clock, and matches the
-                // ExpiresAtUtc the recovery store writes for the same registration.
+                // "utcNow - RegisteredAtUtc" from whichever host scans, so a skewed host's
+                // registrations either never age (skew ahead: a genuinely stuck flow stays invisible
+                // and the health check stays green) or age instantly (skew behind: healthy waits page
+                // the operator every scan). The DB channels stamp the SERVER clock for exactly this
+                // reason; this at least puts the stamp and the watchdog's "now" on one substitutable
+                // clock, and matches the ExpiresAtUtc the recovery store writes for the same
+                // registration.
                 RegisteredAtUtc = _timeProvider.GetUtcNow().UtcDateTime,
                 Context = _propagation.Capture()
             };
@@ -977,6 +1019,11 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                 }
             }
 
+            // Last, and before the caller can trigger anything: a refusal comes as an event, some time after the
+            // PONG of the flush. Later on it ends only a wait whose response nobody else could take.
+            subscription.ConfirmRegistered(
+                resumeCallback is null && failureCallback is null ? null : refusal => ReportEndedSubscription(correlationId, refusal));
+
             SafeLog.Try(() => _logger.LogDebug("Subscribed to subject {Subject} for correlationId {CorrelationId}.", subject, correlationId));
         }
         catch (Exception ex) when (SettledByDelivery())
@@ -1000,8 +1047,8 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         catch (Exception ex) when (registrationBudget.IsCancellationRequested && ex is OperationCanceledException)
         {
             // Clean up first, report second: a throwing logging provider (MEL rethrows provider
-            // failures) skipped the lifetime cancel below, and the abandoned subscribe then
-            // installed orphan interest after the reconnect — the leak this catch exists to prevent.
+            // failures) would skip the lifetime cancel below, and the abandoned subscribe would install
+            // orphan interest after the reconnect — the leak this catch exists to prevent.
             AsyncResponseDiagnostics.SetError(activity, "subscribe_failure", "Registration did not complete within the waiter timeout.");
 
             if (subscription is null)
@@ -1030,9 +1077,10 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         }
         catch (Exception ex)
         {
-            // Clean up first, report second: logging first left the subscription and registration
-            // behind a throwing logging provider (MEL rethrows provider failures) — no timer armed,
-            // read as a live waiter by the probe, silently consuming the next response for the id.
+            // Clean up first, report second: a throwing logging provider (MEL rethrows provider
+            // failures) would otherwise leave the subscription and registration behind with no timer
+            // armed — read as a live waiter by the probe, silently consuming the next response for the
+            // id.
             SafeLog.Try(() => AsyncResponseDiagnostics.SetError(activity, "subscribe_failure", ex.Message));
 
             // The caller does not wait for the registration's delete: when the connection is what
@@ -1049,16 +1097,16 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
                 Volatile.Write(ref registrationDeleted, 1);
             await DrainThenCleanupAsync(waiterHandedOut: false).ConfigureAwait(false);
 
-            // The drain JOINS the consume loop, so a delivery that was still inside the Until
-            // predicate when this step failed (the filter above ran before it could settle) can
-            // settle the wait during it. That response outranks the failure, exactly as in the
-            // catch above — rethrowing here discarded a response the publisher was told was
-            // delivered, with nothing left to recover it.
+            // The drain JOINS the consume loop, so a delivery that was still inside the Until predicate
+            // when this step failed (the filter above ran before it could settle) can settle the wait
+            // during it. That response outranks the failure, exactly as in the catch above — a rethrow
+            // here would discard a response the publisher was told was delivered, with nothing left to
+            // recover it.
             if (SettledByDelivery())
             {
                 LogSettledRegistrationFailure(ex);
             }
-            else
+            else if (LoopFault() is null)
             {
                 SafeLog.Try(() => _logger.LogError(ex, "Failed to subscribe to subject {Subject} for correlationId {CorrelationId}.", subject, correlationId));
 
@@ -1072,7 +1120,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
             }
         }
 
-        if (tcs.Task.IsFaulted && tcs.Task.Exception!.InnerException is NatsConsumeLoopException loopFault)
+        if (LoopFault() is { } loopFault)
         {
             // The consume loop died AND won the settlement while this registration was in
             // flight: the fault is a TRANSPORT error, not a delivered response; no subscription
@@ -1244,7 +1292,7 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         }
         catch (Exception ex)
         {
-            SafeLog.Try((_logger, ex, correlationId, subject), static s => s._logger.LogError(s.ex, "Failed to publish response for correlationId {CorrelationId} on subject {Subject}.", s.correlationId, s.subject));
+            SafeLog.Try((_logger, ex: JsonSafety.ForLog(ex), correlationId, subject), static s => s._logger.LogError(s.ex, "Failed to publish response for correlationId {CorrelationId} on subject {Subject}.", s.correlationId, s.subject));
             AsyncResponseDiagnostics.SetError(activity, ex);
             throw;
         }
@@ -1470,9 +1518,16 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
     private async Task<NatsDeliveryOutcome> PublishAsync(Activity? activity, string subject, string json, string correlationId, CancellationToken cancellationToken)
     {
         NatsDeliveryOutcome outcome;
+        var again = false;
         try
         {
             outcome = await _client.RequestAsync(subject, json, probe: false, _options.DeliveryConfirmationTimeout, cancellationToken).ConfigureAwait(false);
+
+            // A waiter is there and has not acknowledged the message. It may have subscribed only after that, so it
+            // gets the message once more. Not a third time: it was there before the second copy was sent.
+            again = outcome == NatsDeliveryOutcome.Present;
+            if (again)
+                outcome = await _client.RequestAsync(subject, json, probe: false, _options.DeliveryConfirmationTimeout, cancellationToken).ConfigureAwait(false);
         }
         // Whatever the client throws (no connection, a timeout of its own), the publish did not get
         // through. Marked, not wrapped: a direct caller catches the client's own exception. Only
@@ -1480,6 +1535,16 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         catch (Exception ex) when (ex is not InvalidDataException && !cancellationToken.IsCancellationRequested && ChannelOutage.Mark(ex))
         {
             throw; // never reached: the filter marks and passes
+        }
+
+        // Nobody is there for the second copy, and no wait is registered any more: it has ended, with the first copy as a
+        // rule, which the waiter had read before it said that it is there. The way of a lost response would call this one
+        // lost, or fail while it is not known whether anybody listens.
+        if (again
+            && outcome == NatsDeliveryOutcome.NoResponders
+            && (await _recoveryStateStore.GetAllAsync(correlationId, cancellationToken).ConfigureAwait(false)).Count == 0)
+        {
+            outcome = NatsDeliveryOutcome.Replied;
         }
 
         activity?.SetTag("asyncresponse.delivery", outcome.ToString());
@@ -1511,21 +1576,20 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
     // IActiveSubscriberProbe
 
     /// <summary>
-    /// How long a no-responders answer stays unknown after this process's connection came back
-    /// from a disconnection. (The answer itself gives the new connection away, ahead of the client's
-    /// reconnect event, once anything was answered on the one before. A process that never got an
-    /// answer on it depends on the event.) The outage that dropped this connection — a server restart,
-    /// a network partition, a single-server deployment's upgrade — usually dropped the waiters'
-    /// connections too, and NATS.Net re-subscribes only once its own reconnect lands
-    /// (<c>ReconnectWaitMin</c> plus jitter per attempt, longer when the server comes back late).
-    /// The process that reconnects first — this one — then requests into a subject nobody has
-    /// re-subscribed yet and gets no responders: read as conclusive, that consumed a live waiter's
-    /// recovery registration (its recovery callback ran, and the waiter, back a moment later,
-    /// timed out as well — or, without callbacks, the response was dropped). The other clients'
-    /// reconnects cannot be observed from here, so the window is the Redis channel's failover
-    /// grace, 90 s; inside it a lost-subscriber publish throws and the response survives through
-    /// redelivery. A reconnect elsewhere that this connection never saw (one server of a cluster
-    /// restarted) is not covered: no client-side signal exists for it.
+    /// How long a no-responders answer stays unknown after this process's connection came back from a
+    /// disconnection. (The answer itself gives the new connection away, ahead of the client's reconnect
+    /// event, once anything was answered on the one before. A process that never got an answer on it
+    /// depends on the event.) The outage that dropped this connection — a server restart, a network
+    /// partition, a single-server deployment's upgrade — usually dropped the waiters' connections too,
+    /// and NATS.Net re-subscribes only once its own reconnect lands (<c>ReconnectWaitMin</c> plus
+    /// jitter per attempt, longer when the server comes back late). The process that reconnects first —
+    /// this one — then requests into a subject nobody has re-subscribed yet and gets no responders.
+    /// Read as conclusive, that would consume a live waiter's recovery registration: its recovery
+    /// callback runs, and the waiter, back a moment later, times out as well — or, without callbacks,
+    /// the response is dropped. The other clients' reconnects cannot be observed from here, so the
+    /// window is the Redis channel's failover grace, 90 s; inside it a lost-subscriber publish throws
+    /// and the response survives through redelivery. A reconnect elsewhere that this connection never
+    /// saw (one server of a cluster restarted) is not covered: no client-side signal exists for it.
     /// </summary>
     internal static readonly TimeSpan ReconnectGrace = TimeSpan.FromSeconds(90);
 
@@ -1550,12 +1614,12 @@ internal sealed class NatsAsyncResponseChannel : IAsyncResponsePublisher, IRawAs
         {
             // NATS Core does not expose exact subscriber counts to clients, so the probe reports
             // presence. Only NoResponders is a definitive zero — the server told us nothing is
-            // subscribed. NoReply means the OPPOSITE: interest existed and the ping was delivered,
-            // it just was not acked inside PresenceProbeTimeout. That is routine for a LIVE waiter,
-            // because the consume loop acks a probe only when it reads it, serially, after the
-            // previous message's user Until predicate returns — so any predicate slower than the
-            // 2s default made a healthy waiter look dead, which flagged it stale in the watchdog
-            // and (worse) let the lost-subscriber dispatcher consume its recovery registration.
+            // subscribed. NoReply means the OPPOSITE: interest existed and the ping was delivered, it
+            // just was not acked inside PresenceProbeTimeout. That is routine for a LIVE waiter,
+            // because the consume loop acks a probe only when it reads it, serially, after the previous
+            // message's user Until predicate returns. Read as zero, any predicate slower than the 2s
+            // default would make a healthy waiter look dead: the watchdog would flag it stale, and
+            // (worse) the lost-subscriber dispatcher would consume its recovery registration.
             var outcome = await _client.RequestAsync(subject, payload: null, probe: true, _options.PresenceProbeTimeout, cancellationToken).ConfigureAwait(false);
             return outcome switch
             {

@@ -88,8 +88,8 @@ public sealed class VirtualTimeProvider : TimeProvider
         ArgumentOutOfRangeException.ThrowIfLessThan(delta, TimeSpan.Zero);
 
         // The target is relative to "now", so it is computed INSIDE the advance gate: read before
-        // it, two threads advancing at once both started from the same instant and landed as one
-        // step — or one of them found the clock already past its target and threw "backwards".
+        // it, two threads advancing at once would both start from the same instant and land as one
+        // step — or one of them would find the clock already past its target and throw "backwards".
         lock (_advanceGate)
             AdvanceTo(GetUtcNow() + delta);
     }
@@ -126,8 +126,8 @@ public sealed class VirtualTimeProvider : TimeProvider
                     if (target < _utcNow)
                     {
                         // Only the caller's own request can be "backwards". Re-checked on every
-                        // iteration, this also threw out of a perfectly valid advance whose
-                        // callback had nested one past its target.
+                        // iteration, this would also throw out of a perfectly valid advance whose
+                        // callback has nested one past its target.
                         if (!validated)
                             throw new ArgumentOutOfRangeException(nameof(target), target, "Cannot advance virtual time backwards.");
                         return;
@@ -289,9 +289,9 @@ public sealed class VirtualTimeProvider : TimeProvider
         {
             // The system timer's own check, to the letter (TimeProvider.System.CreateTimer and its
             // ITimer.Change): whole milliseconds, truncated; -1 means "never"; 0xFFFFFFFE is the
-            // ceiling; dueTime is judged first. The laxer check this replaces armed timers the
-            // BCL rejects — a 50-day due time, any period past the ceiling — so code passed here
-            // and threw ArgumentOutOfRangeException in production.
+            // ceiling; dueTime is judged first. A laxer check would arm timers the BCL rejects — a
+            // 50-day due time, any period past the ceiling — and code that passes here would throw
+            // ArgumentOutOfRangeException in production.
             var dueMilliseconds = (long)dueTime.TotalMilliseconds;
             ArgumentOutOfRangeException.ThrowIfLessThan(dueMilliseconds, -1, nameof(dueTime));
             ArgumentOutOfRangeException.ThrowIfGreaterThan(dueMilliseconds, MaxSupportedTimeoutMilliseconds, nameof(dueTime));

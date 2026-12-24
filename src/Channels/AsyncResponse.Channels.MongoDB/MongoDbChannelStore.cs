@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization.Attributes;
+using MongoDB.Bson.Serialization.Serializers;
 using MongoDB.Driver;
 using System.Runtime.CompilerServices;
 using AsyncResponse.Internal;
@@ -75,23 +76,23 @@ internal sealed class MongoDbChannelStore : IDisposable
                 (CountersCollectionName(_options.MessageCollection), "derived ack-counter collection"),
             ]);
 
-        // Namespace BYTE limits can only be checked here, where the actual database name is
-        // first known — and the derived counters namespace is 9 bytes longer than the configured
-        // message collection, so a near-limit configuration passed every static check and failed
-        // at the first ack-sequence draw.
+        // Namespace BYTE limits can only be checked here, where the actual database name is first
+        // known. The derived counters namespace is 9 bytes longer than the configured message
+        // collection, so without this a near-limit name would pass every static check and fail at the
+        // first ack-sequence draw.
         MongoNamespaceRegistry.ValidateEffectiveNamespace(database, _options.RecoveryStateCollection, nameof(_options.RecoveryStateCollection));
         MongoNamespaceRegistry.ValidateEffectiveNamespace(database, _options.MessageCollection, nameof(_options.MessageCollection));
         MongoNamespaceRegistry.ValidateEffectiveNamespace(database, _options.SubscriberCollection, nameof(_options.SubscriberCollection));
         MongoNamespaceRegistry.ValidateEffectiveNamespace(database, CountersCollectionName(_options.MessageCollection), "the derived ack-counter collection");
 
-        // Primary reads override whatever the host-registered client/connection string configured:
-        // a secondaryPreferred connection routed the liveness probe, recovery-state read and message
-        // load to a lagging secondary, so a publisher racing a fresh registration saw 0 subscribers
-        // AND 0 recovery states and dropped the response while reporting success. It also keeps
-        // reads on the same authority whose $$NOW the expiry filters evaluate against (same
-        // reasoning as the MongoDB durable-flow store's pin). Writes are bounded-majority on every
-        // handle for the same parity (see MongoWriteConcerns): under an inherited w=1 a failover
-        // rolled back an acknowledged response, recovery registration, or ack-sequence draw.
+        // Primary reads override whatever the host-registered client/connection string configured. A
+        // secondaryPreferred one would route the liveness probe, recovery-state read and message load
+        // to a lagging secondary: a publisher racing a fresh registration would see 0 subscribers AND 0
+        // recovery states, and drop the response while reporting success. It also keeps reads on the
+        // same authority whose $$NOW the expiry filters evaluate against (same reasoning as the MongoDB
+        // durable-flow store's pin). Writes are bounded-majority on every handle for the same parity
+        // (see MongoWriteConcerns): under an inherited w=1 a failover would roll back an acknowledged
+        // response, recovery registration, or ack-sequence draw.
         var writeConcern = MongoWriteConcerns.BoundedMajority(database);
         _replicationWait = writeConcern.WTimeout.GetValueOrDefault();
         _recovery = database.GetCollection<MongoRecoveryStateDocument>(_options.RecoveryStateCollection)
@@ -113,10 +114,10 @@ internal sealed class MongoDbChannelStore : IDisposable
         _counters = database.GetCollection<BsonDocument>(CountersCollectionName(_options.MessageCollection))
             .WithReadPreference(ReadPreference.Primary)
             .WithWriteConcern(writeConcern);
-        // The replication-timeout read-backs (see ReadOnPrimaryAsync) read at LOCAL concern: a
-        // write whose majority acknowledgement lapsed is by definition not majority-committed, so
-        // under an inherited readConcernLevel=majority the read-back missed the write it exists to
-        // find — a recovery claim that won read back as lost, and the response was dropped.
+        // The replication-timeout read-backs (see ReadOnPrimaryAsync) read at LOCAL concern. A write
+        // whose majority acknowledgement lapsed is by definition not majority-committed, so under an
+        // inherited readConcernLevel=majority the read-back would miss the very write it exists to
+        // find: a recovery claim that won would read back as lost, and the response would be dropped.
         _messagesReadBack = _messages.WithReadConcern(ReadConcern.Local);
         _countersReadBack = _counters.WithReadConcern(ReadConcern.Local);
         _ownedClient = ownedClient;
@@ -217,14 +218,13 @@ internal sealed class MongoDbChannelStore : IDisposable
         // warning prescribes — is accepted (see MongoIndexes).
         //
         // The DDL rides w=1 handles (the transport's EnsureCreated does the same): createIndexes
-        // carries the handle's write concern, and under the bounded majority even a no-op one —
-        // every index already exists — waits for the set's last optime to reach a majority. On a
-        // set that cannot acknowledge majority (a primary-secondary-arbiter set with its
-        // secondary down) each attempt held the gate for the whole wtimeout and then threw, so a
-        // host that started during the degradation could not publish, subscribe, or register a
-        // single response — every operation runs this first, and _created never latched — while
-        // every write path behind it rides the lapse out by reading back what the primary
-        // applied. Index DDL is idempotent, and a build a failover rolled back reruns at the
+        // carries the handle's write concern, and under the bounded majority even a no-op one — every
+        // index already exists — waits for the set's last optime to reach a majority. On a set that
+        // cannot acknowledge majority (a primary-secondary-arbiter set with its secondary down) each
+        // attempt would wait out the whole wtimeout and then throw. Every operation runs this first, so
+        // a host that starts during the degradation could not publish, subscribe, or register a single
+        // response, while every write path behind it rides the lapse out by reading back what the
+        // primary applied. Index DDL is idempotent, and a build a failover rolled back reruns at the
         // next start.
         var primaryAcknowledged = MongoWriteConcerns.PrimaryAcknowledged(_database);
         var recoveryIndexes = _recovery.WithWriteConcern(primaryAcknowledged);
@@ -250,13 +250,18 @@ internal sealed class MongoDbChannelStore : IDisposable
             Builders<MongoChannelMessageDocument>.IndexKeys.Ascending(item => item.ExpiresAtUtc),
             $"{_options.MessageCollection}_expires_idx",
             cancellationToken).ConfigureAwait(false);
+        // In the order of a page (see LoadMessagesAsync), _id included: through a shorter index the
+        // server reads and sorts everything behind the cursor for each page. A collection that an older
+        // version has used also has the shorter one, {collection}_correlation_created_idx. It is left
+        // there, because a host that still runs that version would only build it again.
         await MongoIndexes.CreateOrAcceptEquivalentAsync(
             messageIndexes,
             new CreateIndexModel<MongoChannelMessageDocument>(
                 Builders<MongoChannelMessageDocument>.IndexKeys
                     .Ascending(item => item.CorrelationId)
-                    .Ascending(item => item.CreatedAtUtc),
-                new CreateIndexOptions { Name = $"{_options.MessageCollection}_correlation_created_idx" }),
+                    .Ascending(item => item.CreatedAtUtc)
+                    .Ascending(item => item.Id),
+                new CreateIndexOptions { Name = $"{_options.MessageCollection}_correlation_created_id_idx" }),
             replaceConflicting: false,
             cancellationToken).ConfigureAwait(false);
 
@@ -373,9 +378,9 @@ internal sealed class MongoDbChannelStore : IDisposable
     {
         try
         {
-            await WarnIfCollectionIndexesMissingAsync(_recovery, _options.RecoveryStateCollection, cancellationToken).ConfigureAwait(false);
-            await WarnIfCollectionIndexesMissingAsync(_messages, _options.MessageCollection, cancellationToken).ConfigureAwait(false);
-            await WarnIfCollectionIndexesMissingAsync(_subscribers, _options.SubscriberCollection, cancellationToken).ConfigureAwait(false);
+            await WarnIfCollectionIndexesMissingAsync(_recovery, _options.RecoveryStateCollection, WarnIfLookupIndexMissing, cancellationToken).ConfigureAwait(false);
+            await WarnIfCollectionIndexesMissingAsync(_messages, _options.MessageCollection, WarnIfPageIndexMissing, cancellationToken).ConfigureAwait(false);
+            await WarnIfCollectionIndexesMissingAsync(_subscribers, _options.SubscriberCollection, WarnIfLookupIndexMissing, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -390,6 +395,7 @@ internal sealed class MongoDbChannelStore : IDisposable
     private async Task WarnIfCollectionIndexesMissingAsync<TDocument>(
         IMongoCollection<TDocument> collection,
         string collectionName,
+        Action<string, List<BsonDocument>> warnIfReadsLackTheirIndex,
         CancellationToken cancellationToken)
     {
         List<BsonDocument> indexes;
@@ -414,7 +420,7 @@ internal sealed class MongoDbChannelStore : IDisposable
         }
 
         // Matched by KEY, not by name: operators own the naming of manually provisioned indexes.
-        if (!indexes.Any(index => IndexLeadsOn(index, "expires_at") && index.Contains("expireAfterSeconds")))
+        if (!indexes.Any(index => IndexBeginsWith(index, "expires_at") && index.Contains("expireAfterSeconds")))
         {
             _logger.LogWarning(
                 "MongoDB collection {Database}.{Collection} has no TTL index on 'expires_at' and AutoCreateIndexes is disabled. " +
@@ -423,7 +429,12 @@ internal sealed class MongoDbChannelStore : IDisposable
                 _database.DatabaseNamespace.DatabaseName, collectionName);
         }
 
-        if (!indexes.Any(index => IndexLeadsOn(index, "correlation_id")))
+        warnIfReadsLackTheirIndex(collectionName, indexes);
+    }
+
+    private void WarnIfLookupIndexMissing(string collectionName, List<BsonDocument> indexes)
+    {
+        if (!indexes.Any(index => IndexBeginsWith(index, "correlation_id")))
         {
             _logger.LogWarning(
                 "MongoDB collection {Database}.{Collection} has no index leading on 'correlation_id' and AutoCreateIndexes is disabled. " +
@@ -433,14 +444,39 @@ internal sealed class MongoDbChannelStore : IDisposable
     }
 
     /// <summary>
-    /// Whether the listed index's FIRST key field is <paramref name="field"/> — what a prefix
-    /// lookup uses, and (TTL indexes being single-field) what identifies the TTL index.
+    /// Every process with a waiter reads the messages again and again, page by page in the order
+    /// <c>created_at, _id</c>. Without <c>created_at</c> in the key each poll reads all that the id has kept. Without
+    /// <c>_id</c>, as earlier versions created it, only a long history is slow to read, which is no reason to warn.
     /// </summary>
-    private static bool IndexLeadsOn(BsonDocument index, string field)
+    private void WarnIfPageIndexMissing(string collectionName, List<BsonDocument> indexes)
+    {
+        if (indexes.Any(index => IndexBeginsWith(index, "correlation_id", "created_at", "_id")))
+            return;
+
+        var database = _database.DatabaseNamespace.DatabaseName;
+        if (indexes.Any(index => IndexBeginsWith(index, "correlation_id", "created_at")))
+        {
+            _logger.LogInformation(
+                "MongoDB collection {Database}.{Collection} has an index on correlation_id and created_at. One on " +
+                "{{ correlation_id: 1, created_at: 1, _id: 1 }} can take its place: without _id, each page of a long history reads " +
+                "and sorts everything that comes after it.",
+                database, collectionName);
+        }
+        else
+        {
+            _logger.LogWarning(
+                "MongoDB collection {Database}.{Collection} has no index on {{ correlation_id: 1, created_at: 1, _id: 1 }} and " +
+                "AutoCreateIndexes is disabled. Every poll for a waiter reads all responses its correlation id has kept, or the whole " +
+                "collection — performance only; create the index.",
+                database, collectionName);
+        }
+    }
+
+    /// <summary>Whether the listed index's key begins with <paramref name="fields"/>, in this order.</summary>
+    private static bool IndexBeginsWith(BsonDocument index, params string[] fields)
         => index.TryGetValue("key", out var key)
            && key is BsonDocument keyDocument
-           && keyDocument.ElementCount > 0
-           && keyDocument.GetElement(0).Name == field;
+           && keyDocument.Names.Take(fields.Length).SequenceEqual(fields);
 
     public async Task SaveRecoveryStateAsync(string correlationId, RecoveryState state, TimeSpan ttl, CancellationToken cancellationToken)
     {
@@ -480,33 +516,32 @@ internal sealed class MongoDbChannelStore : IDisposable
         });
 
     /// <summary>
-    /// Every live registration of <paramref name="correlationId"/>, read authoritatively: the
-    /// answer decides whether a response is acknowledged, so it must include every registration
-    /// whose majority-acknowledged save completed before this lookup began.
+    /// Every live registration of <paramref name="correlationId"/>, read authoritatively: the answer
+    /// decides whether a response is acknowledged, so it must include every registration whose
+    /// majority-acknowledged save completed before this lookup began.
     /// <para>
-    /// A primary read alone does not guarantee that. A primary deposed by a partition keeps
-    /// serving reads until it notices (up to about <c>electionTimeoutMillis</c>), and a publisher
-    /// that can reach only it saw none — or only some — of the registrations the new primary had
-    /// taken: the dispatcher invoked nothing (or too little), the transport acknowledged the
-    /// response, and the missing registrations stayed armed with no payload left to deliver. A
-    /// <c>majority</c> read alone is no better there (a deposed primary's majority snapshot is just
-    /// as stale), and <c>linearizable</c> — what the flow store uses — guarantees only a read whose
-    /// filter selects a single document, while this one selects the id's whole registration set.
+    /// A primary read alone does not guarantee that. A primary deposed by a partition keeps serving
+    /// reads until it notices (up to about <c>electionTimeoutMillis</c>). A publisher that can reach
+    /// only that one would see none — or only some — of the registrations the new primary has taken:
+    /// the dispatcher would invoke nothing (or too little), the transport would acknowledge the
+    /// response, and the missing registrations would stay armed with no payload left to deliver. A
+    /// <c>majority</c> read alone is no better (a deposed primary's majority snapshot is just as
+    /// stale), and <c>linearizable</c>, which the flow store uses, guarantees only a read whose filter
+    /// selects a single document, while this one selects the id's whole registration set.
     /// </para>
     /// <para>
     /// So the lookup first raises a barrier: a majority write (see
     /// <see cref="RaiseRecoveryReadBarrierAsync"/>), bounded by the handle's <c>wtimeout</c>, which
-    /// only a primary still in contact with a majority can acknowledge. The registrations are then
-    /// read at <c>majority</c> read concern in the same causally consistent session, so the server
-    /// answers from a majority-committed snapshot that includes the barrier — and therefore every
-    /// save acknowledged before it. A lookup that cannot complete that way (a lapsed <c>wtimeout</c>,
-    /// a step-down before or after the barrier, a network error) fails with
-    /// <see cref="RecoveryStateUnconfirmedException"/> rather than answering from an unconfirmed
-    /// view: the publish fails, the broker ingress passes it through without escalating, and the
-    /// response is redelivered instead of acknowledged. The read carries the same bound
-    /// (<c>maxTimeMS</c>) as the flow store's authoritative reads. Only the
-    /// lost-subscriber lookup pays this — one small write — and the watchdog scan, which settles
-    /// nothing, reads plainly.
+    /// only a primary still in contact with a majority can acknowledge. The registrations are then read
+    /// at <c>majority</c> read concern in the same causally consistent session, so the server answers
+    /// from a majority-committed snapshot that includes the barrier, and with it every save
+    /// acknowledged before it. A lookup that cannot complete that way (a lapsed <c>wtimeout</c>, a
+    /// step-down before or after the barrier, a network error) fails with
+    /// <see cref="RecoveryStateUnconfirmedException"/> rather than answering from an unconfirmed view:
+    /// the publish fails, the broker ingress passes it through without escalating, and the response is
+    /// redelivered instead of acknowledged. The read carries the same bound (<c>maxTimeMS</c>) as the
+    /// flow store's authoritative reads. Only the lost-subscriber lookup pays for this, with one small
+    /// write; the watchdog scan, which settles nothing, reads plainly.
     /// </para>
     /// </summary>
     public async Task<IReadOnlyList<string>> LoadRecoveryStatesAsync(string correlationId, CancellationToken cancellationToken)
@@ -534,10 +569,10 @@ internal sealed class MongoDbChannelStore : IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Every step — first-use setup, the session, the barrier, the majority read — is
-            // wrapped, not rethrown as is: a raw driver error is an ordinary transient fault to the
-            // broker ingress, which escalates it through SetException once its ladder is spent, and
-            // that escalation's own lookup, on a set that had just recovered, ran the FAILURE
+            // Every step — first-use setup, the session, the barrier, the majority read — is wrapped,
+            // not rethrown as is. To the broker ingress a raw driver error is an ordinary transient
+            // fault, which it escalates through SetException once its ladder is spent. That escalation
+            // makes a lookup of its own, and on a set that has just recovered it would run the FAILURE
             // callback for a response the worker produced successfully. A barrier acknowledged just
             // before a step-down leaves the read to fail the same way. The ingress passes this type
             // through untouched, so the transport redelivers the response.
@@ -689,11 +724,11 @@ internal sealed class MongoDbChannelStore : IDisposable
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
-        // findOneAndUpdate instead of updateOne so the returned document carries the
-        // server-stamped ($$NOW) created_at — the original document's on a publish retry, per the
-        // pipeline's $ifNull, together with its settlement columns — for the same-process fast
-        // path's watermark comparison (a fabricated null acked_at replayed an already-consumed
-        // response to a waiter registered after the ack).
+        // findOneAndUpdate instead of updateOne so the returned document carries the server-stamped
+        // ($$NOW) created_at — the original document's on a publish retry, per the pipeline's $ifNull —
+        // together with its settlement columns, for the same-process fast path's watermark comparison.
+        // With a null acked_at in their place, a waiter that registered after the ack would be given
+        // the consumed response again.
         MongoChannelMessageDocument? document;
         try
         {
@@ -720,12 +755,12 @@ internal sealed class MongoDbChannelStore : IDisposable
         }
         catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex))
         {
-            // The upsert applied on the primary — waiters there can already claim it — and only
-            // its majority acknowledgement timed out. Failing the publish made the ingress
-            // re-publish under a NEW message id (an Until waiter received the response once per
-            // attempt) and then store a failure envelope on top; retrying the same id re-waits on
-            // the same replication. So the stored document is read back by id and reported
-            // stored, like any other insert.
+            // The upsert applied on the primary — waiters there can already claim it — and only its
+            // majority acknowledgement timed out. A publish that fails here is repeated by the ingress
+            // under a NEW message id (an Until waiter then receives the response once per attempt), and
+            // ends with a failure envelope stored on top; a retry with the same id would wait on the
+            // same replication again. So the stored document is read back by id and reported stored,
+            // like any other insert.
             document = await ReadOnPrimaryAsync(
                 Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.Id, id),
                 WithoutEnvelopeProjection,
@@ -838,10 +873,10 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// <paramref name="sinceUtc"/>, past the keyset cursor (<paramref name="afterCreatedAtUtc"/>,
     /// <paramref name="afterId"/>) when there is one. The cursor is a disjunction, so the later of the
     /// two instants is the one lower bound an index scan can start at; with the wait's start alone
-    /// every poll read all the documents the id had kept since then. The instants render through the members'
-    /// pinned serializer (<see cref="UtcBsonDateSerializer"/>) as BSON dates, the type the
-    /// <c>$$NOW</c>-stamped <c>created_at</c> holds — a comparison against any other BSON type
-    /// never matches.
+    /// every poll would read all the documents the id has kept since then. The instants render through
+    /// the members' pinned serializer (<see cref="UtcBsonDateSerializer"/>) as BSON dates, the type the
+    /// <c>$$NOW</c>-stamped <c>created_at</c> holds — a comparison against any other BSON type never
+    /// matches.
     /// </summary>
     internal static FilterDefinition<MongoChannelMessageDocument> BuildLoadMessagesFilter(
         string correlationId,
@@ -868,17 +903,16 @@ internal sealed class MongoDbChannelStore : IDisposable
     }
 
     /// <summary>
-    /// The sweep's projection: every field but the envelope, and the envelope only for a document
-    /// that is still open: neither acknowledged nor claimed for recovery. Acknowledged documents
-    /// are the consumed history the sweep re-reads on every tick (they stay in the result so a
-    /// fan-out waiter in ANOTHER process still receives them): shipping their bodies with each
-    /// sweep made a long-lived progress subscription's cost grow with its whole retained history.
-    /// A recovery-claimed document never gets an <c>acked_at</c>, so it stays in that re-read for
-    /// good, although no waiter can be given it any more. The shared sweep fetches the envelope by
-    /// id for the rare such document a live subscription has not seen. <c>$ifNull</c> folds a
-    /// missing <c>acked_at</c> (a pre-settlement document) into null.
-    /// An aggregation expression inside a <c>find</c> projection needs MongoDB 4.4+, which makes
-    /// 4.4 the channel's documented server floor (4.2 rejects the projection on every sweep).
+    /// The sweep's projection: every field but the envelope, and the envelope only for a document that
+    /// is still open: neither acknowledged nor claimed for recovery. Acknowledged documents are the
+    /// consumed history that the sweep keeps re-reading (they stay in the result so a fan-out waiter in
+    /// ANOTHER process still receives them): with their bodies in it, the cost of a long-lived progress
+    /// subscription would grow with its whole retained history. A recovery-claimed document never gets
+    /// an <c>acked_at</c>, so it stays in that re-read for good, although no waiter can be given it any
+    /// more. The shared sweep fetches the envelope by id for the rare such document a live subscription
+    /// has not seen. <c>$ifNull</c> folds a missing <c>acked_at</c> into null. An aggregation
+    /// expression inside a <c>find</c> projection needs MongoDB 4.4+, which makes 4.4 the channel's
+    /// documented server floor (4.2 rejects the projection on every sweep).
     /// </summary>
     internal static readonly ProjectionDefinition<MongoChannelMessageDocument, MongoChannelMessageDocument> SweepProjection =
         new BsonDocumentProjectionDefinition<MongoChannelMessageDocument, MongoChannelMessageDocument>(new BsonDocument
@@ -981,16 +1015,16 @@ internal sealed class MongoDbChannelStore : IDisposable
         }
         catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex))
         {
-            // The claim ran on the primary and only its majority acknowledgement timed out, so
-            // acked_at may already be stamped — and the publisher's acknowledgement poll and its
-            // recovery claim both read that stamp as "delivered". Throwing here left the response
-            // acknowledged but never dispatched. What the claim left behind is its outcome: a
-            // document carrying acked_at and still not recovery-claimed (recovery_claimed only
-            // ever moves one way, and never once acked_at is set) is one a delivery claim won.
-            // The claim's own filter is NOT re-evaluated: its expiry check, run a wtimeout after
-            // the claim, reported a response that expired in between as unclaimed although the
-            // claim had stamped it — acknowledged and lost. The cost of reading the stamp instead
-            // is at worst a re-dispatch of a fan-out response that expired before this claim.
+            // The claim ran on the primary and only its majority acknowledgement timed out, so acked_at
+            // may already be stamped — and the publisher's acknowledgement poll and its recovery claim
+            // both read that stamp as "delivered". Thrown here, the error would leave the response
+            // acknowledged but never dispatched. What the claim left behind is its outcome: a document
+            // carrying acked_at and still not recovery-claimed (recovery_claimed only ever moves one
+            // way, and never once acked_at is set) is one a delivery claim won. The claim's own filter
+            // is NOT re-evaluated: its expiry check, run a wtimeout after the claim, would report a
+            // response that expired in between as unclaimed although the claim had stamped it —
+            // acknowledged and lost. The cost of reading the stamp instead is at worst a re-dispatch of
+            // a fan-out response that expired before this claim.
             claimed = await ReadOnPrimaryAsync(BuildDeliveryClaimReadBackFilter(messageId), IdOnlyProjection, givenUp).ConfigureAwait(false);
             LogReplicationTimeout(ex, "delivery claim", messageId);
         }
@@ -1012,12 +1046,12 @@ internal sealed class MongoDbChannelStore : IDisposable
     internal static UpdateDefinition<MongoChannelMessageDocument> BuildDeliveryClaimUpdate(long ackSeq)
         => Builders<MongoChannelMessageDocument>.Update.Pipeline(new[]
         {
-            // Both fields are computed from the PRE-update document (one $set stage), and the
-            // sequence is stamped ONLY when this same update transitions acked_at from null: a
-            // row acked by a pre-sequence build must stay permanently unsequenced — back-filling
-            // it on a later fan-out re-claim would pair an OLD acked_at with a FRESH sequence
-            // value, and a waiter that registered in the original ack's tick would then read the
-            // tie as post-registration fan-out, replaying a response its predecessor consumed.
+            // Both fields are computed from the PRE-update document (one $set stage), and the sequence
+            // is stamped ONLY when this same update transitions acked_at from null: a document acked by
+            // a version without the sequence must stay unsequenced. Back-filling it on a later fan-out
+            // re-claim would pair an OLD acked_at with a FRESH sequence value, and a waiter that
+            // registered in the original ack's tick would then read the tie as post-registration
+            // fan-out, replaying a response its predecessor consumed.
             new BsonDocument("$set", new BsonDocument
             {
                 ["acked_at"] = new BsonDocument("$ifNull", new BsonArray { "$acked_at", "$$NOW" }),
@@ -1043,12 +1077,12 @@ internal sealed class MongoDbChannelStore : IDisposable
         }
         catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex))
         {
-            // The $inc applied on the primary; only its reply (the drawn value) is lost. The
-            // counter as read now is at or past that draw and is read before the claim lands, so
-            // it orders the delivery against registrations exactly as a draw made at this read
-            // would — a registration that drew in between ties it, and the watermark resolves a
-            // tie conservatively, as history. Throwing here stalled every delivery claim for as
-            // long as the set stayed degraded.
+            // The $inc applied on the primary; only its reply (the drawn value) is lost. The counter as
+            // read now is at or past that draw and is read before the claim lands, so it orders the
+            // delivery against registrations exactly as a draw made at this read would — a registration
+            // that drew in between ties it, and the watermark resolves a tie conservatively, as
+            // history. Thrown here, the error would stall every delivery claim for as long as the set
+            // stays degraded.
             counter = await _countersReadBack.Find(new BsonDocument("_id", "ack_seq")).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
             if (counter is null)
                 throw;
@@ -1083,11 +1117,11 @@ internal sealed class MongoDbChannelStore : IDisposable
         }
         catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex))
         {
-            // As for the delivery claim: the claim ran on the primary. recovery_claimed is set only
-            // by the publisher's recovery claim, and only while acked_at is null — after which no
-            // delivery claim can match — so a document carrying it is one recovery won. Throwing
-            // failed a publish whose response was already stored, and the ingress re-published it
-            // under a new id.
+            // As for the delivery claim: the claim ran on the primary. recovery_claimed is set only by
+            // the publisher's recovery claim, and only while acked_at is null — after which no delivery
+            // claim can match — so a document carrying it is one recovery won. Thrown here, the error
+            // would fail a publish whose response is stored already, and the ingress would publish it
+            // again under a new id.
             claimed = await ReadOnPrimaryAsync(
                 Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.Id, messageId)
                 & Builders<MongoChannelMessageDocument>.Filter.Eq(item => item.RecoveryClaimed, true),
@@ -1288,12 +1322,12 @@ internal sealed class MongoDbChannelStore : IDisposable
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         var filter = Builders<MongoChannelSubscriberDocument>.Filter.Eq(item => item.CorrelationId, correlationId)
                      & NotExpiredOnServerClock<MongoChannelSubscriberDocument>();
-        // Simple (binary) collation pinned, as the Mongo transport pins it: under an operator-
-        // provisioned case- or accent-folding default collation, a count for "ABC" counted "abc"'s
-        // live waiter, so a publish to "ABC" took the live route and sat out the whole
-        // confirmation budget before recovery, and the watchdog never saw "ABC" as stale. A count
-        // has no rows for the dispatch loop's ordinal re-check to screen. (A folding collection
-        // loses index use for this query — the transport's documented trade-off.)
+        // Simple (binary) collation pinned, as the Mongo transport pins it. Under an
+        // operator-provisioned case- or accent-folding default collation, a count for "ABC" would count
+        // "abc"'s live waiter: a publish to "ABC" would take the live route and sit out the whole
+        // confirmation budget before recovery, and the watchdog would never see "ABC" as stale. A count
+        // has no rows for the dispatch loop's ordinal re-check to screen. (A folding collection loses
+        // index use for this query — the transport's documented trade-off.)
         return await CallAsync(
             token => _subscribers.CountDocumentsAsync(filter, SimpleCollationCount, token),
             CommandTimeLimit,
@@ -1455,12 +1489,12 @@ internal sealed class MongoDbChannelStore : IDisposable
     private static bool IsLapse(TimeoutException exception) => exception.InnerException is TimeoutException;
 
     /// <summary>
-    /// Change-stream pipeline for response wakes: a <c>$match</c> on insert events. The correlation
-    /// id travels in the event's full document, letting the dispatcher scan only the signaled
-    /// correlation id — the targeted-wake contract. The <c>$project</c> keeps only that id (plus
-    /// the event's <c>_id</c> resume token, which an inclusion projection keeps implicitly, and its
-    /// operation type): every process watches every insert, and shipping each full envelope to
-    /// every watcher just to read one field cost payload × watchers on every publish.
+    /// Change-stream pipeline for response wakes: a <c>$match</c> on insert events. The correlation id
+    /// travels in the event's full document, letting the dispatcher scan only the signaled correlation
+    /// id — the targeted-wake contract. The <c>$project</c> keeps only that id (plus the event's
+    /// <c>_id</c> resume token, which an inclusion projection keeps implicitly, and its operation
+    /// type): every process watches every insert, and the full envelope shipped to every watcher, just
+    /// to read one field, would cost payload × watchers on every publish.
     /// </summary>
     internal static PipelineDefinition<ChangeStreamDocument<MongoChannelMessageDocument>, ChangeStreamDocument<MongoChannelMessageDocument>> BuildMessageWatchPipeline()
         => new EmptyPipelineDefinition<ChangeStreamDocument<MongoChannelMessageDocument>>()
@@ -1486,11 +1520,11 @@ internal sealed class MongoDbChannelStore : IDisposable
 
     /// <summary>
     /// A caller-supplied string as a pipeline-update VALUE. The upserts are aggregation pipelines,
-    /// where a plain string beginning with <c>$</c> is read as a field path (<c>$$</c>: a variable)
-    /// — so a correlation id like <c>"$order-17"</c> resolved to a missing field and was never
-    /// stored: the subscriber and recovery documents lost their <c>correlation_id</c>, every
-    /// lookup for the id matched nothing, and each response for it was silently dropped. The
-    /// transport and flow stores wrap their user strings the same way.
+    /// where a plain string beginning with <c>$</c> is read as a field path (<c>$$</c>: a variable). A
+    /// correlation id like <c>"$order-17"</c> would resolve to a missing field and not be stored: the
+    /// subscriber and recovery documents would lose their <c>correlation_id</c>, every lookup for the
+    /// id would match nothing, and each response for it would be silently dropped. The transport and
+    /// flow stores wrap their user strings the same way.
     /// </summary>
     private static BsonDocument Literal(string value) => new("$literal", value);
 
@@ -1538,10 +1572,11 @@ internal sealed class MongoDbChannelStore : IDisposable
 /// <para>
 /// The instants are pinned to BSON dates (<see cref="UtcBsonDateSerializer"/>), whatever
 /// <see cref="DateTime"/> serializer the host registered globally: the server stamps them with
-/// <c>$$NOW</c>, so a date filter rendered through a host-wide String representation never matched
-/// (the sweep found no response), and a host's own string serializer threw on every read.
-/// The <see cref="Guid"/> ids are pinned the same way (<see cref="StandardBsonGuidSerializer"/>):
-/// under a host's own <see cref="Guid"/> serializer the class map could not be built at all.
+/// <c>$$NOW</c>, so a date filter rendered through a host-wide String representation would never match
+/// (the sweep would find no response), and a host's own string serializer would throw on every read.
+/// The <see cref="Guid"/> ids are pinned the same way (<see cref="StandardBsonGuidSerializer"/>): under
+/// a host's own <see cref="Guid"/> serializer the class map could not be built at all. So is the string
+/// id: a host's convention that stores string ids as <c>ObjectId</c> would refuse every one of them.
 /// </para>
 /// </remarks>
 [BsonIgnoreExtraElements]
@@ -1549,6 +1584,7 @@ internal sealed class MongoRecoveryStateDocument
 {
     [BsonId]
     [BsonElement("_id")]
+    [BsonSerializer(typeof(StringSerializer))]
     public string Id { get; set; } = "";
 
     [BsonElement("correlation_id")]
@@ -1579,10 +1615,10 @@ internal sealed class MongoRecoveryStateDocument
 /// <para>
 /// The instants are pinned to BSON dates (<see cref="UtcBsonDateSerializer"/>), whatever
 /// <see cref="DateTime"/> serializer the host registered globally: the server stamps them with
-/// <c>$$NOW</c>, so a date filter rendered through a host-wide String representation never matched
-/// (the sweep found no response), and a host's own string serializer threw on every read.
-/// The <see cref="Guid"/> ids are pinned the same way (<see cref="StandardBsonGuidSerializer"/>):
-/// under a host's own <see cref="Guid"/> serializer the class map could not be built at all.
+/// <c>$$NOW</c>, so a date filter rendered through a host-wide String representation would never match
+/// (the sweep would find no response), and a host's own string serializer would throw on every read.
+/// The <see cref="Guid"/> ids are pinned the same way (<see cref="StandardBsonGuidSerializer"/>): under
+/// a host's own <see cref="Guid"/> serializer the class map could not be built at all.
 /// </para>
 /// </remarks>
 [BsonIgnoreExtraElements]
@@ -1628,10 +1664,11 @@ internal sealed class MongoChannelMessageDocument
 /// <para>
 /// The instants are pinned to BSON dates (<see cref="UtcBsonDateSerializer"/>), whatever
 /// <see cref="DateTime"/> serializer the host registered globally: the server stamps them with
-/// <c>$$NOW</c>, so a date filter rendered through a host-wide String representation never matched
-/// (the sweep found no response), and a host's own string serializer threw on every read.
-/// The <see cref="Guid"/> ids are pinned the same way (<see cref="StandardBsonGuidSerializer"/>):
-/// under a host's own <see cref="Guid"/> serializer the class map could not be built at all.
+/// <c>$$NOW</c>, so a date filter rendered through a host-wide String representation would never match
+/// (the sweep would find no response), and a host's own string serializer would throw on every read.
+/// The <see cref="Guid"/> ids are pinned the same way (<see cref="StandardBsonGuidSerializer"/>): under
+/// a host's own <see cref="Guid"/> serializer the class map could not be built at all. So is the string
+/// id: a host's convention that stores string ids as <c>ObjectId</c> would refuse every one of them.
 /// </para>
 /// </remarks>
 [BsonIgnoreExtraElements]
@@ -1639,6 +1676,7 @@ internal sealed class MongoChannelSubscriberDocument
 {
     [BsonId]
     [BsonElement("_id")]
+    [BsonSerializer(typeof(StringSerializer))]
     public string Id { get; set; } = "";
 
     [BsonElement("correlation_id")]

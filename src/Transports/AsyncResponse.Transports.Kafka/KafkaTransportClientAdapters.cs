@@ -1,6 +1,7 @@
 using Confluent.Kafka;
 using Confluent.Kafka.Admin;
 using Microsoft.Extensions.Logging;
+using System.Collections.Concurrent;
 using System.Text;
 
 namespace AsyncResponse.Transports.Kafka;
@@ -131,6 +132,17 @@ internal interface IKafkaConsumerClient : IDisposable
     /// arrived. False for a client that cannot tell.
     /// </summary>
     bool IsRebalancing => false;
+
+    /// <summary>
+    /// Told, inside a poll, which partitions a rebalance is about to take from this consumer. Their offsets can
+    /// still be stored then, and are committed with the revoke. The group waits for the answer. Not told of an
+    /// assignment that is lost already, nor by a client that cannot tell.
+    /// </summary>
+    Action<IReadOnlyList<int>>? PartitionsRevoking
+    {
+        get => null;
+        set { }
+    }
 
     /// <summary>Leaves the group cleanly, committing stored offsets.</summary>
     void Close();
@@ -282,10 +294,10 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
     /// <summary>Releases resources held by this instance.</summary>
     public void Dispose()
     {
-        // The whole read/flush/dispose runs under the build gate: reading the field outside it
-        // raced a concurrent build — whichever the read missed was never flushed (dropping its
-        // buffered jobs and leaking librdkafka threads), and the reverse order left later
-        // publishes producing onto a disposed handle.
+        // The whole read/flush/dispose runs under the build gate. A read outside it could race
+        // a concurrent build: the producer it misses would never be flushed (dropping its
+        // buffered jobs and leaking librdkafka threads), and in the reverse order later
+        // publishes would produce onto a disposed handle.
         lock (_producerGate)
         {
             if (_disposed)
@@ -347,9 +359,10 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
     /// The client's error callback. A fatal error marks the instance for replacement (see
     /// <see cref="_fatalProducer"/>); it is raised before the failed produce is reported, so the
     /// next attempt already sees the mark. Every other error is informational: librdkafka
-    /// reconnects and retries by itself. librdkafka stops logging these once a callback is
-    /// registered, so each one is logged here — on stderr, as librdkafka did, when the transport
-    /// was built without a logger (it still logs a fatal error itself).
+    /// reconnects and retries by itself. librdkafka does not log these once a callback is
+    /// registered, so each one is logged here — on stderr, where librdkafka writes without a
+    /// callback, when the transport was built without a logger (it still logs a fatal error
+    /// itself).
     /// </summary>
     internal void OnProducerError(IProducer<string?, byte[]> producer, Error error)
     {
@@ -410,8 +423,18 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
 
-    /// <summary>librdkafka's <c>topic.metadata.propagation.max.ms</c> default.</summary>
-    private const int DefaultTopicPropagationMs = 30_000;
+    /// <summary>
+    /// How long the producer keeps a record that it cannot deliver. A publish takes as long when no broker can
+    /// be reached, whoever waits for it: an enqueue, a flow's start, a wait whose trigger publishes a job. The
+    /// client's own default is five minutes.
+    /// </summary>
+    private const int DeliveryTimeoutMs = 30_000;
+
+    /// <summary>
+    /// The longest a produce waits for a topic it does not know. Less than <see cref="DeliveryTimeoutMs"/>, so that
+    /// a publish to a missing topic says so instead of timing out.
+    /// </summary>
+    private const int LongestTopicPropagationMs = 20_000;
 
     /// <summary>
     /// The producer configuration as the package will build it: its defaults, then
@@ -432,7 +455,9 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
             // scope). By default librdkafka sends all of those published within 10 ms to ONE
             // random partition, so a fan-out runs one job after the other on one consumer while the
             // other partitions idle. Zero picks a partition per job.
-            StickyPartitioningLingerMs = 0
+            StickyPartitioningLingerMs = 0,
+            MessageTimeoutMs = DeliveryTimeoutMs,
+            TopicMetadataPropagationMaxMs = LongestTopicPropagationMs
         };
 
         if (options.CreateTopics)
@@ -442,7 +467,7 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
             // otherwise create a topic that is asked for too early, with its own defaults and for good.
             // A produce then waits for the topic to appear and fails once this time is over.
             config.AllowAutoCreateTopics = false;
-            config.TopicMetadataPropagationMaxMs = (int)Math.Clamp(options.OperationTimeout.TotalMilliseconds, 1, DefaultTopicPropagationMs);
+            config.TopicMetadataPropagationMaxMs = (int)Math.Clamp(options.OperationTimeout.TotalMilliseconds, 1, LongestTopicPropagationMs);
         }
 
         options.ConfigureProducer?.Invoke(config);
@@ -597,10 +622,10 @@ internal sealed class KafkaConsumerClientAdapter(
     /// <summary>
     /// Resumes fetching on all currently assigned partitions. A partition the backpressure pause
     /// covered that is not assigned right now stays marked, and is resumed once it is assigned
-    /// again (<see cref="OnPartitionsAssigned"/>): resuming only the current assignment — empty
-    /// between an eager revoke and the re-assignment that follows it — left the partitions handed
-    /// back paused for the life of the consumer, since nothing was fetched into the queue again to
-    /// trip another pause-and-resume.
+    /// again (<see cref="OnPartitionsAssigned"/>). The current assignment alone is not enough,
+    /// because it is empty between an eager revoke and the re-assignment that follows it: the
+    /// partitions handed back would stay paused for the life of the consumer, since nothing would
+    /// be fetched into the queue again to trip another pause-and-resume.
     /// </summary>
     public void ResumeAssignment()
     {
@@ -625,16 +650,26 @@ internal sealed class KafkaConsumerClientAdapter(
         _pausedPartitions.Remove((topic, partition));
     }
 
+    /// <inheritdoc />
+    public Action<IReadOnlyList<int>>? PartitionsRevoking { get; set; }
+
+    /// <summary>The revoked rebalance callback, run while the partitions are still assigned.</summary>
+    internal void OnPartitionsRevoked(List<TopicPartitionOffset> partitions)
+    {
+        PartitionsRevoking?.Invoke([.. partitions.Select(partition => partition.Partition.Value)]);
+        OnPartitionsRemoved(partitions);
+    }
+
     /// <summary>
     /// The revoked/lost rebalance callback: advances the partitions' assignment generations and
     /// RESUMES those this adapter paused one by one, so such a pause never outlives the assignment
     /// it was taken in (see <see cref="IKafkaConsumerClient.PausePartition"/>). librdkafka keeps an
     /// application pause on the partition object across a revoke and a later re-assignment — only
-    /// its own internal pause is reset on assign — so a partition paused behind a detached handler
-    /// came back to this member still paused: nothing of the new assignment was fetched, and once
-    /// the stale handler finished (an orphan, which never resumes) the partition stayed parked for
-    /// the life of the consumer. The callback runs while the partitions are still assigned, just
-    /// before the client unassigns them; the unassign discards whatever the resume might still
+    /// its own internal pause is reset on assign. A partition paused behind a detached handler
+    /// would come back to this member still paused: nothing of the new assignment would be fetched,
+    /// and as the stale handler is an orphan, which never resumes, the partition would stay parked
+    /// for the life of the consumer. The callback runs while the partitions are still assigned,
+    /// just before the client unassigns them; the unassign discards whatever the resume might still
     /// fetch for the old assignment. The assignment-wide pause (<see cref="PauseAssignment"/>) then
     /// leaves such a partition out until it has delivered a message: re-asserted on every poll of a
     /// stopping host, it would keep the first message of the new assignment from ever arriving.
@@ -746,8 +781,11 @@ internal sealed class KafkaConsumerClientAdapter(
     }
 }
 
-internal sealed class KafkaConsumerClientFactory(KafkaAsyncResponseTransportOptions _options) : IKafkaConsumerClientFactory
+internal sealed class KafkaConsumerClientFactory(KafkaAsyncResponseTransportOptions _options, ILogger? _logger = null) : IKafkaConsumerClientFactory
 {
+    /// <summary>When an error was logged last, by role and code. It outlives a consumer: a rebuilt one meets the same brokers.</summary>
+    private readonly ConcurrentDictionary<(KafkaSubscriberRole Role, ErrorCode Code), Throttle> _logged = new();
+
     /// <summary>Creates one consumer for the given subscriber role.</summary>
     public IKafkaConsumerClient Create(KafkaSubscriberRole role)
     {
@@ -762,12 +800,43 @@ internal sealed class KafkaConsumerClientFactory(KafkaAsyncResponseTransportOpti
         // callback. The callbacks fire only inside Consume and Close, after the adapter below exists.
         KafkaConsumerClientAdapter? adapter = null;
         var consumer = new ConsumerBuilder<string?, byte[]>(config)
+            .SetErrorHandler((client, error) => OnConsumerError(client.Name, role, error))
             .SetPartitionsAssignedHandler((_, assigned) => adapter!.OnPartitionsAssigned(assigned))
-            .SetPartitionsRevokedHandler((_, revoked) => adapter!.OnPartitionsRemoved(revoked))
+            .SetPartitionsRevokedHandler((_, revoked) => adapter!.OnPartitionsRevoked(revoked))
             .SetPartitionsLostHandler((_, lost) => adapter!.OnPartitionsRemoved(lost))
             .Build();
         adapter = new KafkaConsumerClientAdapter(consumer);
         return adapter;
+    }
+
+    /// <summary>
+    /// The client's error callback, run inside a poll. The client goes on trying by itself, and a poll says only
+    /// that nothing has arrived, so this line is all that tells of a subscriber that cannot reach its brokers or
+    /// log in to them. Once a minute per kind of error, because each attempt to connect reports one. librdkafka
+    /// does not print them any more once a callback is registered, so without a logger they go to stderr here.
+    /// </summary>
+    internal void OnConsumerError(string client, KafkaSubscriberRole role, Error error)
+    {
+        if (!_logged.GetOrAdd((role, error.Code), static _ => new Throttle(TimeSpan.FromMinutes(1))).TryPass())
+            return;
+
+        var topics = new KafkaTransportTopicSchema(_options);
+        var topic = role is KafkaSubscriberRole.Worker ? topics.WorkerTopic : topics.ResponseTopic;
+        SafeLog.Try((Logger: _logger, Client: client, Topic: topic, error.Code, Reason: DiagnosticText.EscapedExcerpt(error.Reason ?? string.Empty, 512)), static state =>
+        {
+            if (state.Logger is null)
+            {
+                Console.Error.WriteLine($"Kafka consumer {state.Client} for {state.Topic}: {state.Code}: {state.Reason}");
+                return;
+            }
+
+            state.Logger.LogWarning(
+                "Kafka consumer {Consumer} for {Topic} reported {Code}: {Reason}. The client goes on trying by itself, but while this lasts the subscriber may receive nothing. An error of this kind is logged once a minute at most.",
+                state.Client,
+                state.Topic,
+                state.Code,
+                state.Reason);
+        });
     }
 
     /// <summary>
@@ -789,10 +858,10 @@ internal sealed class KafkaConsumerClientFactory(KafkaAsyncResponseTransportOpti
     /// <paramref name="subscriberOptions"/>'s <see cref="KafkaSubscriberOptions.MaxPollInterval"/>,
     /// unless <see cref="KafkaAsyncResponseTransportOptions.ConfigureConsumer"/> overrides it (the
     /// hook runs last and may set <c>MaxPollIntervalMs</c>). The poll-gap rule and the dead-letter
-    /// budget are derived from this, not from the option: judged against the option, a 60 s
-    /// override passed validation for a 5 min interval, and a burial blocking the poll thread for up
-    /// to a quarter of 5 min got the consumer evicted. Falls back to the option when the hook throws
-    /// (startup reports that failure itself, when it builds the configuration).
+    /// budget are derived from this, not from the option. Judged against the option, a 60 s override
+    /// would pass validation for a 5 min interval, and a burial blocking the poll thread for up to a
+    /// quarter of 5 min would get the consumer evicted. Falls back to the option when the hook
+    /// throws (startup reports that failure itself, when it builds the configuration).
     /// </summary>
     internal static TimeSpan ResolveMaxPollInterval(
         KafkaAsyncResponseTransportOptions options,
@@ -941,8 +1010,8 @@ internal static class KafkaTransportRetry
     /// <summary>
     /// Whether a failed produce is worth another attempt: timeouts and non-fatal Kafka errors,
     /// except those a retry can only repeat. <c>Local_MsgTimedOut</c> is raised only AFTER
-    /// librdkafka already retried internally for <c>message.timeout.ms</c> (5 minutes by default),
-    /// so a re-produce multiplied one enqueue into many minutes — and may land a second copy of a
+    /// librdkafka already retried internally for <c>message.timeout.ms</c> (30 seconds as this package
+    /// sets it), so a re-produce would multiply the wait of one enqueue — and may land a second copy of a
     /// record the broker had already persisted. The size and authorization errors never succeed
     /// on retry. A dead producer (see <see cref="KafkaProducerClientAdapter.OnProducerError"/>)
     /// refuses with the error that killed it but WITHOUT the fatal flag, so lost sequence state is

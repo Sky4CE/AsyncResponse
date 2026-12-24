@@ -591,12 +591,10 @@ public sealed class SqsSubscriberTests
             ingress.Object,
             NullLogger<SqsWorkerSubscriber>.Instance) { Clock = clock };
 
-        // One batch of two. The heartbeat's sweep blocks inside m1's renewal while both messages
-        // are still unsettled — a sweep pass that started from a stale settled prefix. m1 then
-        // completes and m2's handler throws, so the failure path shortens m2's visibility to the
-        // 3s RedeliveryDelay (its receipt handle stays live: the message was never deleted). Only
-        // afterwards does the blocked sweep resume and reach m2 — pre-fix it would overwrite the
-        // fast retry with the full 45s timeout.
+        // Two at once: m2 waits for its turn behind m1, and both have a heartbeat of their own. m1's
+        // blocks inside its renewal. Once m1 has ended, m2's handler throws, so the failure path shortens
+        // m2's visibility to the 3s RedeliveryDelay (its receipt handle stays live: the message was never
+        // deleted). No later beat may overwrite the fast retry with the full 45s timeout.
         client.Enqueue(new SqsTransportDelivery(
             FakeSqsClient.UrlFor("workers"),
             "m1-body",
@@ -620,19 +618,26 @@ public sealed class SqsSubscriberTests
         await subscriber.StartAsync(CancellationToken.None);
         await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMilliseconds(50), "no renewal is planned");
         await sweepBlocked.Task.WaitAsync(HangGuard);
+        await WaitUntilAsync(() =>
+        {
+            // m2 is renewed while it waits for its turn; its heartbeat may have been planned a moment later.
+            if (secondCalls.VisibilityChanges.Count > 0)
+                return true;
+
+            clock.Advance(TimeSpan.FromMilliseconds(50));
+            return false;
+        });
         releaseFirstHandler.TrySetResult();
-        // The failure path must have applied the redelivery delay before the sweep gets to move on
-        // toward m2.
-        await WaitUntilAsync(() => secondCalls.VisibilityChanges.Count >= 1);
         releaseSweep.TrySetResult();
 
-        // The receive loop only issues its next receive after the batch and its renewal loop fully
-        // completed, so another receive attempt proves the sweep drained past m2.
+        // The receive loop only issues its next receive once both messages have ended, their heartbeats
+        // included.
         await WaitUntilAsync(() => client.ReceiveAttempts >= 2);
+        clock.Advance(TimeSpan.FromMilliseconds(50));
         await subscriber.StopAsync(CancellationToken.None);
 
-        var visibilityChange = Assert.Single(secondCalls.VisibilityChanges);
-        Assert.Equal(TimeSpan.FromSeconds(3), visibilityChange);
+        Assert.Equal(TimeSpan.FromSeconds(3), secondCalls.VisibilityChanges[^1]);
+        Assert.All(secondCalls.VisibilityChanges.SkipLast(1), delay => Assert.Equal(TimeSpan.FromSeconds(45), delay));
         Assert.Equal(0, secondCalls.Delete);
         Assert.Equal(1, firstCalls.Delete);
         Assert.All(firstCalls.VisibilityChanges, delay => Assert.Equal(TimeSpan.FromSeconds(45), delay));
@@ -967,8 +972,8 @@ public sealed class SqsSubscriberTests
         await WaitUntilAsync(() => logger.Snapshot().Any(entry => entry.Message.Contains("12-hour SQS in-flight ceiling", StringComparison.Ordinal)));
         var afterCeiling = calls.VisibilityChanges.Count;
 
-        // Further beats no longer ask.
-        await WaitUntilAsync(() => clock.NextTimerDueAt is not null);
+        // There is no further beat.
+        await WaitUntilAsync(() => clock.NextTimerDueAt is null);
         clock.Advance(TimeSpan.FromHours(1));
 
         release.TrySetResult();

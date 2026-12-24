@@ -4,11 +4,11 @@ namespace AsyncResponse;
 
 /// <summary>
 /// Shared startup check that a transport's worst-case graceful-shutdown spend fits inside the
-/// mirrored <c>HostShutdownTimeout</c>. Early-ACK subscribers keep working after the broker ACK,
-/// so on shutdown the host must wait for the background drain (plus, on some transports, a bounded
+/// mirrored <c>HostShutdownTimeout</c>. Early-ACK subscribers keep working after the broker ACK, so
+/// on shutdown the host must wait for the background drain (plus, on some transports, a bounded
 /// connection close/join) — if that budget exceeds what the Generic Host allows, work that was
 /// already ACKed is silently lost. Each transport passes only the timeouts it actually spends at
-/// shutdown; a single shared comparison keeps the ten hand-copied checks from drifting again.
+/// shutdown; a single shared comparison keeps the transports' checks from drifting apart.
 /// </summary>
 internal static class ShutdownBudgetValidator
 {

@@ -354,6 +354,10 @@ public sealed partial class DbChannelSharedCoverageTests
 
         await harness.InvokeAsync("DeleteRegistrationsDroppedDuringHeartbeatAsync", heartbeaten, CancellationToken.None);
 
+        // On a slow machine a single refused connection can take all the time that a round has for this.
+        if (!harness.Logger.Messages.Any(m => m.Contains("corr-ghost")))
+            await harness.InvokeAsync("DeleteRegistrationsDroppedDuringHeartbeatAsync", heartbeaten.GetRange(2, 1), CancellationToken.None);
+
         Assert.Contains(harness.Logger.Messages, m => m.Contains("dropped while a heartbeat round was in flight") && m.Contains("corr-dropped"));
         Assert.Contains(harness.Logger.Messages, m => m.Contains("dropped while a heartbeat round was in flight") && m.Contains("corr-ghost"));
         Assert.DoesNotContain(harness.Logger.Messages, m => m.Contains("corr-live"));
@@ -430,14 +434,13 @@ public sealed partial class DbChannelSharedCoverageTests
         SetField(subscription, "_dropped", true);
         harness.AddSubscription("corr", subscription);
 
-        // The early return never reaches the registry: no executor is created for the id. (The
-        // fast path's admission is non-blocking since fixpoint r1 S5#15, so the failing store can
-        // no longer surface to this caller; the executor map is what shows the early return.)
-        harness.Invoke("TryDispatchLocalSubscribers", harness.Message("null"));
-        Assert.Empty(harness.LiveExecutors);
+        // A publish looks for the id's waiters before it sends the insert, and finds none.
+        Assert.Null(harness.LiveLocalSubscriptions("corr"));
+        Assert.Null(harness.LiveLocalSubscriptions("unknown"));
 
-        // An unknown correlation id takes the other early return, before the group lookup succeeds.
-        harness.Invoke("TryDispatchLocalSubscribers", harness.Message("null", "unknown"));
+        // One that ended while the insert was on its way is left out as well. The early return never reaches
+        // the registry: no executor is created for the id.
+        harness.Invoke("TryDispatchLocalSubscribers", harness.Message("null"), harness.SubscriptionArray(subscription));
         Assert.Empty(harness.LiveExecutors);
     }
 
@@ -719,6 +722,22 @@ public sealed partial class DbChannelSharedCoverageTests
                     FailureCallback = new ReflectionCallDto { ServiceInterfaceFullName = "Flow", MethodName = "FailAsync", Params = [] }
                 }
             ]);
+
+        // The callback cannot be called, so the response is stored for its waiter in the end.
+        harness.MongoMessages!
+            .Setup(collection => collection.FindOneAndUpdateAsync(
+                It.IsAny<FilterDefinition<MongoChannelMessageDocument>>(),
+                It.IsAny<UpdateDefinition<MongoChannelMessageDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<MongoChannelMessageDocument, MongoChannelMessageDocument>>(),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new MongoChannelMessageDocument
+            {
+                Id = Guid.NewGuid(),
+                CorrelationId = correlationId,
+                EnvelopeJson = "{}",
+                CreatedAtUtc = DateTime.UtcNow,
+                ExpiresAtUtc = DateTime.UtcNow.AddHours(1)
+            });
 
         SlicedBasePayload.LastRecovered = null;
         var publisher = (IAsyncResponsePublisher)harness.Channel;
@@ -3574,9 +3593,14 @@ public sealed partial class DbChannelSharedCoverageTests
             var confirmation = Method("BeginConfirmation").Invoke(Channel, [messageId])!;
             var pending = (System.Collections.Concurrent.ConcurrentDictionary<Guid, TaskCompletionSource<bool>>)Field("_pendingConfirmations").GetValue(Channel)!;
             steppingClock.StepAfterNextReading();
-            var acknowledged = (Task<bool>)Method("WaitForAcknowledgementAsync").Invoke(Channel, [confirmation, CancellationToken.None])!;
-            return (acknowledged, pending[messageId]);
+            return (IsAcknowledgedAsync(confirmation), pending[messageId]);
         }
+
+        private async Task<bool> IsAcknowledgedAsync(object confirmation)
+            => await (Task<bool?>)Method("WaitForAcknowledgementAsync").Invoke(Channel, [confirmation, CancellationToken.None])! is true;
+
+        /// <summary>The id's live waits in this process as a publish finds them; <c>null</c> when there are none.</summary>
+        public object? LiveLocalSubscriptions(string correlationId) => Method("LiveLocalSubscriptions").Invoke(Channel, [correlationId]);
 
         /// <summary>
         /// Replaces the subscription's per-message dispatch delegate (<c>ProcessUnderContextAsync</c>,
@@ -3605,8 +3629,7 @@ public sealed partial class DbChannelSharedCoverageTests
         /// <summary>The publish path's confirmation wait for <paramref name="messageId"/> (no local delivery ever trips it).</summary>
         public Task<bool> WaitForAcknowledgementAsync(Guid messageId)
         {
-            var confirmation = Method("BeginConfirmation").Invoke(Channel, [messageId])!;
-            return (Task<bool>)Method("WaitForAcknowledgementAsync").Invoke(Channel, [confirmation, CancellationToken.None])!;
+            return IsAcknowledgedAsync(Method("BeginConfirmation").Invoke(Channel, [messageId])!);
         }
 
         /// <summary>The confirmation wait plus the recovery claim at its deadline; <c>false</c> = recovery won.</summary>

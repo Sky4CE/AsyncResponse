@@ -538,9 +538,7 @@ public abstract class TransportConformanceSuite
 
         var holderStoppedAt = System.Diagnostics.Stopwatch.GetTimestamp();
 
-        // Only now the peer. On Service Bus this order is mandatory: the harness leases queue pairs
-        // from a pool of one, and the holder returned its pair on disposal — a peer created beside it
-        // would wait for the lease forever.
+        // Only now the peer: beside a holder that is running it would take jobs that the holder is to finish.
         await using var peer = await CreateHarnessAsync(tuning, sharedNames: names);
         var peerProbe = peer.Provider.GetRequiredService<TransportProbe>();
 
@@ -815,19 +813,342 @@ public abstract class TransportConformanceSuite
         Assert.False(observed.InTransaction, $"{Transport}: the job ran inside its publisher's transaction.");
     }
 
+    // ----- h. A holder that is gone -----
+
+    [Fact]
+    public async Task Contract_AJobWhoseHolderIsGone_ReachesAPeer()
+    {
+        if (BackendLine.WhyNot(Transport) is { } reason)
+            Assert.Skip($"{Transport}: {reason}");
+
+        // The other half of the fact about finished jobs. One that a process has taken and never settles,
+        // because it died, is nobody's until the hold on it has ended; then somebody else has to get it.
+        var names = new MatrixNames(Cell, Guid.NewGuid().ToString("N"));
+        var tuning = new MatrixTransportTuning { UnsettledRedeliveryHorizon = TimeSpan.FromSeconds(5) };
+        await using var line = BackendLine.To(Transport, Backends);
+        await using var holder = await line.ConnectAsync(backends => CreateHarnessAsync(tuning, sharedNames: names, backends: backends));
+        var holderProbe = holder.Provider.GetRequiredService<TransportProbe>();
+        holderProbe.Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await EnqueueAsync(holder, names.NewCorrelationId("orphan"), token: 61);
+            await ExpectAsync(holderProbe.GateReached.Task, holder, "the job, at its first holder,");
+
+            await using var peer = await CreateHarnessAsync(tuning, sharedNames: names, teardownNamespaces: false);
+            var peerProbe = peer.Provider.GetRequiredService<TransportProbe>();
+            line.Cut();
+            // The emulators hold a job for a minute.
+            await EventuallyAsync(() => peerProbe.Calls.Any(call => call.Token == 61), "a peer gets the job whose holder is gone", peer, Generous * 4);
+        }
+        finally
+        {
+            // With its network back the holder can stop as any host does. Its own run of the job ends now,
+            // after the peer's, and has nothing left to settle.
+            line.Restore();
+            holderProbe.Gate.TrySetResult();
+        }
+    }
+
+    // ----- i. Flows that wait -----
+    //
+    // A durable flow waits for an answer inside the job that runs it, and that job stays unsettled for as
+    // long: it is what wakes the run up again when its process dies. So the jobs behind it must not have to
+    // wait with it, and the broker must not give it to somebody else meanwhile.
+
+    [Fact]
+    public async Task Contract_AFlowThatWaits_LetsOtherJobsRun_AndGoesOnWhenNoneIsRunning()
+    {
+        await using var harness = await CreateHarnessAsync(withLifetime: true);
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+        var flowId = await harness.Flows.StartAsync<AskingFlow, AskingInput>(new AskingInput());
+        var question = await ExpectAsync(probe.QuestionOf(flowId), harness, "the question of the flow");
+
+        if (Capabilities.BehindAWaitingFlow == JobsBehindAWaitingFlow.WaitInItsPartition)
+        {
+            await EnqueueAsync(harness, harness.Names.NewCorrelationId("behind"), token: 51);
+            await harness.Publisher.SetResponse(new MatrixResult { Status = MatrixStatus.Completed }, question);
+            await EventuallyAsync(() => probe.Has("job 51 ended"), "the job behind the flow runs once the flow has ended", harness);
+            Assert.Equal(["the flow went on", "job 51 ended"], probe.Journal);
+            return;
+        }
+
+        // The answer is still to come, and may be days away.
+        await EnqueueAsync(harness, harness.Names.NewCorrelationId("beside"), token: 51);
+        await EventuallyAsync(() => probe.Has("job 51 ended"), "a job runs while the flow before it waits for its answer", harness);
+
+        // Now it comes while the next job runs.
+        probe.Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await EnqueueAsync(harness, harness.Names.NewCorrelationId("during"), token: 52);
+            await ExpectAsync(probe.GateReached.Task, harness, "the job that is running when the answer comes");
+            await harness.Publisher.SetResponse(new MatrixResult { Status = MatrixStatus.Completed }, question);
+            await EventuallyAsync(
+                harness, flowId, state => state.Steps?.GetValueOrDefault("ask") is { Completed: true }, "the answer is stored, whatever else is running");
+
+            // A flow that does not wait for its turn goes on right after that. One that does gives no sign, so
+            // the job only stays for a moment that would be long enough for the other kind.
+            await Task.Delay(TimeSpan.FromMilliseconds(250));
+        }
+        finally
+        {
+            probe.Gate.TrySetResult();
+        }
+
+        await EventuallyAsync(harness, flowId, state => state.Status == FlowRunStatus.Succeeded, "the flow goes on");
+
+        // An application may count on its jobs not running beside each other where the transport runs one at a time.
+        if (Capabilities.BehindAWaitingFlow == JobsBehindAWaitingFlow.TakeItsPlace)
+            Assert.Equal(["job 51 ended", "job 52 ended", "the flow went on"], probe.Journal);
+    }
+
+    [Fact]
+    public async Task Contract_AStepMayWaitForAJobOfItsOwnQueue()
+    {
+        await using var harness = await CreateHarnessAsync(withLifetime: true);
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+        var behindTheFlow = Capabilities.BehindAWaitingFlow == JobsBehindAWaitingFlow.WaitInItsPartition;
+        var flowId = await harness.Flows.StartAsync<AskingFlow, AskingInput>(new AskingInput
+        {
+            AnsweredByAJob = true,
+            // Without a limit that matters where the answer can come at all.
+            TimeoutSeconds = behindTheFlow ? 3 : AskingInput.NoLimit
+        });
+        await EventuallyAsync(harness, flowId, state => state.Status == FlowRunStatus.Succeeded, "the flow gets its answer from a job of the same queue");
+
+        if (!behindTheFlow)
+        {
+            Assert.Equal(["the answering job ran", "the flow went on"], probe.Journal);
+            return;
+        }
+
+        // The job is in the partition that the flow holds, so it runs only after the flow has given up. With
+        // more partitions it may be in another one, but nothing promises that.
+        await EventuallyAsync(() => probe.Has("the answering job ran"), "the answering job runs once the flow has ended", harness);
+        Assert.Equal(["the flow went on without an answer", "the answering job ran"], probe.Journal);
+    }
+
+    [Fact]
+    public async Task Contract_AFlowThatWaitsLongerThanAnyHold_IsNotGivenToAPeer()
+    {
+        if (Capabilities.Hold is DeliveryHold.TheHostItself or DeliveryHold.TheAssignmentOfItsPartition)
+        {
+            Assert.Skip(
+                $"{Transport}: " + (Capabilities.Hold is DeliveryHold.TheHostItself
+                    ? "there is no peer to give a job to."
+                    : "a peer that joins may be given the partition, and with it the job of the flow that waits there."));
+        }
+
+        // Renewed at a third of it, so a machine that stands still for a few seconds loses no hold.
+        var horizon = TimeSpan.FromSeconds(10);
+        var tuning = new MatrixTransportTuning { UnsettledRedeliveryHorizon = horizon };
+        var names = new MatrixNames(Cell, Guid.NewGuid().ToString("N"));
+        await using var harness = await CreateHarnessAsync(tuning, sharedNames: names, withLifetime: true);
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+        var flowId = await harness.Flows.StartAsync<AskingFlow, AskingInput>(new AskingInput());
+        var question = await ExpectAsync(probe.QuestionOf(flowId), harness, "the question of the flow");
+        var waitingSince = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        // Keeps the holder busy, or the job of the flow could come back to it instead of the peer, unnoticed.
+        probe.Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await EnqueueAsync(harness, harness.Names.NewCorrelationId("meanwhile"), token: 71);
+            await ExpectAsync(probe.GateReached.Task, harness, "a job, while the flow before it waits,");
+
+            // The start job carries the ledger. So a peer that is given it runs the flow too, from the
+            // beginning, in the store of its own that it has here.
+            await using var peer = await CreateHarnessAsync(tuning, sharedNames: names, teardownNamespaces: false, withLifetime: true);
+            var peerProbe = peer.Provider.GetRequiredService<TransportProbe>();
+            var remaining = UnsettledRedeliveryWindow(horizon) - System.Diagnostics.Stopwatch.GetElapsedTime(waitingSince);
+            if (remaining > TimeSpan.Zero)
+                await Task.Delay(remaining);
+            Assert.False(
+                peerProbe.QuestionOf(flowId).IsCompleted,
+                $"{Transport}: a peer was given the job of a flow that is still waiting on its host. The hold on it was not renewed. " +
+                $"Subscriber diagnostics: {harness.Diagnostics.Summary()}.");
+            Assert.Empty(peerProbe.Calls); // nor the one that is running
+        }
+        finally
+        {
+            probe.Gate.TrySetResult();
+        }
+
+        await EventuallyAsync(() => probe.Has("job 71 ended"), "the job ends", harness);
+        await harness.Publisher.SetResponse(new MatrixResult { Status = MatrixStatus.Completed }, question);
+        await EventuallyAsync(harness, flowId, state => state.Status == FlowRunStatus.Succeeded, "the flow goes on after its long wait");
+        Assert.Equal(["job 71 ended", "the flow went on"], probe.Journal);
+    }
+
+    // ----- j. The response queue -----
+    //
+    // Answers of remote systems come in over a queue of their own, and one is settled only once its waiter
+    // has taken it. A waiter can take its time over that.
+
+    [Fact]
+    public async Task Contract_ABusyWaiter_DoesNotHoldUpTheAnswersOfOthers()
+    {
+        SkipWithoutAResponseQueue();
+        await using var harness = await CreateHarnessAsync(new MatrixTransportTuning { Partitions = 2 });
+        await using var remote = await RemoteSystem.ConnectAsync(harness, Backends);
+        var busy = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var busyId = harness.Names.NewCorrelationId("busy");
+        await using var busyWaiter = await harness.Subscriber.CreateResponseWaiter<MatrixResult>(
+            busyId,
+            async _ =>
+            {
+                busy.TrySetResult(true);
+                await release.Task;
+                return true;
+            },
+            Generous * 4);
+        var others = new List<(string Id, IAsyncResponseWaiter<MatrixResult> Waiter)>();
+        try
+        {
+            for (var index = 0; index < 5; index++)
+            {
+                var id = harness.Names.NewCorrelationId($"other{index}");
+                others.Add((id, await harness.Subscriber.CreateResponseWaiter<MatrixResult>(id, timeout: Generous * 4)));
+            }
+
+            await remote.AnswerAsync(busyId, MatrixStatus.Completed);
+            await ExpectAsync(busy.Task, harness, "the answer whose waiter is busy with it");
+
+            // Kafka goes on with other partitions only, so there the others have one of their own.
+            foreach (var (id, _) in others)
+                await remote.AnswerAsync(id, MatrixStatus.Completed, partition: 1);
+            foreach (var (id, waiter) in others)
+                await ExpectAsync(waiter.ResponseTask, harness, $"the answer for {id}, while the waiter of an earlier one is busy,");
+            Assert.False(busyWaiter.ResponseTask.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            foreach (var (_, waiter) in others)
+                await waiter.DisposeAsync();
+        }
+
+        await ExpectAsync(busyWaiter.ResponseTask, harness, "the answer of the busy waiter, once it has taken it,");
+    }
+
+    [Fact]
+    public async Task Contract_TheAnswersOfOneWait_KeepTheirOrder()
+    {
+        SkipWithoutAResponseQueue();
+        if (!Capabilities.OrderedResponses)
+            Assert.Skip($"{Transport}: the queue itself promises no order.");
+
+        await using var harness = await CreateHarnessAsync(
+            configureRegistration: builder => builder.Services.Wrap<IAsyncResponseIngress>(ingress => new UnevenIngress(ingress)));
+        await using var remote = await RemoteSystem.ConnectAsync(harness, Backends);
+        var correlationId = harness.Names.NewCorrelationId("progress");
+        var allSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = new ConcurrentQueue<string?>();
+        await using var waiter = await harness.Subscriber.CreateResponseWaiter<MatrixResult>(
+            correlationId,
+            async answer =>
+            {
+                // The first one takes until all the others are on their way, so there is somebody to overtake.
+                if (received.IsEmpty)
+                    await allSent.Task;
+                received.Enqueue(answer.Message);
+                return answer.Status == MatrixStatus.Completed;
+            },
+            Generous * 4);
+
+        string[] sent = [.. Enumerable.Range(1, 20).Select(step => $"step {step}"), "done"];
+        try
+        {
+            foreach (var message in sent)
+            {
+                await remote.AnswerAsync(correlationId, message == "done" ? MatrixStatus.Completed : MatrixStatus.Running, message);
+                await Task.Delay(TimeSpan.FromMilliseconds(5)); // the database queues order by a time in milliseconds
+            }
+        }
+        finally
+        {
+            allSent.TrySetResult();
+        }
+
+        await ExpectAsync(waiter.ResponseTask, harness, "the last answer");
+        Assert.Equal(sent, received);
+    }
+
+    private void SkipWithoutAResponseQueue()
+    {
+        if (!Capabilities.ReplyTarget)
+            Assert.Skip($"{Transport} has no response queue: the application hands the answers it receives to the ingress itself.");
+    }
+
+    // ----- k. A run that sleeps through a deploy -----
+
+    [Fact]
+    public async Task Contract_ASleepingRun_OutlivesItsHost_AndThenAwaitsItsChild()
+    {
+        // Longer than TimerInProcessThreshold, so the run gives its worker up where the transport can deliver
+        // a wake-up later, and waits inside its job where it cannot. Also long enough for the next host to be
+        // there before the time is up, which makes it wait out the rest.
+        var survives = Capabilities.DurableWhileConsumerIsDown;
+        var nap = TimeSpan.FromSeconds(survives ? 6 : 2);
+        var names = new MatrixNames(Cell with { Store = MatrixStore.Sqlite }, Guid.NewGuid().ToString("N"));
+        var probe = new TransportProbe(); // of both hosts: they live in this process
+
+        var host = await StartHostAsync(isLast: !survives);
+        try
+        {
+            var flowId = await host.Flows.StartAsync<NappingFlow, NapInput>(new NapInput { Seconds = nap.TotalSeconds });
+            await EventuallyAsync(host, flowId, state => state.Steps?.ContainsKey("nap") is true, "the run falls asleep");
+            if (survives)
+            {
+                await host.DisposeAsync();
+                host = await StartHostAsync(isLast: true);
+            }
+
+            await Task.Delay(nap);
+            await EventuallyAsync(host, flowId, state => state.Status == FlowRunStatus.Succeeded, "the run wakes up, awaits its child and ends");
+        }
+        finally
+        {
+            await host.DisposeAsync();
+        }
+
+        Assert.Equal(["before the nap", "the child ran", "after the child"], probe.Journal);
+        var slept = probe.Between("before the nap", "the child ran");
+        Assert.True(slept >= nap - TimeSpan.FromSeconds(1), $"{Transport}: the run slept {slept.TotalSeconds:0.0} s of {nap.TotalSeconds:0} s.");
+
+        // The ledger is a file, so the next host finds the run. What a stopping host hands back may be the next
+        // one's only once the hold on it has lapsed.
+        Task<MatrixHarness> StartHostAsync(bool isLast)
+            => CreateHarnessAsync(
+                new MatrixTransportTuning { UnsettledRedeliveryHorizon = TimeSpan.FromSeconds(5) },
+                sharedNames: names,
+                teardownNamespaces: isLast,
+                store: MatrixStore.Sqlite,
+                withLifetime: true,
+                configureFlows: options => options.TimerInProcessThreshold = TimeSpan.FromSeconds(1),
+                probe: probe);
+    }
+
     // ----- Harness -----
 
     private async Task<MatrixHarness> CreateHarnessAsync(
         MatrixTransportTuning? tuning = null,
         MatrixNames? sharedNames = null,
         bool startSubscribers = true,
-        bool teardownNamespaces = true)
+        bool teardownNamespaces = true,
+        MatrixBackends? backends = null,
+        MatrixStore store = MatrixStore.InMemory,
+        bool withLifetime = false,
+        Action<DurableFlowOptions>? configureFlows = null,
+        TransportProbe? probe = null,
+        Action<AsyncResponseRegistrationBuilder>? configureRegistration = null)
         => await MatrixHarness.CreateAsync(
-            Cell,
-            Backends,
+            Cell with { Store = store },
+            backends ?? Backends,
             services =>
             {
-                services.AddSingleton<TransportProbe>();
+                services.AddSingleton(probe ?? new TransportProbe());
                 services.AddSingleton<ITransportWorkerService, TransportWorkerService>();
             },
             // Every fact in a suite runs the same cell, so without a per-host discriminator they would
@@ -839,11 +1160,24 @@ public abstract class TransportConformanceSuite
             // worker queue, so an early ACK can strand a run. The early-ACK fact is about the ack
             // mode, not that guard (which AsyncResponseStartupValidator's own tests cover), so it
             // accepts it here.
-            configureDurableFlows: options => options.AllowEarlyAckWorkerSubscriber = tuning?.EarlyAck ?? false,
+            configureDurableFlows: options =>
+            {
+                options.AllowEarlyAckWorkerSubscriber = tuning?.EarlyAck ?? false;
+                configureFlows?.Invoke(options);
+            },
             tuning: tuning,
             startSubscribers: startSubscribers,
             teardownNamespaces: teardownNamespaces,
-            configureRegistration: builder => builder.WithContextPropagator<TransportTenantPropagator>());
+            withLifetime: withLifetime,
+            configureRegistration: builder =>
+            {
+                builder
+                    .WithContextPropagator<TransportTenantPropagator>()
+                    .WithDurableFlow<AskingFlow, AskingInput>()
+                    .WithDurableFlow<NappingFlow, NapInput>()
+                    .WithDurableFlow<RestedFlow, NapInput>();
+                configureRegistration?.Invoke(builder);
+            });
 
     private static async Task EnqueueAsync(
         MatrixHarness harness, string correlationId, int token, bool respond = false, TimeSpan? delay = null)
@@ -877,9 +1211,10 @@ public abstract class TransportConformanceSuite
         }
     }
 
-    private async Task EventuallyAsync(Func<bool> condition, string description, MatrixHarness? harness = null)
+    private async Task EventuallyAsync(Func<bool> condition, string description, MatrixHarness? harness = null, TimeSpan? within = null)
     {
-        var deadline = DateTime.UtcNow + Generous * 2;
+        var limit = within ?? Generous * 2;
+        var deadline = DateTime.UtcNow + limit;
         while (DateTime.UtcNow < deadline)
         {
             if (condition())
@@ -889,8 +1224,27 @@ public abstract class TransportConformanceSuite
         }
 
         Assert.Fail(
-            $"Timed out after {Generous * 2} waiting until {description} ({Transport}). " +
+            $"Timed out after {limit} waiting until {description} ({Transport}). " +
             $"Subscriber diagnostics: {harness?.Diagnostics.Summary() ?? "not captured"}.");
+    }
+
+    /// <summary>Waits until the ledger of a run says what <paramref name="condition"/> asks for.</summary>
+    private async Task EventuallyAsync(MatrixHarness harness, string flowId, Func<FlowState, bool> condition, string description)
+    {
+        var deadline = DateTime.UtcNow + Generous * 2;
+        FlowState? last = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            last = await harness.Flows.GetStateAsync(flowId);
+            if (last is not null && condition(last))
+                return;
+
+            await Task.Delay(PollInterval);
+        }
+
+        Assert.Fail(
+            $"Timed out after {Generous * 2} waiting until {description} ({Transport}). The run is {last?.Status.ToString() ?? "unknown"}" +
+            $"{(last?.LastMessage is { } message ? $" ({message})" : string.Empty)}. Subscriber diagnostics: {harness.Diagnostics.Summary()}.");
     }
 
     /// <summary>
@@ -917,10 +1271,15 @@ public abstract class TransportConformanceSuite
 /// <summary>What one worker invocation observed. Compared against what the publisher set.</summary>
 public sealed record TransportCall(int Token, string? CorrelationId, string? Tenant, bool InTransaction = false);
 
-/// <summary>Records worker invocations and can be told to fail the next N of them.</summary>
+/// <summary>
+/// Records worker invocations and can be told to fail the next N of them. For the facts about flows it also
+/// keeps a journal of what flows and jobs did, in order.
+/// </summary>
 public sealed class TransportProbe
 {
     private readonly ConcurrentQueue<TransportCall> _calls = new();
+    private readonly ConcurrentQueue<(string What, long At)> _journal = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<string>> _questions = new(StringComparer.Ordinal);
     private int _failuresRemaining;
     private int _successCount;
 
@@ -974,6 +1333,26 @@ public sealed class TransportProbe
     }
 
     internal void RecordLarge(string payload) => FirstLargeCall.TrySetResult(payload);
+
+    /// <summary>What happened, in order.</summary>
+    public IReadOnlyList<string> Journal => [.. _journal.Select(entry => entry.What)];
+
+    /// <summary>Whether <paramref name="what"/> has happened.</summary>
+    public bool Has(string what) => _journal.Any(entry => entry.What == what);
+
+    /// <summary>How long after <paramref name="first"/> <paramref name="second"/> happened, by a clock that cannot be set.</summary>
+    public TimeSpan Between(string first, string second)
+        => System.Diagnostics.Stopwatch.GetElapsedTime(_journal.First(entry => entry.What == first).At, _journal.First(entry => entry.What == second).At);
+
+    /// <summary>Completes with the correlation id once the flow has asked its question.</summary>
+    public Task<string> QuestionOf(string flowId) => Question(flowId).Task;
+
+    internal void Note(string what) => _journal.Enqueue((what, System.Diagnostics.Stopwatch.GetTimestamp()));
+
+    internal void Asked(string flowId, string correlationId) => Question(flowId).TrySetResult(correlationId);
+
+    private TaskCompletionSource<string> Question(string flowId)
+        => _questions.GetOrAdd(flowId, static _ => new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously));
 }
 
 /// <summary>The service whose methods the suite offloads onto the transport.</summary>
@@ -984,6 +1363,9 @@ public interface ITransportWorkerService
 
     /// <summary>Records a large argument, for the payload-size contract.</summary>
     Task HandleLargeAsync(string payload);
+
+    /// <summary>Answers the question of a flow that waits for this job.</summary>
+    Task AnswerAsync(string correlationId);
 }
 
 /// <inheritdoc />
@@ -999,6 +1381,7 @@ public sealed class TransportWorkerService(TransportProbe probe, IAsyncResponseP
         // would let a fact observe completion before the call was visible to the probe.
         probe.Record(new TransportCall(token, correlationId, TransportTenantContext.Current, InTransaction()));
         await probe.HoldAtGateAsync();
+        probe.Note($"job {token} ended");
 
         // A missing correlation id is itself a contract failure, recorded above; throwing here would
         // instead surface as a redelivery. Only the respond path needs a non-null id.
@@ -1011,6 +1394,13 @@ public sealed class TransportWorkerService(TransportProbe probe, IAsyncResponseP
     {
         probe.RecordLarge(payload);
         return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task AnswerAsync(string correlationId)
+    {
+        probe.Note("the answering job ran");
+        return publisher.SetResponse(new MatrixResult { Status = MatrixStatus.Completed }, correlationId);
     }
 
     private static bool InTransaction()
@@ -1064,5 +1454,455 @@ public sealed class TransportTenantPropagator : IAsyncResponseContextPropagator
     private sealed class Restoration(string? previous) : IDisposable
     {
         public void Dispose() => TransportTenantContext.Set(previous);
+    }
+}
+
+/// <summary>
+/// The ingress, but slower with every other answer. The answers of one wait then only keep their order when the
+/// transport hands over one after the other.
+/// </summary>
+internal sealed class UnevenIngress(IAsyncResponseIngress inner) : IAsyncResponseIngress
+{
+    private int _answers;
+
+    /// <inheritdoc />
+    public async Task HandleResponseMessageAsync(string messageJson, string? correlationId)
+    {
+        if (Interlocked.Increment(ref _answers) % 2 != 0)
+            await Task.Delay(TimeSpan.FromMilliseconds(20));
+        await inner.HandleResponseMessageAsync(messageJson, correlationId);
+    }
+
+    /// <inheritdoc />
+    public Task HandleWorkerMessageAsync(string messageJson) => inner.HandleWorkerMessageAsync(messageJson);
+
+    /// <inheritdoc />
+    public bool IsOverInboundBudget(string messageJson) => inner.IsOverInboundBudget(messageJson);
+}
+
+/// <summary>What an <see cref="AskingFlow"/> does with its question.</summary>
+public sealed class AskingInput
+{
+    /// <summary>Far longer than any fact takes.</summary>
+    public const int NoLimit = 3600;
+
+    /// <summary>Whether a job of the flow's own queue answers. Otherwise the test does.</summary>
+    public bool AnsweredByAJob { get; set; }
+
+    /// <summary>How long the flow waits for its answer.</summary>
+    public int TimeoutSeconds { get; set; } = NoLimit;
+}
+
+/// <summary>Asks a question, waits for the answer, and goes on.</summary>
+public sealed class AskingFlow(TransportProbe probe, IAsyncResponseBuilder jobs) : IDurableFlow<AskingInput>
+{
+    /// <inheritdoc />
+    public async Task ExecuteAsync(IDurableFlowContext flow, AskingInput input)
+    {
+        try
+        {
+            await flow.AwaitStepAsync<MatrixResult>(
+                "ask",
+                async correlationId =>
+                {
+                    if (input.AnsweredByAJob)
+                        await jobs.EnqueueWorkerAsync<ITransportWorkerService>(service => service.AnswerAsync(correlationId));
+                    probe.Asked(flow.FlowId, correlationId);
+                },
+                timeout: TimeSpan.FromSeconds(input.TimeoutSeconds));
+        }
+        catch (TimeoutException)
+        {
+            probe.Note("the flow went on without an answer");
+            return;
+        }
+
+        probe.Note("the flow went on");
+    }
+}
+
+/// <summary>How long a <see cref="NappingFlow"/> sleeps.</summary>
+public sealed class NapInput
+{
+    /// <summary>The nap, in seconds.</summary>
+    public double Seconds { get; set; }
+}
+
+/// <summary>Sleeps, and then has a child do something.</summary>
+public sealed class NappingFlow(TransportProbe probe) : IDurableFlow<NapInput>
+{
+    /// <inheritdoc />
+    public async Task ExecuteAsync(IDurableFlowContext flow, NapInput input)
+    {
+        await flow.StepAsync("before", () => NoteAsync("before the nap"));
+        await flow.DelayAsync("nap", TimeSpan.FromSeconds(input.Seconds));
+        await flow.AwaitChildFlowAsync<RestedFlow, NapInput>("child", input);
+        await flow.StepAsync("after", () => NoteAsync("after the child"));
+    }
+
+    private Task NoteAsync(string what)
+    {
+        probe.Note(what);
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>The child of a <see cref="NappingFlow"/>.</summary>
+public sealed class RestedFlow(TransportProbe probe) : IDurableFlow<NapInput>
+{
+    /// <inheritdoc />
+    public Task ExecuteAsync(IDurableFlowContext flow, NapInput input)
+        => flow.StepAsync("work", () =>
+        {
+            probe.Note("the child ran");
+            return Task.CompletedTask;
+        });
+}
+
+/// <summary>
+/// The way from one host to its transport's server, through a relay of its own. Cut, the host is gone for the
+/// server as it is after a crash: its connections are reset, and nothing it sends arrives any more.
+/// </summary>
+internal sealed class BackendLine : IAsyncDisposable
+{
+    /// <summary>
+    /// The name under which the relay stands in for the server. The servers go by it too: it is what the
+    /// certificate of the Redis container is for, and the namespace of the Service Bus emulator.
+    /// </summary>
+    private const string Here = "localhost";
+
+    private const string PubSubVariable = "PUBSUB_EMULATOR_HOST";
+
+    private readonly FaultProxy _relay;
+    private readonly MatrixBackends _backends;
+    private readonly bool _isPubSub;
+    private string? _emulator;
+
+    private BackendLine(FaultProxy relay, MatrixBackends backends, bool isPubSub = false)
+    {
+        _relay = relay;
+        _backends = backends;
+        _isPubSub = isPubSub;
+    }
+
+    /// <summary>Why a host of this transport cannot be cut off, or null when it can.</summary>
+    public static string? WhyNot(MatrixTransport transport) => transport switch
+    {
+        MatrixTransport.InMemory => "no job outlives its host.",
+        MatrixTransport.Kafka => "its client goes to the address that the broker announces, past any relay. KafkaRebalanceIntegrationTests shows who gets what a consumer leaves unsettled.",
+        _ => null
+    };
+
+    /// <summary>
+    /// Resets the host's connections and refuses new ones. Every other host has to have its clients by now: the Pub/Sub
+    /// client finds its way by a variable of the whole process, and one that this host builds anew after the cut would go
+    /// round the relay and take the job again.
+    /// </summary>
+    public void Cut()
+    {
+        if (_isPubSub)
+        {
+            _emulator = Environment.GetEnvironmentVariable(PubSubVariable);
+            Environment.SetEnvironmentVariable(PubSubVariable, $"{Here}:{_relay.Port}");
+        }
+
+        _relay.Cut();
+    }
+
+    /// <summary>The host can reach its server again.</summary>
+    public void Restore()
+    {
+        if (_emulator is not null)
+            Environment.SetEnvironmentVariable(PubSubVariable, _emulator);
+        _emulator = null;
+        _relay.Restore();
+    }
+
+    /// <inheritdoc />
+    public ValueTask DisposeAsync() => _relay.DisposeAsync();
+
+    /// <summary>Puts a relay in front of the server of <paramref name="transport"/>.</summary>
+    public static BackendLine To(MatrixTransport transport, MatrixBackends backends)
+    {
+        switch (transport)
+        {
+            case MatrixTransport.Redis:
+            {
+                var redis = StackExchange.Redis.ConfigurationOptions.Parse(backends.Require(backends.Redis, "redis"));
+                var (host, port) = redis.EndPoints[0] switch
+                {
+                    System.Net.DnsEndPoint dns => (dns.Host, dns.Port),
+                    System.Net.IPEndPoint ip => (ip.Address.ToString(), ip.Port),
+                    var other => throw new InvalidOperationException($"No relay can stand in front of the Redis endpoint {other}.")
+                };
+                var relay = new FaultProxy(host, port);
+                redis.EndPoints.Clear();
+                redis.EndPoints.Add(Here, relay.Port);
+                return new BackendLine(relay, backends with { Redis = redis.ToString(includePassword: true) });
+            }
+
+            case MatrixTransport.Nats:
+                return new BackendLine(ToUri(backends.Require(backends.Nats, "nats"), out var nats), backends with { Nats = nats });
+
+            case MatrixTransport.RabbitMq:
+                return new BackendLine(ToUri(backends.Require(backends.RabbitMq, "rabbitmq"), out var rabbitMq), backends with { RabbitMq = rabbitMq });
+
+            case MatrixTransport.Sqs:
+                return new BackendLine(ToUri(backends.Require(backends.LocalStack, "localstack"), out var localStack), backends with { LocalStack = localStack });
+
+            case MatrixTransport.PostgreSql:
+            {
+                var postgreSql = new NpgsqlConnectionStringBuilder(backends.Require(backends.PostgreSql, "postgresql"));
+                var relay = new FaultProxy(postgreSql.Host!, postgreSql.Port);
+                (postgreSql.Host, postgreSql.Port) = (Here, relay.Port);
+                return new BackendLine(relay, backends with { PostgreSql = postgreSql.ConnectionString });
+            }
+
+            case MatrixTransport.SqlServer:
+            {
+                var sqlServer = new SqlConnectionStringBuilder(backends.Require(backends.SqlServer, "sqlserver"));
+                var address = sqlServer.DataSource.Split(',');
+                var relay = new FaultProxy(address[0], int.Parse(address[1], System.Globalization.CultureInfo.InvariantCulture));
+                sqlServer.DataSource = $"{Here},{relay.Port}";
+                // Otherwise the client itself keeps the host away from a server that is back, for up to a
+                // minute: the pool refuses to open connections, and a command waits between its reconnects.
+                sqlServer.PoolBlockingPeriod = PoolBlockingPeriod.NeverBlock;
+                sqlServer.ConnectRetryCount = 0;
+                return new BackendLine(relay, backends with { SqlServer = sqlServer.ConnectionString });
+            }
+
+            case MatrixTransport.MongoDb:
+            {
+                var mongoDb = new MongoUrlBuilder(backends.Require(backends.MongoDb, "mongodb"));
+                var relay = new FaultProxy(mongoDb.Server.Host, mongoDb.Server.Port);
+                mongoDb.Server = new MongoServerAddress(Here, relay.Port);
+                mongoDb.DirectConnection = true;
+                return new BackendLine(relay, backends with { MongoDb = mongoDb.ToString() });
+            }
+
+            case MatrixTransport.AzureServiceBus:
+            {
+                var connectionString = backends.Require(backends.AzureServiceBus, "servicebus");
+                var address = ServiceBusConnectionStringProperties.Parse(connectionString).Endpoint;
+                var relay = new FaultProxy(address.Host, address.Port);
+                return new BackendLine(relay, backends with
+                {
+                    AzureServiceBus = connectionString.Replace($"{address.Host}:{address.Port}", $"{Here}:{relay.Port}", StringComparison.OrdinalIgnoreCase)
+                });
+            }
+
+            case MatrixTransport.GooglePubSub:
+            {
+                var address = (Environment.GetEnvironmentVariable(PubSubVariable)
+                    ?? throw new InvalidOperationException($"{PubSubVariable} is not set, so there is no Pub/Sub emulator to put a relay in front of.")).Split(':');
+                var relay = new FaultProxy(address[0], int.Parse(address[1], System.Globalization.CultureInfo.InvariantCulture));
+                return new BackendLine(relay, backends, isPubSub: true);
+            }
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(transport), transport, WhyNot(transport));
+        }
+
+        static FaultProxy ToUri(string address, out string throughTheRelay)
+        {
+            var uri = new UriBuilder(address);
+            var relay = new FaultProxy(uri.Host, uri.Port);
+            (uri.Host, uri.Port) = (Here, relay.Port);
+            throughTheRelay = uri.Uri.ToString();
+            return relay;
+        }
+    }
+
+    /// <summary>
+    /// Builds the host at this end of the line. The Pub/Sub client finds its emulator only through a variable
+    /// of the whole process, so that names the relay for as long as the host takes to build its clients.
+    /// </summary>
+    public async Task<MatrixHarness> ConnectAsync(Func<MatrixBackends, Task<MatrixHarness>> build)
+    {
+        if (!_isPubSub)
+            return await build(_backends);
+
+        var emulator = Environment.GetEnvironmentVariable(PubSubVariable);
+        Environment.SetEnvironmentVariable(PubSubVariable, $"{Here}:{_relay.Port}");
+        try
+        {
+            return await build(_backends);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(PubSubVariable, emulator);
+        }
+    }
+}
+
+/// <summary>
+/// A remote system that answers over the transport's response queue: with the broker's own client, to the
+/// address that the transport advertises. The id travels in the body, where every transport looks for it by
+/// default. (Into a database queue nobody writes without the library, so there its store does.)
+/// </summary>
+internal sealed class RemoteSystem : IAsyncDisposable
+{
+    private static readonly TimeSpan ReadyWithin = TimeSpan.FromSeconds(30);
+
+    private readonly List<IAsyncDisposable> _clients = [];
+    private Func<string, int, Task> _send = static (_, _) => throw new InvalidOperationException("Not connected.");
+    private bool _hasSent;
+
+    private RemoteSystem()
+    {
+    }
+
+    /// <summary>Connects to the response queue of <paramref name="harness"/>.</summary>
+    public static async Task<RemoteSystem> ConnectAsync(MatrixHarness harness, MatrixBackends backends)
+    {
+        var remote = new RemoteSystem();
+        try
+        {
+            remote._send = await remote.OpenAsync(harness.Cell.Transport, harness.Provider, backends);
+            return remote;
+        }
+        catch
+        {
+            await remote.DisposeAsync();
+            throw;
+        }
+    }
+
+    /// <summary>Sends one answer and returns once the broker has it.</summary>
+    /// <param name="correlationId">Whom it is for.</param>
+    /// <param name="status">The answer.</param>
+    /// <param name="message">Its text.</param>
+    /// <param name="partition">Where it goes on Kafka, whose transport works on one message per partition.</param>
+    public async Task AnswerAsync(string correlationId, MatrixStatus status, string? message = null, int partition = 0)
+    {
+        var body = System.Text.Json.JsonSerializer.Serialize(new { CorrelationId = correlationId, Status = status, Message = message });
+        var deadline = DateTime.UtcNow + ReadyWithin;
+        while (true)
+        {
+            try
+            {
+                await _send(body, partition);
+                _hasSent = true;
+                return;
+            }
+            catch (Exception) when (!_hasSent && DateTime.UtcNow < deadline)
+            {
+                // The response subscriber creates its queue in the background, and the harness waits only for
+                // the worker one.
+                await Task.Delay(TimeSpan.FromMilliseconds(200));
+            }
+        }
+    }
+
+    private async Task<Func<string, int, Task>> OpenAsync(MatrixTransport transport, IServiceProvider services, MatrixBackends backends)
+    {
+        var target = services.GetRequiredService<IAsyncResponseReplyTargetProvider>().GetReplyTarget();
+        var address = target.Address!;
+        switch (transport)
+        {
+            case MatrixTransport.PostgreSql:
+            {
+                var store = services.GetRequiredService<PostgreSqlTransportStore>();
+                return (body, _) => store.PublishAsync(Guid.NewGuid(), address, body, headers: null, CancellationToken.None);
+            }
+
+            case MatrixTransport.SqlServer:
+            {
+                var store = services.GetRequiredService<SqlServerTransportStore>();
+                return (body, _) => store.PublishAsync(Guid.NewGuid(), address, body, headers: null, CancellationToken.None);
+            }
+
+            case MatrixTransport.MongoDb:
+            {
+                var store = services.GetRequiredService<MongoDbTransportStore>();
+                return (body, _) => store.PublishAsync(Guid.NewGuid(), address, body, headers: null, CancellationToken.None);
+            }
+
+            case MatrixTransport.Redis:
+            {
+                var redis = Keep(await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(backends.Require(backends.Redis, "redis"))).GetDatabase();
+                return (body, _) => redis.StreamAddAsync(address, target.Properties["payloadField"], body);
+            }
+
+            case MatrixTransport.Nats:
+            {
+                var jetStream = new NatsJSContext(Keep(new NatsConnection(new NatsOpts { Url = backends.Require(backends.Nats, "nats") })));
+                return async (body, _) => (await jetStream.PublishAsync(address, body)).EnsureSuccess();
+            }
+
+            case MatrixTransport.Kafka:
+            {
+                var producer = new ProducerBuilder<Null, string>(new ProducerConfig
+                {
+                    BootstrapServers = backends.Require(backends.Kafka, "kafka"),
+                    Acks = Acks.All,
+                    AllowAutoCreateTopics = false // or the broker would, with one partition, before the transport does
+                }).Build();
+                Keep(new Closing(producer.Dispose));
+                return (body, partition) => producer.ProduceAsync(new TopicPartition(address, partition), new Message<Null, string> { Value = body });
+            }
+
+            case MatrixTransport.RabbitMq:
+            {
+                var factory = new global::RabbitMQ.Client.ConnectionFactory { Uri = new Uri(backends.Require(backends.RabbitMq, "rabbitmq")) };
+                var connection = Keep(await factory.CreateConnectionAsync());
+                return async (body, _) =>
+                {
+                    // A channel for each: a publish to an exchange that is not there yet closes its channel.
+                    await using var channel = await connection.CreateChannelAsync(new global::RabbitMQ.Client.CreateChannelOptions(
+                        publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true));
+                    await channel.BasicPublishAsync(
+                        target.Properties["exchange"], target.Properties["routingKey"], mandatory: true,
+                        new global::RabbitMQ.Client.BasicProperties { Persistent = true }, System.Text.Encoding.UTF8.GetBytes(body));
+                };
+            }
+
+            case MatrixTransport.Sqs:
+            {
+                var client = new AmazonSQSClient(
+                    new BasicAWSCredentials("test", "test"),
+                    new AmazonSQSConfig { ServiceURL = backends.Require(backends.LocalStack, "localstack"), AuthenticationRegion = "us-east-1" });
+                Keep(new Closing(client.Dispose));
+                var queue = (await client.GetQueueUrlAsync(address)).QueueUrl;
+                return (body, _) => client.SendMessageAsync(queue, body);
+            }
+
+            case MatrixTransport.AzureServiceBus:
+            {
+                var sender = Keep(new ServiceBusClient(backends.Require(backends.AzureServiceBus, "servicebus"))).CreateSender(address);
+                return (body, _) => sender.SendMessageAsync(new ServiceBusMessage(body));
+            }
+
+            case MatrixTransport.GooglePubSub:
+            {
+                var client = await new PublisherServiceApiClientBuilder { EmulatorDetection = EmulatorDetection.EmulatorOnly }.BuildAsync();
+                return (body, _) => client.PublishAsync(address, [new PubsubMessage { Data = Google.Protobuf.ByteString.CopyFromUtf8(body) }]);
+            }
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(transport), transport, "This transport has no response queue.");
+        }
+    }
+
+    private T Keep<T>(T client) where T : IAsyncDisposable
+    {
+        _clients.Add(client);
+        return client;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var client in _clients)
+            await client.DisposeAsync();
+    }
+
+    private sealed class Closing(Action close) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            close();
+            return ValueTask.CompletedTask;
+        }
     }
 }

@@ -10,15 +10,15 @@ namespace AsyncResponse.Internal;
 /// never consulted. Shared source, compiled into the channel, transport, and durable-flow
 /// packages: every <see cref="DateTime"/> member of their documents carries it.
 /// <para>
-/// Every instant those stores persist is stamped server-side (<c>$$NOW</c> pipelines, or the
-/// server's <c>hello.localTime</c>), so the stored value is always a BSON date — but the class map
-/// decides how a filter value and a read are (de)serialized. Under a host-registered
-/// <c>DateTimeSerializer(BsonType.String)</c> (or Document/Int64) every date filter rendered a
-/// string, which by BSON type bracketing never matches a date: the channel's message sweep found
-/// nothing, so no response was ever delivered live. Under a host's own string-only
-/// <c>IBsonSerializer&lt;DateTime&gt;</c> every read of a stored date threw
-/// <see cref="FormatException"/>: every channel read failed, and the transport's claim buried
-/// every job as unreadable without running it.
+/// Every instant those stores persist is stamped by the server (<c>$$NOW</c> pipelines, or the
+/// server's <c>hello.localTime</c>), so the stored value is always a BSON date. How a filter value
+/// is written, and how a stored one is read, must not depend on what the host has registered. A
+/// <c>DateTimeSerializer(BsonType.String)</c> (or Document/Int64) would turn every date filter
+/// into a string, which never matches a BSON date: the channel's message sweep would find nothing,
+/// and no response would be delivered live. A string-only <c>IBsonSerializer&lt;DateTime&gt;</c>
+/// of the host's own would throw <see cref="FormatException"/> on every stored date: every channel
+/// read would fail, and the transport's claim would bury every job as unreadable without running
+/// it.
 /// </para>
 /// <para>
 /// <c>[BsonDateTimeOptions]</c> would not do: it RECONFIGURES whatever serializer the registry

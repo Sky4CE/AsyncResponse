@@ -64,8 +64,12 @@ AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.Backgr
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.BackgroundWorkerCount.set -> void
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.LockRenewalInterval.get -> System.TimeSpan?
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.LockRenewalInterval.set -> void
+AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.MaxConcurrency.get -> int
+AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.MaxConcurrency.set -> void
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.MaxDeliveryAttempts.get -> int
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.MaxDeliveryAttempts.set -> void
+AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.MaxWaitingJobs.get -> int
+AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.MaxWaitingJobs.set -> void
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.OnBackgroundFailure.get -> System.Func<AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext!, System.Threading.Tasks.ValueTask>?
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.OnBackgroundFailure.set -> void
 AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions.PrefetchCount.get -> int

@@ -12,6 +12,12 @@ namespace AsyncResponse;
 /// an <c>IDbContextFactory</c>, or open one per call.
 /// </para>
 /// <para>
+/// Every member has to end by itself, with an exception where the backend does not answer. The engine puts a
+/// time limit on the renewal and the release of the lease only. A load or a checkpoint that never returns keeps
+/// its execution open for as long as the process lives, and the renewals beside it keep every other replica from
+/// taking the run over.
+/// </para>
+/// <para>
 /// A store may choose its database by an ambient value that an <see cref="IAsyncResponseContextPropagator"/>
 /// carries, such as the tenant. A run is looked up, and its lease held, under the context its worker job
 /// brought along, which is that of whoever published the job. It is executed, and its checkpoints are written,
@@ -86,11 +92,12 @@ public interface IFlowStateStore
     /// </para>
     /// <para>
     /// The default is <see cref="LoadAsync"/>, which is already current in every store whose reads
-    /// cannot return an older copy of a present ledger (the relational stores, DynamoDB with
-    /// consistent reads). A store whose reads can lag behind another process's writes overrides it —
-    /// the Cosmos DB store confirms on the container's write path first, and the MongoDB store reads
-    /// linearizably (a deposed primary can still serve a plain read that misses a
-    /// majority-acknowledged write).
+    /// cannot return an older copy of a present ledger (SQLite, DynamoDB with consistent reads). A
+    /// store whose reads can lag behind another process's writes overrides it. The stores for a
+    /// database server take the answer only from a server that takes writes, since a connection may
+    /// have ended up on a standby; the Cosmos DB store confirms on the container's write path first,
+    /// and the MongoDB store reads linearizably (a deposed primary can still serve a plain read that
+    /// misses a majority-acknowledged write).
     /// </para>
     /// </summary>
     /// <exception cref="FlowStateUnreadableException">The ledger exists but is uninterpretable or inconsistent.</exception>

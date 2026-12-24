@@ -70,13 +70,38 @@ What you must do:
   Dragonfly / Garnet), NATS, PostgreSQL, SQL Server, MongoDB, Azure Service Bus, AWS SQS, Google
   Pub/Sub, RabbitMQ, Kafka — and isolate it from untrusted networks. On the managed clouds prefer IAM/managed
   identity (SQS IAM roles, Azure Service Bus Azure AD, Pub/Sub service accounts) over static keys.
+- Authenticate whoever calls the ingress. `IAsyncResponseIngress` takes what it is given and cannot tell
+  who sent it. A webhook or a subscription of your own that feeds it has to check the sender first (a
+  signature, a token, mutual TLS). Whoever reaches `HandleResponseMessageAsync` and knows a correlation
+  id completes, fails or recovers that wait; generated ids are random, but ids that you choose
+  (`For<T>("order-17")`) can be guessed. **Never expose `HandleWorkerMessageAsync`** to callers from
+  outside: it runs the service method that the message names.
 - Use a dedicated namespace per app/tenant/environment so they can't read or write each other's
-  recovery state and jobs: a `KeyPrefix` (Redis), subject prefix and recovery bucket (NATS),
-  schema/table set (PostgreSQL / SQL Server), database/collection set (MongoDB), distinct queues
-  (Azure Service Bus, SQS), a virtual host or distinct exchanges, routing keys **and** queues
-  (RabbitMQ), or topic/consumer-group names (Kafka, Google Pub/Sub). On RabbitMQ distinct queue names
+  recovery state and jobs: a `KeyPrefix` (Redis; set it on the channel and on the transport), subject
+  prefix and recovery bucket (NATS), schema/table set (PostgreSQL / SQL Server), database/collection set
+  (MongoDB), distinct queues (Azure Service Bus, SQS), a virtual host or distinct exchanges, routing keys
+  **and** queues (RabbitMQ), or topic/consumer-group names (Kafka, Google Pub/Sub). On RabbitMQ distinct queue names
   are not enough: the exchange copies a message to every queue bound with its routing key, so two
-  deployments that keep the default exchanges both get, and run, each other's jobs and responses.
+  deployments that keep the default exchanges both get, and run, each other's jobs and responses. On
+  PostgreSQL the notification channels (`NotificationChannel`) belong to the namespace as well, but no right
+  protects them: whoever may connect to the database can listen to one and read the correlation ids on it.
+  Give applications that do not trust each other a database each.
+- Do the same for the durable-flow store: a table, collection or container of its own for each
+  environment (`TableName`, `CollectionName`, `ContainerName`). Every store has one fixed default name
+  (`asyncresponse_flow_state`; `AsyncResponseFlowState` on DynamoDB). Two environments that share it take
+  each other's runs for their own: a scheduled run has the same id in both, so only one of them gets it.
+- On PostgreSQL, SQL Server and MongoDB, know that **the right to answer is also the right to run
+  jobs**. These transports keep worker jobs, responses and dead letters in one table or collection, and
+  only the `queue` column tells them apart. A remote system that answers through the response queue must
+  be able to insert there, and so it can insert a job as well, which calls any registered service with
+  arguments of its choice. With a broker the two are separate queues with rights of their own. Here the
+  database has to tell them apart. PostgreSQL can do it with row-level security
+  ([ready policy](postgresql.md#rights-of-a-remote-responder)) and SQL Server with a security policy
+  ([ready policy](sqlserver.md#rights-of-a-remote-responder)). MongoDB cannot: its rights end at the
+  collection, and a validator on it applies to your application just the same. Give a system that you
+  would not let run jobs no access to the collection there. Let it answer through an endpoint of your
+  application that calls `SetResponse`, or use a broker transport. The allowlist below limits what such a
+  job can call, on every transport.
 - Enable transport-level TLS and credentials end to end. For NATS that means `tls://` URLs: a
   `nats://` URL can stay in plaintext (see the [NATS channel example](provider-examples.md#nats-channel)).
 - Mind local conveniences too: the repository's `docker-compose.yml` binds its Redis to
@@ -105,7 +130,7 @@ Allow narrow interfaces rather than implementation classes.
 ```csharp
 builder.Services.AddAsyncResponse()
     .AuthorizeCallbacks(a => a.Allow<IOrderFlow>())   // only IOrderFlow methods are invokable
-    .WithRedisChannel()
+    .WithRedisChannel(options => options.KeyPrefix = "orders")
     .WithRedisTransport(options => options.KeyPrefix = "orders")
     .WithInMemoryDurableFlows();
 ```
@@ -228,7 +253,23 @@ and drops the reader's message and path rather than chaining them. `NotSupported
 reader (e.g. a missing polymorphic discriminator, which also appends inbound keys) is scrubbed the
 same way, keeping only size and a safe failure category. Metadata-resolution errors keep their
 configuration guidance, including the library's own register-your-type message raised mid-read,
-which names the type and never a byte of the body.
+which names the type and never a byte of the body. So do errors about the type itself, such as a
+constructor parameter that matches no property.
+
+**Nor what your own types say about a value.** A constructor, setter or converter that refuses a value
+often quotes it (`'DE89…' is not an account of this bank`, or the runtime's `The input string '…' was not
+in a correct format`). Such an exception is replaced by an `InvalidDataException` that names its type,
+the method that threw it, the type being read and the size of the payload, without its message:
+`… System.FormatException in Shop.IbanConverter.Read …`. To see that message, read the payload in a test.
+What the deployment lacks is not replaced: a missing type or member keeps the runtime's message, which
+names it. A `FileNotFoundException` from code that opens no file is a missing assembly. What
+`OnRecovery()` throws is not replaced either: that is your code judging a payload it has read, so keep
+values out of it.
+
+The same goes for a getter or converter that throws while the library **writes** what you publish. You
+get that exception as it is; the library's logs and traces name only its type and the method. An exception
+that leaves one of your worker jobs is different: it is logged with its message, as the failure of that
+job, wherever it came from.
 
 This applies to every reader that materializes a body the library did not write itself:
 
@@ -274,6 +315,10 @@ gate). A Production instance answers 404 for every one and logs that they are di
 integration test pins the exact Production route inventory. If you fork the sample into a service,
 keep them behind that switch — and put flow reads/resumes behind real authorization and ownership
 checks.
+
+The same switch decides what `/healthz` says. Anybody can reach that route, so without the switch it
+shows the status alone. With it, it also lists each check's description and data, and the recovery
+check's name correlation ids, payload types and the message of a failed scan.
 
 ## Explicit correlation id
 

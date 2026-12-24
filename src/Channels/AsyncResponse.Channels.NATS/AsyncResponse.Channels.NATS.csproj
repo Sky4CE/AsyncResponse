@@ -7,7 +7,14 @@
     <PackageId>AsyncResponse.Channels.NATS</PackageId>
     <Description>NATS channel for AsyncResponse: a NATS Core request/reply response channel and a durable NATS JetStream Key-Value recovery-state store for lost-subscriber recovery across redeploys, with domain-state-aware failure routing. Plugs into the Core engine's recovery watchdog and readiness health check.</Description>
     <PackageTags>$(PackageTags);nats;jetstream</PackageTags>
+    <!-- Selects the namespace of the sources shared with the NATS transport. -->
+    <DefineConstants>$(DefineConstants);NATS_CHANNEL</DefineConstants>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Shared\NatsGivenUpConnection.cs" Link="NatsGivenUpConnection.cs" />
+    <Compile Include="..\..\Shared\NatsPublishPermissions.cs" Link="NatsPublishPermissions.cs" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Options" />

@@ -29,8 +29,10 @@ public sealed class Round69KafkaTests
     public async Task AWakeUpWhoseFlowStillRunsElsewhere_IsTriedAgainWithoutCounting(bool earlyAck)
     {
         // What a rebalance does to a long flow: the partition's new owner consumes the job that its live
-        // lease holder is still executing. Each of these looks waits out a whole lease window, so five
-        // of them buried the run's only wake-up after about eleven minutes.
+        // lease holder is still executing. It is the run's only wake-up, however many looks find the flow alive.
+        // The partition waits for the flow in any case, so a look a minute is enough.
+        var clock = new VirtualTimeProvider();
+        var began = clock.GetTimestamp();
         var consumer = new FakeKafkaConsumerClient();
         var producer = new FakeKafkaProducerClient();
         var logger = new LevelLogger();
@@ -57,12 +59,17 @@ public sealed class Round69KafkaTests
             subscriberOptions,
             consumer,
             producer,
-            logger: logger);
+            logger: logger,
+            clock: clock);
 
-        await dispatcher.HandleAsync(KafkaTestData.Delivery(Topic, offset: 10), CancellationToken.None).WaitAsync(HangGuard);
-        await KafkaTestData.WaitUntilAsync(() => finished.Task.IsCompleted || producer.Publishes.Count > 0, HangGuard);
+        var handling = dispatcher.HandleAsync(KafkaTestData.Delivery(Topic, offset: 10), CancellationToken.None);
+        await Round70KafkaTests.AdvanceUntilAsync(clock, () => finished.Task.IsCompleted || producer.Publishes.Count > 0);
+        await handling.WaitAsync(HangGuard);
 
         Assert.Empty(producer.Publishes);
+        Assert.Equal(6 * KafkaMessageDispatcher.RunningFlowPause, clock.GetElapsedTime(began));
+        var lines = logger.Entries.Where(entry => entry.Message.Contains("still running on another replica", StringComparison.Ordinal));
+        Assert.Equal([LogLevel.Information, .. Enumerable.Repeat(LogLevel.Debug, 5)], lines.Select(entry => entry.Level));
         Assert.Equal(10, Assert.Single(consumer.StoredOffsets).Offset);
         Assert.Equal(0, reported);
         Assert.DoesNotContain(logger.Entries, entry => entry.Level >= LogLevel.Warning); // a healthy flow raises no alarm
@@ -578,7 +585,8 @@ public sealed class Round69KafkaTests
 
     [Theory]
     [InlineData(-3600, 240)] // the other replica's clock is an hour ahead
-    [InlineData(200, 40)]
+    [InlineData(200, 240)] // that may have been an outage, after which the channel needs a time of its own
+    [InlineData(400, 80)]
     [InlineData(3600, 0)] // replayed long after
     public async Task ACopyFromAnotherReplica_GetsTheRestOfItsTime_AndNeverMoreThanAllOfIt(int refusedSecondsAgo, int secondsLeft)
     {
@@ -688,8 +696,7 @@ public sealed class Round69KafkaTests
             },
             FastRetries(new KafkaSubscriberOptions { MaxDeliveryAttempts = 2 }),
             new FakeKafkaConsumerClient(),
-            producer,
-            clock: new VirtualTimeProvider());
+            producer);
 
         await dispatcher.HandleAsync(KafkaTestData.Delivery(Topic, offset: 10), CancellationToken.None).WaitAsync(HangGuard);
 
@@ -1039,17 +1046,19 @@ public sealed class Round69KafkaTests
     private static DurableFlowLeaseContendedException HeldByOwnJob()
         => new("flow-1", "the lease is held by a live execution of this same worker job") { IsHeldByOwnJob = true };
 
-    private static RecoveryStateUnconfirmedException CannotTellYet()
+    internal static RecoveryStateUnconfirmedException CannotTellYet()
         => new("corr", new InvalidOperationException("the connection was away until moments ago"));
 
     /// <summary>
     /// One partition of the response topic behind the response subscriber's dispatcher and the real ingress, on
     /// virtual time. It hands responses out as Kafka does, strictly in order, and what the dispatcher writes to
-    /// the topic comes last. The channel refuses what the test says; every response has two attempts.
+    /// the topic comes last. The channel refuses what the test says, with "cannot tell yet" unless the test has
+    /// another error for it; every response has two attempts.
     /// </summary>
-    private sealed class ResponsePartition : IKafkaProducerClient, IRawAsyncResponsePublisher, IAsyncResponsePublisher, IAsyncDisposable
+    internal sealed class ResponsePartition : IKafkaProducerClient, IRawAsyncResponsePublisher, IAsyncResponsePublisher, IAsyncDisposable
     {
         private readonly Func<string, TimeSpan, bool> _refuses;
+        private readonly Func<TimeSpan, Exception> _refusal;
         private readonly bool _readOnly;
         private readonly KafkaMessageDispatcher _dispatcher;
         private readonly CancellationTokenSource _stop = new();
@@ -1060,9 +1069,10 @@ public sealed class Round69KafkaTests
         private int _copies;
         private int _refusedCopies;
 
-        public ResponsePartition(Func<string, TimeSpan, bool> refuses, bool earlyAck = false, bool readOnly = false)
+        public ResponsePartition(Func<string, TimeSpan, bool> refuses, bool earlyAck = false, bool readOnly = false, Func<TimeSpan, Exception>? refusal = null)
         {
             _refuses = refuses;
+            _refusal = refusal ?? (_ => CannotTellYet());
             _readOnly = readOnly;
             _began = Clock.GetTimestamp();
             var ingress = new AsyncResponseIngress(
@@ -1174,7 +1184,7 @@ public sealed class Round69KafkaTests
         Task IRawAsyncResponsePublisher.SetRawResponseJson(string responseJson, string correlationId, CancellationToken cancellationToken)
         {
             if (_refuses(correlationId, Elapsed))
-                return Task.FromException(CannotTellYet());
+                return Task.FromException(_refusal(Elapsed));
 
             Taken[correlationId] = Elapsed;
             return Task.CompletedTask;
@@ -1351,7 +1361,7 @@ public sealed class Round69KafkaTests
     }
 
     /// <summary>Records what was logged, and at which level.</summary>
-    private sealed class LevelLogger : ILogger
+    internal sealed class LevelLogger : ILogger
     {
         private readonly List<(LogLevel Level, string Message)> _entries = [];
 

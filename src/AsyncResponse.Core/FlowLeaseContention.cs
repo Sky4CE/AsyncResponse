@@ -75,8 +75,8 @@ internal static class FlowLeaseContention
 
     /// <summary>
     /// A fresh lease id recording <paramref name="jobTag"/>; the plain 32-character id when the
-    /// execution is not driven by an identified job (a direct call, or a job written before
-    /// <see cref="WorkerJobEnvelope.JobId"/> existed).
+    /// execution is not driven by an identified job (a direct call, or a job that carries no
+    /// <see cref="WorkerJobEnvelope.JobId"/>).
     /// </summary>
     public static string NewLeaseId(string? jobTag)
     {

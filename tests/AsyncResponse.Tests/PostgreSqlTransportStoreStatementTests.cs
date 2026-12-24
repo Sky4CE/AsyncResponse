@@ -296,7 +296,7 @@ public sealed class PostgreSqlTransportStoreStatementTests
     [Fact]
     public void Claim_OrdersByAvailabilityThenPublish()
     {
-        var claim = Literals(AsyncBody(typeof(PostgreSqlTransportStore), nameof(PostgreSqlTransportStore.TryClaimAsync)));
+        var claim = Literals(AsyncBody(typeof(PostgreSqlTransportStore), "ClaimAsync"));
         Assert.Contains(claim, literal => literal.Contains("ORDER BY available_at, created_at", StringComparison.Ordinal));
     }
 

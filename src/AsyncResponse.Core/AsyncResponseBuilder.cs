@@ -62,16 +62,16 @@ internal abstract class AsyncResponseBuilderBase(
     /// Refuses an envelope the consuming ingress would acknowledge without executing. The ingress
     /// compares the delivered JSON's UTF-16 length against <see cref="AsyncResponseOptions.MaxInboundMessageChars"/>
     /// and drops what exceeds it (an oversized message never gets smaller, so redelivery would
-    /// hot-loop); without this check the publish succeeded, the caller kept a flow id or a
-    /// fire-and-forget "success", and the work silently never ran. Measured exactly — the same
+    /// hot-loop). Without this check the publish would succeed, the caller would keep a flow id or a
+    /// fire-and-forget "success", and the work would silently never run. Measured exactly — the same
     /// serialization the transports perform — but only when a cheap upper bound says it might
     /// matter, so the hot path of small jobs pays no extra serialization. Every envelope is
     /// measured as its largest re-published hop: a delayed one gains the remaining delay the
     /// worker executor stamps on an early delivery (<see cref="MaxRedelayHopGrowth"/>), and any
     /// job the durable-flow engine re-publishes as itself past a live holder's lease gains a due
     /// time (<see cref="MaxDueTimeStampGrowth"/>, or <see cref="MaxDueTimeWideningGrowth"/> for
-    /// one that already had one) before that stamp. Measured as published, one within a few
-    /// characters of the limit passed here and was then dropped by the ingress on such a hop —
+    /// one that already had one) before that stamp. Measured only as published, one within a few
+    /// characters of the limit would pass here and be dropped by the ingress on such a hop —
     /// for a flow's start or wake-up job, the only copy.
     /// </summary>
     /// <exception cref="WorkerJobTooLargeException">The serialized envelope exceeds the budget.</exception>
@@ -104,10 +104,10 @@ internal abstract class AsyncResponseBuilderBase(
         if (envelope.ReplyTarget is { } target)
         {
             total += Escaped(target.Name) + Escaped(target.Transport) + Escaped(target.Address);
-            // Null-tolerant, as a backstop: the accessor now reads an inbound job's
-            // "Properties":null back as an empty map, but before it did, the worker executor pushed
-            // that target ambiently and every enqueue the handler made (a flow's own wake-up
-            // included) threw NullReferenceException here, on every delivery.
+            // Null-tolerant, as a backstop: the accessor reads an inbound job's "Properties":null
+            // back as an empty map. The worker executor pushes that target ambiently, so a null that
+            // got through would fail every enqueue the handler makes (a flow's own wake-up included)
+            // with a NullReferenceException here, on every delivery.
             if (target.Properties is { } properties)
             {
                 foreach (var (key, value) in properties)
@@ -148,7 +148,7 @@ internal abstract class AsyncResponseBuilderBase(
     private static long Escaped(string? value)
         => value is null ? 8 : (long)value.Length * MaxJsonEscapeFactor + 2;
 
-    /// <summary>Validates the supplied options.</summary>
+    /// <summary>Returns <paramref name="correlationId"/>, or throws when it is blank or breaks the portable-id contract.</summary>
     protected static string ValidateCorrelationId(string correlationId)
     {
         CorrelationIdGuard.ThrowIfUnusable(correlationId);
@@ -173,9 +173,9 @@ internal abstract class AsyncResponseBuilderBase(
     // DynamicallyAccessedMembers) and the RequiresUnreferencedCode DTO overloads above.
     private async Task EnqueueWorkerCoreAsync(ReflectionCallDto work, TimeSpan delay, CancellationToken cancellationToken)
     {
-        // A null or blank target name, a null Params, or a null entry publishes cleanly and is then
-        // drop-acknowledged by the consumer's parse gate: the job silently never ran and the
-        // producer saw success. Refuse it here, in the caller's stack.
+        // A null or blank target name, a null Params, or a null entry would publish cleanly and then be
+        // drop-acknowledged by the consumer's parse gate: the job would silently never run, and the
+        // producer would see success. Refuse it here, in the caller's stack.
         ReflectionCallDtoGuard.ThrowIfMalformed(work, nameof(work));
         ValueTupleGuard.ThrowIfAnArgumentIsLost(work, nameof(work));
         cancellationToken.ThrowIfCancellationRequested();
@@ -195,14 +195,12 @@ internal abstract class AsyncResponseBuilderBase(
                 ".WithGooglePubSubTransport(...) for Google Pub/Sub, " +
                 "or install another full AsyncResponse transport package.");
 
-            // The worker publish path was the only public entry point that did not apply the
-            // portable-id contract. A non-blank ambient id outside it published cleanly and was
-            // then drop-ACKed by the consumer (WorkerJobExecutor rejects it and returns, by
-            // design — throwing there would poison the queue), so the job silently never ran, the
-            // producer saw success, and any waiter burned its full timeout. Throw here instead,
-            // where the caller can still fix it: "the library throws it back at every public entry
-            // point" is the guard's own stated contract. A blank id is left alone — that is a
-            // fire-and-forget job with no response to publish.
+            // The portable-id contract, as at every public entry point (see CorrelationIdGuard). A
+            // non-blank ambient id outside it would publish cleanly and then be drop-ACKed by the
+            // consumer (WorkerJobExecutor rejects it and returns, by design — throwing there would
+            // poison the queue): the job would silently never run, the producer would see success, and
+            // any waiter would burn its full timeout. Thrown here, the caller can still fix it. A blank
+            // id is left alone — that is a fire-and-forget job with no response to publish.
             var ambientCorrelationId = AsyncResponseContext.CorrelationId;
             if (!string.IsNullOrWhiteSpace(ambientCorrelationId))
                 CorrelationIdGuard.ThrowIfUnusable(ambientCorrelationId);
@@ -330,9 +328,9 @@ internal sealed class AsyncResponseBuilder(
     /// <inheritdoc />
     /// <remarks>
     /// Generated, NOT stored ambiently: <c>For&lt;T&gt;()</c> is a synchronous call, so an
-    /// ambient write here persisted in the caller's frame past the wait — a worker handler that
-    /// awaited a nested <c>For&lt;X&gt;().WaitAsync(...)</c> then enqueued its follow-up jobs (and
-    /// resolved its <c>Placeholder.CorrelationId()</c> arguments) under the nested wait's finished
+    /// ambient write here would stay in the caller's frame past the wait. A worker handler that
+    /// awaits a nested <c>For&lt;X&gt;().WaitAsync(...)</c> would then enqueue its follow-up jobs (and
+    /// resolve its <c>Placeholder.CorrelationId()</c> arguments) under the nested wait's finished
     /// id instead of its own request's. The trigger's scope makes the id ambient exactly where
     /// the outgoing request is built.
     /// </remarks>
@@ -477,9 +475,9 @@ internal class AsyncResponseBuilder<T> : IAsyncResponseAttachedBuilder<T>, IAsyn
                 "call For<T>() again so every wait gets its own correlation id and registration.");
         }
 
-        // Before the waiter: resolution needs nothing from it, and a missing provider or a bad
-        // target name used to subscribe and persist a recovery row only to throw and tear both
-        // down again — durable writes on every failed call.
+        // Before the waiter: resolution needs nothing from it, and with the waiter first a missing
+        // provider or a bad target name would subscribe and persist a recovery row only to throw and
+        // tear both down again — durable writes on every failed call.
         var replyTarget = ResolveReplyTarget();
         await using var waiter = await CreateWaiterAsync().ConfigureAwait(false);
         var requestContext = new AsyncResponseRequestContext(_correlationId, replyTarget);
@@ -610,10 +608,10 @@ internal sealed class RecoverableAsyncResponseBuilder<T> :
 
     // A descriptor the CALLER handed in is copied — the descriptor, its Params array and each
     // CallbackParam — because the in-memory recovery store keeps what it is given by reference
-    // (a durable store serializes it at save). A caller reusing one template, setting
-    // Params[0].Value before each registration, otherwise left every in-memory registration
-    // aliasing that one object: after a restart each late response resumed with the LAST value,
-    // in tests only. The expression overloads build a fresh descriptor nothing else holds, so
+    // (a durable store serializes it at save). Without the copy, a caller that reuses one template
+    // and sets Params[0].Value before each registration would leave every in-memory registration
+    // aliasing that one object, and each late response would resume with the LAST value, on that
+    // store and no other. The expression overloads build a fresh descriptor nothing else holds, so
     // they (and the flow engine) skip the copy.
     private static ReflectionCallDto CopyOf(ReflectionCallDto callback) => new()
     {

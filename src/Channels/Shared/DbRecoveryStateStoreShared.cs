@@ -6,13 +6,11 @@ using System.Text.Json.Serialization.Metadata;
 namespace AsyncResponse.Channels;
 
 // Shared source for the database-backed channels' recovery-state stores (PostgreSQL, SQL Server,
-// MongoDB), compiled INTO each provider assembly via <Compile Include> exactly like
-// DbChannelShared.cs, and bound to the provider's store through the same DbChannelStore global
-// using alias. The three stores were line-for-line copies apart from type and provider names, and
-// every behavioural fix to them (validation, JsonSafety, the unreadable-row rules) had to land
-// three times in lockstep. Each provider keeps a thin sealed derivation, so DI registrations, the
-// ILogger<T> categories and the type names test projects reach through InternalsVisibleTo stay
-// exactly what they were.
+// MongoDB), compiled INTO each provider assembly via <Compile Include> exactly like DbChannelShared.cs,
+// and bound to the provider's store through the same DbChannelStore global using alias. The behaviour
+// (validation, JsonSafety, the unreadable-row rules) must be the same for all three, so it is written
+// once. Each provider keeps a thin sealed derivation: the DI registrations, the ILogger<T> categories
+// and the test projects (through InternalsVisibleTo) name the provider's own type.
 
 /// <summary>
 /// Provider-agnostic <see cref="IRecoveryStateStore"/> and <see cref="IRecoveryStateScanner"/> over
@@ -79,10 +77,10 @@ internal abstract class DbRecoveryStateStoreBase(
     /// <inheritdoc />
     public async IAsyncEnumerable<RecoveryState> ScanAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        // Unreadable rows used to be dropped here with their count ignored: the scan completed
-        // over the readable subset and the recovery health check read Healthy while those
-        // registrations could not be recovered. They are counted and reported once the readable
-        // ones have all been yielded (see RecoveryStateScanUnreadableException).
+        // Unreadable rows are counted, and reported once the readable ones have all been yielded (see
+        // RecoveryStateScanUnreadableException). Dropped silently, they would leave the scan complete
+        // over the readable subset, and the recovery health check would read Healthy although those
+        // registrations cannot be recovered.
         var unreadable = 0;
         await foreach (var json in store.ScanRecoveryStateJsonAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -109,26 +107,26 @@ internal abstract class DbRecoveryStateStoreBase(
                 states.Add(state);
         }
 
-        // A row this build cannot interpret is a registration whose callback cannot run, not an
-        // absent one. Returning the readable rest — or, with none, an empty list ("no recovery
-        // callback was ever armed") — let the dispatcher consume the response and the transport
-        // acknowledge it, while the unreadable registration stayed armed with no payload left to
-        // deliver: deploying a build that can read it, or repairing the row, recovered nothing.
-        // The whole lookup is refused instead, before any callback runs (so no readable sibling
-        // is invoked twice), and redelivery or dead-lettering keeps the payload for a build or an
-        // operator that can resolve it (see RecoveryStateUnreadableException).
+        // A row this build cannot interpret is a registration whose callback cannot run, not an absent
+        // one. If the readable rest were returned — or, with none, an empty list ("no recovery callback
+        // was ever armed") — the dispatcher would consume the response and the transport acknowledge
+        // it, while the unreadable registration stays armed with no payload left to deliver: a build
+        // that can read it, or a repaired row, would then recover nothing. The whole lookup is refused
+        // instead, before any callback runs (so no readable sibling is invoked twice), and redelivery
+        // or dead-lettering keeps the payload for a build or an operator that can resolve it (see
+        // RecoveryStateUnreadableException).
+        //
         // Only rows this build could not INTERPRET count. A row rejected for belonging to another
-        // correlation id is perfectly readable — it surfaced because a legacy case-insensitive
-        // collation matched the wrong key, and refusing it is the ordinal re-check doing its job.
-        // For the id actually asked about, that is absence, not corruption, and absence must stay
-        // an empty list.
+        // correlation id is perfectly readable: a case-insensitive collation matched the wrong key, and
+        // refusing it is the ordinal re-check doing its job. For the id actually asked about, that is
+        // absence, not corruption, and absence must stay an empty list.
         if (unreadable > 0)
             throw new RecoveryStateUnreadableException(correlationId, unreadable);
 
         return states;
     }
 
-    /// <summary>The registration's metadata off the library's resolver — case-sensitive matching, as before.</summary>
+    /// <summary>The registration's metadata off the library's resolver; property names match case-sensitively.</summary>
     private static readonly JsonTypeInfo<RecoveryState> _stateTypeInfo =
         AsyncResponseJson.GetTypeInfo<RecoveryState>(AsyncResponseJson.Default);
 
@@ -136,18 +134,21 @@ internal abstract class DbRecoveryStateStoreBase(
     // derived store types, and reflection over a derived type sees inherited non-private members only.
     private protected RecoveryState? DeserializeState(string json, string? correlationId, ref int unreadable)
     {
-        // Every warning below goes through SafeLog: Microsoft.Extensions.Logging rethrows a
-        // provider's failure, and a throwing logger used to replace this method's documented
-        // outcomes — the ordinal re-check's "absent", the unreadable count that becomes
-        // RecoveryStateUnreadableException / RecoveryStateScanUnreadableException — with its own
-        // exception: a lost-subscriber publish for the id failed (and was redelivered) over a log
-        // line, and the watchdog's scan ended with an unrelated error.
+        // Every warning below goes through SafeLog: Microsoft.Extensions.Logging rethrows a provider's
+        // failure, and a throwing logger would put its own exception in place of this method's
+        // documented outcomes — the ordinal re-check's "absent", the unreadable count that becomes
+        // RecoveryStateUnreadableException / RecoveryStateScanUnreadableException. A lost-subscriber
+        // publish for the id would fail (and be redelivered) over a log line, and the watchdog's scan
+        // would end with an unrelated error.
+        //
+        // An id that comes out of the stored JSON is quoted escaped and cut (Quoted): whoever can write to the
+        // store chooses it.
         try
         {
             // Through JsonSafety, not the raw reader: the exception logged below is the body-free
-            // rebuild (size and position). The reader's own appends `Path: $.Context['<key>']`
-            // built from the stored registration's context keys — tenant and auth baggage — which
-            // the warning then carried into the application log.
+            // rebuild (size and position). The reader's own appends `Path: $.Context['<key>']` built
+            // from the stored registration's context keys — tenant and auth baggage — which the warning
+            // would carry into the application log.
             var state = JsonSafety.SafeDeserialize(json, _stateTypeInfo);
             if (state is null)
             {
@@ -158,7 +159,7 @@ internal abstract class DbRecoveryStateStoreBase(
             if (state.RegistrationId == Guid.Empty || string.IsNullOrWhiteSpace(state.CorrelationId))
             {
                 SafeLog.Try(
-                    (Logger: logger, Provider: providerName, CorrelationId: correlationId ?? state.CorrelationId),
+                    (Logger: logger, Provider: providerName, CorrelationId: Quoted(correlationId ?? state.CorrelationId)),
                     static s => s.Logger.LogWarning(
                         "{Provider} recovery state for correlationId {CorrelationId} has an incomplete identity; rejecting it.",
                         s.Provider,
@@ -170,7 +171,7 @@ internal abstract class DbRecoveryStateStoreBase(
             if (!RecoveryStateSchema.IsReadable(state.SchemaVersion))
             {
                 SafeLog.Try(
-                    (Logger: logger, Provider: providerName, CorrelationId: correlationId ?? state.CorrelationId, state.SchemaVersion),
+                    (Logger: logger, Provider: providerName, CorrelationId: Quoted(correlationId ?? state.CorrelationId), state.SchemaVersion),
                     static s => s.Logger.LogWarning(
                         "{Provider} recovery state for correlationId {CorrelationId} has unsupported schema version {SchemaVersion} (current: {Current}); rejecting it instead of risking a misinterpreted recovery.",
                         s.Provider,
@@ -185,7 +186,7 @@ internal abstract class DbRecoveryStateStoreBase(
                 && !string.Equals(state.CorrelationId, correlationId, StringComparison.Ordinal))
             {
                 SafeLog.Try(
-                    (Logger: logger, Provider: providerName, Stored: state.CorrelationId, Expected: correlationId),
+                    (Logger: logger, Provider: providerName, Stored: Quoted(state.CorrelationId), Expected: correlationId),
                     static s => s.Logger.LogWarning(
                         "{Provider} recovery state has correlationId {StoredCorrelationId}, expected {CorrelationId}; rejecting it.",
                         s.Provider, s.Stored, s.Expected));
@@ -203,4 +204,7 @@ internal abstract class DbRecoveryStateStoreBase(
             return null;
         }
     }
+
+    private static string? Quoted(string? correlationId)
+        => correlationId is null ? null : DiagnosticText.EscapedExcerpt(correlationId, AsyncResponseChannelOptions.MaxCorrelationIdLength);
 }

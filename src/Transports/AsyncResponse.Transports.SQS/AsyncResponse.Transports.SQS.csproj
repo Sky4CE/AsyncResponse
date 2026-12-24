@@ -24,9 +24,12 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\CorrelationIdJsonPaths.cs" Link="CorrelationIdJsonPaths.cs" />
+    <Compile Include="..\Shared\DeliveryIntake.cs" Link="DeliveryIntake.cs" />
     <Compile Include="..\Shared\HoldRenewalPace.cs" Link="HoldRenewalPace.cs" />
+    <Compile Include="..\Shared\RenewalFailures.cs" Link="RenewalFailures.cs" />
     <Compile Include="..\Shared\StopBudget.cs" Link="StopBudget.cs" />
     <Compile Include="..\Shared\SubscriberSupervisor.cs" Link="SubscriberSupervisor.cs" />
+    <Compile Include="..\Shared\UndrainedReports.cs" Link="UndrainedReports.cs" />
     <Compile Include="..\Shared\WorkerIntakeGate.cs" Link="WorkerIntakeGate.cs" />
   </ItemGroup>
 

@@ -3,13 +3,14 @@
 [← Back to README](../README.md)
 
 This page covers running AsyncResponse well in production and in development: the operational best
-practices distilled from the rest of the docs, how to build and run the test suites, and how to
+practices distilled from the rest of the docs, how to build and run the test suites, how to
 benchmark and load-test the library (micro-benchmarks, the stress harness, and the NBomber
-end-to-end profiles).
+end-to-end profiles), and how a release gets to nuget.org.
 
 - [Best practices](#best-practices)
 - [Building and testing](#building-and-testing)
 - [Benchmarking and load testing](#benchmarking-and-load-testing)
+- [Releasing](#releasing)
 
 ## Best practices
 
@@ -34,7 +35,11 @@ end-to-end profiles).
    remotely; resume should *re-attach* (subscribe to the same correlation id) rather than re-execute
    side effects. Persist enough state to tell the difference.
 6. **Treat callback method names and the `KeyPrefix` as deployment contracts.** They are persisted;
-   rename with a migration window.
+   rename with a migration window. Ship a new flow class, or a new service that runs worker jobs, to every
+   replica that reads the worker queue *before* anything starts it: in a deployment of its own, or with the
+   start behind a flag. A replica that does not have it yet takes the job all the same, fails it, and can use up
+   its delivery attempts. The job is then in the dead-letter queue, and a run that it was to start stays `Running`
+   until you replay the job or call `ResumeAsync(flowId)`.
 7. **Set timeouts per flow.** The default (`DefaultTimeout = null` falls back to
    `RecoveryStateExpiry`, 7 days on the durable channels) is a backstop, not a recommendation; a
    payment flow should fail in minutes.
@@ -50,7 +55,8 @@ end-to-end profiles).
     NATS connection, or PostgreSQL `NpgsqlDataSource`; don't create a second pool for AsyncResponse.
 11. **Share correlation ids deliberately.** Live delivery and lost-subscriber recovery both fan out
     across multiple waiters on one correlation id; a normally completing waiter removes only its own
-    recovery registration. The database channels' edge cases are in
+    recovery registration. While one waiter is live, the lost ones are not recovered: the response counts
+    as delivered. That and the database channels' edge cases are in
     [recovery.md](recovery.md#shared-correlation-recovery).
 12. **Measure hot paths in isolation before comparing profiles.** The sample's remote simulator
     deliberately waits before progress and terminal messages, so broad HTTP load-test latency mostly
@@ -64,7 +70,9 @@ end-to-end profiles).
 14. **Treat queue capacity as backpressure, not an error.** In-memory workers and internal
     per-correlation dispatch queues are bounded and publishers wait asynchronously when full. Size
     `InMemoryWorkerTransportOptions.QueueCapacity` for the burst you accept and raise `WorkerCount`
-    only when jobs are safe to run concurrently. Jobs published from inside a running job never wait
+    only when jobs are safe to run concurrently. A hosted service whose `StartAsync` publishes more
+    than that, and that is registered before `AddAsyncResponse()`, keeps the host from starting: the publish
+    throws after 30 seconds. Jobs published from inside a running job never wait
     (the worker would be waiting on itself): they spill into a separate overflow bounded by
     `InJobOverflowCapacity` (4096), past which the publishing job fails and is redelivered — so
     make in-job publishes idempotent. Delayed jobs are bounded separately by `DelayedJobCapacity`.
@@ -151,11 +159,11 @@ cost more than a larger set of brokers:
 
 | Batch | Collection | Containers | Apps | Tests | What's in it |
 | --- | --- | --- | --- | --- | --- |
-| `data` | `DataCollection` | 9 | 9 | 598 | Everything database-backed: channel conformance, store contracts, the "direct" driver tests, the database channel/transport SUTs, and the SIGKILL crash-recovery suite (`DurableFlowAbruptCrashRecoveryTests`, driving `tests/AsyncResponse.IntegrationTests.CrashWorker`) |
-| `oracle-cosmos` | `OracleCosmosCollection` | 2 | 0 | 32 | Oracle and Cosmos store contracts, isolated — the two largest containers in the suite |
-| `brokers` | `BrokersCollection` | 5 | 10 | 84 | Message brokers proper (Redis, Pub/Sub, RabbitMQ, NATS, Kafka) |
+| `data` | `DataCollection` | 10 | 9 | 706 | Everything database-backed: channel conformance, store contracts, the "direct" driver tests, the database channel/transport SUTs, the SIGKILL crash-recovery suite (`DurableFlowAbruptCrashRecoveryTests`, driving `tests/AsyncResponse.IntegrationTests.CrashWorker`), and a real PostgreSQL failover (`Round70PostgreSqlFailoverIntegrationTests`, on a primary and a standby of its own in one container) |
+| `oracle-cosmos` | `OracleCosmosCollection` | 2 | 0 | 39 | Oracle and Cosmos store contracts, isolated — the two largest containers in the suite |
+| `brokers` | `BrokersCollection` | 5 | 10 | 95 | Message brokers proper (Redis, Pub/Sub, RabbitMQ, NATS, Kafka) |
 | `cloud` | `CloudCollection` | 4 | 4 | 18 | Azure Service Bus + SQS emulators. Service Bus brings its own SQL Server |
-| `matrix-*` | nine collections | 6–10 | 0 | 2,157 | The provider cross product and the transport contract — see [The provider cross product](#the-provider-cross-product) — plus the Pub/Sub emulator's stop-drain test and the Service Bus emulator's retry-pause tests (`matrix-cloud-light`) |
+| `matrix-*` | nine collections | 6–10 | 0 | 2,235 | The provider cross product and the transport contract — see [The provider cross product](#the-provider-cross-product) — plus the Pub/Sub emulator's stop-drain test, the Service Bus emulator's retry-pause tests, and the tests with many open deliveries on SQS and Service Bus (`matrix-cloud-light`) |
 
 Peak footprint across a full run is ~3.3 GiB. Among the app-driven and store batches every heavy
 container starts exactly once per run; only the cheap ones (Redis, NATS, Pub/Sub, LocalStack) start
@@ -180,6 +188,38 @@ CI does exactly that in a matrix — one leg per batch, `none` included, running
 wall-clock is the slowest batch rather than the sum. Each runner pulls only its own batch's images
 (which is what the job's disk-reclaim step exists for). Legs upload `coverage-integration-<batch>`;
 the coverage job globs `coverage-*` and merges, so the published number covers the whole suite.
+
+Hosted runners are on UTC, where a local time taken for UTC goes unnoticed. So one leg, the unit suite on
+.NET 8 and Linux, runs in the time zone `America/New_York`.
+
+### Other frameworks and server versions
+
+`ASYNCRESPONSE_ITEST_TFM=net8.0` puts the test process on .NET 8, and with it every host that a test
+builds in that process: this is how the packages' `net8.0` assemblies, and the drivers they bring there,
+meet real servers. The variable has to be set for the build and for the run. The sample apps stay on
+.NET 10, so the tests worth running are those that drive the packages directly, first of all the
+contracts:
+
+```bash
+export ASYNCRESPONSE_ITEST_TFM=net8.0
+dotnet build tests/AsyncResponse.IntegrationTests/AsyncResponse.IntegrationTests.csproj -c Release
+dotnet test --project tests/AsyncResponse.IntegrationTests/AsyncResponse.IntegrationTests.csproj -c Release --no-build \
+    --filter-trait "batch=data" --filter-class "*Conformance*" --filter-class "*DurableFlowStateStore*"
+```
+
+The transport contract is in the three `matrix-*-light` batches (`--filter-class "*TransportConformance*"`).
+
+Three servers can be replaced by another version, or by one that speaks the same protocol. The image is
+used as named, without a pinned digest:
+
+| Variable | Replaces | For example |
+| --- | --- | --- |
+| `ASYNCRESPONSE_ITEST_REDIS_IMAGE` | Redis | `valkey/valkey`, `library/redis` |
+| `ASYNCRESPONSE_ITEST_RABBITMQ_IMAGE` | RabbitMQ (a `-management` image) | `rabbitmq:4-management` |
+| `ASYNCRESPONSE_ITEST_MYSQL_IMAGE` | MySQL | `mariadb:11` |
+
+`…_TAG` names the tag (default `latest`; for RabbitMQ and MySQL it can also be part of the image, as
+above), and `…_REGISTRY` the registry.
 
 ### CI retries
 
@@ -208,6 +248,24 @@ instead ("The job was not acquired by Runner of type hosted"). The word "cancell
 job that ran into its time limit, for example on a hanging test, ends that way too. Every job that did
 not succeed needs one of the two explanations, or nothing is re-run. The decision is in
 `scripts/auto-retry-failed-jobs.sh`, with its own self-test next to the classifier's.
+
+### The weekly CI run
+
+On a push, CI runs one version of each server but Redis, pinned by digest, and the .NET 10 build of the
+packages. Every Monday, and whenever somebody starts CI by hand, the job `other-versions` tries what that
+leaves out, on the newest image of each line:
+
+| Leg | What runs |
+| --- | --- |
+| `rabbitmq-4` | Every RabbitMQ test and the RabbitMQ transport contract, on RabbitMQ 4 instead of 3.13 |
+| `mariadb-11` | The store and schedule tests of the `data` batch, with MariaDB in the place of MySQL |
+| `net8.0` | The channel contract and the store and schedule tests of the `data` batch, on the packages' .NET 8 build with the drivers and the EF Core 8 that come with it |
+| `net8.0-transports` | The transport contract on every broker and database, on the same build |
+
+The legs find their tests by class name (`*RabbitMq*`, `*Store*`, `*Schedule*`).
+`scripts/tests/workflows.test.sh` fails when these filters miss a class that uses RabbitMQ or MySQL.
+
+Nothing waits for this run, so a red one is easy to overlook. Look at it before a [release](#releasing).
 
 ### The provider cross product
 
@@ -267,7 +325,7 @@ than per combination — so adding a scenario costs N runs, not 660:
 | Suite | Facts | Derivations |
 | --- | --- | --- |
 | `ChannelConformanceSuite` | 42 | 6 channels |
-| `TransportConformanceSuite` | 17 | 11 transports |
+| `TransportConformanceSuite` | 24 | 11 transports |
 | `FlowStoreContract` | one composed contract | 10 stores |
 
 `TransportConformanceSuite` covers dead-lettering, redelivery after a transient failure,
@@ -281,7 +339,16 @@ when its lock or ack deadline has run out, so
 `Contract_EveryFinishedJobIsSettled_SoAPeerNeverReceivesItAgain` finishes jobs in every way there is
 (early ACK, ack after the handler, and a handler that a stop drains), stops their host, and lets a peer
 wait on the same queue for as long as that takes: about 15 seconds where the harness can shorten the
-time, 70 on the Service Bus and Pub/Sub emulators.
+time, 70 on the Service Bus and Pub/Sub emulators. Two others wait for the same time.
+`Contract_AJobWhoseHolderIsGone_ReachesAPeer` cuts a host off its broker in the middle of a job, as a
+crash does, and a peer has to get that job. `Contract_AFlowThatWaitsLongerThanAnyHold_IsNotGivenToAPeer`
+shows the reverse: a flow that waits for its answer keeps its job for as long as its host lives.
+
+The facts about waiting say what an application may count on while flows wait for days: the jobs behind a
+waiting flow run, one at a time and never beside the flow's own code; a step may wait for a job of its own
+queue; and a run that sleeps when its host is stopped goes on at the next one. Kafka and Google Pub/Sub do
+it differently, and the facts pin that as well: on Kafka whatever is in the flow's partition waits until
+the flow has ended, and on Pub/Sub jobs run side by side.
 
 `FlowStoreContract` also sets 16 callers on one free lease, one lapsed lease and one revision at the same
 moment, of whom exactly one may win, and a renewal against a takeover right at the expiry, which must not
@@ -311,7 +378,17 @@ lower; LocalStack and older queues still apply 256 KiB), and NATS anything above
 
 Where a capability is genuinely absent the contract asserts the absence rather than skipping: the
 in-memory transport has no early-ACK mode and no life beyond its host, so a mode appearing later
-fails the test and forces the capability table to be updated.
+fails the test and forces the capability table to be updated. A fact skips only where it has nothing to
+look at:
+
+| What the fact needs | Skips on |
+| --- | --- |
+| delayed delivery by the broker | Redis, NATS, Kafka, RabbitMQ, Google Pub/Sub |
+| a host that can be cut off its broker | in-memory; Kafka, whose client goes to the address the broker announces (`KafkaRebalanceIntegrationTests` has the case) |
+| a delivery that stays with its holder beside a peer | in-memory; Kafka, where a peer that joins may be given the partition |
+| a response queue | in-memory |
+| a response queue that keeps an order | in-memory, SQS, Service Bus, Google Pub/Sub |
+| a second listener that is not a waiter (channels) | in-memory, SQL Server, NATS |
 
 `BatchAssignmentTests` holds the arrangement together. It fails if a class — nested public classes
 included, which xUnit runs like any other — asks for a fixture without declaring its batch, declares
@@ -396,7 +473,9 @@ The scenarios:
 - **durable-flow-storm** — hundreds of concurrent 5-step checkpointed flows through the real worker
   transport and the in-memory flow store: every flow ends `Succeeded`, every step runs exactly once.
 
-The core concurrency invariants are also gated on every CI run, at smaller scale, by
+Every CI run includes the harness (job `stress` in [`ci.yml`](../.github/workflows/ci.yml)), so a
+violation fails CI and stops a release. The benchmark workflow below runs it once more, for its charts;
+that workflow stops nothing. The core invariants are also covered, at smaller scale, by
 [`ConcurrencyTests`](../tests/AsyncResponse.Tests/ConcurrencyTests.cs) in the unit suite.
 
 **End-to-end load (NBomber).** [`benchmarks/AsyncResponse.LoadTests`](../benchmarks/AsyncResponse.LoadTests)
@@ -466,3 +545,49 @@ figures — run the benchmarks locally (above) for stable measurements.
 
 > The dashboard goes live after the workflow's first run on `main`, once GitHub Pages is enabled for
 > the `gh-pages` branch (Settings → Pages → Branch: `gh-pages`).
+
+## Releasing
+
+This section is for maintainers. All packages are released together, under one version.
+
+Look at the last weekly CI run first (Actions → CI, event *schedule*): the release does not wait for it. Then
+publish a GitHub Release with a new tag `vX.Y.Z` (or `vX.Y.Z-preview.N`) on a commit of `main`, or push such
+a tag. The tag is the version. [`publish.yml`](../.github/workflows/publish.yml) does the rest in two jobs:
+
+1. **`build`** refuses a commit that is not on `main`, or whose CI and CodeQL runs of that push are not green;
+   it waits for runs still in progress. Then it builds the tagged commit under the new version, runs the unit
+   suite on that build, packs it, and checks the packages: one for every project under `src`, each built for
+   .NET 8 and .NET 10, pinned to its siblings of the same version, and naming the commit it comes from.
+2. **`publish`** waits for a reviewer's approval, asks nuget.org which of the packages it already has, and
+   pushes the others: Abstractions and Core first, the symbol packages last.
+
+**When the push fails half-way**, repeat it with *Re-run failed jobs* on the same run. That pushes the very
+packages of the first attempt (GitHub keeps them for 14 days) and leaves alone what nuget.org has. nuget.org
+shows a package only some minutes after it was pushed; the job then waits for it, up to 30 minutes.
+
+**Never move a release tag to another commit.** A published version cannot be replaced, and the packages of one
+version are compiled against each other's internals: Core from one commit and a provider from another end in a
+`MissingMethodException` at run time, and neither the version pins nor the check at application start can see
+it. The job compares the commit named in every published package and stops before its first push when one
+differs. If the fix for a failed push needs a change in the repository, release it under a new version, and
+unlist the incomplete one on nuget.org.
+
+A release published on GitHub starts the workflow twice, once for its tag and once for the release. The second
+run waits for the first and finds nothing left to push; approve or reject it.
+
+### Settings the release relies on
+
+GitHub runs the workflow file **of the tagged commit**. The checks in `publish.yml` therefore stop mistakes, but
+not somebody with write access to the repository, who can tag a commit whose `publish.yml` checks nothing.
+Settings on GitHub and nuget.org stop that; without them one leaked token with write access is enough to
+publish every package. The owner makes them once, before the first release:
+
+| Where | Setting |
+| --- | --- |
+| GitHub: Settings → Environments → `nuget` | Required reviewers: the maintainers. (GitHub creates a missing environment by itself when the job first runs, but without any protection.) A sole maintainer leaves *Prevent self-review* off, or nobody could approve. |
+| Same page | Deployment branches and tags: only selected ones, with one **tag** rule, `v*`. |
+| Same page | Administrators may not bypass the rules. |
+| Same page | Environment secret `NUGET_API_KEY`. Then delete the **repository** secret of that name: any workflow on any branch can read that one. |
+| GitHub: Settings → Rules → Rulesets | A tag ruleset for `v*` that restricts updates and deletions and blocks force pushes, without bypass, so that a release tag stays on its commit. |
+| Same page | A branch ruleset for `main` that restricts deletions and blocks force pushes. |
+| nuget.org: API Keys | A key for this purpose only: scope *Push*, new packages and new versions, glob pattern `AsyncResponse.*`, with an expiry date. |

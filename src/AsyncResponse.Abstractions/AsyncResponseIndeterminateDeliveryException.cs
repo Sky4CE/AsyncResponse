@@ -14,8 +14,8 @@ namespace AsyncResponse;
 /// This is deliberately <em>not</em> a cancellation. A canceled response task tells the caller
 /// "nothing was delivered", which invites re-attaching to the correlation id — and if the wedged
 /// delivery had consumed the message, that re-attached wait can never be answered. Treat the
-/// awaiting step as indeterminate and restart it fresh (steps are idempotent);
-/// <c>DurableFlowContext</c> does so automatically through its faulted-wait path.
+/// awaiting step as indeterminate and restart it fresh (steps are idempotent). An awaited step of a
+/// durable flow does so by itself.
 /// </para>
 /// </summary>
 public sealed class AsyncResponseIndeterminateDeliveryException : Exception

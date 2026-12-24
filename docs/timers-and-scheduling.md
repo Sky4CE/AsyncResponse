@@ -39,6 +39,10 @@ public async Task ExecuteAsync(IDurableFlowContext flow, OrderInput input)
 A timer's cancellation token (like every step's) stops *this execution*, not the timer: the due
 time stays checkpointed and the next delivery resumes the remainder.
 
+Inside the trigger of an awaited step a timer may take `TimerInProcessThreshold` at most (10 seconds by
+default), whatever the transport; a longer one throws. See
+[the rules](durable-flows.md#the-rules-there-are-only-three).
+
 ## How a sleeping flow costs nothing
 
 On a transport with native delayed delivery (`IDelayedWorkerTransport`) the run **suspends** — the
@@ -60,7 +64,10 @@ the sleep is a non-event, because the wake-up lives on the broker.
 
 On transports **without** native delayed delivery (Kafka, RabbitMQ, Google Pub/Sub, Redis Streams,
 NATS, and an SQS FIFO queue), timers wait in process under the execution lease — the same footprint
-and crash story as an awaited step: broker redelivery of the executing job resumes the remainder.
+and crash story as an awaited step: broker redelivery of the executing job resumes the remainder. The
+subscriber goes on with its next job meanwhile (not on Kafka, where a waiting flow holds its partition).
+Once the timer is due, the flow goes on in its turn: when the job that is running then has ended, or waits
+itself ([transport semantics](transport-semantics.md#identical-everywhere)).
 
 Such a wait holds its broker delivery unsettled, and some brokers cap how long one delivery may stay
 in flight however alive its handler is. Past the ceiling the broker hands the **same job** to
@@ -69,7 +76,7 @@ another consumer while the first handler is still sleeping:
 | Broker | In-flight ceiling |
 |---|---|
 | Google Pub/Sub | `MaxTotalAckExtension` (default 60 minutes). |
-| RabbitMQ | `consumer_timeout` (default 30 minutes) — mirror your broker's value in [`BrokerConsumerTimeout`](configuration.md#transport-options). The clock starts when the broker *sends* a delivery, so prefetched deliveries age while they wait: the transport advertises `BrokerConsumerTimeout / WorkerSubscriber.PrefetchCount`, never less than one minute nor more than the timeout. In ack-after-handler mode a startup warning flags a share below that floor; set `PrefetchCount = 1` for longer in-process hops. |
+| RabbitMQ | `consumer_timeout` (default 30 minutes) — mirror your broker's value in [`BrokerConsumerTimeout`](configuration.md#transport-options). The clock starts when the broker *sends* a delivery, so prefetched deliveries age while they wait: the transport advertises half of `BrokerConsumerTimeout` and leaves the other half for the jobs in front; all of it with `WorkerSubscriber.PrefetchCount = 1`, and less, down to one minute, where `MaxWaitingJobs` is lower than `PrefetchCount` (a startup warning flags a share below that floor). |
 | SQS | 12 hours (the visibility-timeout maximum) with `VisibilityRenewalInterval` set. With only `VisibilityTimeout` set, that timeout. With neither, 12 hours is advertised but the queue's own visibility timeout applies — set `VisibilityTimeout` to advertise the real value. |
 | Azure Service Bus | None with lock renewal (the default). With `LockRenewalInterval = null` the entity's lock duration applies, advertised as its 5-minute maximum. |
 
@@ -162,7 +169,8 @@ services.AddAsyncResponse()
 
 Every replica runs the scheduler and computes the same occurrence and the same deterministic run id,
 `sched:{name}:{occurrence as UTC yyyyMMddTHHmmssZ}` (`sched:nightly-report:20300101T060000Z`). The
-flow store's atomic create accepts exactly one; the losers re-enqueue the same run. The execution
+flow store's atomic create accepts exactly one; the losers re-enqueue the same run. (In a zone other than
+UTC that takes the same [time-zone data](#cron-syntax) on every replica.) The execution
 lease keeps those duplicate wake-ups from running the flow concurrently but does not deduplicate
 them: one that arrives after the run has parked (on a child flow, or a durable timer on a
 delayed-capable transport) replays it — completed steps skip — and re-parks it with its own wake-up.
@@ -178,7 +186,7 @@ across replicas** — the idempotent start compares inputs, so don't put `Guid.N
 
 | `ScheduledFlowOptions` | Default | Meaning |
 |---|---|---|
-| `TimeZone` | UTC | Zone the expression is evaluated in. |
+| `TimeZone` | UTC | Zone the expression is evaluated in. Any other than UTC needs the same [time-zone data](#cron-syntax) on every replica. |
 | `Enabled` | `true` | `false` keeps the registration (and its flow routing) but schedules nothing — e.g. per environment. |
 | `RedriveInterval` | 30 seconds | Retry cadence for an occurrence whose start could not be published. |
 | `StartupRedriveWindow` | 1 hour | How far back the startup probe looks for lost starts; zero disables it. |
@@ -232,6 +240,12 @@ UTC) and fired at the corresponding UTC instant. A wall time skipped by spring-f
 reads 03:00); several scheduled minutes inside one gap collapse onto that single fire. A wall time
 repeated by fall-back fires on the first (earlier-offset) pass only. Zone rules are captured when
 the loop starts, so an OS time-zone database update takes effect after a process restart.
+
+**Give every replica the same time-zone data, or schedule in UTC where a second run would do harm.** An
+occurrence is identified by its UTC instant, and each replica works that out from the rules on its own host.
+Two versions of the rules side by side (a base image that is still being rolled out after a country has changed
+its clocks, or Windows next to Linux hosts) can make two instants of one 06:00. The flow then runs twice, under
+two ids, at every occurrence until the replicas agree again.
 
 Sparse-but-valid combinations resolve however far out the next occurrence is (`0 0 29 2 */7` — Feb
 29 on a Sunday — waits decades between fires): satisfiability is proven over a full 400-year

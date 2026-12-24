@@ -56,6 +56,8 @@ AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext
 AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext.Attempt.get -> int
 AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext.CorrelationId.get -> string?
 AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext.Exception.get -> System.Exception!
+AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext.Headers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>!
+AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext.Payload.get -> string!
 AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext.Queue.get -> string!
 AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext.SubscriberRole.get -> string!
 AsyncResponse.Transports.MongoDB.MongoDbReplyTargetOptions
@@ -76,8 +78,12 @@ AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.BatchSize.get -> int
 AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.BatchSize.set -> void
 AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.EmptyPollDelay.get -> System.TimeSpan
 AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.EmptyPollDelay.set -> void
+AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.MaxConcurrency.get -> int
+AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.MaxConcurrency.set -> void
 AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.MaxDeliveryAttempts.get -> int
 AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.MaxDeliveryAttempts.set -> void
+AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.MaxWaitingJobs.get -> int
+AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.MaxWaitingJobs.set -> void
 AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.MongoDbSubscriberOptions() -> void
 AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.OnBackgroundFailure.get -> System.Func<AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext!, System.Threading.Tasks.ValueTask>?
 AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions.OnBackgroundFailure.set -> void

@@ -16,11 +16,10 @@ namespace AsyncResponse;
 /// <param name="MaterializedPayload">
 /// The payload as an <see cref="IAsyncResponsePayload"/> instance of the REGISTERED type,
 /// materialized from the payload's wire representation — never the publisher's live instance, so
-/// the verdict (and what callbacks see) can never depend on a serialization boundary.
-/// <c>null</c> exactly when <paramref name="Action"/> is <c>null</c>. Callbacks must receive THIS
-/// instance, never the raw JSON: an <c>object</c>-/interface-/base-typed callback parameter
-/// otherwise gets a <see cref="JsonElement"/> and every type guard in the consuming flow silently
-/// fails (the 292332 flow-deadlock incident).
+/// the verdict (and what callbacks see) can never depend on a serialization boundary. <c>null</c>
+/// exactly when <paramref name="Action"/> is <c>null</c>. Callbacks must receive THIS instance,
+/// never the raw JSON: an <c>object</c>-/interface-/base-typed callback parameter otherwise gets a
+/// <see cref="JsonElement"/> and every type guard in the consuming flow silently fails.
 /// </param>
 internal readonly record struct RecoveryClassification(RecoveryAction? Action, object? MaterializedPayload)
 {
@@ -67,8 +66,8 @@ internal static class PayloadRecoveryClassifier
     // not a payload type. Both verdicts are stable for the process (a loaded definition never
     // changes; an unloaded one passes instead), so a refusal is remembered here rather than in the
     // shared negative cache (see the call site). Without it, every redelivery of a poisoned row
-    // re-resolved the definition — an unqualified name walks every loaded assembly. Count-bounded,
-    // cleared when full, like the resolved-type caches.
+    // would re-resolve the definition — an unqualified name walks every loaded assembly.
+    // Count-bounded, cleared when full, like the resolved-type caches.
     private static readonly ConcurrentDictionary<string, byte> RefusedPayloadNames = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -143,8 +142,7 @@ internal static class PayloadRecoveryClassifier
         {
             // A payload that cannot be materialized as the registered type (or whose classifier
             // throws) carries no usable domain state; treat it conservatively as "do not resume".
-            // The failure route then carries the raw payload, exactly as before materialization
-            // existed, and the exception, which says why.
+            // The failure route then carries the raw payload, and the exception, which says why.
             return new RecoveryClassification(null, null) { Fault = ex, FaultInVerdict = materialized is not null };
         }
     }
@@ -188,14 +186,14 @@ internal static class PayloadRecoveryClassifier
 
         // Before the scan BUILDS anything: a generic instantiation or an array is a new runtime
         // type, and the runtime keeps every constructed type for the life of the process (outside
-        // the managed heap, beyond any cache bound here). The marker gate in Classify ran only
-        // after the closed type existed, so a recovery-store writer naming distinct
-        // instantiations of any loaded generic (Dictionary`2 over pairs of loaded types) grew the
-        // process by ~3 KB per message — 40 000 names, +116 MB that no GC returned. Neither
-        // shape can be a payload unless its definition is one, and that is decidable on the
-        // definition alone. Not recorded as a known miss: the negative cache is shared with the
-        // callback service resolver, so a row naming a legitimate generic SERVICE type here would
-        // poison that name for the callbacks that use it.
+        // the managed heap, beyond any cache bound here). The marker gate in Classify runs only
+        // after the closed type exists, so a recovery-store writer naming distinct instantiations
+        // of any loaded generic (Dictionary`2 over pairs of loaded types) could grow the process by
+        // about 3 KB per message that no GC returns. Neither shape can be a payload unless its
+        // definition is one, and that is decidable on the definition alone. Not recorded as a known
+        // miss: the negative cache is shared with the callback service resolver, so a row naming a
+        // legitimate generic SERVICE type here would poison that name for the callbacks that use
+        // it.
         if (RefusedPayloadNames.ContainsKey(payloadTypeFullName) || !MayNamePayloadType(payloadTypeFullName))
         {
             if (RefusedPayloadNames.Count >= ReflectionExtensions.ResolvedTypeCacheCapacity)
@@ -228,11 +226,11 @@ internal static class PayloadRecoveryClassifier
 
         if (resolved is not null)
         {
-            // Collectible (plugin) payload types stay resolve-per-call: a strong process-wide
-            // cache entry would pin the plugin's AssemblyLoadContext after unload. The insert
-            // policy (count-bounded, clear-when-full, stale stamps replaced) is shared with the
-            // callback service cache — this name is cached BEFORE the marker gate in Classify
-            // runs, so without the bound every novel spelling a recovery row carried stayed.
+            // Collectible (plugin) payload types stay resolve-per-call: a strong process-wide cache
+            // entry would pin the plugin's AssemblyLoadContext after unload. The insert policy
+            // (count-bounded, clear-when-full, stale stamps replaced) is shared with the callback
+            // service cache — this name is cached BEFORE the marker gate in Classify runs, so
+            // without the bound every novel spelling a recovery row carries would stay.
             ReflectionExtensions.CacheResolvedType(PayloadTypes, payloadTypeFullName, resolved, resolvedGenerationBeforeScan);
         }
         else

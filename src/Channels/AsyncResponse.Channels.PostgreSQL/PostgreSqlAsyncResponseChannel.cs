@@ -5,6 +5,7 @@ global using DbChannelMessage = AsyncResponse.Channels.PostgreSQL.PostgreSqlChan
 global using DbChannelOptions = AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannelOptions;
 
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Diagnostics;
@@ -25,7 +26,8 @@ internal sealed class PostgreSqlAsyncResponseChannel : DbAsyncResponseChannelBas
         IOptions<PostgreSqlAsyncResponseChannelOptions> options,
         AsyncResponseContextPropagation propagation,
         ILogger<PostgreSqlAsyncResponseChannel> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IHostApplicationLifetime? hostLifetime = null)
         : base(
             scopeFactory,
             sql,
@@ -38,7 +40,8 @@ internal sealed class PostgreSqlAsyncResponseChannel : DbAsyncResponseChannelBas
             activityTag: "postgresql",
             subscriberRecordNoun: "row",
             localDispatchRetryHint: "listener retry will pick it up",
-            timeProvider)
+            timeProvider,
+            hostLifetime)
     {
         // Only ListenerPollInterval: FullSweepInterval throttles the sweep only while LISTEN
         // carries delivery, and is floored at a quarter of the confirmation budget while it does
@@ -64,13 +67,13 @@ internal sealed class PostgreSqlAsyncResponseChannel : DbAsyncResponseChannelBas
     private volatile bool _listening;
 
     /// <summary>
-    /// The throttled sweep applies only while NOTIFY carries normal delivery. Without an
-    /// established LISTEN — before the first one, and across every reconnect after a dropped,
-    /// half-open or refused listen connection — the sweep is the ONLY cross-process wake, and the
-    /// 5s default throttle equals <c>DeliveryConfirmationTimeout</c>: publishers in other
-    /// processes gave up and claimed their responses for lost-subscriber recovery a beat before
-    /// the healthy waiter's throttled sweep found them. Until LISTEN is back the sweep runs at the
-    /// wake-down interval (a quarter of the confirmation budget), not on every tick.
+    /// The throttled sweep applies only while NOTIFY carries normal delivery. Without an established
+    /// LISTEN — before the first one, and across every reconnect after a dropped, half-open or refused
+    /// listen connection — the sweep is the ONLY cross-process wake, and the 5s default throttle equals
+    /// <c>DeliveryConfirmationTimeout</c>: publishers in other processes would give up and claim their
+    /// responses for lost-subscriber recovery a beat before the healthy waiter's throttled sweep finds
+    /// them. Until LISTEN is back the sweep runs at the wake-down interval (a quarter of the
+    /// confirmation budget), not on every tick.
     /// </summary>
     protected override TimeSpan? CurrentFullSweepInterval() => _listening ? _options.FullSweepInterval : WakeDownFullSweepInterval();
 
@@ -133,8 +136,8 @@ internal sealed class PostgreSqlAsyncResponseChannel : DbAsyncResponseChannelBas
                     failures = 0;
                 failures++;
                 var delay = AsyncResponseRetry.Backoff(failures, TimeSpan.FromMilliseconds(100), WakeListenerMaxRetryDelay);
-                // SafeLog: a logging provider that throws ended the loop here for good, and the
-                // channel lost its push wake until the process restarted.
+                // SafeLog: a logging provider that throws would otherwise end the loop here for good,
+                // and the channel would have no push wake until the process restarts.
                 SafeLog.Try(
                     (Logger: _logger, Error: ex, Delay: delay),
                     static state => state.Logger.LogWarning(state.Error, "PostgreSQL LISTEN loop failed; retrying in {Delay}.", state.Delay));

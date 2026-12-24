@@ -164,10 +164,14 @@ public sealed record AsyncResponseWatchdogSnapshot(
 public sealed class AsyncResponseWatchdogState
 {
     private volatile AsyncResponseWatchdogSnapshot? _latest;
+    private volatile AsyncResponseWatchdogReport? _lastReport;
     private volatile WatchdogActivation? _activation;
 
     /// <summary>The most recent scan outcome, or <c>null</c> when no scan has completed yet.</summary>
     public AsyncResponseWatchdogSnapshot? Latest => _latest;
+
+    /// <summary>What the last scan that succeeded has found. A scan that fails leaves it standing.</summary>
+    internal AsyncResponseWatchdogReport? LastReport => _lastReport;
 
     /// <summary>
     /// Whether this host's watchdog scans: <c>true</c> once its scan loop is armed, <c>false</c>
@@ -182,7 +186,11 @@ public sealed class AsyncResponseWatchdogState
     internal WatchdogActivation? Activation => _activation;
 
     /// <summary>Publishes the latest watchdog snapshot for health checks and metrics.</summary>
-    public void Publish(AsyncResponseWatchdogSnapshot snapshot) => _latest = snapshot;
+    public void Publish(AsyncResponseWatchdogSnapshot snapshot)
+    {
+        _lastReport = snapshot.Report ?? _lastReport;
+        _latest = snapshot;
+    }
 
     /// <summary>
     /// Marks this host's watchdog as armed, so the health check can hold it to a first-scan
@@ -372,8 +380,8 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
     /// <summary>
     /// What the in-memory channel's scanner registration resolves to when the store in use cannot
     /// scan. A factory registration must not return <c>null</c>: Microsoft.Extensions.DI tolerates
-    /// it, but other containers (Autofac's delegate activator) reject a null result and failed to
-    /// activate the watchdog at startup. The watchdog treats this sentinel as "no scanner" and
+    /// it, but other containers (Autofac's delegate activator) reject a null result and would fail
+    /// to activate the watchdog at startup. The watchdog treats this sentinel as "no scanner" and
     /// idles; scanning it directly throws, because an empty enumeration would read as a clean pass
     /// over a store nobody inspected.
     /// </summary>
@@ -400,8 +408,8 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
     /// <summary>
     /// Both clocks at the start of this service, from which the first scan counts. The base class only
     /// queues <see cref="ExecuteAsync"/> to the thread pool: counted from the loop's own first look there,
-    /// the scan came late by as much as the clock had moved until then, and on a virtual clock that is
-    /// not moved again it never came.
+    /// the scan would come late by as much as the clock has moved by then, and on a virtual clock that is
+    /// not moved again it would never come.
     /// </summary>
     private (DateTimeOffset Utc, long Timestamp)? _startedAt;
 
@@ -473,7 +481,7 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
 
         // Only a watchdog that actually scans may take over the process-wide gauge holder: a
         // disabled or scanner-less host (the documented multi-host pattern) would otherwise
-        // permanently zero the gauges for the host that does scan.
+        // silence the gauges for the host that does scan.
         _state.MarkScanning(startedAt.Utc.UtcDateTime, _options.StartupDelay, _options.Interval, _options.ResolvedJitter);
         AsyncResponseDiagnostics.EnsureWatchdogGauges(_state);
 
@@ -499,13 +507,13 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
                 }
                 catch (Exception ex)
                 {
-                    // Publish first, report second: the log call is the part that can throw (a
-                    // failing logging provider — the same fault that may have failed the scan's
-                    // own logging). Unguarded, it escaped ExecuteAsync, whose outer catch takes
-                    // only cancellation, and under the default StopHost behaviour a report-only
-                    // watchdog took the whole host down; now the loop carries on to its next scan.
-                    // The message is read just as carefully: a store exception's Message override can
-                    // throw too, or return null, and a snapshot needs an error where it has no report.
+                    // Publish first, report second: the log call is the part that can throw (a failing
+                    // logging provider — the same fault that may have failed the scan's own logging).
+                    // Unguarded, it would escape ExecuteAsync, whose outer catch takes only
+                    // cancellation, and under the default StopHost behaviour a report-only watchdog
+                    // would take the whole host down. The message is read just as carefully: a store
+                    // exception's Message override can throw too, or return null, and a snapshot needs
+                    // an error where it has no report.
                     _state.Publish(new AsyncResponseWatchdogSnapshot(
                         _timeProvider.GetUtcNow().UtcDateTime, _options.Interval, Report: null, Error: AsyncResponseDiagnostics.SafeDescription(ex, ex.GetType().Name)));
                     SafeLog.Try((Logger: _logger, Error: ex, _options.Interval), static state => state.Logger.LogError(
@@ -604,16 +612,16 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
             {
                 // The scanner yielded every registration it could read and then reported the ones
                 // it could not: the enumeration is complete, so the readable results still get
-                // their verdict, and the unreadable count degrades the health check (it used to be
-                // dropped inside the scanner, and the check read Healthy).
+                // their verdict, and the unreadable count goes into the report. Without it the
+                // health check would read Healthy although those callbacks cannot run.
                 unreadable = ex.UnreadableCount;
             }
 
             // Phase 2 — one liveness probe per unique correlation id, fanned out with bounded
             // concurrency (each probe is its own channel round trip; strictly sequential awaits
-            // would serialize up to MaxScanEntries of them per scan), then the same pure
-            // classifier the report type exposes publicly, so this scan and Evaluate (the tested
-            // and benchmarked surface) can never drift apart again.
+            // would serialize up to MaxScanEntries of them per scan), then the same pure classifier
+            // the report type exposes publicly, so this scan and Evaluate (the tested and
+            // benchmarked surface) cannot drift apart.
             var pending = new List<(string? CorrelationId, DateTime? RegisteredAtUtc, string? PayloadTypeFullName)>(BufferedCount());
 
             if (byCorrelationId is not null)
@@ -648,10 +656,10 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
             {
                 report = report with { UnreadableEntries = unreadable };
 
-                // The scan is complete by now: every line from here on is guarded, because a
-                // throwing logging provider failed the whole scan, and the snapshot then attested
+                // The scan is complete by now, so every line from here on is guarded: a logging
+                // provider that throws would fail the whole scan, and the snapshot would attest
                 // "scan failed" (health Degraded with the logger's message) instead of the report
-                // this scan had just computed — stale entries and counts included.
+                // this scan has just computed, stale entries and counts included.
                 SafeLog.Try((Logger: _logger, Unreadable: unreadable), static state => state.Logger.LogWarning(
                     "Recovery watchdog scan found {Unreadable} stored recovery registration(s) this build cannot read (malformed, incomplete identity, or an unsupported schema version); their recovery callbacks cannot run until a build that can read them, or an operator, resolves them. The store logs a warning for each.",
                     state.Unreadable));
@@ -688,8 +696,8 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
 
             // The id and type name are store-written text (the store is a trust boundary): quoted
             // bounded and escaped like every other persisted name, so a CR/LF inside one cannot
-            // forge a log line and megabytes of it cannot flood the sink. An ordinary value reads
-            // exactly as before.
+            // forge a log line and megabytes of it cannot flood the sink. An ordinary value is
+            // unchanged.
             foreach (var stale in report.StaleEntries)
             {
                 SafeLog.Try((Logger: _logger, Stale: stale), static state => state.Logger.LogWarning(
@@ -731,8 +739,8 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
         }
         catch (Exception ex)
         {
-            // Guarded: unguarded, a throwing Debug provider here turned one unprobeable entry into
-            // a failed scan.
+            // Guarded: a Debug provider that throws would turn one unprobeable entry into a failed
+            // scan.
             SafeLog.Try((Logger: _logger, Error: ex, CorrelationId: correlationId), static state => state.Logger.LogDebug(
                 state.Error,
                 "Recovery watchdog failed to probe subscribers for correlationId {CorrelationId}.",

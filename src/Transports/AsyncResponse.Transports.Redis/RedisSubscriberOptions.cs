@@ -81,11 +81,31 @@ public sealed class RedisSubscriberOptions
     /// </summary>
     public int BatchSize { get; set; } = 16;
 
+    /// <summary>
+    /// How many entries this subscriber works on at once under
+    /// <see cref="RedisAckMode.AckAfterHandlerCompletes"/>; at least 1. Default: <c>1</c>, and <c>16</c> on
+    /// <see cref="RedisAsyncResponseTransportOptions.ResponseSubscriber"/>. Raise it for the worker subscriber only
+    /// when jobs may run beside each other in one process. Responses with the same correlation id keep their
+    /// order. <see cref="RedisAckMode.AckAfterEnqueue"/> goes by <see cref="BackgroundWorkerCount"/> instead.
+    /// </summary>
+    public int MaxConcurrency { get; set; } = 1;
+
+    /// <summary>
+    /// How many durable flows may wait in process (for an answer, a timer, the lease of their run) without keeping
+    /// the worker subscriber from its next job; at least 0. Default: <c>256</c>. Each keeps its entry pending, which
+    /// costs one <c>XCLAIM</c> every third of <see cref="PendingMessageMinIdleTime"/>. Past the limit the next
+    /// waiting flow holds up the queue, with a warning. Only used under
+    /// <see cref="RedisAckMode.AckAfterHandlerCompletes"/>.
+    /// </summary>
+    public int MaxWaitingJobs { get; set; } = 256;
+
     /// <summary>Delay between empty XREADGROUP polls. Default: <c>50ms</c>.</summary>
     public TimeSpan EmptyPollDelay { get; set; } = TimeSpan.FromMilliseconds(50);
 
     /// <summary>
-    /// How long a failed pending entry must be idle before another loop claims it for retry.
+    /// How long a failed pending entry must be idle before another loop claims it for retry. An entry that is
+    /// being worked on is kept from getting that old by a heartbeat every third of this time, and a finished one
+    /// whose acknowledgement does not get through is acknowledged again for up to this long.
     /// Default: <c>30s</c>.
     /// </summary>
     public TimeSpan PendingMessageMinIdleTime { get; set; } = TimeSpan.FromSeconds(30);

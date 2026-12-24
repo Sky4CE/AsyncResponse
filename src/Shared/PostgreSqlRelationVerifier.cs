@@ -269,10 +269,10 @@ internal static class PostgreSqlRelationVerifier
             {
                 // Not valid and ready is fatal only for an index the store requires. An Optional
                 // one is performance-only, exactly like an absent one, and an operator's CREATE
-                // INDEX CONCURRENTLY leaves its row in this state for the whole build — and forever
-                // after a failed one, where "restart so the store can recreate it" is false, since
-                // nothing recreates an operator-managed index: throwing failed every operation on
-                // every host that started meanwhile. Its shape is still checked below (the catalog
+                // INDEX CONCURRENTLY leaves its row in this state for the whole build, and forever
+                // after a failed one: nothing recreates an operator-managed index, so "restart so
+                // the store can recreate it" would be false. Throwing would fail every operation on
+                // every host that starts meanwhile. Its shape is still checked below (the catalog
                 // records it from the start of the build).
                 if (!found.IsValidAndReady && !relation.Optional)
                     throw new InvalidOperationException(

@@ -10,8 +10,8 @@ public sealed class NatsAsyncResponseTransportOptions
     public const string TransportName = "NATS";
 
     /// <summary>
-    /// Prefix used to derive subject and stream names that are not explicitly configured. The default
-    /// worker subject is <c>{SubjectPrefix}.transport.worker</c>, the response subject is
+    /// Prefix from which the subject and stream names are derived that are not explicitly configured.
+    /// The default worker subject is <c>{SubjectPrefix}.transport.worker</c>, the response subject is
     /// <c>{SubjectPrefix}.transport.response</c>, and the dead-letter subject is
     /// <c>{SubjectPrefix}.transport.deadletter</c>. Stream names replace the dots with underscores
     /// (NATS stream names cannot contain dots). Use a unique prefix per app/environment when several
@@ -45,7 +45,7 @@ public sealed class NatsAsyncResponseTransportOptions
     public string ResponseConsumer { get; set; } = "asyncresponse-responses";
 
     /// <summary>Response subject handling options.</summary>
-    public NatsSubscriberOptions ResponseSubscriber { get; } = new();
+    public NatsSubscriberOptions ResponseSubscriber { get; } = new() { MaxConcurrency = 16 };
 
     /// <summary>
     /// Creates the worker and response JetStream streams (and the dead-letter stream when enabled) on
@@ -64,7 +64,9 @@ public sealed class NatsAsyncResponseTransportOptions
     /// heartbeat renews at a third of the shorter of the two — and the drift is logged once. A
     /// consumer is created with a filter for this transport's subject (for responses also those of the
     /// <see cref="ReplyTargets"/> that the stream captures); an existing one without a filter is used,
-    /// and logged once when its stream carries other subjects, whose messages it takes too.
+    /// and logged once when its stream carries other subjects, whose messages it takes too. A consumer is
+    /// created without a limit on unacknowledged messages, because durable flows that wait keep theirs; an
+    /// existing one whose limit the waiting flows of a few hosts can use up is logged once.
     /// </summary>
     public bool CreateStreams { get; set; } = true;
 
@@ -88,7 +90,7 @@ public sealed class NatsAsyncResponseTransportOptions
     /// How long the server waits for an ACK before redelivering a message (the JetStream AckWait).
     /// Applied when this library creates the durable consumer; an existing consumer keeps its own
     /// ack wait (change it on the consumer), and the in-progress heartbeat follows whichever of the
-    /// two is shorter.
+    /// two is shorter. An ACK, NAK or TERM that does not get through is repeated for as long.
     /// </summary>
     public TimeSpan AckWait { get; set; } = TimeSpan.FromSeconds(30);
 

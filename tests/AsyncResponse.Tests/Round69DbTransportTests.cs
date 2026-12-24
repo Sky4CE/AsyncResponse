@@ -323,8 +323,8 @@ public sealed class Round69DbTransportTests
 
         Assert.True(rig.Acked);
         Assert.DoesNotContain(rig.Log.Messages, static message => message.StartsWith("Failed to ACK", StringComparison.Ordinal));
-        // Nothing is claimed for all that time, which somebody should be able to see, once.
-        Assert.Single(rig.Log.Messages, static message => message.Contains("claims nothing meanwhile", StringComparison.Ordinal));
+        // It holds up what comes after it for all that time, which somebody should be able to see, once.
+        Assert.Single(rig.Log.Messages, static message => message.Contains("takes one of this subscriber's places meanwhile", StringComparison.Ordinal));
     }
 
     /// <summary>A blip is not worth a line: the ACK gets through on its next try, as it does after most deadlocks.</summary>
@@ -336,20 +336,20 @@ public sealed class Round69DbTransportTests
             await rig.HandleAsync();
 
         Assert.True(rig.Acked);
-        Assert.DoesNotContain(rig.Log.Messages, static message => message.Contains("claims nothing meanwhile", StringComparison.Ordinal));
+        Assert.DoesNotContain(rig.Log.Messages, static message => message.Contains("places meanwhile", StringComparison.Ordinal));
     }
 
     /// <summary>
-    /// And no longer. The subscriber claims nothing meanwhile, so an end there must be, and the tries keep a distance
+    /// And no longer. It holds up the deliveries behind it, so an end there must be, and the tries keep a distance
     /// from each other. A host that stops does not have the time: its other services wait behind this one, so there
-    /// it stays at a third of the lease.
+    /// it is what startup validation counts, 5 seconds, or a third of a lease shorter than 15.
     /// </summary>
     [Theory]
     [InlineData(Provider.SqlServer, "nothing", 30)]
     [InlineData(Provider.PostgreSql, "nothing", 30)]
     [InlineData(Provider.MongoDb, "nothing", 30)]
-    [InlineData(Provider.SqlServer, "the subscriber", 10)]
-    [InlineData(Provider.PostgreSql, "the host", 10)]
+    [InlineData(Provider.SqlServer, "the subscriber", 5)]
+    [InlineData(Provider.PostgreSql, "the host", 5)]
     public async Task AnAck_ThatNeverGetsThrough_IsGivenUpWithTheLease(Provider provider, string stops, int seconds)
     {
         var rig = new SettlementRig(provider, earlyAck: false) { Stops = stops };
@@ -363,28 +363,28 @@ public sealed class Round69DbTransportTests
     }
 
     /// <summary>
-    /// The third holds for a try that gets no answer as well. The store ends such a try at a limit of its own, which
+    /// That limit holds for a try that gets no answer as well. The store ends such a try at a limit of its own, which
     /// knows nothing of the stop: a quarter of the lease, then half of it, so three quarters in all, and with a lease
-    /// of a minute more than the 30 s that a host has for everything. Red before: at 10 s the second try still waits.
+    /// of a minute more than the 30 s that a host has for everything.
     /// </summary>
     [Theory]
     [InlineData(Provider.SqlServer, "the host")]
     [InlineData(Provider.PostgreSql, "the host")]
     [InlineData(Provider.MongoDb, "the host")]
     [InlineData(Provider.MongoDb, "the subscriber")]
-    public async Task AnAckWithoutAnAnswer_WhileStopping_EndsWithTheThird(Provider provider, string stops)
+    public async Task AnAckWithoutAnAnswer_WhileStopping_EndsWithTheTimeOfTheStop(Provider provider, string stops)
     {
         var rig = new SettlementRig(provider, earlyAck: false) { Stops = stops, Hangs = true };
         await using (rig)
-            await rig.HandleAsync(mayPass: static next => next <= TimeSpan.FromSeconds(10));
+            await rig.HandleAsync(mayPass: static next => next <= TimeSpan.FromSeconds(5));
 
         Assert.False(rig.Acked);
-        Assert.Equal(TimeSpan.FromSeconds(10), rig.Elapsed);
+        Assert.Equal(TimeSpan.FromSeconds(5), rig.Elapsed);
         Assert.Single(rig.Log.Messages, static message => message.StartsWith("Failed to ACK", StringComparison.Ordinal));
     }
 
     /// <summary>
-    /// And for one that is under way when the stop begins: here the third is over by then, so nothing is left for it.
+    /// And for one that is under way when the stop begins: here that time is over by then, so nothing is left for it.
     /// Red before: it has another 10 s.
     /// </summary>
     [Theory]

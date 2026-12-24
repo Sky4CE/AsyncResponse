@@ -420,16 +420,18 @@ public sealed class Round68HarnessTests
     }
 
     /// <summary>
-    /// A job queued behind a park runs nothing and cannot start before the test ends that park. Before, it
-    /// counted as running code: the settle spent its whole grace at every step of the clock.
+    /// A job queued behind a park that keeps the only worker runs nothing and cannot start before the test ends
+    /// that park. Counted as running code, it would cost the settle its whole grace at every step of the clock.
     /// </summary>
     [Fact]
     public async Task AJobQueuedBehindAPark_CostsTheSettleNothing()
     {
-        await using var harness = await StartAsync(new FlowBodies
-        {
-            ["waits"] = (flow, services) => flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask)
-        });
+        await using var harness = await StartAsync(
+            new FlowBodies
+            {
+                ["waits"] = (flow, services) => flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask)
+            },
+            options => options.Transport = transport => transport.MaxWaitingJobs = 0);
         var parked = await RunAsync(harness, "waits");
         await parked.WaitForAwaitingStepAsync("remote");
         var queued = await RunAsync(harness, "waits");
@@ -591,10 +593,9 @@ public sealed class Round68HarnessTests
     }
 
     /// <summary>
-    /// An <c>Until</c> predicate may run steps of its own, and the awaited step around it goes on waiting.
-    /// Taken for "the flow went on from the wait", such a step made the harness see running code for ever:
-    /// every advance spent its grace, a restart was refused, and the barrier no longer found the wait.
-    /// (Pins the limit of the tests above; the code before this round passes.)
+    /// An <c>Until</c> predicate may run local steps of its own, and the awaited step around it goes on waiting.
+    /// Taken for "the flow went on from the wait", such a step would make the harness see running code for ever:
+    /// every advance would spend its grace, a restart be refused, and the barrier not find the wait.
     /// </summary>
     [Fact]
     public async Task AStepInsideTheUntilPredicate_LeavesTheAwaitedStepParked()
@@ -630,34 +631,43 @@ public sealed class Round68HarnessTests
     }
 
     /// <summary>
-    /// The same with a step the predicate itself awaits: the end of that inner wait is not the end of the
-    /// outer one, whose correlation id still takes the final reply. (Pins the limit, as above.)
+    /// A predicate cannot wait itself. The attempt ends over it, and the request stays out: the redelivery waits for
+    /// the same answer.
     /// </summary>
     [Fact]
-    public async Task AnAwaitInsideTheUntilPredicate_DoesNotEndTheWaitAroundIt()
+    public async Task AnAwaitInsideTheUntilPredicate_IsRefused_AndTheRedeliveryWaitsForTheSameAnswer()
     {
+        var requests = 0;
         await using var harness = await StartAsync(new FlowBodies
         {
-            ["asks back"] = (flow, services) => flow.AwaitStepAsync<OperationResult>("import", _ => Task.CompletedTask, until: async reply =>
-            {
-                if (reply.Status != OperationStatus.Running)
-                    return true;
+            ["asks back"] = (flow, services) => flow.AwaitStepAsync<OperationResult>(
+                "import",
+                _ =>
+                {
+                    Interlocked.Increment(ref requests);
+                    return Task.CompletedTask;
+                },
+                until: async reply =>
+                {
+                    if (reply.Status != OperationStatus.Running)
+                        return true;
 
-                await flow.AwaitStepAsync<OperationResult>("approval", _ => Task.CompletedTask);
-                return false;
-            })
+                    await flow.AwaitStepAsync<OperationResult>("approval", _ => Task.CompletedTask);
+                    return false;
+                })
         });
+        var transport = harness.Engine.Services.GetRequiredService<InMemoryWorkerTransport>();
         var run = await RunAsync(harness, "asks back");
         var import = await run.WaitForAwaitingStepAsync("import");
 
-        var progress = run.ReplyAsync(new OperationResult { Status = OperationStatus.Running }, "import");
-        await run.WaitForAwaitingStepAsync("approval").WaitAsync(Guard);
-        await run.ReplyAsync(Done(), "approval").WaitAsync(Guard);
-        await progress.WaitAsync(Guard);
+        await run.ReplyAsync(new OperationResult { Status = OperationStatus.Running }, "import").WaitAsync(Guard);
+        await WaitUntilAsync(() => transport.BackingOffJobs == 1, "the attempt did not end over the step inside the predicate");
+        await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
 
         Assert.Equal(import, await run.WaitForAwaitingStepAsync("import").WaitAsync(Guard));
         await run.ReplyAsync(Done(), "import").WaitAsync(Guard);
         Assert.Equal(FlowRunStatus.Succeeded, await run.WaitForFinishedAsync());
+        Assert.Equal(1, requests);
     }
 
     /// <summary>

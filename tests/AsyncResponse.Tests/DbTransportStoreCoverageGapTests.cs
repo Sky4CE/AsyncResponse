@@ -485,7 +485,7 @@ public sealed class DbTransportStoreCoverageGapTests
     private static Task<bool> InvokeRenewAsync(object store)
         => ((ValueTask<bool>)store.GetType()
             .GetMethod("RenewLeaseAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(store, [Guid.NewGuid(), Guid.NewGuid(), TimeSpan.FromSeconds(30), CancellationToken.None])!).AsTask();
+            .Invoke(store, [Guid.NewGuid(), Guid.NewGuid(), TimeSpan.FromSeconds(30), 1, false, CancellationToken.None])!).AsTask();
 
     private static void Prelatch(object store)
         => store.GetType().GetField("_created", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(store, true);

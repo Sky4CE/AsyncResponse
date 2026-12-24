@@ -72,7 +72,7 @@ public sealed class NaiveParentFlow(IDurableFlows _flows) : IDurableFlow<TestFlo
             cid => _flows.StartAsync<NaiveChildFlow, NaiveChildInput>(
                 new NaiveChildInput(cid),
                 flowId: $"{flow.FlowId}:child"),
-            timeout: TimeSpan.FromMilliseconds(150));
+            timeout: TimeSpan.FromMinutes(1));
 
         await flow.StepAsync("after-child", () => Task.CompletedTask);
     }
@@ -338,8 +338,12 @@ public class DurableChildFlowTests
         }
     }
 
+    /// <summary>
+    /// A parent that waits for its child by hand instead of with the child-flow step. It holds more for longer
+    /// than it needs to, but not the only worker: the child runs on that while the parent waits.
+    /// </summary>
     [Fact]
-    public async Task ManualChildWait_StarvesSingleInMemoryWorker_RegressionProof()
+    public async Task ManualChildWait_LeavesTheOnlyInMemoryWorkerToTheChild()
     {
         await using var provider = CreateProvider();
         var hosted = await StartHostedServicesAsync(provider);
@@ -352,24 +356,8 @@ public class DurableChildFlowTests
                 new TestFlowInput(7),
                 flowId: "naive-root");
 
-            FlowState? root;
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-            do
-            {
-                root = await flows.GetStateAsync(rootId);
-                if (root?.Steps?.TryGetValue("run-child", out var step) == true
-                    && step.Faulted
-                    && probe.Count("naive-child") == 1)
-                {
-                    break;
-                }
-
-                await Task.Delay(25);
-            } while (DateTime.UtcNow < deadline);
-
-            Assert.Equal(FlowRunStatus.Running, root!.Status);
-            Assert.True(root.Steps!["run-child"].Faulted);
-            Assert.False(root.Steps["run-child"].Completed);
+            var root = await WaitForStateAsync(flows, rootId, FlowRunStatus.Succeeded);
+            Assert.True(root.Steps!["run-child"].Completed);
             Assert.Equal(1, probe.Count("naive-child"));
         }
         finally

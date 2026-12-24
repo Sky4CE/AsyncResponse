@@ -25,7 +25,17 @@ internal enum RedisDispatchOutcome
     /// (<see cref="DurableFlowInterruptedException"/>): it was left pending, unsettled, for
     /// redelivery — not progress, and nothing further in the batch should start.
     /// </summary>
-    HandedBack
+    HandedBack,
+
+    /// <summary>The handler failed, and the entry was left pending for its next attempt.</summary>
+    Failed,
+
+    /// <summary>
+    /// The entry is a second delivery of a job whose run is alive in another process
+    /// (<see cref="DurableFlowLeaseContendedException.IsHeldByOwnJob"/>). It was left pending, to be looked at again
+    /// later: it is all that wakes the run up if that process dies. Not a failed attempt.
+    /// </summary>
+    NotYet
 }
 
 internal sealed record RedisStreamDelivery(
@@ -47,6 +57,10 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
     private readonly string _consumerGroup;
     private readonly RedisSubscriberRole _role;
 
+    // Of the script that settles a worker entry, and of the XDEL that a refused script leaves to do.
+    private readonly RedisRefusal _scriptRefusal;
+    private readonly RedisRefusal _deleteRefusal;
+
     /// <summary>Runs the RedisMessageDispatcher operation.</summary>
     protected RedisMessageDispatcher(
         Func<RedisStreamDelivery, CancellationToken, Task> handler,
@@ -56,8 +70,14 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         ILogger logger,
         RedisKey stream,
         RedisValue consumerGroup,
-        RedisSubscriberRole role)
+        RedisSubscriberRole role,
+        TimeProvider clock,
+        CancellationToken stopping)
     {
+        Clock = clock;
+        Stopping = stopping;
+        _scriptRefusal = new RedisRefusal(clock);
+        _deleteRefusal = new RedisRefusal(clock);
         _handler = handler;
         _database = database;
         TransportOptions = transportOptions;
@@ -71,10 +91,25 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
 
     protected RedisAsyncResponseTransportOptions TransportOptions { get; }
     protected ILogger Logger { get; }
+    protected TimeProvider Clock { get; }
+
+    /// <summary>The stop of the host or of the subscriber, whichever comes first.</summary>
+    protected CancellationToken Stopping { get; }
 
     protected int MaxDeliveryAttempts => _subscriberOptions.MaxDeliveryAttempts;
 
     /// <summary>Creates the configured dispatcher.</summary>
+    /// <param name="handler">Handles a delivery.</param>
+    /// <param name="database">The stream commands.</param>
+    /// <param name="transportOptions">The transport's options.</param>
+    /// <param name="subscriberOptions">The options of this subscriber.</param>
+    /// <param name="logger">The subscriber's logger.</param>
+    /// <param name="stream">The stream that is consumed.</param>
+    /// <param name="consumerGroup">Its consumer group.</param>
+    /// <param name="role">The subscriber's role.</param>
+    /// <param name="clock">The clock of the retries and of the stop; the system's by default.</param>
+    /// <param name="stopping">The stop of the host or of the subscriber, whichever comes first.</param>
+    /// <param name="subscriberStopping">The stop of the subscriber, which is where its drain budget begins.</param>
     public static RedisMessageDispatcher Create(
         Func<RedisStreamDelivery, CancellationToken, Task> handler,
         IRedisStreamDatabase database,
@@ -83,7 +118,10 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         ILogger logger,
         RedisKey stream,
         RedisValue consumerGroup,
-        RedisSubscriberRole role)
+        RedisSubscriberRole role,
+        TimeProvider? clock = null,
+        CancellationToken stopping = default,
+        CancellationToken subscriberStopping = default)
     {
         ValidateOptions(transportOptions, subscriberOptions, role);
 
@@ -97,7 +135,10 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
                 logger,
                 stream,
                 consumerGroup,
-                role);
+                role,
+                clock ?? TimeProvider.System,
+                stopping,
+                subscriberStopping);
         }
 
         return new AwaitingRedisMessageDispatcher(
@@ -108,7 +149,9 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
             logger,
             stream,
             consumerGroup,
-            role);
+            role,
+            clock ?? TimeProvider.System,
+            stopping);
     }
 
     /// <summary>Validates the supplied options.</summary>
@@ -126,9 +169,9 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         // EmptyPollDelay arms the idle Task.Delay (timer ceiling). PendingMessageMinIdleTime is
         // the server-side minimum idle time of XPENDING and XCLAIM in milliseconds, but it ALSO
         // arms the in-process idle-reset heartbeat's Task.Delay at one third of its value, so its
-        // real sink is the timer ceiling too — under the persistence bound a legal 200-day value
-        // passed validation and then killed every batch with ArgumentOutOfRangeException from the
-        // heartbeat's delay.
+        // real sink is the timer ceiling too. Under the persistence bound a legal 200-day value
+        // would pass validation and then kill every batch with ArgumentOutOfRangeException from
+        // the heartbeat's delay.
         // PendingClaimInterval is only compared with elapsed monotonic time and keeps the
         // persistence bound.
         AsyncResponseChannelOptions.EnsureTimerBacked(subscriberOptions.EmptyPollDelay, optionPath, nameof(RedisSubscriberOptions.EmptyPollDelay));
@@ -138,6 +181,10 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
             throw new InvalidOperationException($"{optionPath}.{nameof(RedisSubscriberOptions.PendingClaimBatchSize)} must be positive.");
         if (subscriberOptions.MaxDeliveryAttempts < 0)
             throw new InvalidOperationException($"{optionPath}.{nameof(RedisSubscriberOptions.MaxDeliveryAttempts)} cannot be negative.");
+        if (subscriberOptions.MaxConcurrency < 1)
+            throw new InvalidOperationException($"{optionPath}.{nameof(RedisSubscriberOptions.MaxConcurrency)} must be at least 1.");
+        if (subscriberOptions.MaxWaitingJobs < 0)
+            throw new InvalidOperationException($"{optionPath}.{nameof(RedisSubscriberOptions.MaxWaitingJobs)} cannot be negative.");
 
         switch (subscriberOptions.AckMode)
         {
@@ -165,10 +212,11 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
                 // stops with the host token and the multiplexer teardown is not separately bounded.
                 // The worker and response subscribers are two hosted services, and the host stops
                 // them ONE AFTER THE OTHER (HostOptions.ServicesStopConcurrently defaults to false)
-                // inside one shutdown budget — each drain validated alone let two 20 s drains pass
-                // against 30 s, and the second was cut off with its already-ACKed entries still
-                // queued: no dead-letter copy, no OnBackgroundFailure, no log. With both roles in
-                // early ACK their drains are summed (NATS/PostgreSQL/SQL Server/MongoDB parity).
+                // inside one shutdown budget, so with both roles in early ACK their drains are
+                // summed (NATS/PostgreSQL/SQL Server/MongoDB parity). Validated alone, two 20 s
+                // drains would pass against 30 s, and the second would be cut off with its
+                // already-ACKed entries still queued: no dead-letter copy, no OnBackgroundFailure,
+                // no log.
                 var drain = ($"{optionPath}.{nameof(RedisSubscriberOptions.BackgroundDrainTimeout)}", subscriberOptions.BackgroundDrainTimeout);
                 var (other, otherRole) = role is RedisSubscriberRole.Worker
                     ? (transportOptions.ResponseSubscriber, RedisSubscriberRole.ResponseIngress)
@@ -269,11 +317,17 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
             // The caller settles it as a hand-back, with no failure log and no error span.
             throw;
         }
+        catch (DurableFlowLeaseContendedException ex) when (logFailures && ex.IsHeldByOwnJob)
+        {
+            // Nor is this one, which the caller keeps for later. (An entry that was ACKed at enqueue cannot be kept, so
+            // there it is a failure.)
+            throw;
+        }
         catch (Exception ex)
         {
             if (logFailures)
             {
-                // Guarded: a throwing provider here replaced the handler's failure with its own.
+                // Guarded: a provider that throws here would replace the handler's failure with its own.
                 SafeLog.Try(
                     (Logger, ex, _stream, Id: delivery.MessageId.ToString()),
                     static s => s.Logger.LogError(
@@ -289,26 +343,117 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
     }
 
     /// <summary>
-    /// Settles the delivered message. With a capacity (StreamMaxLength) a worker entry is ACKed
+    /// What a settlement gets in all, counted from its first try, once the host or the subscriber is stopping:
+    /// what the stop still has to do needs the rest of the time.
+    /// </summary>
+    protected virtual TimeSpan SettlementStopBudget
+    {
+        get
+        {
+            var third = _subscriberOptions.PendingMessageMinIdleTime / 3;
+            return third < LongestSettlementAtStop ? third : LongestSettlementAtStop;
+        }
+    }
+
+    private static readonly TimeSpan LongestSettlementAtStop = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Settles a delivery whose outcome is decided (<see cref="AckAsync"/>), and repeats that while Redis does
+    /// not take it. Given up at once, the entry is claimed again when it has been idle for long enough, and a
+    /// finished job runs a second time or is buried as poison. It goes on for as long as an entry is safe from
+    /// others after its last refresh, and the caller's heartbeat goes on refreshing it meanwhile. An ACK may be
+    /// repeated after one whose reply was lost. The caller's cancellation is ignored on purpose, as on every
+    /// other transport: the work is done, and an entry left pending would only have it done again.
+    /// </summary>
+    protected Task SettleAsync(RedisStreamDelivery delivery)
+        => SettlementRetry.RunAsync(
+            () => AckAsync(delivery, CancellationToken.None),
+            RedisTransportRetry.IsTransient,
+            _subscriberOptions.PendingMessageMinIdleTime,
+            SettlementStopBudget,
+            "The acknowledgement of a Redis message",
+            Stopping,
+            Clock,
+            (failure, failing) => SafeLog.Try(
+                (Logger, failure, Id: delivery.MessageId.ToString(), _stream, failing, Budget: _subscriberOptions.PendingMessageMinIdleTime),
+                static s => s.Logger.LogWarning(
+                    s.failure,
+                    "Acknowledging Redis message {MessageId} on {Stream} has been failing for {Elapsed}. It is repeated for up to {Budget} in all.",
+                    s.Id,
+                    s._stream,
+                    s.failing,
+                    s.Budget)));
+
+    /// <summary>
+    /// One try to acknowledge the delivered message. With a capacity (StreamMaxLength) a worker entry is ACKed
     /// and deleted in one step: the capacity counts entries, so a settled job must not keep
     /// holding room — the publisher refuses a full stream rather than evict unprocessed work.
     /// Without one nothing needs the room, and another consumer group on the worker stream (an
-    /// audit or fan-out reader) must keep the entries it has not read yet, so it is only ACKed,
-    /// as before. The response stream is written by remote producers and may be read by groups
-    /// of theirs, so its entries are only ACKed.
+    /// audit or fan-out reader) must keep the entries it has not read yet, so it is only ACKed.
+    /// The response stream is written by remote producers and may be read by groups of theirs, so
+    /// its entries are only ACKed.
+    /// <para>
+    /// The one step is a script. Where Redis runs none for this connection, two commands do the same, the ACK
+    /// first: an entry that is deleted while it is pending comes back as an empty one. If the delete is refused
+    /// as well, the job is settled all the same, but its entry holds its room until a publish trims it, and that
+    /// goes no further than the oldest pending entry. So a consumer of a stream with a capacity needs one of the two.
+    /// </para>
     /// </summary>
-    protected Task AckAsync(RedisStreamDelivery delivery, CancellationToken cancellationToken)
-        => _role is RedisSubscriberRole.Worker && TransportOptions.StreamMaxLength is not null
-            ? _database.StreamAcknowledgeAndDeleteAsync(
-                delivery.Stream,
-                delivery.ConsumerGroup,
-                delivery.MessageId,
-                cancellationToken)
-            : _database.StreamAcknowledgeAsync(
-                delivery.Stream,
-                delivery.ConsumerGroup,
-                delivery.MessageId,
-                cancellationToken);
+    protected async Task AckAsync(RedisStreamDelivery delivery, CancellationToken cancellationToken)
+    {
+        var deletes = _role is RedisSubscriberRole.Worker && TransportOptions.StreamMaxLength is not null;
+        if (deletes && !_scriptRefusal.Holds)
+        {
+            try
+            {
+                await _database.StreamAcknowledgeAndDeleteAsync(
+                    delivery.Stream,
+                    delivery.ConsumerGroup,
+                    delivery.MessageId,
+                    cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (RedisReplies.IsRefusal(ex))
+            {
+                if (_scriptRefusal.Note())
+                {
+                    SafeLog.Try(
+                        (Logger, ex, _stream),
+                        static s => s.Logger.LogInformation(
+                            s.ex,
+                            "Redis refused the script that settles a job on {Stream}. Jobs are settled with XACK and XDEL instead, and the script is tried again every {AskAgainAfter}. If this process also publishes jobs, allow EVALSHA and SCRIPT LOAD for its connection: a publish does not work without them.",
+                            s._stream,
+                            RedisRefusal.AskAgainAfter));
+                }
+            }
+        }
+
+        await _database.StreamAcknowledgeAsync(
+            delivery.Stream,
+            delivery.ConsumerGroup,
+            delivery.MessageId,
+            cancellationToken).ConfigureAwait(false);
+        if (!deletes || _deleteRefusal.Holds)
+            return;
+
+        try
+        {
+            await _database.StreamDeleteAsync(delivery.Stream, delivery.MessageId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (RedisReplies.IsRefusal(ex))
+        {
+            // Settled by the ACK.
+            if (_deleteRefusal.Note())
+            {
+                SafeLog.Try(
+                    (Logger, ex, _stream),
+                    static s => s.Logger.LogWarning(
+                        s.ex,
+                        "Redis refused to delete a settled job from {Stream}. Settled jobs now keep their room there until a publish trims the stream, which goes no further than the oldest job that is still open: one long wait is enough to fill the stream up to StreamMaxLength, and then every publish is refused. Allow XDEL for this connection.",
+                        s._stream));
+            }
+        }
+    }
 
     /// <summary>Runs the AlreadyExceededDeliveryAttempts operation.</summary>
     protected bool AlreadyExceededDeliveryAttempts(RedisStreamDelivery delivery)
@@ -417,8 +562,8 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
     /// <summary>
     /// The handler exception's message for the dead-letter entry. The Message getter is user code
     /// (a custom exception can throw or return null), and a burial must not depend on it: a
-    /// throwing getter failed the dead-letter write, and on the early-ACK path — where the entry
-    /// was already ACKed and Redis never redelivers it — the copy was the job's only durable
+    /// throwing getter would fail the dead-letter write, and on the early-ACK path — where the
+    /// entry is already ACKed and Redis never redelivers it — the copy is the job's only durable
     /// record (NATS parity). Capped surrogate-aware (see PortableText.TruncateWellFormed), so a
     /// message quoting a payload cannot double the entry.
     /// </summary>
@@ -440,8 +585,8 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
     /// <summary>
     /// Moves a still-pending delivery to dead-letter storage and acknowledges it. With
     /// dead-lettering disabled the XACK discards the entry for good with no copy anywhere: that
-    /// drop is logged at Error (NATS parity), once the XACK has settled it — silent, a poison
-    /// entry past the attempt cap vanished without a trace.
+    /// drop is logged at Error (NATS parity), once the XACK has settled it, or a poison entry
+    /// past the attempt cap would vanish without a trace.
     /// </summary>
     protected async Task DeadLetterAndAckAsync(
         RedisStreamDelivery delivery,
@@ -450,7 +595,7 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         var copied = await WriteDeadLetterAsync(delivery, exception, reason, cancellationToken).ConfigureAwait(false);
-        await AckAsync(delivery, cancellationToken).ConfigureAwait(false);
+        await SettleAsync(delivery).ConfigureAwait(false);
         if (!copied)
         {
             SafeLog.Try(
@@ -530,10 +675,9 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         if (entry.Id.IsNull)
         {
             // A trimmed-while-pending tombstone (Redis 6.2 answers XCLAIM with a nil entry) carries
-            // no id to ACK and no payload to record: sending its null id to XACK is rejected by the
-            // client from inside the caller's catch, which replaced the original error, faulted the
-            // subscriber, and re-dead-lettered the tombstone every claim cycle. The claim loop
-            // drains it by its pending id instead; nothing to settle here.
+            // no id to ACK and no payload to record. The client rejects an XACK with its null id,
+            // so buried here it would get another dead-letter copy every claim cycle. The claim
+            // loop drains it by its pending id instead; nothing to settle here.
             SafeLog.Try(
                 (Logger, failure, _stream),
                 static s => s.Logger.LogDebug(s.failure, "Redis claim on {Stream} returned a trimmed tombstone; skipping it.", s._stream));
@@ -566,12 +710,12 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
 
     /// <summary>
     /// Burial that never throws ("a burial that throws is a burial that failed" — DB-transport
-    /// parity). Unguarded, a dead-letter XADD that failed — MISCONF/OOM, the adapter's timeout, a
-    /// WRONGTYPE on the dead-letter key — escaped past the XACK to the supervisor, which restarted
-    /// the subscriber; the pending-claim loop then re-claimed the same entry every cycle, and
-    /// every restart abandoned the rest of the claimed batch with bumped counts. Every burial of
-    /// an entry that is still pending goes through here (the early-ACK workers guard their own
-    /// post-ACK burials). Settlement deliberately ignores cancellation: a shutdown
+    /// parity). Unguarded, a dead-letter XADD that fails — MISCONF/OOM, the adapter's timeout, a
+    /// WRONGTYPE on the dead-letter key — would escape past the XACK to the supervisor, which
+    /// restarts the subscriber; the pending-claim loop would then claim the same entry again every
+    /// cycle, and every restart would abandon the rest of the claimed batch with bumped counts.
+    /// Every burial of an entry that is still pending goes through here (the early-ACK workers
+    /// guard their own post-ACK burials). Settlement deliberately ignores cancellation: a shutdown
     /// landing between the XADD and the XACK would leave the entry in the PEL to be reclaimed and
     /// dead-lettered a SECOND time.
     /// </summary>
@@ -683,8 +827,10 @@ internal sealed class AwaitingRedisMessageDispatcher(
     ILogger logger,
     RedisKey stream,
     RedisValue consumerGroup,
-    RedisSubscriberRole role)
-    : RedisMessageDispatcher(handler, database, transportOptions, subscriberOptions, logger, stream, consumerGroup, role)
+    RedisSubscriberRole role,
+    TimeProvider clock,
+    CancellationToken stopping)
+    : RedisMessageDispatcher(handler, database, transportOptions, subscriberOptions, logger, stream, consumerGroup, role, clock, stopping)
 {
     /// <summary>Handles the delivered message.</summary>
     public override async Task<RedisDispatchOutcome> HandleAsync(
@@ -712,8 +858,8 @@ internal sealed class AwaitingRedisMessageDispatcher(
         {
             // Host stop, recognised by type rather than by token: ApplicationStopping fires before
             // hosted services stop, so the flow engine interrupts the run while this subscriber's
-            // token is still live. Read as a handler failure it was logged as one and — at
-            // MaxDeliveryAttempts — dead-lettered and ACKed, burying a flow's only wake-up because
+            // token is still live. Read as a handler failure it would be logged as one and — at
+            // MaxDeliveryAttempts — dead-lettered and ACKed: a flow's only wake-up buried because
             // of a deploy. Leave it pending, unsettled, for redelivery after the restart.
             SignalHandBack();
             SafeLog.Try(
@@ -723,6 +869,17 @@ internal sealed class AwaitingRedisMessageDispatcher(
                     s.Id,
                     s.Stream));
             return RedisDispatchOutcome.HandedBack;
+        }
+        catch (DurableFlowLeaseContendedException ex) when (ex.IsHeldByOwnJob)
+        {
+            SafeLog.Try(
+                (Logger, ex.FlowId, Id: delivery.MessageId.ToString(), Stream: delivery.Stream.ToString()),
+                static s => s.Logger.LogInformation(
+                    "Redis message {MessageId} on {Stream} is a second delivery of a job whose flow {FlowId} is alive in another process. It stays pending and is looked at again; this costs it no attempt.",
+                    s.Id,
+                    s.Stream,
+                    s.FlowId));
+            return RedisDispatchOutcome.NotYet;
         }
         catch (Exception ex) when (ReachedDeliveryAttempts(delivery))
         {
@@ -745,19 +902,15 @@ internal sealed class AwaitingRedisMessageDispatcher(
         {
             // Leave the entry pending. The subscriber's pending-claim loop reclaims it after
             // PendingMessageMinIdleTime, giving Redis-backed retry without a hot loop.
-            return RedisDispatchOutcome.Processed;
+            return RedisDispatchOutcome.Failed;
         }
 
-        // The ACK sits outside the handler's try/catch: a transient XACK failure after a
-        // successful handler must not be misread as a handler failure — dead-lettering or leaving
-        // it for reclaim here would redeliver (or bury) work whose side effects already completed.
-        // Swallow and log instead; the entry stays pending and at-least-once redelivery applies.
-        // Settlement deliberately ignores cancellation (as every sibling transport does): the
-        // handler already completed, and abandoning the XACK on shutdown leaves the entry in the
-        // PEL to be reclaimed and re-run after restart.
+        // Outside the handler's try/catch: an ACK that fails after a successful handler is not a
+        // handler failure, and must not bury work that is done. What still fails after the retries is
+        // logged; the entry stays pending and at-least-once redelivery applies.
         try
         {
-            await AckAsync(delivery, CancellationToken.None).ConfigureAwait(false);
+            await SettleAsync(delivery).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -780,6 +933,18 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
     private readonly Task[] _workers;
     private readonly CancellationTokenSource _drainCancellation = new();
     private readonly TimeSpan _drainTimeout;
+
+    // BackgroundDrainTimeout is the whole of what a stop may take here, and startup validation counts it as
+    // that. It runs from the subscriber's stop on: a settlement that is still being repeated then draws on it too.
+    private readonly StopBudget _stopBudget;
+    private readonly CancellationTokenRegistration _stopRegistration;
+
+    // What a stop keeps for the copies and reports of the jobs it leaves behind. Neither runs before the drain
+    // has lapsed. The first is half as long, for a Redis that takes no copy: then the reports are the only
+    // record of those jobs, and need a share of the time.
+    private readonly CancellationTokenSource _firstCopyLimit;
+    private readonly CancellationTokenSource _reserve;
+    private volatile bool _copiesAreTaken;
     private readonly int _capacity;
     private readonly string _stream;
     private int _pendingCount;
@@ -795,11 +960,18 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
         ILogger logger,
         RedisKey stream,
         RedisValue consumerGroup,
-        RedisSubscriberRole role)
-        : base(handler, database, transportOptions, subscriberOptions, logger, stream, consumerGroup, role)
+        RedisSubscriberRole role,
+        TimeProvider clock,
+        CancellationToken stopping,
+        CancellationToken subscriberStopping)
+        : base(handler, database, transportOptions, subscriberOptions, logger, stream, consumerGroup, role, clock, stopping)
     {
         _stream = stream.ToString();
         _drainTimeout = subscriberOptions.BackgroundDrainTimeout;
+        _firstCopyLimit = new CancellationTokenSource(Timeout.InfiniteTimeSpan, clock);
+        _reserve = new CancellationTokenSource(Timeout.InfiniteTimeSpan, clock);
+        _stopBudget = new StopBudget(_drainTimeout, clock);
+        _stopRegistration = subscriberStopping.UnsafeRegister(static budget => ((StopBudget)budget!).Remaining(), _stopBudget);
         _capacity = subscriberOptions.BackgroundQueueCapacity;
         _queue = Channel.CreateBounded<RedisStreamDelivery>(new BoundedChannelOptions(subscriberOptions.BackgroundQueueCapacity)
         {
@@ -814,7 +986,7 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
             .ToArray();
 
         // Guarded (SQS/RabbitMQ parity): the workers are running by now, and a logging provider that throws
-        // here failed the subscriber for good, with nobody left to complete the queue they read.
+        // here would fail the subscriber for good, with nobody left to complete the queue they read.
         SafeLog.Try(
             (Logger, _stream, subscriberOptions, _drainTimeout),
             static s => s.Logger.LogInformation(
@@ -832,16 +1004,26 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
 
     public override int FreeCapacity => Math.Max(0, _capacity - Volatile.Read(ref _pendingCount));
 
+    /// <summary>At most a quarter of the drain's time, which it comes out of.</summary>
+    protected override TimeSpan SettlementStopBudget
+    {
+        get
+        {
+            var quarter = _drainTimeout / 4;
+            return quarter < base.SettlementStopBudget ? quarter : base.SettlementStopBudget;
+        }
+    }
+
     /// <summary>Handles the delivered message.</summary>
     public override async Task<RedisDispatchOutcome> HandleAsync(
         RedisStreamDelivery delivery,
         CancellationToken subscriberCancellationToken)
     {
         // Pre-execution cap, BEFORE the enqueue-and-ACK (awaiting-dispatcher parity): the
-        // pending-claim loop feeds this dispatcher real XPENDING delivery counts too, and without
-        // the check an over-cap entry — deferred under backpressure and reclaimed each cycle, or
-        // re-claimed after a swallowed post-enqueue ACK failure — was re-enqueued and re-executed
-        // forever, with nothing ever consulting MaxDeliveryAttempts to bury it.
+        // pending-claim loop feeds this dispatcher real XPENDING delivery counts too. Without the
+        // check an over-cap entry — deferred under backpressure and reclaimed each cycle, or
+        // re-claimed after a swallowed post-enqueue ACK failure — would be re-enqueued and
+        // re-executed forever, with nothing ever consulting MaxDeliveryAttempts to bury it.
         if (AlreadyExceededDeliveryAttempts(delivery))
         {
             await TryDeadLetterAndAckAsync(
@@ -868,12 +1050,10 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
 
         // The entry now belongs to a background worker, which decrements _pendingCount when it dequeues.
         // Do not touch the counter again here, even if the ACK below fails — otherwise it double-counts.
-        // Settlement deliberately ignores cancellation (as every sibling transport does): a graceful
-        // shutdown drains the background queue and runs this entry, so abandoning the XACK on the
-        // stopping token would leave completed work in the PEL to be reclaimed and re-run.
+        // The job is running or about to, so an entry that stays pending is run a second time beside it.
         try
         {
-            await AckAsync(delivery, CancellationToken.None).ConfigureAwait(false);
+            await SettleAsync(delivery).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -896,7 +1076,7 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
     internal const string DrainBudgetLapsedReason = "drain_budget_lapsed_after_ack";
 
     /// <summary>
-    /// Drains the workers, then buries whatever is still queued.
+    /// Drains the workers, then buries and reports whatever is still queued.
     /// <see cref="RedisSubscriberOptions.BackgroundDrainTimeout"/> is the whole spend the
     /// shutdown-budget validator sums for this dispatcher, so it is split rather than exceeded
     /// (NATS/DB parity): three quarters let queued and running handlers finish, and the last
@@ -916,17 +1096,25 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
                 s.RunningCount));
         _queue.Writer.TryComplete();
 
-        var routingReserve = TimeSpan.FromTicks(_drainTimeout.Ticks / 4);
-        var drainBudget = _drainTimeout - routingReserve;
+        // What the subscriber's loop took to end has come out of it. The copies and reports need a rest of it
+        // in any case.
+        await _stopRegistration.DisposeAsync().ConfigureAwait(false);
+        var budget = _stopBudget.Remaining();
+        if (budget < _drainTimeout / 4)
+            budget = _drainTimeout / 4;
+        var routingReserve = budget / 4;
+        var drainBudget = budget - routingReserve;
         var workers = Task.WhenAll(_workers);
         try
         {
-            await workers.WaitAsync(drainBudget).ConfigureAwait(false);
-            _drainCancellation.Dispose();
+            await workers.WaitAsync(drainBudget, Clock).ConfigureAwait(false);
+            DisposeTokenSources();
             return;
         }
         catch (TimeoutException ex)
         {
+            _firstCopyLimit.CancelAfter(routingReserve / 2);
+            _reserve.CancelAfter(routingReserve);
             _drainCancellation.Cancel();
             SafeLog.Try(
                 (Logger, ex, _stream, drainBudget, PendingCount, RunningCount),
@@ -941,41 +1129,40 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
         catch (Exception ex)
         {
             // A worker faulted outside its own handler guard (DB/NATS dispatcher parity). WhenAll
-            // only completes once every worker has finished, so the source is safe to dispose here
+            // only completes once every worker has finished, so the sources are safe to dispose here
             // — and the fault must not escape DisposeAsync and mask the real shutdown path.
             SafeLog.Try(
                 (Logger, ex, _stream),
                 static s => s.Logger.LogDebug(s.ex, "Redis ACK-after-enqueue dispatcher drain for {Stream} ended with an error.", s._stream));
-            _drainCancellation.Dispose();
+            DisposeTokenSources();
             return;
         }
 
         // Bury the queued entries HERE, not in the worker loop: an entry still queued when the
         // drain lapses means every worker is inside a handler (an idle one would have dequeued
-        // it), and the handler takes no token — so the workers' own drain-lapsed routing ran only
-        // once some handler happened to finish, after this method had returned and the host had
-        // torn the multiplexer down or exited. Those entries were ACKed at enqueue, so Redis never
-        // redelivers them: they vanished with no dead-letter copy and no callback. A worker that
+        // it), and the handler takes no token, so a worker may come free only after the process has
+        // gone. The entries were ACKed at enqueue, and Redis never delivers them again. A worker that
         // does come free routes entries too; each is read exactly once.
         //
         // EVERY entry is buried before ANY is reported (NATS/Kafka/RabbitMQ parity): the report
         // awaits the user's OnBackgroundFailure, and awaited between burials, one slow callback (an
-        // alert stuck on HTTP) spent the whole reserve on the first entry — the entries behind it
-        // got no dead-letter copy, only the loss count below.
-        using var reserve = new CancellationTokenSource(routingReserve);
+        // alert stuck on HTTP) would spend the whole reserve on the first entry.
+        //
+        // Every entry is read, however little time is left: that takes none, and an entry that nobody names is
+        // lost without a trace.
         var routed = new List<(RedisStreamDelivery Delivery, OperationCanceledException Lapsed)>();
-        while (!reserve.IsCancellationRequested && _queue.Reader.TryRead(out var undrained))
+        while (_queue.Reader.TryRead(out var undrained))
         {
             Interlocked.Decrement(ref _pendingCount);
             var lapsed = DrainLapsed();
             routed.Add((undrained, lapsed));
-            await BuryUndrainedAsync(undrained, lapsed, reserve.Token).ConfigureAwait(false);
+            await BuryUndrainedAsync(undrained, lapsed).ConfigureAwait(false);
         }
 
         // Each callback is awaited only within what is left of the reserve; one that outlives it
         // runs on unawaited (NotifyBackgroundFailureWithinAsync logs that, and a late fault). Off the
         // stop path (StopTimeReports): a callback that holds its thread would hold the stop with it.
-        var reserveToken = reserve.Token;
+        var reserveToken = _reserve.Token;
         if (routed.Count > 0)
         {
             var invoked = 0;
@@ -1008,56 +1195,52 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
         try
         {
             // What remains of the reserve lets a handler that honors the cancellation report it.
-            await workers.WaitAsync(reserve.Token).ConfigureAwait(false);
-            _drainCancellation.Dispose();
+            await workers.WaitAsync(reserveToken).ConfigureAwait(false);
+            DisposeTokenSources();
             return;
         }
-        catch (OperationCanceledException) when (reserve.IsCancellationRequested)
+        catch (OperationCanceledException) when (reserveToken.IsCancellationRequested)
         {
-            var leftover = _queue.Reader.Count;
-            if (leftover > 0)
-            {
-                SafeLog.Try(
-                    (Logger, leftover, _stream, routingReserve),
-                    static s => s.Logger.LogError(
-                        "{Count} already-ACKed Redis message(s) on {Stream} were still queued when the reserved {Reserve} ran out; they are lost at process exit (Redis will not redeliver them).",
-                        s.leftover,
-                        s._stream,
-                        s.routingReserve));
-            }
+            // What still runs goes on for as long as the process does.
         }
         catch (Exception ex)
         {
             SafeLog.Try(
                 (Logger, ex, _stream),
                 static s => s.Logger.LogDebug(s.ex, "Redis ACK-after-enqueue dispatcher drain for {Stream} ended with an error.", s._stream));
-            _drainCancellation.Dispose();
+            DisposeTokenSources();
             return;
         }
 
-        // The workers are still running and observe _drainCancellation.Token, so disposing it now
+        // The workers are still running and observe the tokens, so disposing the sources now
         // would throw ObjectDisposedException inside them. Dispose once they actually finish, off
-        // the shutdown path, so the source is not leaked either.
+        // the shutdown path, so the sources are not leaked either.
         _ = workers.ContinueWith(
-            _ => _drainCancellation.Dispose(),
+            _ => DisposeTokenSources(),
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
+    }
+
+    private void DisposeTokenSources()
+    {
+        _drainCancellation.Dispose();
+        _firstCopyLimit.Dispose();
+        _reserve.Dispose();
     }
 
     /// <summary>
     /// Buries an already-ACKed entry the drain budget left unstarted: Redis will never redeliver
     /// it, so the dead-letter copy and the OnBackgroundFailure report are its only record. The
     /// copy is written first and the report made second, so a slow callback cannot cost the copy;
-    /// the log says which of them exist. <paramref name="cancellationToken"/> bounds both (none
-    /// from a worker); the stop-time reserve runs the two halves as separate passes instead, every
-    /// burial before any report.
+    /// the log says which of them exist. For a worker that comes free during the stop; the stop itself
+    /// runs the two halves as separate passes, every burial before any report.
     /// </summary>
-    private async Task RouteUndrainedAsync(RedisStreamDelivery delivery, CancellationToken cancellationToken)
+    private async Task RouteUndrainedAsync(RedisStreamDelivery delivery)
     {
         var lapsed = DrainLapsed();
-        await BuryUndrainedAsync(delivery, lapsed, cancellationToken).ConfigureAwait(false);
-        await NotifyBackgroundFailureWithinAsync(delivery, lapsed, cancellationToken).ConfigureAwait(false);
+        await BuryUndrainedAsync(delivery, lapsed).ConfigureAwait(false);
+        await NotifyBackgroundFailureAsync(delivery, lapsed).ConfigureAwait(false);
     }
 
     /// <summary>The failure an entry the drain budget left unstarted is dead-lettered and reported with.</summary>
@@ -1065,13 +1248,16 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
         "The ACK-after-enqueue drain budget lapsed before this already-ACKed message was handled.");
 
     /// <summary>
-    /// The burial half of <see cref="RouteUndrainedAsync"/>: writes the dead-letter copy, bounded by
-    /// <paramref name="cancellationToken"/>, and logs which record exists. Never throws.
+    /// The burial half of <see cref="RouteUndrainedAsync"/>: writes the dead-letter copy within the stop's
+    /// reserve, and logs which record exists. Until Redis has taken one, the copies get half of the reserve, all of
+    /// them together, and from then on what is left of it. Past that no further one is tried. Never throws.
     /// </summary>
-    private async Task BuryUndrainedAsync(RedisStreamDelivery delivery, OperationCanceledException lapsed, CancellationToken cancellationToken)
+    private async Task BuryUndrainedAsync(RedisStreamDelivery delivery, OperationCanceledException lapsed)
     {
-        if (await TryDeadLetterAfterAckAsync(delivery, lapsed, DrainBudgetLapsedReason, cancellationToken).ConfigureAwait(false))
+        var limit = _copiesAreTaken ? _reserve.Token : _firstCopyLimit.Token;
+        if (!limit.IsCancellationRequested && await TryDeadLetterAfterAckAsync(delivery, lapsed, DrainBudgetLapsedReason, limit).ConfigureAwait(false))
         {
+            _copiesAreTaken = true;
             SafeLog.Try(
                 (Logger, Id: delivery.MessageId.ToString(), _stream),
                 static s => s.Logger.LogWarning(
@@ -1091,6 +1277,16 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
         }
     }
 
+    /// <summary>
+    /// What ends the attempt to write the copy of a job that has run, if Redis does not answer during a stop.
+    /// The log and the callback then have to do, and they need a share of the reserve too. Nobody waits for a job
+    /// that ends after the reserve.
+    /// </summary>
+    private CancellationToken CopyLimit
+        => !_copiesAreTaken && !_firstCopyLimit.IsCancellationRequested ? _firstCopyLimit.Token
+            : !_reserve.IsCancellationRequested ? _reserve.Token
+            : CancellationToken.None;
+
     /// <summary>Why an early-ACK burial wrote no copy, for its Error log.</summary>
     private string NoCopyReason => TransportOptions.DeadLetterEnabled
         ? "the dead-letter write failed"
@@ -1105,16 +1301,15 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
 
             // Once the drain budget has lapsed, STOP executing. The token below cannot stop the
             // real handler — it is `_ingress.HandleWorkerMessageAsync(payload)`, whose target takes
-            // no CancellationToken — so nothing ever raised the OperationCanceledException the arm
-            // below was written for, the loop kept starting fresh work past the budget, and every
-            // entry still queued at process exit vanished with no record (they were ACKed at
-            // enqueue, so Redis will not redeliver them). Route them through the same
-            // dead-letter/OnBackgroundFailure path the stop-time reserve uses.
+            // no CancellationToken — so without this check the loop would keep starting fresh work
+            // past the budget, and every entry still queued at process exit would vanish with no
+            // record (they were ACKed at enqueue, so Redis will not redeliver them). Route them
+            // through the same dead-letter/OnBackgroundFailure path the stop-time reserve uses.
             if (_drainCancellation.IsCancellationRequested)
             {
                 try
                 {
-                    await RouteUndrainedAsync(delivery, CancellationToken.None).ConfigureAwait(false);
+                    await RouteUndrainedAsync(delivery).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -1141,9 +1336,10 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
                 // drain's own cancellation below, so a hand-back is recorded as one whenever it
                 // lands. The copy is written BEFORE the user's callback is awaited: behind a slow
                 // callback (an alert over HTTP) the stop could tear the multiplexer down before the
-                // only durable record was ever written, after a Warning had already claimed it.
+                // only durable record was ever written. A Redis that does not answer is not waited
+                // for past the stop's reserve: the log and the callback then have to do.
                 SignalHandBack();
-                if (await TryDeadLetterAfterAckAsync(delivery, ex, HandedBackAfterCommitReason, CancellationToken.None).ConfigureAwait(false))
+                if (await TryDeadLetterAfterAckAsync(delivery, ex, HandedBackAfterCommitReason, CopyLimit).ConfigureAwait(false))
                 {
                     SafeLog.Try(
                         (Logger, Id: delivery.MessageId.ToString(), _stream),
@@ -1190,7 +1386,7 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
                         s._stream));
 
                 // Copy first, report second (see the hand-back arm above).
-                if (!await TryDeadLetterAfterAckAsync(delivery, ex, "background_handler_failed_after_ack", CancellationToken.None).ConfigureAwait(false))
+                if (!await TryDeadLetterAfterAckAsync(delivery, ex, "background_handler_failed_after_ack", CopyLimit).ConfigureAwait(false))
                 {
                     SafeLog.Try(
                         (Logger, Id: delivery.MessageId.ToString(), _stream, Why: NoCopyReason),

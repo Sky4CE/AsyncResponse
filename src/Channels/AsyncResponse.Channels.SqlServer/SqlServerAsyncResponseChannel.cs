@@ -5,6 +5,7 @@ global using DbChannelMessage = AsyncResponse.Channels.SqlServer.SqlServerChanne
 global using DbChannelOptions = AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannelOptions;
 
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -27,7 +28,8 @@ internal sealed class SqlServerAsyncResponseChannel : DbAsyncResponseChannelBase
         IOptions<SqlServerAsyncResponseChannelOptions> options,
         AsyncResponseContextPropagation propagation,
         ILogger<SqlServerAsyncResponseChannel> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IHostApplicationLifetime? hostLifetime = null)
         : base(
             scopeFactory,
             sql,
@@ -40,7 +42,8 @@ internal sealed class SqlServerAsyncResponseChannel : DbAsyncResponseChannelBase
             activityTag: "sqlserver",
             subscriberRecordNoun: "row",
             localDispatchRetryHint: "the sweep retry will pick it up",
-            timeProvider)
+            timeProvider,
+            hostLifetime)
     {
         const string sweepIsDelivery = "SQL Server has no push wake: the poll sweep is how every response published from another process is delivered.";
         WarnIfSweepCadenceOutrunsConfirmation(nameof(SqlServerAsyncResponseChannelOptions.ActivePollInterval), _options.ActivePollInterval, sweepIsDelivery);

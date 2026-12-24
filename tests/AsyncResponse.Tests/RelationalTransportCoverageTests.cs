@@ -18,6 +18,7 @@ public sealed class RelationalTransportCoverageTests
         {
             ConnectionString = "Server=tcp:127.0.0.1,1;Database=none;User ID=sa;Password=unused;Encrypt=False;Connect Timeout=1",
             AutoCreateSchema = false,
+            LockTimeout = TimeSpan.FromSeconds(1), // how long the copy of an early-ACKed job is repeated
             PublishMaxAttempts = 1
         });
         var store = new SqlServerTransportStore(configured);
@@ -65,6 +66,7 @@ public sealed class RelationalTransportCoverageTests
         var configured = Options.Create(new PostgreSqlAsyncResponseTransportOptions
         {
             AutoCreateSchema = false,
+            LockTimeout = TimeSpan.FromSeconds(1), // how long the copy of an early-ACKed job is repeated
             PublishMaxAttempts = 1
         });
         var store = new PostgreSqlTransportStore(dataSource, configured);

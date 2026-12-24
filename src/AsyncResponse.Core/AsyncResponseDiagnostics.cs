@@ -31,9 +31,9 @@ public static class AsyncResponseDiagnostics
 
     // The core SLO instrument: every time a response or exception is published with no live waiter,
     // the recovery path is entered. Tags break it down by kind (response/exception), route
-    // (resume/failure/unclassified), and whether a recovery callback actually ran — so an operator
-    // can graph "how often does recovery fire" and the resume-vs-fail split that this library exists
-    // to provide.
+    // (resume/failure/unclassified), whether a recovery callback was called, and whether it failed — so an
+    // operator can graph "how often does recovery fire", the resume-vs-fail split that this library exists
+    // to provide, and whether recovery itself works.
     private static readonly Counter<long> LostSubscriberDispatches =
         Meter.CreateCounter<long>("asyncresponse.lost_subscriber.dispatches", unit: "{dispatch}",
             description: "Responses/exceptions published with no live subscriber (the recovery path was entered).");
@@ -93,7 +93,7 @@ public static class AsyncResponseDiagnostics
 
     private static readonly Counter<long> FlowOwnJobRedeliveries =
         Meter.CreateCounter<long>("asyncresponse.flow.own_job_redeliveries", unit: "{delivery}",
-            description: "Durable-flow wake-ups that found the execution lease held by a live execution of their OWN job: the broker redelivered a job whose handler is still running, i.e. a broker in-flight ceiling lapsed under it. Never acknowledged as duplicates; tagged by resolution (redelayed: re-published as the same job, then acknowledged; waiting: kept with the transport).");
+            description: "Durable-flow wake-ups that found the execution lease held for their OWN job: the broker redelivered a job whose handler is still running, i.e. a broker in-flight ceiling lapsed under it, or whose process has died. Never acknowledged as duplicates; tagged by resolution (redelayed: re-published as the same job, due after the lease, then acknowledged; waiting: its holder is alive, and it is kept with the transport).");
 
     // Every live in-memory transport in the process, for the overflow-depth gauge: the meter is
     // static and a process may host several transports (test harnesses, host-per-tenant workers),
@@ -105,15 +105,15 @@ public static class AsyncResponseDiagnostics
     private static int _watchdogGaugesRegistered;
     private static AsyncResponseWatchdogState? _watchdogState;
 
-    // Every measurement below is recorded through Emit/Record, never on the instrument directly.
-    // A MeterListener's measurement callback runs on the recording thread, inside Counter.Add, and
-    // whatever it throws comes out of the Add — into code that has just DECIDED something: a worker
-    // job that ran and was then reported failed (and redelivered, running its side effects again),
-    // a non-terminal checkpoint whose dispatch "failed" after it was routed (escalated through
-    // SetException to the failure callback, consuming the registration the terminal response
-    // needed). A measurement is the one part of those paths that is optional, so a metrics
-    // pipeline that fails costs the measurement and nothing else. Guarded here, once, rather than
-    // at each of the call sites that happen to have been bitten.
+    // Every measurement below is recorded through Emit/Record, never on the instrument directly. A
+    // MeterListener's measurement callback runs on the recording thread, inside Counter.Add, and
+    // whatever it throws comes out of the Add — into code that has just DECIDED something. A worker
+    // job that ran would be reported failed (and redelivered, running its side effects again), and
+    // a non-terminal checkpoint that was routed would "fail" its dispatch (escalated through
+    // SetException to the failure callback, consuming the registration that the terminal response
+    // needs). A measurement is the one part of those paths that is optional, so a metrics pipeline
+    // that fails costs the measurement and nothing else. Guarded here, once, rather than at each
+    // call site.
     private static void Emit(Counter<long> counter, long value)
     {
         try
@@ -138,16 +138,11 @@ public static class AsyncResponseDiagnostics
         }
     }
 
-    private static void Emit(
-        Counter<long> counter,
-        long value,
-        KeyValuePair<string, object?> tag1,
-        KeyValuePair<string, object?> tag2,
-        KeyValuePair<string, object?> tag3)
+    private static void Emit(Counter<long> counter, long value, in TagList tags)
     {
         try
         {
-            counter.Add(value, tag1, tag2, tag3);
+            counter.Add(value, tags);
         }
         catch
         {
@@ -323,11 +318,12 @@ public static class AsyncResponseDiagnostics
     /// <summary>
     /// Ends an operation's span when the scope that started it exits, through
     /// <see cref="StopActivity"/>: <c>var activity = StartActivity(...);</c> followed by
-    /// <c>using var spanStop = StopOnExit(activity);</c>. Never <c>using var activity =
-    /// StartActivity(...)</c>: a raw <see cref="Activity.Dispose()"/> runs every ActivityListener's
-    /// stopped callback inline, and one that threw escaped after the operation had finished — a
-    /// worker job that ran, a response that was published, a recovery callback that was invoked
-    /// all reported as failed, and the transport redelivered work that had already happened.
+    /// <c>using var spanStop = StopOnExit(activity);</c>. Never
+    /// <c>using var activity = StartActivity(...)</c>: a raw <see cref="Activity.Dispose()"/> runs
+    /// every ActivityListener's stopped callback inline, and one that throws would escape after the
+    /// operation has finished. A worker job that ran, a response that was published or a recovery
+    /// callback that was invoked would then be reported as failed, and the transport would
+    /// redeliver work that has already happened.
     /// </summary>
     internal static ActivityStopScope StopOnExit(Activity? activity) => new(activity);
 
@@ -341,9 +337,9 @@ public static class AsyncResponseDiagnostics
     /// Ends a span without letting telemetry change the outcome: an ActivityListener's stopped
     /// callback runs inside the stop, and one that throws costs the span's export, not the
     /// operation or the cleanup that ends it. Operation spans end here through
-    /// <see cref="StopOnExit"/>; a span that outlives the call that started it (a waiter's
-    /// <c>asyncresponse.wait</c>, ended in its one-shot cleanup) is passed here directly — a fault
-    /// there was cached by the cleanup and rethrown by every later dispose of the waiter.
+    /// <see cref="StopOnExit"/>. A span that outlives the call that started it (a waiter's
+    /// <c>asyncresponse.wait</c>, ended in its one-shot cleanup) is passed here directly: that
+    /// cleanup is kept, and a fault in it would be rethrown by every later dispose of the waiter.
     /// </summary>
     internal static void StopActivity(Activity? activity)
     {
@@ -445,14 +441,18 @@ public static class AsyncResponseDiagnostics
             _ => "unclassified"
         };
 
+    /// <summary>
+    /// Marks a span as failed with <paramref name="exception"/>. Not with one that only says that a flow's wake-up has
+    /// come while the flow is still running on that very job: the transport keeps such a job, and nothing has failed.
+    /// </summary>
     internal static void SetError(Activity? activity, Exception exception)
     {
-        if (activity is null)
+        if (activity is null || exception is DurableFlowLeaseContendedException { IsHeldByOwnJob: true })
             return;
 
         var typeName = exception.GetType().FullName ?? exception.GetType().Name;
         activity.SetTag("error.type", typeName);
-        activity.SetStatus(ActivityStatusCode.Error, SafeDescription(exception, typeName));
+        activity.SetStatus(ActivityStatusCode.Error, JsonSafety.DescriptionForLog(exception) ?? SafeDescription(exception, typeName));
     }
 
     /// <summary>
@@ -495,18 +495,22 @@ public static class AsyncResponseDiagnostics
         activity?.SetStatus(ActivityStatusCode.Error, description);
     }
 
-    /// <summary>Records one lost-subscriber dispatch (the recovery path was entered for a publish).</summary>
-    internal static void RecordLostSubscriber(string kind, RecoveryAction? action, bool callbackInvoked, bool mixed = false)
+    /// <summary>
+    /// Records one lost-subscriber dispatch (the recovery path was entered for a publish).
+    /// <paramref name="failed"/>: a callback was called and failed, so the publish throws.
+    /// </summary>
+    internal static void RecordLostSubscriber(string kind, RecoveryAction? action, bool callbackInvoked, bool mixed = false, bool failed = false)
     {
         if (!LostSubscriberDispatches.Enabled)
             return;
 
-        Emit(
-            LostSubscriberDispatches,
-            1,
-            new KeyValuePair<string, object?>("kind", kind),
-            new KeyValuePair<string, object?>("route", LostSubscriberRouteName(action, mixed)),
-            new KeyValuePair<string, object?>("invoked", callbackInvoked));
+        Emit(LostSubscriberDispatches, 1, new TagList
+        {
+            { "kind", kind },
+            { "route", LostSubscriberRouteName(action, mixed) },
+            { "invoked", callbackInvoked },
+            { "failed", failed }
+        });
     }
 
     /// <summary>
@@ -610,10 +614,13 @@ public static class AsyncResponseDiagnostics
     }
 
     /// <summary>
-    /// Registers observable gauges reporting the latest watchdog scan: outstanding recovery
-    /// registrations, those with a live waiter, and stale ones (no waiter, past the threshold).
+    /// Registers the recovery gauges. They report what the last scan that succeeded has found, and beside it
+    /// whether the last scan failed. Without a scan they report nothing: a zero that no scan has found would
+    /// read as "no stuck flows" and end an alarm.
+    /// <para>
     /// Registered once process-wide; the watchdog is a singleton, and the guard keeps repeated test
     /// constructions from stacking duplicate gauges on the shared meter.
+    /// </para>
     /// </summary>
     [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
     internal static void EnsureWatchdogGauges(AsyncResponseWatchdogState state)
@@ -629,30 +636,39 @@ public static class AsyncResponseDiagnostics
         if (Interlocked.Exchange(ref _watchdogGaugesRegistered, 1) != 0)
             return;
 
-        Meter.CreateObservableGauge("asyncresponse.recovery.outstanding",
-            static () => (long)(Volatile.Read(ref _watchdogState)?.Latest?.Report?.TotalEntries ?? 0), unit: "{entry}",
-            description: "Outstanding recovery registrations at the last watchdog scan.");
-        Meter.CreateObservableGauge("asyncresponse.recovery.active_waiters",
-            static () => (long)(Volatile.Read(ref _watchdogState)?.Latest?.Report?.EntriesWithActiveWaiter ?? 0), unit: "{entry}",
-            description: "Recovery registrations with a live waiter at the last watchdog scan.");
-        Meter.CreateObservableGauge("asyncresponse.recovery.stale",
-            static () => (long)(Volatile.Read(ref _watchdogState)?.Latest?.Report?.StaleEntries.Count ?? 0), unit: "{entry}",
-            description: "Stale recovery registrations (no live waiter, past the threshold) at the last watchdog scan.");
-        Meter.CreateObservableGauge("asyncresponse.recovery.scan_truncated",
-            static () => Volatile.Read(ref _watchdogState)?.Latest?.Report?.Truncated == true ? 1L : 0L, unit: "{scan}",
-            description: "1 when the last watchdog scan stopped at the MaxScanEntries buffer cap — outstanding/stale then describe the buffered subset only.");
-        Meter.CreateObservableGauge("asyncresponse.recovery.unprobeable",
-            static () => (long)(Volatile.Read(ref _watchdogState)?.Latest?.Report?.UnprobeableEntries ?? 0), unit: "{entry}",
-            description: "Recovery registrations whose waiter liveness could not be probed at the last watchdog scan — staleness is unknown for these.");
-        Meter.CreateObservableGauge("asyncresponse.recovery.unreadable",
-            static () => (long)(Volatile.Read(ref _watchdogState)?.Latest?.Report?.UnreadableEntries ?? 0), unit: "{entry}",
-            description: "Stored recovery registrations the last watchdog scan found but this build cannot read — responses for them cannot be recovered.");
+        CreateGauge("asyncresponse.recovery.scan_failed", "{scan}",
+            "1 when the last watchdog scan failed — the other recovery gauges then keep what the last successful one found.",
+            static state => state.Latest is { } latest ? (latest.Report is null ? 1 : 0) : null);
+        CreateGauge("asyncresponse.recovery.outstanding", "{entry}",
+            "Outstanding recovery registrations at the last successful watchdog scan.",
+            static state => state.LastReport?.TotalEntries);
+        CreateGauge("asyncresponse.recovery.active_waiters", "{entry}",
+            "Recovery registrations with a live waiter at the last successful watchdog scan.",
+            static state => state.LastReport?.EntriesWithActiveWaiter);
+        CreateGauge("asyncresponse.recovery.stale", "{entry}",
+            "Stale recovery registrations (no live waiter, past the threshold) at the last successful watchdog scan.",
+            static state => state.LastReport?.StaleEntries.Count);
+        CreateGauge("asyncresponse.recovery.scan_truncated", "{scan}",
+            "1 when the last successful watchdog scan stopped at the MaxScanEntries buffer cap — outstanding/stale then describe the buffered subset only.",
+            static state => state.LastReport is { } report ? (report.Truncated ? 1 : 0) : null);
+        CreateGauge("asyncresponse.recovery.unprobeable", "{entry}",
+            "Recovery registrations whose waiter liveness could not be probed at the last successful watchdog scan — staleness is unknown for these.",
+            static state => state.LastReport?.UnprobeableEntries);
+        CreateGauge("asyncresponse.recovery.unreadable", "{entry}",
+            "Stored recovery registrations the last successful watchdog scan found but this build cannot read — responses for them cannot be recovered.",
+            static state => state.LastReport?.UnreadableEntries);
+
+        static void CreateGauge(string name, string unit, string description, Func<AsyncResponseWatchdogState, int?> read)
+            => Meter.CreateObservableGauge<long>(name, () => Observe(read), unit, description);
+
+        static IEnumerable<Measurement<long>> Observe(Func<AsyncResponseWatchdogState, int?> read)
+            => Volatile.Read(ref _watchdogState) is { } state && read(state) is { } value ? [new Measurement<long>(value)] : [];
     }
 
     /// <summary>
     /// Clears the gauge holder when a stopping watchdog still owns it. Identity-conditional: a
     /// host stopping after a successor took over must not clear the successor's state, and once
-    /// the last host stops the still-registered gauges must read zero instead of pinning the
+    /// the last host stops the still-registered gauges must report nothing instead of pinning the
     /// disposed host's final snapshot (and its stale-entry list) for process lifetime.
     /// </summary>
     internal static void ReleaseWatchdogGauges(AsyncResponseWatchdogState state)

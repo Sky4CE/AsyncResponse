@@ -109,9 +109,9 @@ public static class AsyncResponseTypeResolution
         }
 
         // Names this resolver was answering must stop resolving to its types — including the ones
-        // already ANSWERED. The positive caches key a resolved Type by name, so leaving them
-        // populated meant a revoked alias kept serving the old type (and kept its assembly alive)
-        // for the life of the process, which is most of what disposing the handle is for.
+        // already ANSWERED. The positive caches key a resolved Type by name: left populated, a
+        // revoked alias would keep serving the old type (and keep its assembly alive) for the life
+        // of the process, which is most of what disposing the handle is for.
         ReflectionExtensions.InvalidateResolvedServiceTypes();
         PayloadRecoveryClassifier.InvalidateResolvedPayloadTypes();
     }
@@ -261,8 +261,8 @@ public static class AsyncResponseTypeResolution
 
     /// <summary>
     /// A persisted type name as it may appear in a log line or an exception message. Within the
-    /// resolution limits it is the whole name — so an ordinary name reads exactly as before — with
-    /// control characters and unpaired surrogates escaped; past them it is a short escaped excerpt
+    /// resolution limits it is the whole name, with control characters and unpaired surrogates
+    /// escaped, so an ordinary name is shown unchanged; past them it is a short escaped excerpt
     /// plus the real length. Never megabytes of store-written text, and never its raw line breaks,
     /// copied into an Error log on every delivery.
     /// </summary>
@@ -278,14 +278,13 @@ public static class AsyncResponseTypeResolution
 
     /// <summary>
     /// The default scan: resolves a persisted type name against the assemblies ALREADY loaded into
-    /// the process, and only those. The name is parsed with the full CLR type-name grammar, so a
-    /// generic instantiation whose argument is assembly-qualified — chosen by whoever can write
-    /// the recovery store or the worker stream — made <c>Assembly.GetType</c> LOAD that assembly
-    /// (and everything it references) on the way to a verdict, and then ran the argument type's
-    /// constructor and setters through deserialization before the marker-interface gate ever
-    /// looked at it. Supplying the resolvers confines every component of the name to what is
-    /// loaded, which is the contract this class documents; the registered resolvers above are
-    /// consulted only when this returns <c>null</c>.
+    /// the process, and only those. The name is parsed with the full CLR type-name grammar and is
+    /// chosen by whoever can write the recovery store or the worker stream. Left to itself,
+    /// <c>Assembly.GetType</c> would LOAD the assembly (and everything it references) that
+    /// qualifies a generic argument, and deserialization would run the argument type's constructor
+    /// and setters before the marker-interface gate ever looks at it. Supplying the resolvers
+    /// confines every component of the name to what is loaded, which is the contract this class
+    /// documents; the registered resolvers above are consulted only when this returns <c>null</c>.
     /// <para>
     /// "Loaded" means the snapshot taken here, and every resolved component is checked against
     /// it. <c>Assembly.GetType</c> follows type forwarders, and the facades nearly every process
@@ -302,14 +301,13 @@ public static class AsyncResponseTypeResolution
     /// the payload marker interface, a DI registration, the flow contract — before anything uses it.
     /// </para>
     /// <para>
-    /// <c>null</c> for every name that does not resolve — also one the runtime refuses to BUILD:
+    /// <c>null</c> for every name that does not resolve — also one the runtime refuses to BUILD.
     /// <c>throwOnError: false</c> covers lookups, not the instantiation of a resolved generic
-    /// definition, so a constraint or arity mismatch
-    /// (<c>Nullable`1[[System.String, …]]</c>), a non-generic definition given arguments, or a
-    /// malformed assembly name inside the brackets (<c>Version=x</c>) threw out of here instead. The
-    /// callers then skipped recording the miss, and the lost-subscriber dispatcher read the
-    /// escaped exception as a transient callback fault — the full retry ladder and a transport
-    /// redelivery for a name that can never resolve.
+    /// definition, so a constraint or arity mismatch (<c>Nullable`1[[System.String, …]]</c>), a
+    /// non-generic definition given arguments, or a malformed assembly name inside the brackets
+    /// (<c>Version=x</c>) throws all the same. If that left this method, the callers would not
+    /// record the miss, and the lost-subscriber dispatcher would read it as a transient callback
+    /// fault: the full retry ladder and a transport redelivery for a name that can never resolve.
     /// </para>
     /// </summary>
     [RequiresUnreferencedCode("Resolves a persisted type name by string; a trimmed app may have removed the type.")]
@@ -383,12 +381,12 @@ public static class AsyncResponseTypeResolution
             catch
             {
                 // A misbehaving custom resolver must never break recovery resolution; skip to the
-                // next. Counted, though: swallowed without a trace, a resolver that throws on every
-                // call looked identical to one that simply had no answer, and the recovery
-                // callbacks it should have resolved just kept failing to route with nothing to
-                // explain why. Counted per THROW, under its own kind — a later resolver may still
-                // answer, and a name that stays unresolved is counted again by its caller under
-                // "service" or "payload".
+                // next. Counted, though: without a trace, a resolver that throws on every call
+                // would look identical to one that simply has no answer, and the recovery callbacks
+                // it should resolve would keep failing to route with nothing to explain why.
+                // Counted per THROW, under its own kind — a later resolver may still answer, and a
+                // name that stays unresolved is counted again by its caller under "service" or
+                // "payload".
                 AsyncResponseDiagnostics.RecordTypeResolutionFailure("resolver");
             }
         }

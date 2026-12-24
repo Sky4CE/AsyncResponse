@@ -65,7 +65,10 @@ internal interface IRabbitMqCopyPublisher
 /// <param name="connectionFactory">Opens the connection.</param>
 /// <param name="message">What is published, for the message of a <see cref="TimeoutException"/>.</param>
 /// <param name="owner">Named by the <see cref="ObjectDisposedException"/> of a publish after the dispose.</param>
-/// <param name="declareTopology">Runs on every new channel before the first publish on it.</param>
+/// <param name="declareTopology">
+/// Runs on every new channel before the first publish on it. A job that finds its queue or its exchange deleted is
+/// published once more on such a channel.
+/// </param>
 /// <param name="discardedChannelDisposeDelay">
 /// By default long enough for a publisher that took the lock-free fast path with a discarded channel to have
 /// failed on it and moved on; tests shorten it.
@@ -94,7 +97,8 @@ internal sealed class RabbitMqPublisher(
     private Task<IRabbitMqChannel>? _building;
     private bool _disposed;
 
-    // Written by the one build in progress, and by the dispose once there is none and will be none.
+    // Written by the one build in progress, and by the dispose once there is none and will be none. The channel also by
+    // Discard, which only ever empties it.
     private IRabbitMqConnection? _connection;
     private IRabbitMqChannel? _channel;
 
@@ -119,6 +123,7 @@ internal sealed class RabbitMqPublisher(
         Task? leftBehind = null;
         Task? heldUntil = null;
         var sent = false;
+        var declaredAgain = false;
         var refusals = 0;
         Exception? lastFailure = null;
         try
@@ -127,6 +132,7 @@ internal sealed class RabbitMqPublisher(
             for (var tries = 1; ; tries++)
             {
                 var sending = false;
+                IRabbitMqChannel? channel = null;
                 try
                 {
                     while (Block.Ended is { } ended)
@@ -144,7 +150,7 @@ internal sealed class RabbitMqPublisher(
                         heldUntil = null;
                     }
 
-                    var channel = Volatile.Read(ref _channel) is { IsOpen: true } open
+                    channel = Volatile.Read(ref _channel) is { IsOpen: true } open
                         ? open
                         : await GetOrBuildChannelAsync().WaitAsync(limit.Token).ConfigureAwait(false);
                     var block = Block;
@@ -166,6 +172,21 @@ internal sealed class RabbitMqPublisher(
 
                     await publishing.ConfigureAwait(false);
                     return;
+                }
+                catch (Exception ex) when (sending
+                    && !declaredAgain
+                    && declareTopology is not null
+                    && options.DeclareTopology
+                    && HadNowhereToGo(ex))
+                {
+                    // Somebody has deleted what this package declares, and nobody declares it for the next one: a subscriber
+                    // does so only when its last job from the deleted queue has ended, which may be the one that publishes
+                    // here. The next channel begins with the declarations. Once: what is still missing then is not ours.
+                    declaredAgain = true;
+                    lastFailure = ex;
+                    sent = ex is not PublishReturnException; // a returned message was not accepted
+                    Discard(channel!);
+                    continue;
                 }
                 catch (Exception ex) when (kind is RabbitMqPublishKind.OnlyCopy
                     && ex is not RabbitMqBlockedException
@@ -224,6 +245,12 @@ internal sealed class RabbitMqPublisher(
     }
 
     /// <summary>
+    /// The broker found no queue for the message and returned it, or no exchange and closed the channel over it.
+    /// </summary>
+    private static bool HadNowhereToGo(Exception failure)
+        => failure is PublishReturnException or OperationInterruptedException { ShutdownReason.ReplyCode: 404 };
+
+    /// <summary>
     /// The channel or the connection went away under the publish, which says nothing about the message. A
     /// nack, an unroutable return or an error of the client's own does.
     /// </summary>
@@ -247,6 +274,20 @@ internal sealed class RabbitMqPublisher(
         catch (ObjectDisposedException)
         {
             // Nothing will be published any more.
+        }
+    }
+
+    /// <summary>
+    /// Leaves <paramref name="channel"/> to the publishes that are still on it, for as long as any of them can take: the next
+    /// one opens another.
+    /// </summary>
+    private void Discard(IRabbitMqChannel channel)
+    {
+        if (Interlocked.CompareExchange(ref _channel, null, channel) == channel)
+        {
+            _ = DisposeDiscardedChannelLaterAsync(
+                channel,
+                options.PublishTimeout > _discardedChannelDisposeDelay ? options.PublishTimeout : _discardedChannelDisposeDelay);
         }
     }
 
@@ -298,16 +339,14 @@ internal sealed class RabbitMqPublisher(
     /// <summary>Opens what is missing. Only one runs at a time.</summary>
     private async Task<IRabbitMqChannel> BuildChannelAsync(CancellationToken stopping)
     {
-        // A cached-but-closed channel is treated as absent: a protocol error (404/406 after an
+        // A cached channel that has closed counts as absent: a protocol error (404/406 after an
         // exchange delete/redeclare) closes the channel without failing the publish that comes
-        // next, so keeping it would cache a dead channel forever. Deliberately dereferenced
-        // WITHOUT disposing: a concurrent publisher that took the lock-free fast path may
-        // still hold this object, and disposing it under that publisher turns its retryable
-        // AlreadyClosedException into a use-after-dispose. A closed channel holds no broker
-        // resources — but the client only forgets it when it is disposed, and this connection
-        // lives as long as the process, so every protocol-error replacement accumulated one
-        // more recorded channel on it. Dispose the discarded one best-effort, later, off this
-        // path: by then any fast-path publisher holding it has long failed on it.
+        // next, and nothing else would replace the dead one. It is not disposed here, because a
+        // concurrent publisher that took the lock-free fast path may still hold it, and its
+        // retryable AlreadyClosedException would become a use-after-dispose. The dispose comes
+        // later, off this path, and has to come: the client forgets a channel only when it is
+        // disposed, and this connection lives as long as the process, so each replacement would
+        // leave one more recorded channel on it.
         if (_channel is { } discarded)
             _ = DisposeDiscardedChannelLaterAsync(discarded, _discardedChannelDisposeDelay);
         Volatile.Write(ref _channel, null);
@@ -363,6 +402,12 @@ internal sealed class RabbitMqPublisher(
         catch (OperationCanceledException) when (stopping.IsCancellationRequested)
         {
             throw new ObjectDisposedException(owner.FullName);
+        }
+        catch (OperationCanceledException ex)
+        {
+            // The client gives a request up by itself when the broker does not answer, and ends it as cancelled. A caller
+            // would take that for a cancellation of its own.
+            throw new TimeoutException($"RabbitMQ did not answer while the channel was being opened. The {message} was not sent.", ex);
         }
     }
 

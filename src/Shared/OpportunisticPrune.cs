@@ -20,22 +20,23 @@ internal static class OpportunisticPrune
     public const int BatchSize = 1000;
 
     /// <summary>
-    /// Time one prune may spend draining batches after the first (durable-flow
-    /// <c>DefaultPruneBudget</c> parity). One batch per window was a hard throughput ceiling —
-    /// 1,000 rows per 30 s channel window, per one-minute dead-letter window — which any
-    /// deployment producing more than that outgrew forever; an unbounded statement instead held a
-    /// publish for the whole command timeout on a large backlog, rolled back, and never shrank it.
+    /// Time one prune may go on deleting batches, the same as the durable-flow
+    /// <c>DefaultPruneBudget</c>. A single batch per window (30 s for a channel, a minute for dead
+    /// letters) would be a hard ceiling, and the table of a deployment that produces more than
+    /// 1,000 rows in that time would grow without end. A single unbounded statement would hold a
+    /// publish for the whole command timeout on a large backlog, be rolled back, and never shrink
+    /// it.
     /// </summary>
     public static readonly TimeSpan DefaultBudget = TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// Throttles a prune to at most once per <paramref name="interval"/> (a non-positive interval
     /// prunes on every call). <paramref name="lastStamp"/> holds a <see cref="Stopwatch"/> timestamp,
-    /// NOT wall-clock ticks: with <c>DateTime.UtcNow</c> a backward system-clock step (VM restore,
-    /// NTP step) kept <c>now - last</c> below the interval for the size of the step, suspending the
-    /// housekeeping on that process for as long. <c>0</c> means "never pruned", so the first call
-    /// always runs — Stopwatch counts from boot, and on a freshly booted machine a real stamp can
-    /// be smaller than one interval.
+    /// NOT wall-clock ticks: a backward step of the system clock (VM restore, NTP step) would keep
+    /// <c>now - last</c> below the interval for the size of the step and suspend this process's
+    /// housekeeping for as long. <c>0</c> means "never pruned", so the first call always runs:
+    /// Stopwatch counts from boot, and on a freshly booted machine a real stamp can be smaller than
+    /// one interval.
     /// </summary>
     public static bool ShouldRun(ref long lastStamp, TimeSpan interval)
     {
@@ -55,12 +56,12 @@ internal static class OpportunisticPrune
     /// <summary>
     /// Runs <paramref name="pruneBatch"/> until a batch comes back short of <see cref="BatchSize"/>
     /// (the backlog is gone) or <paramref name="budget"/> (default <see cref="DefaultBudget"/>)
-    /// lapses; the first batch always runs. Every failure — cancellation included — is logged and
-    /// swallowed: the prune rides on a publish, a registration, or a probe whose own work is (or is
-    /// about to be) done, and a prune that threw failed it — on a transport publish, AFTER the row
-    /// had committed, so the caller's retry ran the job twice. Reads filter on expiry, so a skipped
-    /// prune costs nothing but disk until the next window. A lapsed budget with rows remaining is a
-    /// warning: the backlog is outgrowing the prune.
+    /// lapses; the first batch always runs. Every failure, cancellation included, is logged and
+    /// swallowed. The prune rides on a publish, a registration, or a probe, and thrown, its failure
+    /// would be theirs: a transport publish would fail AFTER its row has committed, and the
+    /// caller's retry would run the job twice. Reads filter on expiry, so a skipped prune costs
+    /// nothing but disk until the next window. A lapsed budget with rows remaining is a warning:
+    /// the backlog is outgrowing the prune.
     /// </summary>
     /// <param name="pruneBatch">Deletes one bounded batch and returns the rows it deleted.</param>
     /// <param name="logger">The store's logger, when it has one.</param>
@@ -90,10 +91,10 @@ internal static class OpportunisticPrune
 
                 if (Stopwatch.GetElapsedTime(started) >= limit)
                 {
-                    // SafeLog on all three lines: a logging provider that throws (MEL rethrows a
-                    // provider's failure) escaped this never-throw helper — from the catch below,
-                    // and from here via that catch's own log — failing a transport publish AFTER
-                    // its row committed, so the caller's retry ran the job twice.
+                    // SafeLog on all three lines, because MEL passes on what a logging provider
+                    // throws and this helper must never throw. It would get out through the catch
+                    // below, whose own log would throw too, and fail a transport publish whose
+                    // row has already committed: the caller's retry would run the job twice.
                     SafeLog.Try((Logger: logger, Description: description, Deleted: deleted, Batches: batches, Limit: limit), static state => state.Logger?.LogWarning(
                         "{Prune} deleted {Deleted} expired rows in {Batches} batches and stopped at its {Budget} budget with expired rows remaining; the rest drain in the next windows.",
                         state.Description,

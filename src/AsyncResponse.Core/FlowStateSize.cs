@@ -7,12 +7,12 @@ namespace AsyncResponse;
 /// warning: the UTF-8 length of the JSON a store last read for, or serialized from, one
 /// <see cref="FlowState"/> instance.
 /// <para>
-/// <see cref="FlowStateJson.EstimateLedgerChars"/> only bounds that size from below — it counts
-/// the characters of the strings the ledger carries, while the store writes their JSON-escaped
-/// UTF-8 form plus every property name — and a step result full of quotes or non-ASCII text is
-/// stored several times larger than its estimate. Judged by the estimate, a growing ledger reached
-/// the store's <c>MaxStateBytes</c> and was refused while the warning still thought it small. The
-/// built-in stores already measure the JSON they serialize against that cap; they record the
+/// <see cref="FlowStateJson.EstimateLedgerChars"/> only bounds that size from below — it counts the
+/// characters of the strings the ledger carries, while the store writes their JSON-escaped UTF-8
+/// form plus every property name — and a step result full of quotes or non-ASCII text is stored
+/// several times larger than its estimate. Judged by the estimate, a growing ledger could reach the
+/// store's <c>MaxStateBytes</c> and be refused while the warning still thinks it small. The
+/// built-in stores measure the JSON they serialize against that cap anyway; they record the
 /// measurement on the instance itself, and the warning takes it right after the write.
 /// </para>
 /// </summary>

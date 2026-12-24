@@ -16,31 +16,35 @@ internal static class DurableFlowStoreShared
     public const int PruneBatchSize = 1000;
 
     /// <summary>
-    /// The default <c>PruneBudget</c>: wall-clock time one opportunistic prune may spend draining
-    /// batches after the first. Two seconds at ~1000 rows per batch drains tens of thousands of
-    /// expired rows per interval on an ordinary database, against the ~3 rows/second a single
-    /// batch per five-minute interval sustained — which any instance creating more than that fell
-    /// behind forever.
+    /// The default <c>PruneBudget</c>. In two seconds a prune deletes tens of thousands of
+    /// expired rows on an ordinary database. A single batch per five-minute interval would be
+    /// about 3 rows per second, and the table of an instance that creates flows faster than that
+    /// would grow without end.
     /// </summary>
     public static readonly TimeSpan DefaultPruneBudget = TimeSpan.FromSeconds(2);
 
     /// <summary>
-    /// Runs an opportunistic prune so that its failure never fails the primitive it rides on,
-    /// draining <see cref="PruneBatchSize"/>-row batches until a batch comes back short (the
-    /// backlog is gone) or <paramref name="budget"/> lapses. The first batch always runs, so a
-    /// zero budget is the historical single-batch policy. Awaited bare inside
-    /// <c>TryCreateAsync</c>, a prune chosen as the deadlock victim (1205) or hitting a lock-wait
-    /// timeout against the store's own live checkpoint traffic failed <c>StartAsync</c> for a flow
-    /// whose row would have been created without incident — and <see cref="ShouldPrune"/> had
-    /// already consumed the interval, so it was not retried either. Loads filter on expiry, so a
-    /// skipped prune costs nothing but disk until the next interval. The outcome is never silent:
-    /// deleted rows, a lapsed budget with rows remaining, and failures are counted on the
-    /// <c>AsyncResponse</c> meter and logged when the store has a logger. Cancellation still
-    /// propagates — including a cancellation the driver reports as its own exception
-    /// (SqlClient's "Operation cancelled by user" <c>SqlException</c>, ODP.NET's ORA-01013), which
-    /// is told apart from a failure by <paramref name="cancellationToken"/> and surfaces as an
-    /// <see cref="OperationCanceledException"/>: counted as a prune failure and logged as "the
-    /// flow creation it rode on is unaffected", it misreported a create that was being cancelled.
+    /// Deletes expired rows, <see cref="PruneBatchSize"/> at a time, until a batch comes back
+    /// short (none are left) or <paramref name="budget"/> is spent. The first batch always runs,
+    /// so a zero budget means one batch.
+    /// <para>
+    /// A failed prune must not fail the create it rides on. It competes with the checkpoints of
+    /// running flows and can end as the deadlock victim (SQL Server's 1205) or in a lock-wait
+    /// timeout, which would fail <c>StartAsync</c> for a flow whose own row nothing stands in the
+    /// way of. Nothing is lost by it but disk space until the next interval: loads filter on
+    /// expiry.
+    /// </para>
+    /// <para>
+    /// The outcome is never silent: deleted rows, a spent budget with rows remaining, and failures
+    /// are counted on the <c>AsyncResponse</c> meter and logged when the store has a logger.
+    /// </para>
+    /// <para>
+    /// A cancellation does propagate, as an <see cref="OperationCanceledException"/>. Some drivers
+    /// report it as an exception of their own (SqlClient's "Operation cancelled by user"
+    /// <c>SqlException</c>, ODP.NET's ORA-01013), so <paramref name="cancellationToken"/> decides.
+    /// Taken for a failed prune, it would be logged as "the flow creation it rode on is
+    /// unaffected" while that create is being cancelled.
+    /// </para>
     /// </summary>
     /// <param name="pruneBatch">Deletes one batch and returns the rows it deleted.</param>
     /// <param name="budget">Wall-clock budget for batches after the first.</param>
@@ -66,10 +70,9 @@ internal static class DurableFlowStoreShared
                 {
                     AsyncResponseDiagnostics.RecordFlowStatePruneBudgetExhausted(providerName);
 
-                    // SafeLog, here and in the catch below: a logging provider that throws (MEL
-                    // rethrows a provider's failure) escaped a helper whose failure must never fail
-                    // the create it rides on — and this line, inside the try, was also counted as a
-                    // prune failure on its way out.
+                    // SafeLog, here and in the catch below, because MEL passes on what a logging
+                    // provider throws. From the catch it would fail the create that the prune rides
+                    // on. From here, inside the try, it would count as a failed prune.
                     SafeLog.Try((Logger: logger, Provider: providerName, Deleted: deleted, Batches: batches, Budget: budget), static state => state.Logger?.LogWarning(
                         "{Provider} durable-flow prune deleted {Deleted} expired rows in {Batches} batches and stopped at its {Budget} PruneBudget with expired rows remaining; the backlog is outgrowing the prune — raise PruneBudget or shorten PruneInterval.",
                         state.Provider, state.Deleted, state.Batches, state.Budget));
@@ -252,14 +255,13 @@ internal static class DurableFlowStoreShared
     /// in <see cref="ValidateCreate"/>.
     /// </para>
     /// <para>
-    /// Refused means <see cref="FlowStateUnreadableException"/>, never <c>null</c>. Every built-in
-    /// store reads the JSON and the revision from ONE row or document, so a disagreement inside
-    /// that snapshot is an inconsistent — corrupt, hand-edited, mis-restored — ledger that is
-    /// physically present, not proof the run is gone. A <c>null</c> here told the executor to
-    /// acknowledge the wake-up as belonging to a deleted flow, and the run behind the row lost
-    /// its only wake-up while its row sat in the table. Unreadable JSON and an unknown schema
-    /// version throw for the same reason (see the exception's remarks); the delivery rides the
-    /// transport's retry and dead-letter path, which is the operator alarm.
+    /// Refused means <see cref="FlowStateUnreadableException"/>, never <c>null</c>. On <c>null</c>
+    /// the executor acknowledges the wake-up as that of a deleted flow, and the run behind the row
+    /// would lose its only wake-up. Every built-in store reads the JSON and the revision from ONE
+    /// row or document, so a disagreement between them is a ledger that is there but corrupt,
+    /// hand-edited or restored wrongly. Unreadable JSON and an unknown schema version throw for
+    /// the same reason (see the exception's remarks). The delivery then takes the transport's
+    /// retry and dead-letter path, which is the operator's alarm.
     /// </para>
     /// </summary>
     /// <exception cref="FlowStateUnreadableException">The row is present but uninterpretable or inconsistent.</exception>
@@ -309,13 +311,12 @@ internal static class DurableFlowStoreShared
     /// <paramref name="interval"/> (a non-positive interval prunes on every operation, matching the
     /// channel packages). Loads already filter on expiry, so throttling never affects correctness.
     /// <para>
-    /// <paramref name="lastStamp"/> holds a <see cref="Stopwatch.GetTimestamp"/> value, 0 meaning
-    /// "never pruned" (the first call always prunes, however recently the machine booted — the
-    /// monotonic clock counts from boot). Elapsed time is measured on that monotonic clock: the
-    /// wall-clock stamp this used to keep was left AHEAD of the clock by a backward step (a VM
-    /// snapshot restore, an NTP correction), which suspended every prune on the process for the
-    /// size of the step. A stamp ahead of the clock can no longer arise, and is treated as elapsed
-    /// rather than waited out if it ever does.
+    /// <paramref name="lastStamp"/> holds a <see cref="Stopwatch.GetTimestamp"/> value. 0 means
+    /// "never pruned", so the first call always prunes, however recently the machine booted (this
+    /// clock counts from boot). It must not be wall-clock time: a backward step (a VM snapshot
+    /// restore, an NTP correction) would leave the stamp ahead of the clock and suspend every
+    /// prune of the process for the size of the step. A stamp that is ahead all the same counts as
+    /// elapsed and is not waited out.
     /// </para>
     /// </summary>
     public static bool ShouldPrune(ref long lastStamp, TimeSpan interval)
@@ -366,6 +367,24 @@ internal static class DurableFlowStoreShared
     {
         if (string.IsNullOrWhiteSpace(connectionString))
             throw new InvalidOperationException($"{optionsTypeName}.ConnectionString must be configured.");
+    }
+
+    /// <summary>
+    /// Parses a connection string the way its client will. One that the client cannot parse fails every
+    /// operation; found by the first of them, the job of the first start has been published by then.
+    /// </summary>
+    /// <remarks>The message carries what the client objects to, never the string itself, which holds the password.</remarks>
+    public static TBuilder ParseConnectionString<TBuilder>(string connectionString, string optionsTypeName, string clientName, Func<string, TBuilder> parse)
+        where TBuilder : DbConnectionStringBuilder
+    {
+        try
+        {
+            return parse(connectionString);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"{optionsTypeName}.ConnectionString is not a valid {clientName} connection string: {ex.Message}", ex);
+        }
     }
 
     /// <summary><c>MaxStateBytes</c> guard shared by all nine stores (null disables the budget).</summary>
@@ -469,11 +488,45 @@ internal static class DurableFlowStoreShared
             && string.Equals(storedJson, stateJson, StringComparison.Ordinal);
 
     /// <summary>
+    /// Runs <paramref name="operation"/>, and runs it again when the server says that it has rolled it back: a
+    /// serialization failure, a deadlock. Nothing of it was applied, so it may simply be repeated, a few times.
+    /// Reported as failed, a checkpoint ends its execution, and the step it was to record runs again.
+    /// </summary>
+    /// <param name="operation">One operation, its connection included. Whatever it sends has to be repeatable once the last statement was rolled back.</param>
+    /// <param name="wasRolledBack">Whether an exception is the server's word that nothing was applied. A connection that broke is not.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    public static Task<T> RepeatRolledBackAsync<T>(Func<CancellationToken, Task<T>> operation, Func<Exception, bool> wasRolledBack, CancellationToken cancellationToken)
+        => AsyncResponseRetry.ExecuteAsync(
+            operation,
+            wasRolledBack,
+            maxAttempts: 5,
+            baseDelay: TimeSpan.FromMilliseconds(10),
+            maxDelay: TimeSpan.FromMilliseconds(200),
+            cancellationToken);
+
+    /// <summary>
+    /// Whether <paramref name="flowId"/> ends in a space, for the servers that do not see one there: SQL Server and
+    /// MySQL compare "run " and "run" as equal, under a binary collation as well. No ledger can exist under such an
+    /// id, since the engine starts none. Asked for it, the server would answer with the other run, or delete it.
+    /// </summary>
+    public static bool EndsInIgnoredSpace(string flowId) => flowId is [.., ' '];
+
+    /// <summary>Refuses a ledger under an id that <see cref="EndsInIgnoredSpace"/>: it could never be found again.</summary>
+    public static void RefuseIgnoredSpace(string flowId, string providerName)
+    {
+        if (EndsInIgnoredSpace(flowId))
+            throw new ArgumentException($"A flow id cannot end in a space on {providerName}, which does not see one there: the id would be that of the run without it.", nameof(flowId));
+    }
+
+    /// <summary>A flow id as it may appear in a message: whoever starts or looks up a run chooses it.</summary>
+    public static string Quoted(string flowId) => $"'{DiagnosticText.EscapedExcerpt(flowId, DurableFlowOptions.MaxFlowIdLength)}'";
+
+    /// <summary>
     /// The host-start half of a relational store's table check (see
     /// <see cref="IFlowStateStoreStartupProbe"/>): runs <paramref name="check"/>, which reads the
-    /// catalog and runs no DDL, and lets only the store's own refusal of what it found through.
-    /// Refused by the first operation alone, a wrong table let every flow start return an id for a job
-    /// that could only end in the dead-letter queue.
+    /// catalog and runs no DDL, and lets only the store's own refusal of what it found through. If
+    /// only the first operation refused a wrong table, every flow start would return an id for a job
+    /// that can only end in the dead-letter queue.
     /// <para>
     /// A server that cannot be asked keeps no host from starting. <paramref name="limit"/> bounds the
     /// WAIT, and the check runs on a thread of its own: some clients resolve a name, connect or wait

@@ -12,6 +12,8 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\DurableFlowStoreShared.cs" Link="DurableFlowStoreShared.cs" />
+    <Compile Include="..\Shared\ExpiryIndexUpkeep.cs" Link="ExpiryIndexUpkeep.cs" />
+    <Compile Include="..\..\Shared\SqlServerFormerPrimary.cs" Link="SqlServerFormerPrimary.cs" />
     <Compile Include="..\..\Shared\SqlServerRelationVerifier.cs" Link="SqlServerRelationVerifier.cs" />
   </ItemGroup>
 

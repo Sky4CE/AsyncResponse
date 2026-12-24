@@ -20,11 +20,11 @@ internal static class NatsCorrelationIdExtractor
         if (headers is not null && headers.TryGetValue(headerName, out var headerValue) && !string.IsNullOrWhiteSpace(headerValue))
         {
             // NATS.Net encodes and decodes header values as ASCII by default (NatsOpts.HeaderEncoding),
-            // so a non-ASCII correlation id arrives with '?' in place of each non-ASCII character
-            // (our own publish) or UTF-8 byte (a producer that wrote UTF-8). Routing on that
-            // mangled value found no waiter and no registration, and the response was dropped while
-            // the real waiter timed out. When the header is exactly the mangled form of the body's
-            // id, the body's id is the real one; any other header still wins.
+            // so a non-ASCII correlation id arrives with '?' in place of each non-ASCII character (our
+            // own publish) or UTF-8 byte (a producer that wrote UTF-8). Routed on that mangled value,
+            // the response would find no waiter and no registration, and be dropped while the real
+            // waiter times out. When the header is exactly the mangled form of the body's id, the
+            // body's id is the real one; any other header still wins.
             if (headerValue.Contains('?')
                 && CorrelationIdJsonPaths.Extract(messageJson, options.CorrelationIdJsonPaths) is { } bodyId
                 && IsAsciiMangledForm(headerValue, bodyId))

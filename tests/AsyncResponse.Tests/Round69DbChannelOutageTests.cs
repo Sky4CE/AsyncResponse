@@ -419,11 +419,15 @@ public sealed class Round69DbChannelOutageTests
     {
         private readonly VirtualTimeProvider _clock = new();
 
-        public WatchedStore(Type channel)
+        public WatchedStore(Type channel, TimeSpan? heartbeatInterval = null, TimeSpan? heartbeatTimeout = null)
         {
             object options = channel == typeof(PostgreSqlAsyncResponseChannel) ? new PostgreSqlAsyncResponseChannelOptions()
                 : channel == typeof(SqlServerAsyncResponseChannel) ? new SqlServerAsyncResponseChannelOptions()
                 : new MongoDbAsyncResponseChannelOptions();
+            if (heartbeatInterval is not null)
+                options.GetType().GetProperty("SubscriberHeartbeatInterval")!.SetValue(options, heartbeatInterval);
+            if (heartbeatTimeout is not null)
+                options.GetType().GetProperty("SubscriberHeartbeatTimeout")!.SetValue(options, heartbeatTimeout);
             Watch = Activator.CreateInstance(
                 channel.Assembly.GetType("AsyncResponse.Channels.StoreOutageWatch", throwOnError: true)!,
                 options,
@@ -436,6 +440,9 @@ public sealed class Round69DbChannelOutageTests
         public long Now => _clock.GetTimestamp();
 
         public bool RowsMayHaveLapsed => (bool)Call("RowsMayHaveLapsed")!;
+
+        /// <summary>Whether somebody waits for time to pass here: a publish that a count of zero does not satisfy yet.</summary>
+        public bool IsWaitedOn => _clock.NextTimerDueAt is not null;
 
         public void Passes(double seconds) => _clock.Advance(TimeSpan.FromSeconds(seconds));
 

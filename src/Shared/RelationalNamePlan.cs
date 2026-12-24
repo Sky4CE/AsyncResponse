@@ -26,8 +26,8 @@ internal static class RelationalNamePlan
                 {
                     // BOTH spellings, not just one: the comparison folds case, so a collision can
                     // exist between names the operator's configuration shows as different
-                    // ("Messages" vs "messages"). Reporting a single spelling made that error read
-                    // as a false positive, with nothing pointing at the case-fold rule above.
+                    // ("Messages" vs "messages"). With a single spelling the error would read as a
+                    // false positive.
                     throw new InvalidOperationException(
                         $"{optionsName}: the {plan[i].Role} ('{plan[i].Name}') and the {plan[j].Role} ('{plan[j].Name}') resolve to " +
                         $"the same name — object names are compared case-insensitively" + guidance);
@@ -44,8 +44,8 @@ internal static class RelationalNamePlan
     /// existing object and silently creates nothing — and two derived names can collapse onto one
     /// another the same way.
     /// <para>
-    /// The single implementation of a rule that was previously copy-pasted across the channel and
-    /// transport stores, each with its own cap constant. Callers pass their provider's cap.
+    /// The one implementation of this rule for the channel and transport stores. Callers pass
+    /// their provider's cap.
     /// </para>
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">

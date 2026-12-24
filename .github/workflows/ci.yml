@@ -4,8 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Keep the focused Redis-compatible-server check on its weekly cadence in addition to pull requests
-  # and pushes to main. The other CI jobs skip this scheduled invocation.
+  # Weekly: the Redis-compatible servers again, and the server versions and the .NET 8 build that no other
+  # run covers (job `other-versions`). All other jobs skip it.
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:
@@ -27,7 +27,6 @@ concurrency:
 
 jobs:
   build-and-test:
-    # The weekly schedule exists only for the redis-compat matrix; skip the per-push jobs on it.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -67,10 +66,24 @@ jobs:
       - name: Release gate self-test
         run: bash scripts/tests/require-ci-success.test.sh
 
-      # The check of the packed packages below (and in publish.yml, right before the push), against
-      # packages that lost their sibling dependency or are pinned to another version.
+      # The check of the packed packages below (and in publish.yml, before the release), against packages
+      # that are missing, lost a framework or their sibling dependency, or are pinned to another version.
       - name: Package check self-test
         run: bash scripts/tests/verify-package-dependencies.test.sh
+
+      # What publish.yml does with the packages: ask nuget.org which of them it has and from which commit,
+      # then push. publish.yml itself runs only for a release, so its two scripts are tried here, against a
+      # stub feed: a push that failed half-way and is repeated, from the same commit and from another one.
+      - name: Published-version check self-test
+        run: bash scripts/tests/check-published-versions.test.sh
+
+      - name: Push self-test
+        run: bash scripts/tests/push-packages.test.sh
+
+      # Rules for the files in .github/workflows that a review misses easily: no foreign code next to a
+      # token that can write or next to the NuGet key, and nothing dropped from what a release waits for.
+      - name: Workflow rules self-test
+        run: bash scripts/tests/workflows.test.sh
 
       # Coverage runs through coverlet rather than MTP's `--coverage` flag or `dotnet-coverage`:
       # pre-instrumenting with `dotnet-coverage instrument` discards condition data, so the published
@@ -85,8 +98,15 @@ jobs:
 
       # MTP otherwise executes both target frameworks concurrently. On the 2-core hosted runner that
       # has repeatedly starved real-time durable-flow tests; keep the same coverage, one TFM at a time.
+      #
+      # This leg runs in a time zone with daylight saving. Every hosted runner is on UTC, where a local time
+      # taken for UTC changes nothing, so the tests of drivers that hand back local times need another zone.
+      # .NET takes a zone the runner does not know for UTC without a word, hence the first line.
       - name: Test (unit, net8.0)
+        env:
+          TZ: America/New_York
         run: |
+          [ -e "/usr/share/zoneinfo/$TZ" ] || { echo "::error::This runner does not know the time zone $TZ."; exit 1; }
           ./scripts/coverage-collect.sh \
             "${{ github.workspace }}/TestResults/unit-net8.0.cobertura.xml" \
             tests/AsyncResponse.Tests/bin/Release/net8.0 \
@@ -125,15 +145,16 @@ jobs:
 
       - name: Pack (validation only)
         # Solution-level pack: every non-src project sets IsPackable=false, so this packs exactly
-        # the shipped src/** packages without a hand-maintained list.
+        # the shipped src/** packages.
         run: dotnet pack AsyncResponse.slnx --configuration Release --no-build -o ./artifacts
 
       # The exact-version sibling pins (src/Directory.Build.targets) hang on a PRIVATE NuGet pack
       # target; an SDK that renames it packs open ">= x" ranges again, and nothing else notices —
       # a consumer's mixed install is then only a NU1608 restore WARNING. A package that lost its
-      # sibling dependency, or pins another version, would install without the Core it needs.
-      # Checked on every push, not first at release time.
-      - name: Verify sibling package dependencies are pinned
+      # sibling dependency, or pins another version, would install without the Core it needs. A project
+      # that is not listed in the solution is not packed at all. Checked on every push, not first at
+      # release time.
+      - name: Verify the packages
         run: bash scripts/verify-package-dependencies.sh ./artifacts
 
       - name: Upload packages as build artifacts
@@ -178,6 +199,28 @@ jobs:
         run: >
           dotnet test --project tests/AsyncResponse.Tests/AsyncResponse.Tests.csproj
           --configuration Release --framework net10.0
+
+  stress:
+    # The stress harness: 22 storms against the library's own seams, in process, that fail on a lost, crossed,
+    # duplicated or leaked response (docs/operations.md, Benchmarking and load testing). benchmarks.yml runs it
+    # too, for the charts. It is here as well because a release waits for this workflow, not for that one.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Run the stress harness
+        run: >
+          dotnet run -c Release --project benchmarks/AsyncResponse.Benchmarks --
+          stress --concurrency 256 --count 25000 --progress 5 --fanout 4 --timeout-count 2000 --timeout-ms 50
 
   aot-smoke:
     # The end-to-end proof behind the packages' IsAotCompatible=true claim: publish the smoke
@@ -307,7 +350,6 @@ jobs:
           path: ${{ github.workspace }}/TestResults/IntegrationAot
 
   integration-tests:
-    # The weekly schedule exists only for the redis-compat matrix; skip the per-push jobs on it.
     if: github.event_name != 'schedule'
     # One leg per batch. The suite already runs in batches in-process (each boots its own AppHost and
     # tears it down before the next), so a leg is just "run one of them" — selected by the trait every
@@ -446,27 +488,25 @@ jobs:
 
   redis-compat:
     # Validates that the Redis channel + transport (RESP via StackExchange.Redis) run unchanged on
-    # Redis-compatible servers. The profile boots only Valkey and the two Redis SUT variants, then
-    # runs the Redis channel + Streams transport tests. That keeps unrelated databases and brokers
-    # from turning this compatibility signal red.
+    # Redis-compatible servers and on the oldest Redis the docs support
+    # (docs/configuration.md#redis-compatible-servers): everything else here runs a current one. The
+    # profile boots only that server and the two Redis SUT variants, then runs the Redis channel +
+    # Streams transport tests. That keeps unrelated databases and brokers from turning this
+    # compatibility signal red.
     #
     # Only true drop-ins go here — servers whose image shares the redis `docker-entrypoint.sh` +
     # `*-server` launch contract that the Aspire Redis integration drives. Valkey qualifies. Dragonfly
     # and Garnet do NOT and are validated separately (see docs/configuration.md#redis-compatible-servers):
     # Dragonfly's RESP is compatible but its container entrypoint differs, so it is validated by direct
     # connection; Garnet has no stream commands, so it is a channel-only server.
-    # This focused matrix runs on each normal CI invocation and retains the weekly scheduled check,
-    # which adds the oldest Redis the docs support (docs/configuration.md#redis-compatible-servers):
-    # everything else here runs a current one. A CI run started by hand does the same.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include: >-
-          ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-          && '[{"server":"valkey","image":"valkey/valkey","tag":"8","registry":""},{"server":"redis-6.2","image":"library/redis","tag":"6.2","registry":""}]'
-          || '[{"server":"valkey","image":"valkey/valkey","tag":"8","registry":""}]') }}
+        include:
+          - { server: valkey, image: valkey/valkey, tag: "8" }
+          - { server: redis-6.2, image: library/redis, tag: "6.2" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -492,7 +532,6 @@ jobs:
           ASYNCRESPONSE_ITEST_PROFILE: redis-compat
           ASYNCRESPONSE_ITEST_REDIS_IMAGE: ${{ matrix.image }}
           ASYNCRESPONSE_ITEST_REDIS_TAG: ${{ matrix.tag }}
-          ASYNCRESPONSE_ITEST_REDIS_REGISTRY: ${{ matrix.registry }}
         run: |
           # The Redis classes of the brokers batch, by name rather than from a list: a new one was
           # left out of the list and never ran here. Both filters have to match (the other batches'
@@ -514,6 +553,82 @@ jobs:
           overwrite: true
           path: ${{ github.workspace }}/TestResults/Integration-${{ matrix.server }}
 
+  other-versions:
+    # Once a week, or by hand: what the docs promise and no other job tries. The other jobs start one version of
+    # each server but Redis, pinned by digest, and run the .NET 10 build of the packages against it. The tags
+    # below move with their line on purpose: a server release that breaks something shows within a week, and
+    # not in somebody's push. A release does not wait for this job (docs/operations.md#releasing).
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: other-versions (${{ matrix.leg }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The other jobs run RabbitMQ 3.13. 4.x counts deliveries differently (docs/transport-semantics.md).
+          - leg: rabbitmq-4
+            rabbitmq: "rabbitmq:4-management"
+            tests: --filter-class "*RabbitMq*"
+          - leg: mariadb-11
+            mysql: "mariadb:11"
+            tests: --filter-trait "batch=data" --filter-class "*Store*" --filter-class "*Schedule*"
+          # The packages' .NET 8 build, with the driver builds and the EF Core 8 that come with it.
+          - leg: net8.0
+            framework: net8.0
+            tests: >-
+              --filter-trait "batch=data" --filter-class "*ConformanceTests"
+              --filter-class "*Store*" --filter-class "*Schedule*"
+          - leg: net8.0-transports
+            framework: net8.0
+            tests: --filter-class "*TransportConformanceTests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Read by the AppHost and, at build time, by the test projects. Empty means "as in every other job".
+      ASYNCRESPONSE_ITEST_RABBITMQ_IMAGE: ${{ matrix.rabbitmq }}
+      ASYNCRESPONSE_ITEST_MYSQL_IMAGE: ${{ matrix.mysql }}
+      ASYNCRESPONSE_ITEST_TFM: ${{ matrix.framework }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Reclaim hosted runner disk
+        # As in the integration-tests job.
+        run: sudo rm -rf /usr/local/lib/android /usr/share/swift /usr/local/.ghcup
+
+      - name: Verify Docker
+        run: docker version
+
+      - name: Restore
+        run: dotnet restore tests/AsyncResponse.IntegrationTests/AsyncResponse.IntegrationTests.csproj
+
+      - name: Build
+        run: dotnet build tests/AsyncResponse.IntegrationTests/AsyncResponse.IntegrationTests.csproj --configuration Release --no-restore
+
+      - name: Test (${{ matrix.leg }})
+        # Classes are found by name, as in the redis-compat job; scripts/tests/workflows.test.sh fails when
+        # these filters miss a class that uses RabbitMQ or MySQL.
+        run: |
+          dotnet test --project tests/AsyncResponse.IntegrationTests/AsyncResponse.IntegrationTests.csproj \
+            --configuration Release --no-build \
+            ${{ matrix.tests }} \
+            --report-trx \
+            --results-directory "${{ github.workspace }}/TestResults/Integration-${{ matrix.leg }}"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          retention-days: 14
+          name: integration-test-results-${{ matrix.leg }}
+          overwrite: true
+          path: ${{ github.workspace }}/TestResults/Integration-${{ matrix.leg }}
+
   coverage:
     # Merges the unit and integration cobertura reports into the published coverage report and the
     # two README badges. Depends on both suites, so a red build never republishes a number.
@@ -521,21 +636,6 @@ jobs:
     needs: [build-and-test, integration-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Only this job writes; the workflow default stays contents: read.
-    permissions:
-      contents: write
-    # Shared with the benchmark and load-test workflows: all three commit to gh-pages, and
-    # concurrent pushes to the same branch fail on a non-fast-forward. Only a main push publishes,
-    # so only it joins the shared group. `queue: max` lets everybody wait: by default a group keeps
-    # ONE waiting entry and cancels it when another arrives, so a benchmark or load-test run could
-    # evict this job — which ends the CI run as "cancelled", and publish.yml releases only a commit
-    # whose CI run is green. All three workflows set it: whoever arrives without it would cancel. This
-    # job waits for one benchmark and one load-test run at most: each of those two workflows runs one
-    # push at a time and drops the superseded ones in a group of its own.
-    concurrency:
-      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'benchmark-publish' || format('coverage-{0}', github.run_id) }}
-      cancel-in-progress: false
-      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -575,10 +675,38 @@ jobs:
           overwrite: true
           path: coverage-report
 
-      # Pull requests (including forks, which have no write token) stop at the artifact and the job
-      # summary above. Only main republishes what the README badges read.
+  publish-coverage:
+    # Puts the report on gh-pages, where the README badges read it. Pull requests (including forks, which have
+    # no write token) stop at the artifact and the job summary above.
+    #
+    # The one job here whose token can write, and the checkout keeps that token for the push below. So nothing
+    # runs in it but git and the two actions; the tools that test, measure and render stay in the jobs above.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # Shared with the publishing jobs of the benchmark and load-test workflows: all three commit to
+    # gh-pages, and concurrent pushes to the same branch fail on a non-fast-forward. `queue: max` lets
+    # everybody wait: by default a group keeps ONE waiting entry and cancels it when another arrives, so
+    # one of the other two could evict this job — which ends the CI run as "cancelled", and publish.yml
+    # releases only a commit whose CI run is green. All three workflows set it: whoever arrives without it
+    # would cancel.
+    concurrency:
+      group: benchmark-publish
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-report
+          path: coverage-report
+
       - name: Publish to gh-pages
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com

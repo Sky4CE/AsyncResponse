@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using NpgsqlTypes;
+using System.Security.Cryptography;
 using System.Text;
 
 using AsyncResponse.Internal;
@@ -32,15 +33,15 @@ internal sealed class PostgreSqlChannelSql
     private readonly NpgsqlDataSource _dataSource;
     private readonly PostgreSqlAsyncResponseChannelOptions _options;
     private readonly ILogger<PostgreSqlChannelSql>? _logger;
-    private readonly SemaphoreSlim _ensureGate = new(1, 1);
+    private readonly FirstUseGate _ensureGate = new();
     private readonly PostgreSqlDdlGuard _ddl;
+    private readonly PostgreSqlFormerPrimary _formerPrimary;
     private bool _created;
     private readonly long _schemaLockKey;
     private readonly long _tableLockKey;
     private long _lastRecoveryPruneTicks;
     private long _lastMessagePruneTicks;
     private long _lastSubscriberPruneTicks;
-    private long _lastPoolClear;
 
     public PostgreSqlChannelSql(
         NpgsqlDataSource dataSource,
@@ -52,6 +53,7 @@ internal sealed class PostgreSqlChannelSql
         _dataSource = dataSource is NpgsqlMultiHostDataSource hosts
             ? hosts.WithTargetSession(TargetSessionAttributes.Primary)
             : dataSource;
+        _formerPrimary = new PostgreSqlFormerPrimary(_dataSource);
         _options = options.Value;
         _logger = logger;
         _options.Validate();
@@ -90,6 +92,10 @@ internal sealed class PostgreSqlChannelSql
         set => _ddl.Clock = value;
     }
 
+    /// <summary>
+    /// Does the first use's work once: creates what the schema lacks, or checks one that is managed by hand.
+    /// Whoever comes meanwhile waits for the same attempt and shares its failure (see <see cref="FirstUseGate"/>).
+    /// </summary>
     public async Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
     {
         if (_created)
@@ -97,168 +103,164 @@ internal sealed class PostgreSqlChannelSql
 
         if (!_options.AutoCreateSchema)
         {
-            // Manually managed schemas get a one-time validation instead of DDL: 1.0.0 added
-            // acked_seq and its sequence, which waiter registration and delivery claims require
-            // unconditionally — without this check an un-migrated schema fails later with a raw
-            // "column does not exist" mid-operation instead of an actionable startup error
-            // carrying the exact migration.
-            await ValidateManagedSchemaAsync(cancellationToken).ConfigureAwait(false);
+            // A schema that is managed by hand is checked instead. Without that, one that lacks a table, a
+            // column or the sequence fails in the middle of some operation with PostgreSQL's own "does not
+            // exist"; the check names what is missing and the statements that add it.
+            await _ensureGate.RunAsync(
+                () => _created,
+                token => OnConnectionAsync(connection => ValidateManagedSchemaAsync(connection, token), token),
+                cancellationToken).ConfigureAwait(false);
             return;
         }
 
         ThrowIfDdlBackingOff();
-        await _ensureGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _ensureGate.RunAsync(
+            () => _created,
+            token =>
+            {
+                // Again under the gate: a caller that came here just as another attempt failed, and
+                // latched the retry-after window, fails as well instead of starting the next one.
+                ThrowIfDdlBackingOff();
+                return OnConnectionAsync(connection => EnsureCreatedCoreAsync(connection, token), token);
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task EnsureCreatedCoreAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        // The ordinary start: nothing is missing, and the catalog alone says so. The script below
+        // would find nothing to do either, but only once it had the lock every starting host
+        // queues for, and only for a role that may create: PostgreSQL asks for that right before
+        // it looks whether IF NOT EXISTS finds the object there.
+        var found = await ReadObjectsAsync(connection, cancellationToken).ConfigureAwait(false);
+        if (found.IsComplete && (await ReadTableWorkAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false)).Length == 0)
+        {
+            await VerifyRelationsAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false);
+            _created = true;
+            return;
+        }
+
+        // Alters and builds only what the catalog shows missing. ALTER TABLE … ADD COLUMN IF NOT EXISTS
+        // takes its ACCESS EXCLUSIVE lock, and CREATE INDEX IF NOT EXISTS its SHARE lock, BEFORE it
+        // finds the object there. While such a statement waits behind another holder (pg_dump, an
+        // idle-in-transaction reader, an anti-wraparound vacuum), every later statement on the table,
+        // from every host, queues behind it. So every DDL transaction also bounds its lock waits, the
+        // advisory key's first, with a lock_timeout (see PostgreSqlDdlGuard).
         try
         {
-            if (_created)
-                return;
-
-            // Again under the gate: a caller that queued behind the attempt that just failed —
-            // and latched the retry-after window — fails here instead of starting the next one.
-            ThrowIfDdlBackingOff();
-
-            await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-
-            // The ordinary start: nothing is missing, and the catalog alone says so. The script below
-            // would find nothing to do either, but only once it had the lock every starting host
-            // queues for, and only for a role that may create: PostgreSQL asks for that right before
-            // it looks whether IF NOT EXISTS finds the object there.
-            var found = await ReadObjectsAsync(connection, cancellationToken).ConfigureAwait(false);
-            if (found.IsComplete && (await ReadTableWorkAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false)).Length == 0)
+            // 1. The schema-shared DDL, under the schema's advisory key (shared with the
+            //    transport and durable-flow stores): creates only, none of which locks a table
+            //    that already exists. Serializes creation across processes — CREATE ... IF NOT
+            //    EXISTS is not atomic against a concurrent create of the same object: two
+            //    instances starting together both pass the existence check and collide on the
+            //    system catalog ("duplicate key ... pg_type_typname_nsp_index").
+            await using (var transaction = await PostgreSqlDdlGuard.BeginLockedTransactionAsync(connection, _schemaLockKey, cancellationToken).ConfigureAwait(false))
             {
-                await VerifyRelationsAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false);
-                _created = true;
-                return;
-            }
-
-            // The transport's round-43 hardening (PostgreSqlDdlGuard), applied here. Every DDL
-            // transaction bounds its lock waits — the advisory key's first — with a lock_timeout:
-            // ALTER TABLE … ADD COLUMN IF NOT EXISTS takes its ACCESS EXCLUSIVE lock, and CREATE
-            // INDEX IF NOT EXISTS its SHARE lock, BEFORE finding the object present, so on every
-            // process start they queued behind any conflicting holder (pg_dump, an idle-in-
-            // transaction reader, an anti-wraparound vacuum) with every statement on the table,
-            // from every host, queued behind them until the 30 s command timeout — and the next
-            // operation did it again. Only what the catalog shows missing is altered or built now.
-            try
-            {
-                // 1. The schema-shared DDL, under the schema's advisory key (shared with the
-                //    transport and durable-flow stores): creates only, none of which locks a table
-                //    that already exists. Serializes creation across processes — CREATE ... IF NOT
-                //    EXISTS is not atomic against a concurrent create of the same object: two
-                //    instances starting together both pass the existence check and collide on the
-                //    system catalog ("duplicate key ... pg_type_typname_nsp_index").
-                await using (var transaction = await PostgreSqlDdlGuard.BeginLockedTransactionAsync(connection, _schemaLockKey, cancellationToken).ConfigureAwait(false))
+                // CREATE SCHEMA takes a right on the whole database, which a role that may create in
+                // its own schema often lacks, so it is sent only when there is no such schema.
+                var createSchema = await SchemaExistsAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+                    ? string.Empty
+                    : $"CREATE SCHEMA IF NOT EXISTS {Schema};";
+                await using (var command = connection.CreateCommand())
                 {
-                    // CREATE SCHEMA takes a right on the whole database, which a role that may create in
-                    // its own schema often lacks, so it is sent only when there is no such schema.
-                    var createSchema = await SchemaExistsAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
-                        ? string.Empty
-                        : $"CREATE SCHEMA IF NOT EXISTS {Schema};";
-                    await using (var command = connection.CreateCommand())
-                    {
-                        command.Transaction = transaction;
-                        command.CommandText =
-                            $"""
-                            {createSchema}
-                            CREATE TABLE IF NOT EXISTS {RecoveryTable} (
-                                correlation_id text NOT NULL,
-                                registration_id uuid NOT NULL,
-                                state_json text NOT NULL,
-                                expires_at timestamptz NOT NULL,
-                                registered_at timestamptz NOT NULL DEFAULT now(),
-                                PRIMARY KEY (correlation_id, registration_id)
-                            );
+                    command.Transaction = transaction;
+                    command.CommandText =
+                        $"""
+                        {createSchema}
+                        CREATE TABLE IF NOT EXISTS {RecoveryTable} (
+                            correlation_id text NOT NULL,
+                            registration_id uuid NOT NULL,
+                            state_json text NOT NULL,
+                            expires_at timestamptz NOT NULL,
+                            registered_at timestamptz NOT NULL DEFAULT now(),
+                            PRIMARY KEY (correlation_id, registration_id)
+                        );
 
-                            CREATE TABLE IF NOT EXISTS {MessageTable} (
-                                id uuid PRIMARY KEY,
-                                correlation_id text NOT NULL,
-                                envelope_json text NOT NULL,
-                                created_at timestamptz NOT NULL DEFAULT now(),
-                                expires_at timestamptz NOT NULL,
-                                acked_at timestamptz NULL,
-                                acked_seq bigint NULL,
-                                recovery_claimed boolean NOT NULL DEFAULT false
-                            );
-                            CREATE SEQUENCE IF NOT EXISTS {AckSequence} AS bigint;
+                        CREATE TABLE IF NOT EXISTS {MessageTable} (
+                            id uuid PRIMARY KEY,
+                            correlation_id text NOT NULL,
+                            envelope_json text NOT NULL,
+                            created_at timestamptz NOT NULL DEFAULT now(),
+                            expires_at timestamptz NOT NULL,
+                            acked_at timestamptz NULL,
+                            acked_seq bigint NULL,
+                            recovery_claimed boolean NOT NULL DEFAULT false
+                        );
+                        CREATE SEQUENCE IF NOT EXISTS {AckSequence} AS bigint;
 
-                            CREATE TABLE IF NOT EXISTS {SubscriberTable} (
-                                correlation_id text NOT NULL,
-                                registration_id uuid NOT NULL,
-                                instance_id text NOT NULL,
-                                expires_at timestamptz NOT NULL,
-                                PRIMARY KEY (correlation_id, registration_id)
-                            );
-                            """;
-                        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                    }
-
-                    var work = await ReadTableWorkAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-                    if (work.Length == 0)
-                    {
-                        await VerifyRelationsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-                        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-                        _created = true;
-                        return;
-                    }
-
-                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                        CREATE TABLE IF NOT EXISTS {SubscriberTable} (
+                            correlation_id text NOT NULL,
+                            registration_id uuid NOT NULL,
+                            instance_id text NOT NULL,
+                            expires_at timestamptz NOT NULL,
+                            PRIMARY KEY (correlation_id, registration_id)
+                        );
+                        """;
+                    await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
 
-                // 2. The table work — columns an older build's table lacks, the one-time jsonb
-                //    rewrite, index builds on existing tables — in a transaction of its own under a
-                //    key scoped to this channel's tables: a rewrite held for up to an hour under the
-                //    schema-wide key would stop every host starting meanwhile from initializing ANY
-                //    AsyncResponse store on the schema. Re-read under the key: another host may have
-                //    done the work while this one waited for it.
-                await using (var transaction = await PostgreSqlDdlGuard.BeginLockedTransactionAsync(connection, _tableLockKey, cancellationToken).ConfigureAwait(false))
+                var work = await ReadTableWorkAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+                if (work.Length == 0)
                 {
-                    var work = await ReadTableWorkAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-                    if (work.Length > 0)
-                        await _ddl.ExecuteLongRunningAsync(work, connection, transaction, cancellationToken).ConfigureAwait(false);
-
-                    // Options-level ValidateNamePlan keeps THIS component's names distinct, but the
-                    // channel can share a schema with the transport and durable-flow stores (and
-                    // unrelated objects), whose derived names it cannot see — and IF NOT EXISTS also
-                    // accepts a same-name index with the WRONG definition. Verify against the
-                    // catalog, in the DDL transaction, that every relation actually IS what the DDL
-                    // intended, definitions included.
                     await VerifyRelationsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                     _created = true;
+                    return;
                 }
+
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.WrongObjectType or PostgresErrorCodes.UndefinedColumn)
+
+            // 2. The table work — columns an older build's table lacks, the one-time jsonb
+            //    rewrite, index builds on existing tables — in a transaction of its own under a
+            //    key scoped to this channel's tables: a rewrite held for up to an hour under the
+            //    schema-wide key would stop every host starting meanwhile from initializing ANY
+            //    AsyncResponse store on the schema. Re-read under the key: another host may have
+            //    done the work while this one waited for it.
+            await using (var transaction = await PostgreSqlDdlGuard.BeginLockedTransactionAsync(connection, _tableLockKey, cancellationToken).ConfigureAwait(false))
             {
-                // E.g. CREATE INDEX ... ON a name that is really another component's index:
-                // IF NOT EXISTS skipped the table create, and the dependent statement then hits
-                // the wrong relation kind — surface the namespace collision instead of the raw
-                // "cannot open relation".
-                throw new InvalidOperationException(PostgreSqlRelationVerifier.DdlCollisionMessage("channel", _options.SchemaName), ex);
-            }
-            catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.InsufficientPrivilege)
-            {
-                // PostgreSQL names only the first right it missed ("permission denied for schema …").
-                throw new InvalidOperationException(
-                    found.AbsentTables.Count > 0
-                        ? $"The PostgreSQL channel tables {string.Join(", ", found.AbsentTables)} do not exist, and this role may not create them. " +
-                          "Run the script in docs/postgresql.md, section 'Creating the channel tables yourself', or give the role the rights a first " +
-                          "start needs (section 'Rights of the runtime role')."
-                        : $"The PostgreSQL channel schema '{_options.SchemaName}' lacks columns, indexes or the sequence this version needs, and this role " +
-                          "may not add them. Run the statements in docs/postgresql.md, section 'Upgrading a manually managed schema', or give the role the " +
-                          "rights an upgrade needs (section 'Rights of the runtime role').",
-                    ex);
-            }
-            catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.LockNotAvailable)
-            {
-                // A lock wait lost anywhere in the DDL — the advisory key's included — latches the
-                // retry-after window (a failed table-work step latched it already).
-                _ddl.BackOff(ex);
-                throw;
+                var work = await ReadTableWorkAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+                if (work.Length > 0)
+                    await _ddl.ExecuteLongRunningAsync(work, connection, transaction, cancellationToken).ConfigureAwait(false);
+
+                // Options-level ValidateNamePlan keeps THIS component's names distinct, but the
+                // channel can share a schema with the transport and durable-flow stores (and
+                // unrelated objects), whose derived names it cannot see — and IF NOT EXISTS also
+                // accepts a same-name index with the WRONG definition. Verify against the
+                // catalog, in the DDL transaction, that every relation actually IS what the DDL
+                // intended, definitions included.
+                await VerifyRelationsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                _created = true;
             }
         }
-        finally
+        catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.WrongObjectType or PostgresErrorCodes.UndefinedColumn)
         {
-            _ensureGate.Release();
+            // E.g. CREATE INDEX ... ON a name that is really another component's index:
+            // IF NOT EXISTS skipped the table create, and the dependent statement then hits
+            // the wrong relation kind — surface the namespace collision instead of the raw
+            // "cannot open relation".
+            throw new InvalidOperationException(PostgreSqlRelationVerifier.DdlCollisionMessage("channel", _options.SchemaName), ex);
+        }
+        catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.InsufficientPrivilege)
+        {
+            // PostgreSQL names only the first right it missed ("permission denied for schema …").
+            throw new InvalidOperationException(
+                found.AbsentTables.Count > 0
+                    ? $"The PostgreSQL channel tables {string.Join(", ", found.AbsentTables)} do not exist, and this role may not create them. " +
+                      "Run the script in docs/postgresql.md, section 'Creating the channel tables yourself', or give the role the rights a first " +
+                      "start needs (section 'Rights of the runtime role')."
+                    : $"The PostgreSQL channel schema '{_options.SchemaName}' lacks columns, indexes or the sequence this version needs, and this role " +
+                      "may not add them. Run the statements in docs/postgresql.md, section 'Upgrading a manually managed schema', or give the role the " +
+                      "rights an upgrade needs (section 'Rights of the runtime role').",
+                ex);
+        }
+        catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.LockNotAvailable)
+        {
+            // A lock wait lost anywhere in the DDL — the advisory key's included — latches the
+            // retry-after window (a failed table-work step latched it already).
+            _ddl.BackOff(ex);
+            throw;
         }
     }
 
@@ -297,14 +299,13 @@ internal sealed class PostgreSqlChannelSql
     /// <summary>
     /// Looks the channel's tables, the <c>acked_seq</c> column and the ack sequence up, without a lock.
     /// In <c>pg_catalog</c>, like the verification: <c>information_schema</c> shows a role only the
-    /// columns it has a right on, so a forgotten GRANT read as a column that is missing.
+    /// columns it has a right on, so a forgotten GRANT would look like a missing column.
     /// </summary>
     private async Task<FoundObjects> ReadObjectsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        // relkind = 'S' precisely: to_regclass matches ANY relation, so a table sharing the
-        // sequence's name (the pre-fix truncation collision) passed validation and failed at
-        // the first nextval instead.
+        // relkind = 'S' precisely: to_regclass matches ANY relation, so a table that has the sequence's
+        // name would pass this check and fail at the first nextval instead.
         command.CommandText =
             """
             SELECT
@@ -337,19 +338,18 @@ internal sealed class PostgreSqlChannelSql
     }
 
     /// <summary>
-    /// The table work the auto-create DDL still owes, as one script (empty when there is none):
-    /// the two message-table columns an older build's table lacks, the one-time jsonb → text
-    /// conversion of the two document columns, and the indexes that do not exist yet. Each is
-    /// included only when the catalog shows it missing — the statements take their table lock
-    /// before any IF NOT EXISTS check, so the old unconditional script locked every table on every
-    /// process start.
+    /// The table work the auto-create DDL still owes, as one script (empty when there is none): the two
+    /// message-table columns an older build's table lacks, the one-time jsonb → text conversion of the
+    /// two document columns, and the indexes that do not exist yet. Each is included only when the
+    /// catalog shows it missing: the statements take their table lock before any IF NOT EXISTS check,
+    /// so a script with all of them would lock every table on every process start.
     /// </summary>
     /// <remarks>
-    /// jsonb REJECTS the \u0000 escape that System.Text.Json emits for U+0000 (SQLSTATE 22P05), so
-    /// any payload, exception message, propagated context value or callback argument containing a
-    /// NUL was unpublishable on PostgreSQL alone while every other channel delivered it. Nothing here
-    /// ever queries INSIDE the document — both columns are read back with ::text — so text costs
-    /// nothing and accepts the whole contract.
+    /// jsonb REJECTS the \u0000 escape that System.Text.Json emits for U+0000 (SQLSTATE 22P05). In a
+    /// jsonb column, a payload, exception message, propagated context value or callback argument with a
+    /// NUL in it could not be published, on PostgreSQL alone of all channels. Nothing here ever queries
+    /// INSIDE the document (both columns are read back with ::text), so text costs nothing and accepts
+    /// the whole contract.
     /// </remarks>
     private async Task<string> ReadTableWorkAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, CancellationToken cancellationToken)
     {
@@ -460,51 +460,38 @@ internal sealed class PostgreSqlChannelSql
             cancellationToken);
 
 
-    private async Task ValidateManagedSchemaAsync(CancellationToken cancellationToken)
+    private async Task ValidateManagedSchemaAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
-        await _ensureGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        var found = await ReadObjectsAsync(connection, cancellationToken).ConfigureAwait(false);
+        // Before the upgrade message below: the schema was not created yet (or only in part),
+        // and that message's ALTER TABLE cannot run on a table that does not exist.
+        if (found.AbsentTables.Count > 0)
         {
-            if (_created)
-                return;
-
-            await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            var found = await ReadObjectsAsync(connection, cancellationToken).ConfigureAwait(false);
-            // Before the upgrade message below: the schema was not created yet (or only in part),
-            // and that message's ALTER TABLE cannot run on a table that does not exist.
-            if (found.AbsentTables.Count > 0)
-            {
-                throw new InvalidOperationException(
-                    "The PostgreSQL channel schema is managed manually (AutoCreateSchema = false), but these channel tables do not exist: " +
-                    $"{string.Join(", ", found.AbsentTables)}. Create the channel's tables, sequence and indexes with the script in " +
-                    "docs/postgresql.md, section 'Creating the channel tables yourself'. The next channel operation checks again.");
-            }
-
-            if (!found.IsComplete)
-            {
-                var (hasColumn, hasSequence) = (found.HasAckedSeq, found.HasAckSequence);
-                throw new InvalidOperationException(
-                    $"The PostgreSQL channel schema is managed manually (AutoCreateSchema = false) but is missing " +
-                    $"objects this version requires: " +
-                    $"{(hasColumn ? "" : $"column {MessageTable}.acked_seq")}{(!hasColumn && !hasSequence ? " and " : "")}{(hasSequence ? "" : $"sequence {AckSequence}")}. " +
-                    $"Apply the migration and restart: " +
-                    $"ALTER TABLE {MessageTable} ADD COLUMN IF NOT EXISTS acked_seq bigint NULL; " +
-                    $"CREATE SEQUENCE IF NOT EXISTS {AckSequence} AS bigint; " +
-                    "See docs/postgresql.md, section 'Upgrading a manually managed schema'.");
-            }
-
-            // Full relation verification on the managed path too (transport/flow-store parity):
-            // an operator-provisioned table with the wrong shape — a nondeterministic
-            // correlation_id collation above all — previously passed startup here and
-            // misrouted silently at runtime, which is exactly what verification exists to catch.
-            await VerifyRelationsAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false);
-
-            _created = true;
+            throw new InvalidOperationException(
+                "The PostgreSQL channel schema is managed manually (AutoCreateSchema = false), but these channel tables do not exist: " +
+                $"{string.Join(", ", found.AbsentTables)}. Create the channel's tables, sequence and indexes with the script in " +
+                "docs/postgresql.md, section 'Creating the channel tables yourself'. The next channel operation checks again.");
         }
-        finally
+
+        if (!found.IsComplete)
         {
-            _ensureGate.Release();
+            var (hasColumn, hasSequence) = (found.HasAckedSeq, found.HasAckSequence);
+            throw new InvalidOperationException(
+                $"The PostgreSQL channel schema is managed manually (AutoCreateSchema = false) but is missing " +
+                $"objects this version requires: " +
+                $"{(hasColumn ? "" : $"column {MessageTable}.acked_seq")}{(!hasColumn && !hasSequence ? " and " : "")}{(hasSequence ? "" : $"sequence {AckSequence}")}. " +
+                $"Apply the migration and restart: " +
+                $"ALTER TABLE {MessageTable} ADD COLUMN IF NOT EXISTS acked_seq bigint NULL; " +
+                $"CREATE SEQUENCE IF NOT EXISTS {AckSequence} AS bigint; " +
+                "See docs/postgresql.md, section 'Upgrading a manually managed schema'.");
         }
+
+        // Full relation verification on the managed path too, as in the transport and the flow stores:
+        // a hand-made table with the wrong shape (a nondeterministic correlation_id collation above
+        // all) would otherwise pass startup here and misroute silently at run time.
+        await VerifyRelationsAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false);
+
+        _created = true;
     }
 
     public async Task SaveRecoveryStateAsync(string correlationId, RecoveryState state, TimeSpan ttl, CancellationToken cancellationToken)
@@ -513,22 +500,26 @@ internal sealed class PostgreSqlChannelSql
         if (ShouldPrune(ref _lastRecoveryPruneTicks))
             await PruneExpiredRecoveryAsync(cancellationToken).ConfigureAwait(false);
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText =
-            $"""
-            INSERT INTO {RecoveryTable} (correlation_id, registration_id, state_json, expires_at, registered_at)
-            VALUES (@correlation_id, @registration_id, @state_json, now() + @ttl, now())
-            ON CONFLICT (correlation_id, registration_id)
-            DO UPDATE SET state_json = EXCLUDED.state_json,
-                          expires_at = EXCLUDED.expires_at,
-                          registered_at = EXCLUDED.registered_at;
-            """;
-        command.Parameters.AddWithValue("correlation_id", correlationId);
-        command.Parameters.AddWithValue("registration_id", state.RegistrationId);
-        command.Parameters.Add("state_json", NpgsqlDbType.Text).Value = AsyncResponseJson.Serialize(state);
-        command.Parameters.AddWithValue("ttl", ttl);
-        await ExecuteWaiterWriteAsync(command, cancellationToken).ConfigureAwait(false);
+        await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText =
+                    $"""
+                    INSERT INTO {RecoveryTable} (correlation_id, registration_id, state_json, expires_at, registered_at)
+                    VALUES (@correlation_id, @registration_id, @state_json, now() + @ttl, now())
+                    ON CONFLICT (correlation_id, registration_id)
+                    DO UPDATE SET state_json = EXCLUDED.state_json,
+                                  expires_at = EXCLUDED.expires_at,
+                                  registered_at = EXCLUDED.registered_at;
+                    """;
+                command.Parameters.AddWithValue("correlation_id", correlationId);
+                command.Parameters.AddWithValue("registration_id", state.RegistrationId);
+                command.Parameters.Add("state_json", NpgsqlDbType.Text).Value = AsyncResponseJson.Serialize(state);
+                command.Parameters.AddWithValue("ttl", ttl);
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<string>> LoadRecoveryStatesAsync(string correlationId, CancellationToken cancellationToken)
@@ -537,33 +528,65 @@ internal sealed class PostgreSqlChannelSql
         if (ShouldPrune(ref _lastRecoveryPruneTicks))
             await PruneExpiredRecoveryAsync(cancellationToken).ConfigureAwait(false);
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText =
-            $"""
-            SELECT state_json::text
-            FROM {RecoveryTable}
-            WHERE correlation_id = @correlation_id AND expires_at > now()
-            ORDER BY registered_at;
-            """;
-        command.Parameters.AddWithValue("correlation_id", correlationId);
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText =
+                    $"""
+                    SELECT state_json::text
+                    FROM {RecoveryTable}
+                    WHERE correlation_id = @correlation_id AND expires_at > now()
+                    ORDER BY registered_at;
+                    {PostgreSqlFormerPrimary.IsReadOnlySql}
+                    """;
+                command.Parameters.AddWithValue("correlation_id", correlationId);
 
-        var states = new List<string>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            states.Add(reader.GetString(0));
-        return states;
+                var states = new List<string>();
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    states.Add(reader.GetString(0));
+
+                // Also when there are some: a wait that registered last may be the one that is missing.
+                await EnsureThePrimaryAnsweredAsync(reader, "Which waits are registered", cancellationToken).ConfigureAwait(false);
+                return states;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<bool> DeleteRecoveryStateAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken)
+    public Task<bool> DeleteRecoveryStateAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken)
+        => DeleteRowAsync(RecoveryTable, correlationId, registrationId, cancellationToken);
+
+    /// <summary>
+    /// Deletes the row of one wait from <paramref name="table"/> and says whether it was there. Nobody repeats such a
+    /// delete, and a registration that stays is reported as stuck until it expires, seven days later by default. So
+    /// one that a former primary has refused is run once more here: the pool is empty by then, and the next connection
+    /// leads to where the server's name does. PostgreSQL refuses the statement as such, whether or not the row is
+    /// there, so a "no" always comes from a server that takes writes.
+    /// </summary>
+    private async Task<bool> DeleteRowAsync(string table, string correlationId, Guid registrationId, CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"DELETE FROM {RecoveryTable} WHERE correlation_id = @correlation_id AND registration_id = @registration_id;";
-        command.Parameters.AddWithValue("correlation_id", correlationId);
-        command.Parameters.AddWithValue("registration_id", registrationId);
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+        try
+        {
+            return await DeleteAsync().ConfigureAwait(false);
+        }
+        catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.ReadOnlySqlTransaction)
+        {
+            return await DeleteAsync().ConfigureAwait(false);
+        }
+
+        Task<bool> DeleteAsync()
+            => OnConnectionAsync(
+                async connection =>
+                {
+                    await using var command = connection.CreateCommand();
+                    command.CommandText = $"DELETE FROM {table} WHERE correlation_id = @correlation_id AND registration_id = @registration_id;";
+                    command.Parameters.AddWithValue("correlation_id", correlationId);
+                    command.Parameters.AddWithValue("registration_id", registrationId);
+                    return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+                },
+                cancellationToken);
     }
 
     public async IAsyncEnumerable<string> ScanRecoveryStateJsonAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
@@ -571,6 +594,8 @@ internal sealed class PostgreSqlChannelSql
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         await PruneExpiredRecoveryAsync(cancellationToken).ConfigureAwait(false);
 
+        // Not in OnConnectionAsync, which an iterator cannot use. A former primary refuses no read; the
+        // prune in front of this one is a write and has left it.
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText =
@@ -588,11 +613,11 @@ internal sealed class PostgreSqlChannelSql
     /// <summary>
     /// Inserts a response envelope row and notifies listeners. The caller supplies the message id so
     /// the insert is idempotent under retry (<c>ON CONFLICT DO NOTHING</c>); the NOTIFY still fires so
-    /// a retried publish never strands an active waiter. Returns the same-process fast-path
-    /// message carrying the row's server-stamped <c>created_at</c> — and, on a duplicate, the
-    /// ORIGINAL row's settlement columns, so the fast path compares against subscription
-    /// watermarks exactly as the sweep does (a fabricated null <c>acked_at</c> replayed an
-    /// already-consumed response to a waiter registered after the ack).
+    /// a retried publish never strands an active waiter. Returns the same-process fast-path message
+    /// with the row's server-stamped <c>created_at</c> and, on a duplicate, the ORIGINAL row's
+    /// settlement columns, so the fast path compares against subscription watermarks exactly as the
+    /// sweep does. With a null <c>acked_at</c> in their place, a waiter that registered after the ack
+    /// would be given the consumed response again.
     /// </summary>
     public Task<PostgreSqlChannelMessage> InsertMessageAsync(Guid id, string correlationId, string envelopeJson, TimeSpan retention, CancellationToken cancellationToken)
         => AsyncResponseRetry.ExecuteAsync(
@@ -609,77 +634,75 @@ internal sealed class PostgreSqlChannelSql
         if (ShouldPrune(ref _lastMessagePruneTicks))
             await PruneExpiredMessagesAsync(cancellationToken).ConfigureAwait(false);
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        // Single statement: the final SELECT both fires the NOTIFY exactly once and returns the
-        // fresh row's server-stamped created_at via RETURNING — NULL when the idempotent insert
-        // hit a duplicate, which the separate lookup below resolves.
-        //
-        // created_at is clock_timestamp(), not the column's now() default: now() is the start of
-        // the implicit transaction, which the server opens on the statement's text — before the
-        // parameters, the envelope among them, have finished uploading. A large envelope on a slow
-        // link was therefore stamped seconds before it could commit, and became visible BEHIND the
-        // sweep cursor of a waiter that had meanwhile read a later row. expires_at counts from the
-        // same clock, so the upload does not shorten the retention.
-        command.CommandText =
-            $"""
-            WITH inserted AS (
-                INSERT INTO {MessageTable} (id, correlation_id, envelope_json, created_at, expires_at)
-                VALUES (@id, @correlation_id, @envelope_json, clock_timestamp(), clock_timestamp() + @retention)
-                ON CONFLICT (id) DO NOTHING
-                RETURNING created_at
-            )
-            SELECT (SELECT created_at FROM inserted) AS created_at,
-                   pg_notify(@channel, @payload);
-            """;
-        command.Parameters.AddWithValue("id", id);
-        command.Parameters.AddWithValue("correlation_id", correlationId);
-        command.Parameters.Add("envelope_json", NpgsqlDbType.Text).Value = envelopeJson;
-        command.Parameters.AddWithValue("retention", retention);
-        command.Parameters.AddWithValue("channel", NotificationChannel);
-        command.Parameters.AddWithValue("payload", NotifyPayload(correlationId));
-        DateTimeOffset? createdAt;
-        try
-        {
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            createdAt = reader.IsDBNull(0) ? null : reader.GetFieldValue<DateTimeOffset>(0);
-        }
-        catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.ReadOnlySqlTransaction)
-        {
-            LeaveReadOnlyServer();
-            throw;
-        }
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                // Single statement: the final SELECT both fires the NOTIFY exactly once and returns the
+                // fresh row's server-stamped created_at via RETURNING — NULL when the idempotent insert
+                // hit a duplicate, which the separate lookup below resolves.
+                //
+                // created_at is clock_timestamp(), not the column's now() default: now() is the start
+                // of the implicit transaction, which the server opens on the statement's text — before
+                // the parameters, the envelope among them, have finished uploading. A large envelope on
+                // a slow link would be stamped seconds before it can commit, and become visible BEHIND
+                // the sweep cursor of a waiter that has read a later row meanwhile. expires_at counts
+                // from the same clock, so the upload does not shorten the retention.
+                command.CommandText =
+                    $"""
+                    WITH inserted AS (
+                        INSERT INTO {MessageTable} (id, correlation_id, envelope_json, created_at, expires_at)
+                        VALUES (@id, @correlation_id, @envelope_json, clock_timestamp(), clock_timestamp() + @retention)
+                        ON CONFLICT (id) DO NOTHING
+                        RETURNING created_at
+                    )
+                    SELECT (SELECT created_at FROM inserted) AS created_at,
+                           pg_notify(@channel, @payload);
+                    """;
+                command.Parameters.AddWithValue("id", id);
+                command.Parameters.AddWithValue("correlation_id", correlationId);
+                command.Parameters.Add("envelope_json", NpgsqlDbType.Text).Value = envelopeJson;
+                command.Parameters.AddWithValue("retention", retention);
+                command.Parameters.AddWithValue("channel", NotificationChannel);
+                command.Parameters.AddWithValue("payload", NotifyPayload(correlationId));
+                DateTimeOffset? createdAt;
+                await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    createdAt = reader.IsDBNull(0) ? null : reader.GetFieldValue<DateTimeOffset>(0);
+                }
 
-        if (createdAt is { } stamped)
-            return new PostgreSqlChannelMessage(id, correlationId, envelopeJson, stamped);
+                if (createdAt is { } stamped)
+                    return new PostgreSqlChannelMessage(id, correlationId, envelopeJson, stamped);
 
-        // Duplicate: a publish retry, or a CONCURRENT idempotent publish (ON CONFLICT detects the
-        // other transaction's row against latest data, while a same-statement subquery would read
-        // under this statement's older snapshot — reproduced on PostgreSQL 16). A fresh statement
-        // gets a fresh read-committed snapshot and resolves both deterministically, and it reads
-        // the original row's settlement columns for the fast-path watermark.
-        await using var lookup = connection.CreateCommand();
-        lookup.CommandText = $"SELECT created_at, acked_at, acked_seq FROM {MessageTable} WHERE id = @id;";
-        lookup.Parameters.AddWithValue("id", id);
-        await using var existing = await lookup.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (await existing.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return new PostgreSqlChannelMessage(
-                id,
-                correlationId,
-                envelopeJson,
-                existing.GetFieldValue<DateTimeOffset>(0),
-                existing.IsDBNull(1) ? null : existing.GetFieldValue<DateTimeOffset>(1),
-                existing.IsDBNull(2) ? null : existing.GetInt64(2));
-        }
+                // Duplicate: a publish retry, or a CONCURRENT idempotent publish (ON CONFLICT detects
+                // the other transaction's row against latest data, while a same-statement subquery
+                // would read under this statement's older snapshot). A fresh statement gets a fresh
+                // read-committed snapshot and resolves both deterministically, and it reads the
+                // original row's settlement columns for the fast-path watermark.
+                await using var lookup = connection.CreateCommand();
+                lookup.CommandText = $"SELECT created_at, acked_at, acked_seq FROM {MessageTable} WHERE id = @id;";
+                lookup.Parameters.AddWithValue("id", id);
+                await using var existing = await lookup.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                if (await existing.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    return new PostgreSqlChannelMessage(
+                        id,
+                        correlationId,
+                        envelopeJson,
+                        existing.GetFieldValue<DateTimeOffset>(0),
+                        existing.IsDBNull(1) ? null : existing.GetFieldValue<DateTimeOffset>(1),
+                        existing.IsDBNull(2) ? null : existing.GetInt64(2));
+                }
 
-        // Only reachable when the duplicate's original row is genuinely gone (pruned
-        // mid-publish): the message is not persisted, and reporting success with a fabricated
-        // app-clock timestamp would both lie about persistence and feed a client clock into
-        // the server-clock watermark.
-        throw new InvalidOperationException(
-            $"PostgreSQL response insert for message {id} found no row after a duplicate: the original no longer exists (pruned). The response is not persisted.");
+                // Only reachable when the duplicate's original row is genuinely gone (pruned
+                // mid-publish): the message is not persisted, and reporting success with a fabricated
+                // app-clock timestamp would both lie about persistence and feed a client clock into
+                // the server-clock watermark.
+                throw new InvalidOperationException(
+                    $"PostgreSQL response insert for message {id} found no row after a duplicate: the original no longer exists (pruned). The response is not persisted.");
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<PostgreSqlChannelMessage>> LoadMessagesAsync(
@@ -691,40 +714,46 @@ internal sealed class PostgreSqlChannelSql
         CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        // The envelope travels only for rows that are still open: neither acknowledged nor claimed
-        // for recovery. Acknowledged rows are the consumed history the sweep re-reads on every tick
-        // (they stay in the result set so a fan-out waiter in ANOTHER process still receives them):
-        // shipping their bodies with each sweep made a long-lived progress subscription's cost grow
-        // with its whole retained history. A recovery-claimed row never gets an acked_at, so it
-        // stays in that re-read for good, although no waiter can be given it any more. The shared
-        // sweep fetches the envelope by id for the rare such row a live subscription has not seen.
-        //
-        // One lower bound on created_at, the later of the wait's start and the cursor. The cursor is a
-        // disjunction, from which no index range starts, so with the wait's start alone every poll
-        // read all the rows the id had kept since then to find the new one behind them.
-        command.CommandText =
-            $"""
-            SELECT id, correlation_id, CASE WHEN acked_at IS NULL AND NOT recovery_claimed THEN envelope_json::text END, created_at, acked_at, acked_seq
-            FROM {MessageTable}
-            WHERE correlation_id = @correlation_id
-              AND created_at >= @since
-              AND expires_at > now()
-              {(afterCreatedAtUtc is null ? "" : "AND (created_at > @after_created_at OR (created_at = @after_created_at AND id > @after_id))")}
-            ORDER BY created_at, id
-            LIMIT @limit;
-            """;
-        command.Parameters.AddWithValue("correlation_id", correlationId);
-        command.Parameters.AddWithValue("since", afterCreatedAtUtc > sinceUtc ? afterCreatedAtUtc.Value : sinceUtc);
-        command.Parameters.AddWithValue("limit", batchSize);
-        if (afterCreatedAtUtc is not null)
-        {
-            command.Parameters.AddWithValue("after_created_at", afterCreatedAtUtc.Value);
-            command.Parameters.AddWithValue("after_id", afterId ?? throw new ArgumentNullException(nameof(afterId)));
-        }
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                // The envelope travels only for rows that are still open: neither acknowledged nor
+                // claimed for recovery. Acknowledged rows are the consumed history that the sweep keeps
+                // re-reading (they stay in the result set so a fan-out waiter in ANOTHER process still
+                // receives them): with their bodies in it, the cost of a long-lived progress
+                // subscription would grow with its whole retained history. A recovery-claimed row never
+                // gets an acked_at, so it stays in that re-read for good, although no waiter can be
+                // given it any more. The shared sweep fetches the envelope by id for the rare such row
+                // a live subscription has not seen.
+                //
+                // One lower bound on created_at, the later of the wait's start and the cursor. The
+                // cursor is a disjunction, from which no index range starts, so with the wait's start
+                // alone every poll would read all the rows the id has kept since then to find the new
+                // one behind them.
+                command.CommandText =
+                    $"""
+                    SELECT id, correlation_id, CASE WHEN acked_at IS NULL AND NOT recovery_claimed THEN envelope_json::text END, created_at, acked_at, acked_seq
+                    FROM {MessageTable}
+                    WHERE correlation_id = @correlation_id
+                      AND created_at >= @since
+                      AND expires_at > now()
+                      {(afterCreatedAtUtc is null ? "" : "AND (created_at > @after_created_at OR (created_at = @after_created_at AND id > @after_id))")}
+                    ORDER BY created_at, id
+                    LIMIT @limit;
+                    """;
+                command.Parameters.AddWithValue("correlation_id", correlationId);
+                command.Parameters.AddWithValue("since", afterCreatedAtUtc > sinceUtc ? afterCreatedAtUtc.Value : sinceUtc);
+                command.Parameters.AddWithValue("limit", batchSize);
+                if (afterCreatedAtUtc is not null)
+                {
+                    command.Parameters.AddWithValue("after_created_at", afterCreatedAtUtc.Value);
+                    command.Parameters.AddWithValue("after_id", afterId ?? throw new ArgumentNullException(nameof(afterId)));
+                }
 
-        return await ReadMessagesAsync(command, batchSize, cancellationToken).ConfigureAwait(false);
+                return await ReadMessagesAsync(command, batchSize, cancellationToken).ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -742,20 +771,24 @@ internal sealed class PostgreSqlChannelSql
             return [];
 
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText =
-            $"""
-            SELECT id, correlation_id, envelope_json::text, created_at, acked_at, acked_seq
-            FROM {MessageTable}
-            WHERE correlation_id = @correlation_id
-              AND id = ANY(@ids)
-              AND expires_at > now()
-            ORDER BY created_at, id;
-            """;
-        command.Parameters.AddWithValue("correlation_id", correlationId);
-        command.Parameters.AddWithValue("ids", ids is Guid[] array ? array : [.. ids]);
-        return await ReadMessagesAsync(command, ids.Count, cancellationToken).ConfigureAwait(false);
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText =
+                    $"""
+                    SELECT id, correlation_id, envelope_json::text, created_at, acked_at, acked_seq
+                    FROM {MessageTable}
+                    WHERE correlation_id = @correlation_id
+                      AND id = ANY(@ids)
+                      AND expires_at > now()
+                    ORDER BY created_at, id;
+                    """;
+                command.Parameters.AddWithValue("correlation_id", correlationId);
+                command.Parameters.AddWithValue("ids", ids is Guid[] array ? array : [.. ids]);
+                return await ReadMessagesAsync(command, ids.Count, cancellationToken).ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<IReadOnlyList<PostgreSqlChannelMessage>> ReadMessagesAsync(NpgsqlCommand command, int capacity, CancellationToken cancellationToken)
@@ -790,26 +823,30 @@ internal sealed class PostgreSqlChannelSql
     public async Task<bool> TryClaimForDeliveryAsync(Guid messageId, CancellationToken cancellationToken, Action? onSending = null, CancellationToken givenUp = default)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        // The sequence is stamped ONLY when this same update transitions acked_at from null (SET
-        // expressions read the pre-update row): a row acked by a pre-sequence build must stay
-        // permanently unsequenced. Back-filling it on a later fan-out re-claim would pair an OLD
-        // acked_at with a FRESH sequence value, and a waiter that registered in the original ack's
-        // tick would then read the tie as post-registration fan-out — replaying a response its
-        // predecessor consumed.
-        command.CommandText =
-            $"""
-            UPDATE {MessageTable}
-            SET acked_at = COALESCE(acked_at, now()),
-                acked_seq = CASE WHEN acked_at IS NULL THEN nextval('{AckSequence}') ELSE acked_seq END
-            WHERE id = @id AND NOT recovery_claimed AND expires_at > now()
-            RETURNING id;
-            """;
-        command.Parameters.AddWithValue("id", messageId);
-        onSending?.Invoke();
-        var result = await command.ExecuteScalarAsync(givenUp).ConfigureAwait(false);
-        return result is not null and not DBNull;
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                // The sequence is stamped ONLY when this same update transitions acked_at from null
+                // (SET expressions read the pre-update row): a row acked by a version without the
+                // sequence must stay unsequenced. Back-filling it on a later fan-out re-claim would
+                // pair an OLD acked_at with a FRESH sequence value, and a waiter that registered in the
+                // original ack's tick would then read the tie as post-registration fan-out — replaying
+                // a response its predecessor consumed.
+                command.CommandText =
+                    $"""
+                    UPDATE {MessageTable}
+                    SET acked_at = COALESCE(acked_at, now()),
+                        acked_seq = CASE WHEN acked_at IS NULL THEN nextval('{AckSequence}') ELSE acked_seq END
+                    WHERE id = @id AND NOT recovery_claimed AND expires_at > now()
+                    RETURNING id;
+                    """;
+                command.Parameters.AddWithValue("id", messageId);
+                onSending?.Invoke();
+                var result = await command.ExecuteScalarAsync(givenUp).ConfigureAwait(false);
+                return result is not null and not DBNull;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -821,18 +858,22 @@ internal sealed class PostgreSqlChannelSql
     public async Task<bool> TryClaimForRecoveryAsync(Guid messageId, CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText =
-            $"""
-            UPDATE {MessageTable}
-            SET recovery_claimed = true
-            WHERE id = @id AND acked_at IS NULL
-            RETURNING id;
-            """;
-        command.Parameters.AddWithValue("id", messageId);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is not null and not DBNull;
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText =
+                    $"""
+                    UPDATE {MessageTable}
+                    SET recovery_claimed = true
+                    WHERE id = @id AND acked_at IS NULL
+                    RETURNING id;
+                    """;
+                command.Parameters.AddWithValue("id", messageId);
+                var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                return result is not null and not DBNull;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -842,11 +883,20 @@ internal sealed class PostgreSqlChannelSql
     public async Task<bool> MessageExistsAsync(Guid messageId, CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT 1 FROM {MessageTable} WHERE id = @id;";
-        command.Parameters.AddWithValue("id", messageId);
-        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null;
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = $"SELECT 1 FROM {MessageTable} WHERE id = @id; {PostgreSqlFormerPrimary.IsReadOnlySql}";
+                command.Parameters.AddWithValue("id", messageId);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                var exists = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+
+                // Also when it is: a former primary keeps rows that never reached the new one.
+                await EnsureThePrimaryAnsweredAsync(reader, "Whether a response is still stored", cancellationToken).ConfigureAwait(false);
+                return exists;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -857,39 +907,51 @@ internal sealed class PostgreSqlChannelSql
     public async Task<(DateTimeOffset ServerTimeUtc, long StartSeq)> GetSubscriptionStartAsync(CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT now(), nextval('{AckSequence}');";
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-        return (reader.GetFieldValue<DateTimeOffset>(0).ToUniversalTime(), reader.GetInt64(1));
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = $"SELECT now(), nextval('{AckSequence}');";
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                return (reader.GetFieldValue<DateTimeOffset>(0).ToUniversalTime(), reader.GetInt64(1));
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Returns the database server's current UTC time, used as a clock-safe delivery watermark.</summary>
     public async Task<DateTimeOffset> GetServerTimeUtcAsync(CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT now();";
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result switch
-        {
-            DateTimeOffset dto => dto.ToUniversalTime(),
-            DateTime dt => new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc), TimeSpan.Zero),
-            _ => DateTimeOffset.UtcNow
-        };
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = "SELECT now();";
+                var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                return result switch
+                {
+                    DateTimeOffset dto => dto.ToUniversalTime(),
+                    DateTime dt => new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc), TimeSpan.Zero),
+                    _ => DateTimeOffset.UtcNow
+                };
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> IsMessageAcknowledgedAsync(Guid messageId, CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT acked_at IS NOT NULL FROM {MessageTable} WHERE id = @id AND expires_at > now();";
-        command.Parameters.AddWithValue("id", messageId);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is bool acknowledged && acknowledged;
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = $"SELECT acked_at IS NOT NULL FROM {MessageTable} WHERE id = @id AND expires_at > now();";
+                command.Parameters.AddWithValue("id", messageId);
+                var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                return result is bool acknowledged && acknowledged;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task UpsertSubscriberAsync(string correlationId, Guid registrationId, string instanceId, TimeSpan ttl, CancellationToken cancellationToken)
@@ -898,21 +960,25 @@ internal sealed class PostgreSqlChannelSql
         if (ShouldPrune(ref _lastSubscriberPruneTicks))
             await PruneExpiredSubscribersAsync(cancellationToken).ConfigureAwait(false);
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText =
-            $"""
-            INSERT INTO {SubscriberTable} (correlation_id, registration_id, instance_id, expires_at)
-            VALUES (@correlation_id, @registration_id, @instance_id, now() + @ttl)
-            ON CONFLICT (correlation_id, registration_id)
-            DO UPDATE SET instance_id = EXCLUDED.instance_id,
-                          expires_at = EXCLUDED.expires_at;
-            """;
-        command.Parameters.AddWithValue("correlation_id", correlationId);
-        command.Parameters.AddWithValue("registration_id", registrationId);
-        command.Parameters.AddWithValue("instance_id", instanceId);
-        command.Parameters.AddWithValue("ttl", ttl);
-        await ExecuteWaiterWriteAsync(command, cancellationToken).ConfigureAwait(false);
+        await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText =
+                    $"""
+                    INSERT INTO {SubscriberTable} (correlation_id, registration_id, instance_id, expires_at)
+                    VALUES (@correlation_id, @registration_id, @instance_id, now() + @ttl)
+                    ON CONFLICT (correlation_id, registration_id)
+                    DO UPDATE SET instance_id = EXCLUDED.instance_id,
+                                  expires_at = EXCLUDED.expires_at;
+                    """;
+                command.Parameters.AddWithValue("correlation_id", correlationId);
+                command.Parameters.AddWithValue("registration_id", registrationId);
+                command.Parameters.AddWithValue("instance_id", instanceId);
+                command.Parameters.AddWithValue("ttl", ttl);
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task HeartbeatSubscribersAsync(
@@ -925,48 +991,44 @@ internal sealed class PostgreSqlChannelSql
             return;
 
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
+        await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
 
-        // UPSERT rather than a bare UPDATE: the caller only heartbeats registrations that are live
-        // in this process, so a missing row means the pruner deleted it (e.g. after a >timeout
-        // stall) — re-creating it here is what brings the waiter back from "permanently invisible".
-        var correlationIds = new string[registrations.Count];
-        var registrationIds = new Guid[registrations.Count];
-        var index = 0;
-        foreach (var (correlationId, registrationId) in registrations)
-        {
-            correlationIds[index] = correlationId;
-            registrationIds[index] = registrationId;
-            index++;
-        }
+                // UPSERT rather than a bare UPDATE: the caller only heartbeats registrations that are live
+                // in this process, so a missing row means the pruner deleted it (e.g. after a >timeout
+                // stall) — re-creating it here is what brings the waiter back from "permanently invisible".
+                var correlationIds = new string[registrations.Count];
+                var registrationIds = new Guid[registrations.Count];
+                var index = 0;
+                foreach (var (correlationId, registrationId) in registrations)
+                {
+                    correlationIds[index] = correlationId;
+                    registrationIds[index] = registrationId;
+                    index++;
+                }
 
-        command.CommandText =
-            $"""
-            INSERT INTO {SubscriberTable} (correlation_id, registration_id, instance_id, expires_at)
-            SELECT correlation_id, registration_id, @instance_id, now() + @ttl
-            FROM unnest(@correlation_ids, @registration_ids) AS live (correlation_id, registration_id)
-            ON CONFLICT (correlation_id, registration_id)
-            DO UPDATE SET instance_id = EXCLUDED.instance_id,
-                          expires_at = EXCLUDED.expires_at;
-            """;
-        command.Parameters.AddWithValue("instance_id", instanceId);
-        command.Parameters.AddWithValue("correlation_ids", NpgsqlDbType.Array | NpgsqlDbType.Text, correlationIds);
-        command.Parameters.AddWithValue("registration_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, registrationIds);
-        command.Parameters.AddWithValue("ttl", ttl);
-        await ExecuteWaiterWriteAsync(command, cancellationToken).ConfigureAwait(false);
+                command.CommandText =
+                    $"""
+                    INSERT INTO {SubscriberTable} (correlation_id, registration_id, instance_id, expires_at)
+                    SELECT correlation_id, registration_id, @instance_id, now() + @ttl
+                    FROM unnest(@correlation_ids, @registration_ids) AS live (correlation_id, registration_id)
+                    ON CONFLICT (correlation_id, registration_id)
+                    DO UPDATE SET instance_id = EXCLUDED.instance_id,
+                                  expires_at = EXCLUDED.expires_at;
+                    """;
+                command.Parameters.AddWithValue("instance_id", instanceId);
+                command.Parameters.AddWithValue("correlation_ids", NpgsqlDbType.Array | NpgsqlDbType.Text, correlationIds);
+                command.Parameters.AddWithValue("registration_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, registrationIds);
+                command.Parameters.AddWithValue("ttl", ttl);
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task DeleteSubscriberAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken)
-    {
-        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"DELETE FROM {SubscriberTable} WHERE correlation_id = @correlation_id AND registration_id = @registration_id;";
-        command.Parameters.AddWithValue("correlation_id", correlationId);
-        command.Parameters.AddWithValue("registration_id", registrationId);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
+    public Task DeleteSubscriberAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken)
+        => DeleteRowAsync(SubscriberTable, correlationId, registrationId, cancellationToken);
 
     public async Task<long> CountActiveSubscribersAsync(string correlationId, CancellationToken cancellationToken)
     {
@@ -974,17 +1036,27 @@ internal sealed class PostgreSqlChannelSql
         if (ShouldPrune(ref _lastSubscriberPruneTicks))
             await PruneExpiredSubscribersAsync(cancellationToken).ConfigureAwait(false);
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText =
-            $"""
-            SELECT count(*)::bigint
-            FROM {SubscriberTable}
-            WHERE correlation_id = @correlation_id AND expires_at > now();
-            """;
-        command.Parameters.AddWithValue("correlation_id", correlationId);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is long count ? count : 0L;
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText =
+                    $"""
+                    SELECT count(*)::bigint
+                    FROM {SubscriberTable}
+                    WHERE correlation_id = @correlation_id AND expires_at > now();
+                    {PostgreSqlFormerPrimary.IsReadOnlySql}
+                    """;
+                command.Parameters.AddWithValue("correlation_id", correlationId);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                var count = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? reader.GetInt64(0) : 0L;
+
+                // Somebody who was counted needs no proof: the insert that follows is refused by itself.
+                if (count == 0)
+                    await EnsureThePrimaryAnsweredAsync(reader, "Whether anybody waits", cancellationToken).ConfigureAwait(false);
+                return count;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1020,29 +1092,32 @@ internal sealed class PostgreSqlChannelSql
             listening = true;
             onAnswered?.Invoke();
 
-            // A LISTEN that succeeded proves the command ran, not that notifications will arrive
-            // on THIS connection: behind a transaction-mode pooler (PgBouncer pool_mode=transaction
-            // or statement) the LISTEN ran on a server connection that went straight back to the
-            // pool, and nothing published afterwards reaches it. The channel then trusted a push
-            // wake that never came and kept the full-sweep throttle — whose 5 s default equals the
-            // publisher's confirmation budget — for the life of the process, so cross-process
-            // responses routinely lost the race to lost-subscriber recovery under live waiters.
-            // Only a notification this connection sends itself and receives back proves delivery.
+            // A LISTEN that succeeded proves the command ran, not that notifications will arrive on
+            // THIS connection: behind a transaction-mode pooler (PgBouncer pool_mode=transaction or
+            // statement) the LISTEN ran on a server connection that went straight back to the pool, and
+            // nothing published afterwards reaches it. The channel would then trust a push wake that
+            // never comes and keep the full-sweep throttle, whose 5 s default equals the publisher's
+            // confirmation budget: responses from other processes would go to lost-subscriber recovery
+            // under live waiters. Only a notification this connection sends itself and receives back
+            // proves delivery.
             await ProbeListenDeliveryAsync(connection, probe, cancellationToken).ConfigureAwait(false);
             onListening?.Invoke();
 
-            // A BOUNDED wait with a probe on every quiet interval. An unbounded WaitAsync on a
-            // half-open socket (a NAT or load balancer silently dropping an idle LISTEN
-            // connection; Npgsql's keepalive is off by default) blocked forever while the channel
-            // kept trusting a push wake that could no longer deliver. A failed, timed-out or
-            // undelivered probe throws into the listen loop's reconnect path. (It used to be a
-            // SELECT 1, which proves the socket, not delivery.)
+            // A BOUNDED wait with a probe on every quiet interval. On a half-open socket (a NAT or load
+            // balancer silently dropping an idle LISTEN connection; Npgsql's keepalive is off by
+            // default) an unbounded WaitAsync blocks forever, while the channel goes on trusting a push
+            // wake that will not come. A failed, timed-out or undelivered probe throws into the listen
+            // loop's reconnect path. A SELECT 1 is no substitute: it proves the socket, not delivery.
             while (!cancellationToken.IsCancellationRequested)
             {
                 if (!await connection.WaitAsync(ListenLivenessInterval, cancellationToken).ConfigureAwait(false))
                     await ProbeListenDeliveryAsync(connection, probe, cancellationToken).ConfigureAwait(false);
                 onAnswered?.Invoke();
             }
+        }
+        catch (Exception ex) when (_formerPrimary.LeaveOn(ex)) // A standby refuses LISTEN like a write.
+        {
+            throw; // Not reached: LeaveOn returns false.
         }
         finally
         {
@@ -1101,8 +1176,7 @@ internal sealed class PostgreSqlChannelSql
     /// <summary>
     /// Whether the probe's <paramref name="remaining"/> budget is spent. Under a millisecond counts:
     /// Npgsql's <c>WaitAsync(TimeSpan)</c> truncates to whole milliseconds, and a 0 ms timeout means
-    /// wait FOREVER — the probe's last fraction of a millisecond became the unbounded wait on a
-    /// half-open socket that the probe exists to catch.
+    /// wait FOREVER, the very wait on a half-open socket that the probe exists to prevent.
     /// </summary>
     internal static bool ProbeBudgetSpent(TimeSpan remaining) => remaining < TimeSpan.FromMilliseconds(1);
 
@@ -1145,19 +1219,19 @@ internal sealed class PostgreSqlChannelSql
         }
     }
 
-    // Every prune below is opportunistic housekeeping riding on a publish, a waiter registration,
-    // a liveness probe, or a recovery load/scan, and goes through OpportunisticPrune: bounded
-    // batches drained under a budget, and every failure logged and swallowed. Awaited bare, a prune
-    // that lost a lock wait or a connection failed the operation it rode on (a waiter could not
-    // register, a publish failed) after ShouldPrune had already consumed the interval; and the
-    // unbounded table-wide DELETE on the publish path held that publish for the whole command
-    // timeout over a large expired backlog, rolled back, and never shrank it. Reads filter on
-    // expires_at, so a skipped prune costs only disk until the next window.
+    // Every prune below is opportunistic housekeeping riding on a publish, a waiter registration, a
+    // liveness probe, or a recovery load/scan, and goes through OpportunisticPrune: bounded batches
+    // drained under a budget, and every failure logged and swallowed. Awaited bare, a prune that loses
+    // a lock wait or a connection would fail the operation it rides on (a waiter that cannot register,
+    // a publish that fails), with the interval already used up in ShouldPrune. And one unbounded
+    // table-wide DELETE over a large expired backlog would hold the publish for the whole command
+    // timeout, roll back, and never shrink the backlog. Reads filter on expires_at, so a skipped prune
+    // costs only disk until the next window.
     //
-    // Each prunes its whole table, not the caller's correlation id: that never reached the rows of a
-    // process that crashed with waiters in flight (correlation ids are rarely reused), so those
-    // orphans, the registrations with their callback arguments and captured context among them,
-    // stayed until something else read the whole table.
+    // Each prunes its whole table, not the caller's correlation id: correlation ids are rarely reused,
+    // so that would never reach the rows of a process that crashed with waiters in flight. Those
+    // orphans, the registrations with their callback arguments and captured context among them, would
+    // stay long after they have expired.
 
     private Task PruneExpiredRecoveryAsync(CancellationToken cancellationToken)
         => OpportunisticPrune.DrainQuietlyAsync(
@@ -1180,13 +1254,15 @@ internal sealed class PostgreSqlChannelSql
             "PostgreSQL channel subscriber prune",
             cancellationToken);
 
-    private async Task<int> PruneExpiredBatchAsync(string table, CancellationToken cancellationToken)
-    {
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = ExpiredPruneSql(table);
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
+    private Task<int> PruneExpiredBatchAsync(string table, CancellationToken cancellationToken)
+        => OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = ExpiredPruneSql(table);
+                return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            },
+            cancellationToken);
 
     /// <summary>
     /// One bounded batch of a table-wide expiry prune for <paramref name="table"/> (the durable-flow
@@ -1202,52 +1278,69 @@ internal sealed class PostgreSqlChannelSql
         => $"DELETE FROM {table} WHERE ctid IN (SELECT ctid FROM {table} WHERE expires_at <= now() LIMIT {OpportunisticPrune.BatchSize} FOR UPDATE SKIP LOCKED);";
 
     /// <summary>
-    /// Runs one of the writes that register a waiter or keep it registered. Not retried here: the
-    /// caller of a registration learns of the failure, and the heartbeat comes back within a second.
+    /// Runs <paramref name="statement"/> on a connection of its own. Every statement of the store runs here,
+    /// because any of them may be the first that a former primary refuses, and the pool goes on handing that
+    /// server out until it is emptied (see <see cref="PostgreSqlFormerPrimary"/>). Nothing is repeated here:
+    /// a publish has its own retries, the heartbeat comes back within a second, and the caller of a
+    /// registration learns of the failure before anything has been sent. A delete, which nobody else repeats,
+    /// has a second attempt of its own (<see cref="DeleteRowAsync"/>).
     /// </summary>
-    private async Task ExecuteWaiterWriteAsync(NpgsqlCommand command, CancellationToken cancellationToken)
+    private async Task<T> OnConnectionAsync<T>(Func<NpgsqlConnection, Task<T>> statement, CancellationToken cancellationToken)
     {
+        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return await statement(connection).ConfigureAwait(false);
         }
-        catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.ReadOnlySqlTransaction)
+        catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
         {
-            LeaveReadOnlyServer();
-            throw;
+            throw; // Not reached: LeaveOn returns false.
         }
     }
+
+    private Task OnConnectionAsync(Func<NpgsqlConnection, Task> statement, CancellationToken cancellationToken)
+        => OnConnectionAsync(
+            async connection =>
+            {
+                await statement(connection).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken);
 
     /// <summary>
-    /// Closes the pooled connections after a write was refused as read-only: they lead to a former
-    /// primary, opened while its name still pointed there. Reads go on working on them, so nothing
-    /// else closes them, and for as long as they live (an hour by default) this process could neither
-    /// publish nor renew the rows of its waiters. New ones go where the name leads by then. The pool
-    /// may be shared with the application, hence at most once per <see cref="PoolClearInterval"/>.
+    /// Fails a question that a server without writes has answered (see <see cref="PostgreSqlFormerPrimary.Refuse"/>).
+    /// <paramref name="reader"/> is at the answer, and <see cref="PostgreSqlFormerPrimary.IsReadOnlySql"/> was sent
+    /// behind it: one transaction, which stays read-only to its end even when the server is promoted meanwhile.
+    /// <para>
+    /// For questions whose answer ends a publish: a standby may lack the newest rows. The poll for an
+    /// acknowledgement and the pages of the dispatch loop are asked again and again, and the claims behind them
+    /// are writes, so they take what they get.
+    /// </para>
     /// </summary>
-    private void LeaveReadOnlyServer()
+    private async Task EnsureThePrimaryAnsweredAsync(NpgsqlDataReader reader, string question, CancellationToken cancellationToken)
     {
-        if (OpportunisticPrune.ShouldRun(ref _lastPoolClear, PoolClearInterval))
-            _dataSource.Clear();
+        if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false)
+            && await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            && reader.GetBoolean(0))
+        {
+            throw _formerPrimary.Refuse(question);
+        }
     }
-
-    private static readonly TimeSpan PoolClearInterval = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Opens a connection that never enlists in an ambient <see cref="System.Transactions.Transaction"/>.
     /// <para>
-    /// Every channel statement is its own autocommit by design: a delivery claim, a recovery
-    /// claim, a subscriber row and a published response must be visible to other processes the
-    /// moment they run, and the publish protocol (insert, then wait for another process to claim
-    /// it) cannot work inside a transaction that only commits later. The data source is the
-    /// application's (shared, so its <c>Enlist</c> setting is not ours to change), and Npgsql
-    /// enlists a connection opened while a <see cref="System.Transactions.TransactionScope"/> is
-    /// current — which used to put a response published inside a unit-of-work scope, or the
-    /// registration of a waiter created inside one, into the caller's transaction: invisible to
-    /// other processes until commit (so a live waiter's response was claimed for recovery by its
-    /// own publisher), and undone by a rollback after the waiter had already been handed the
-    /// response. Enlistment happens only when the connection opens, so suppressing the ambient
-    /// transaction for the open alone keeps every later command on it out of the transaction.
+    /// Every channel statement is its own autocommit by design: a delivery claim, a recovery claim, a
+    /// subscriber row and a published response must be visible to other processes the moment they run,
+    /// and the publish protocol (insert, then wait for another process to claim it) cannot work inside
+    /// a transaction that only commits later. The data source is the application's (shared, so its
+    /// <c>Enlist</c> setting is not ours to change), and Npgsql enlists a connection opened while a
+    /// <see cref="System.Transactions.TransactionScope"/> is current. A response published inside a
+    /// unit-of-work scope, or a waiter registered inside one, would then belong to the caller's
+    /// transaction: invisible to other processes until commit, so that a live waiter's response is
+    /// claimed for recovery by its own publisher, and undone by a rollback after the waiter has been
+    /// handed the response. Enlistment happens only when the connection opens, so suppressing the
+    /// ambient transaction for the open alone keeps every later command on it out of the transaction.
     /// </para>
     /// <para>
     /// An error of the open itself is marked as an outage of the channel (<see cref="ChannelOutage"/>),
@@ -1313,16 +1406,40 @@ internal sealed class PostgreSqlChannelSql
     internal const int IdentifierCap = 63;
 
     // Suffix space is RESERVED before capping in BOTH derived-name helpers (see
-    // RelationalNamePlan.DerivedName, the shared implementation): truncating the whole
-    // "{table}{suffix}" let a maximum-length table name produce exactly the table's own name — the
-    // derived object then collided with the table (indexes, sequences, and tables share one
-    // relation namespace), CREATE ... IF NOT EXISTS silently skipped it, and the store ran with a
-    // missing sequence (runtime failure) or missing indexes (silent full scans).
+    // RelationalNamePlan.DerivedName, the shared implementation). Were the whole "{table}{suffix}"
+    // truncated, a maximum-length table name would yield exactly the table's own name. Indexes,
+    // sequences and tables share one relation namespace, so CREATE ... IF NOT EXISTS would silently
+    // skip the derived object, and the store would run with a missing sequence (runtime failure) or
+    // missing indexes (silent full scans).
     private static string IndexName(string table, string suffix)
         => RelationalNamePlan.DerivedName(table, $"_{suffix}_idx", IdentifierCap);
 
     private static string SequenceName(string table)
         => RelationalNamePlan.DerivedName(table, "_ack_seq", IdentifierCap);
+
+    /// <summary>
+    /// The notification channel of a schema whose user has not named one. Notification channels belong to the
+    /// database, not to a schema, and no right is needed to listen to one, so the applications of two schemas get
+    /// one each: the name of the schema stands behind the name that <c>public</c> has. A schema name that does not
+    /// fit is cut, and the hash of the whole name tells it from another one that begins the same way.
+    /// <para>
+    /// Hosts of different versions share a schema and have to arrive at the same name, so this must not change.
+    /// </para>
+    /// </summary>
+    /// <returns>A new object each time: the options tell the default from a name somebody has set by it.</returns>
+    internal static string DefaultNotificationChannel(string? schemaName)
+    {
+        const string ofPublic = "asyncresponse_channel_notify";
+        if (schemaName is null or "public")
+            return new string(ofPublic.AsSpan());
+
+        var name = $"{ofPublic}_{schemaName}";
+        if (name.Length <= IdentifierCap)
+            return name;
+
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(schemaName)))[..8].ToLowerInvariant();
+        return $"{name[..(IdentifierCap - hash.Length - 1)]}_{hash}";
+    }
 
     /// <summary>
     /// Validates the complete effective object-name plan — configured tables plus every derived
@@ -1378,8 +1495,8 @@ internal sealed class PostgreSqlChannelSql
     /// Time-gates opportunistic pruning so the housekeeping DELETE runs at most once per
     /// <see cref="PostgreSqlAsyncResponseChannelOptions.PruneInterval"/> instead of on every operation.
     /// Read queries already filter on <c>expires_at</c>, so throttling pruning never affects correctness.
-    /// Monotonic (see <see cref="OpportunisticPrune.ShouldRun"/>): a backward wall-clock step no
-    /// longer suspends the housekeeping for the size of the step.
+    /// Monotonic (see <see cref="OpportunisticPrune.ShouldRun"/>): by the wall clock, a backward step
+    /// would suspend the housekeeping for the size of the step.
     /// </summary>
     private bool ShouldPrune(ref long lastTicks)
         => OpportunisticPrune.ShouldRun(ref lastTicks, _options.PruneInterval);

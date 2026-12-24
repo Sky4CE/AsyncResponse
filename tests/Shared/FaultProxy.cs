@@ -8,7 +8,8 @@ namespace AsyncResponse.Conformance;
 /// <summary>
 /// A TCP relay between a client library and a real server that can fail on cue: drop every connection
 /// and refuse new ones (<see cref="Cut"/>), or let connections go silent without closing them, as a
-/// firewall or a vanished host does (<see cref="Freeze"/>, <see cref="FreezeNext"/>).
+/// firewall or a vanished host does (<see cref="Freeze"/>, <see cref="FreezeNext"/>). It can also be the
+/// address that leads to another server after a failover (<see cref="MoveTo"/>).
 /// <para>
 /// The real servers of the container batches never fail by themselves, and a fake client fails the way
 /// its author expects. This gives a test a real client library, a real server and an outage of its own,
@@ -19,12 +20,11 @@ namespace AsyncResponse.Conformance;
 /// </summary>
 internal sealed class FaultProxy : IAsyncDisposable
 {
-    private readonly string _targetHost;
-    private readonly int _targetPort;
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly ConcurrentDictionary<Relay, byte> _relays = new();
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _accepting;
+    private volatile Target _target;
     private volatile bool _cut;
     private volatile bool _frozen;
     private byte[]? _freezeOn;
@@ -33,8 +33,7 @@ internal sealed class FaultProxy : IAsyncDisposable
     /// <summary>Starts relaying to <paramref name="targetHost"/>:<paramref name="targetPort"/>.</summary>
     public FaultProxy(string targetHost, int targetPort)
     {
-        _targetHost = targetHost;
-        _targetPort = targetPort;
+        _target = new Target(targetHost, targetPort);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _accepting = AcceptAsync();
@@ -77,6 +76,12 @@ internal sealed class FaultProxy : IAsyncDisposable
 
     /// <summary>Whether the connection <see cref="FreezeNext"/> waits for has not come yet.</summary>
     public bool FreezePending => Volatile.Read(ref _freezeOn) is not null;
+
+    /// <summary>
+    /// The address leads to another server from now on, as a DNS name or a cluster endpoint does after a
+    /// failover: new connections go there, and the open ones stay with the server they have reached.
+    /// </summary>
+    public void MoveTo(string targetHost, int targetPort) => _target = new Target(targetHost, targetPort);
 
     /// <summary>The server is reachable again: new connections are relayed.</summary>
     public void Restore()
@@ -121,6 +126,8 @@ internal sealed class FaultProxy : IAsyncDisposable
             relay.Reset();
     }
 
+    private sealed record Target(string Host, int Port);
+
     private sealed class Relay(FaultProxy owner, TcpClient client)
     {
         private readonly TcpClient _server = new() { NoDelay = true };
@@ -132,8 +139,9 @@ internal sealed class FaultProxy : IAsyncDisposable
             try
             {
                 client.NoDelay = true;
+                var target = owner._target;
                 if (!Frozen)
-                    await _server.ConnectAsync(owner._targetHost, owner._targetPort, owner._stop.Token).ConfigureAwait(false);
+                    await _server.ConnectAsync(target.Host, target.Port, owner._stop.Token).ConfigureAwait(false);
 
                 await Task.WhenAny(
                     PumpAsync(client, _server, fromClient: true),

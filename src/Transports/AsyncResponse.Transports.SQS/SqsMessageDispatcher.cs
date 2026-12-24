@@ -157,12 +157,12 @@ internal abstract class SqsMessageDispatcher : IAsyncDisposable
         {
             await _handler(delivery, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is DurableFlowInterruptedException || (logFailures && IsHostStop(ex, cancellationToken)))
+        catch (Exception ex) when (ex is DurableFlowInterruptedException || (logFailures && (IsHostStop(ex, cancellationToken) || IsNotYet(ex))))
         {
             // The inline (ACK-after-handler) path hands the delivery back on a host stop, and the
             // flow engine's hand-back is not a failure on the early-ACK path either (its caller
             // warns and surfaces it): nothing failed, so no error log and no error span on every
-            // rolling deploy.
+            // rolling deploy. Nor has a job failed whose flow is alive on it (see IsNotYet).
             throw;
         }
         catch (Exception ex)
@@ -183,14 +183,30 @@ internal abstract class SqsMessageDispatcher : IAsyncDisposable
     /// Whether <paramref name="exception"/> is the host stopping rather than a handler failure: a
     /// cancellation once the subscriber's own token has fired, or the durable-flow engine's
     /// <see cref="DurableFlowInterruptedException"/>. The engine throws the latter on
-    /// <c>ApplicationStopping</c>, which fires BEFORE any hosted service stops — so the worker
-    /// subscriber's token is usually still live when it arrives, and keying on the token alone
-    /// sent the flow's wake-up down the failure path (RedeliveryDelay, then the redrive policy's
+    /// <c>ApplicationStopping</c>, which fires BEFORE any hosted service stops, so the worker
+    /// subscriber's token is usually still live when it arrives. Judged by the token alone, the
+    /// flow's wake-up would go down the failure path (RedeliveryDelay, then the redrive policy's
     /// maxReceiveCount toward the dead-letter queue).
     /// </summary>
     protected static bool IsHostStop(Exception exception, CancellationToken subscriberCancellationToken)
         => exception is OperationCanceledException
             && (subscriberCancellationToken.IsCancellationRequested || exception is DurableFlowInterruptedException);
+
+    /// <summary>
+    /// Whether <paramref name="exception"/> says that the flow this job wakes is alive on this very job, which SQS has
+    /// delivered a second time. The message has come too early, and it is what wakes the flow up when its process dies.
+    /// Only a FIFO queue brings it this far: on a standard one the engine puts it off with a delayed copy.
+    /// </summary>
+    /// <seealso cref="NotYetVisibility"/>
+    protected static bool IsNotYet(Exception exception)
+        => exception is DurableFlowLeaseContendedException { IsHeldByOwnJob: true };
+
+    /// <summary>
+    /// After how long such a message is delivered again. A look at the flow asks the store every two seconds, for up to
+    /// 20, so it is not repeated at once. Not longer than this either: until the message is back, its group stands
+    /// still, also when the flow has ended, and nobody notices when the flow's process has died.
+    /// </summary>
+    internal static readonly TimeSpan NotYetVisibility = TimeSpan.FromMinutes(2);
 
     /// <summary>
     /// Best-effort <c>ChangeMessageVisibility</c>: the receipt handle may already be expired or the
@@ -215,7 +231,14 @@ internal abstract class SqsMessageDispatcher : IAsyncDisposable
         }
     }
 
-    protected async ValueTask NotifyBackgroundFailureAsync(
+    /// <summary>Whether the application wants to hear of a job that is lost after its ACK.</summary>
+    protected bool ReportsBackgroundFailures => _subscriberOptions.OnBackgroundFailure is not null;
+
+    /// <summary>
+    /// Reports a lost job to <c>OnBackgroundFailure</c>. <c>true</c> when the callback ran to its end;
+    /// <c>false</c> when none is set, or it threw (logged). Never throws.
+    /// </summary>
+    protected async ValueTask<bool> NotifyBackgroundFailureAsync(
         SqsTransportDelivery delivery,
         Exception exception,
         string queue,
@@ -223,7 +246,7 @@ internal abstract class SqsMessageDispatcher : IAsyncDisposable
     {
         var callback = _subscriberOptions.OnBackgroundFailure;
         if (callback is null)
-            return;
+            return false;
 
         try
         {
@@ -237,6 +260,7 @@ internal abstract class SqsMessageDispatcher : IAsyncDisposable
                 delivery.MessageAttributes,
                 exception);
             await callback(context).ConfigureAwait(false);
+            return true;
         }
         catch (Exception callbackException)
         {
@@ -247,6 +271,7 @@ internal abstract class SqsMessageDispatcher : IAsyncDisposable
                     "SQS background failure callback failed for already-deleted message {MessageId} on {Queue}.",
                     state.MessageId,
                     state.queue));
+            return false;
         }
     }
 
@@ -287,23 +312,22 @@ internal sealed class AwaitingSqsMessageDispatcher(
             {
                 // The handler takes no token, so a job in flight at this subscriber's own stop can
                 // still reach a timer or lease wait and be handed back after it. That hand-back is
-                // bounded like the one below (and the batch loop then leaves the message out of
-                // its release): rethrown untouched, it sat out its whole configured visibility.
+                // bounded like the one below: left untouched, the message would sit out its whole
+                // configured visibility.
                 if (ex is DurableFlowInterruptedException && HandedBackVisibility is { } stoppedVisibility)
                     await TryChangeVisibilityAsync(delivery, stoppedVisibility).ConfigureAwait(false);
                 throw;
             }
 
-            // The flow engine saw the host stop before this subscriber did. Its receive loop no
-            // longer takes work (the intake gate, or this outcome, parks it), so the only reason
-            // left not to release the message at once is the peers stopping alongside this host:
-            // released now, it could bounce through replicas that have not parked yet, each
-            // receive a step toward maxReceiveCount. Left untouched, though, it stayed invisible
-            // for its whole remaining visibility — the configured VisibilityTimeout, which can be
-            // hours. So it is shortened to the host shutdown budget when the visibility could
-            // outlast it: by then every peer that began stopping with this host has stopped.
-            // Returning (not rethrowing) keeps the live receive loop out of the supervisor's
-            // failure path; the outcome tells it to stop receiving.
+            // The flow engine saw the host stop before this subscriber did; the intake gate, or
+            // this outcome, parks the receive loop. Released at once, the message could bounce
+            // through replicas that stop alongside this host and have not parked yet, each receive
+            // a step toward maxReceiveCount. Left untouched it would stay invisible for its whole
+            // remaining visibility: the configured VisibilityTimeout, which can be hours. So it is
+            // shortened to the host shutdown budget when the visibility could outlast it: by then
+            // every peer that began stopping with this host has stopped. Returning (not rethrowing)
+            // keeps the live receive loop out of the supervisor's failure path; the outcome tells
+            // it to stop receiving.
             if (HandedBackVisibility is { } handedBackVisibility)
                 await TryChangeVisibilityAsync(delivery, handedBackVisibility).ConfigureAwait(false);
 
@@ -313,6 +337,19 @@ internal sealed class AwaitingSqsMessageDispatcher(
                     "SQS message {MessageId} was interrupted by the host stopping; leaving it for redelivery once its visibility lapses.",
                     state.MessageId));
             return SqsDispatchOutcome.HandedBack;
+        }
+        catch (Exception ex) when (IsNotYet(ex))
+        {
+            // Not RedeliveryDelay, which is for failures. The receive counts all the same, but the engine publishes the
+            // wake-up anew when it comes again (DeliverySlot.EarlierHoldIsGone).
+            SafeLog.Try(
+                (Logger, delivery.MessageId),
+                static state => state.Logger.LogDebug(
+                    "SQS message {MessageId} is the wake-up of a durable flow that is alive on it already; it is delivered again in {Pause}.",
+                    state.MessageId,
+                    NotYetVisibility));
+            await TryChangeVisibilityAsync(delivery, NotYetVisibility).ConfigureAwait(false);
+            return SqsDispatchOutcome.Processed;
         }
         catch (Exception)
         {
@@ -502,10 +539,9 @@ internal sealed class QueuedSqsMessageDispatcher : SqsMessageDispatcher
                     state.PendingCount,
                     state.RunningCount));
 
-            // The workers surface a lapsed entry only once one of them frees up — and with every
-            // worker still inside a handler that ignores the token, none does before this returns,
-            // the host finishes stopping and the process exits: the entries still queued vanished
-            // with no OnBackgroundFailure call at all. So the dispose surfaces them itself.
+            // A worker reports a lapsed entry only once it comes free. With every worker still inside a
+            // handler that ignores the token, none does before this returns and the process ends, so the
+            // dispose reports what is still queued itself.
             await SurfaceUndrainedAsync(surfacingReserve).ConfigureAwait(false);
 
             _ = Task.WhenAll(_workers).ContinueWith(
@@ -527,57 +563,55 @@ internal sealed class QueuedSqsMessageDispatcher : SqsMessageDispatcher
     }
 
     /// <summary>
-    /// Surfaces every entry still queued after the drain budget lapsed through
-    /// <c>OnBackgroundFailure</c>, within <paramref name="reserve"/>, and logs the loss at Error
-    /// with its count. The callback runs on the thread pool, not on the stop path: one that works
-    /// synchronously, or blocks for good, is cut off at the reserve like one that is slow
-    /// asynchronously. Entries left then are counted as lost.
+    /// Reports every entry still queued after the drain budget lapsed through <c>OnBackgroundFailure</c>,
+    /// and logs the loss at Error with its count. Waits for the reports for as long as
+    /// <paramref name="reserve"/> lasts (<see cref="UndrainedReports"/>).
     /// </summary>
     private async Task SurfaceUndrainedAsync(TimeSpan reserve)
     {
-        var started = Stopwatch.GetTimestamp();
-        var surfaced = 0;
-        while (true)
+        // All of them before the first report: a worker that comes free would take its turn with the rest.
+        var undrained = new List<SqsTransportDelivery>();
+        while (_queue.Reader.TryRead(out var delivery))
         {
-            var remaining = reserve - Stopwatch.GetElapsedTime(started);
-            if (remaining <= TimeSpan.Zero || !_queue.Reader.TryRead(out var delivery))
-                break;
-
             Interlocked.Decrement(ref _pendingCount);
-            surfaced++;
-            try
-            {
-                await Task.Run(() => SurfaceLapsedAsync(delivery).AsTask()).WaitAsync(remaining).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                break;
-            }
+            undrained.Add(delivery);
         }
 
-        var lost = _queue.Reader.Count;
-        if (surfaced == 0 && lost == 0)
+        if (undrained.Count == 0)
             return;
 
+        var finished = await UndrainedReports.RunAsync(undrained, delivery => SurfaceLapsedAsync(delivery).AsTask(), reserve).ConfigureAwait(false);
         SafeLog.Try(
-            (Logger, _queueName, surfaced, lost, reserve),
-            static state => state.Logger.LogError(
-                "The SQS ACK-after-enqueue drain budget for {Queue} lapsed with {Count} already-deleted message(s) never handled — SQS cannot redeliver them. Surfaced {Surfaced} via OnBackgroundFailure within the reserved {Reserve}; {Lost} could not be surfaced before shutdown.",
-                state._queueName,
-                state.surfaced + state.lost,
-                state.surfaced,
-                state.reserve,
-                state.lost));
+            (Logger, _queueName, undrained.Count, finished, reserve, Reports: ReportsBackgroundFailures),
+            static state =>
+            {
+                if (state.Reports)
+                {
+                    state.Logger.LogError(
+                        "The SQS ACK-after-enqueue drain budget for {Queue} lapsed with {Count} already-deleted message(s) never handled — SQS cannot redeliver them. Each goes to OnBackgroundFailure: {Finished} of the reports had finished within the reserved {Reserve}, and the end of the process cuts off the others.",
+                        state._queueName,
+                        state.Count,
+                        state.finished,
+                        state.reserve);
+                }
+                else
+                {
+                    state.Logger.LogError(
+                        "The SQS ACK-after-enqueue drain budget for {Queue} lapsed with {Count} already-deleted message(s) never handled — SQS cannot redeliver them. OnBackgroundFailure is not set, so they are lost; the warnings before this one name them.",
+                        state._queueName,
+                        state.Count);
+                }
+            });
     }
 
-    private ValueTask SurfaceLapsedAsync(SqsTransportDelivery delivery)
+    private ValueTask<bool> SurfaceLapsedAsync(SqsTransportDelivery delivery)
     {
         var lapsed = new OperationCanceledException(
             "The ACK-after-enqueue drain budget lapsed before this already-deleted message was handled.");
         SafeLog.Try(
             (Logger, delivery.MessageId, _queueName),
             static state => state.Logger.LogWarning(
-                "SQS background handler for already-deleted message {MessageId} on {Queue} was not started: the drain budget had lapsed. Surfacing via OnBackgroundFailure.",
+                "SQS background handler for already-deleted message {MessageId} on {Queue} was not started: the drain budget had lapsed.",
                 state.MessageId,
                 state._queueName));
         return NotifyBackgroundFailureAsync(delivery, lapsed, _queueName, _role);
@@ -589,12 +623,11 @@ internal sealed class QueuedSqsMessageDispatcher : SqsMessageDispatcher
         {
             Interlocked.Decrement(ref _pendingCount);
 
-            // Once the drain budget has lapsed, STOP executing (DB/Redis/Pub-Sub parity). The
-            // token below cannot stop the real handler — it is
-            // `_ingress.HandleWorkerMessageAsync(payload)`, whose target takes no
-            // CancellationToken — so past the budget the loop kept starting fresh work beyond the
-            // host's shutdown budget, and every entry still queued at process exit vanished with
-            // no record (deleted at enqueue, so the redrive policy never sees it again). No DLQ
+            // Once the drain budget has lapsed, STOP executing. The token below cannot stop the
+            // real handler: it is `_ingress.HandleWorkerMessageAsync(payload)`, whose target takes
+            // no CancellationToken. Past the budget the loop would go on starting jobs that the end
+            // of the process cuts off, and every entry still queued by then would vanish with no
+            // record (it was deleted at enqueue, so the redrive policy never sees it again). No DLQ
             // write is possible for a deleted message; OnBackgroundFailure is the record.
             if (_drainCancellation.IsCancellationRequested)
             {

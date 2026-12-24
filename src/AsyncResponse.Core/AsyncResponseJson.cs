@@ -14,9 +14,9 @@ namespace AsyncResponse;
 /// Metadata resolution order: library wire types (<see cref="AsyncResponseJsonContext"/>, source
 /// generated) → user-registered resolvers (<see cref="AsyncResponseJsonSerialization"/>) → the
 /// runtime reflection resolver when the app has it enabled
-/// (<see cref="JsonSerializer.IsReflectionEnabledByDefault"/>, true for every non-trimmed app).
-/// Behavior for existing apps is therefore unchanged; trimmed/AOT apps must register their payload
-/// types and otherwise get an actionable error naming the type.
+/// (<see cref="JsonSerializer.IsReflectionEnabledByDefault"/>, true for every non-trimmed app). A
+/// non-trimmed app therefore registers nothing; trimmed/AOT apps must register their payload types
+/// and otherwise get an actionable error naming the type.
 /// </para>
 /// </summary>
 internal static class AsyncResponseJson
@@ -30,8 +30,8 @@ internal static class AsyncResponseJson
     public static JsonSerializerOptions Default { get; } = new() { TypeInfoResolver = Resolver };
 
     /// <summary>
-    /// Case-insensitive property matching, for broker-ingress reads — the historical behavior of
-    /// the library's defensive deserialization paths.
+    /// Case-insensitive property matching, for broker-ingress reads: external producers write their
+    /// JSON in their own casing.
     /// </summary>
     public static JsonSerializerOptions CaseInsensitive { get; } = new()
     {
@@ -48,8 +48,8 @@ internal static class AsyncResponseJson
 
     /// <summary>
     /// For what a durable flow stores of its own, the results of its steps and its values, and only for
-    /// that: public fields are included, because a value tuple keeps its items in fields — without them
-    /// <c>("ws-1", 3)</c> was stored as <c>{}</c>, and every re-run of the flow went on with
+    /// that: public fields are included, because a value tuple keeps its items in fields. Without them
+    /// <c>("ws-1", 3)</c> would be stored as <c>{}</c>, and every re-run of the flow would go on with
     /// <c>(null, 0)</c>. Payloads, jobs and flow input keep the options above: their JSON is an
     /// agreement with other systems.
     /// <para>
@@ -81,6 +81,10 @@ internal static class AsyncResponseJson
             // register-your-type guidance is skipped exactly where it is hardest to diagnose.
             throw MemberRegistrationGuidance(typeof(T), ex);
         }
+        catch (Exception unwritable) when (JsonSafety.MarkQuoting(unwritable))
+        {
+            throw; // Never reached: the filter marks and passes.
+        }
     }
 
     /// <summary>
@@ -97,15 +101,19 @@ internal static class AsyncResponseJson
         {
             throw MemberRegistrationGuidance(runtimeType, ex);
         }
+        catch (Exception unwritable) when (JsonSafety.MarkQuoting(unwritable))
+        {
+            throw; // Never reached: the filter marks and passes.
+        }
     }
 
     /// <summary>
     /// Serializes a step's result or a flow's value, public fields included (see <see cref="FlowData"/>).
     /// <para>
     /// Whatever the fields run into — a type the serializer refuses, a name that collides with a
-    /// property's, a cycle, a NaN, a converter that throws — the value is written without them, as it
-    /// was before they counted: what could be stored then still can, and what could not fails with the
-    /// exception it always failed with.
+    /// property's, a cycle, a NaN, a converter that throws — the value is written once more without
+    /// them. So a value that can be stored without its fields is never refused because of them, and
+    /// one that cannot be stored either way fails with the exception of that second write.
     /// </para>
     /// </summary>
     /// <param name="value">What to store.</param>
@@ -129,9 +137,9 @@ internal static class AsyncResponseJson
     }
 
     /// <summary>
-    /// Reads back what <see cref="SerializeFlowData{T}"/> wrote, or what an earlier version wrote
-    /// without fields. A read the fields fail — one of an abstract type can be written, not read — is
-    /// repeated without them.
+    /// Reads back what <see cref="SerializeFlowData{T}"/> wrote, with the public fields or without
+    /// them. A read the fields fail — one of an abstract type can be written, not read — is repeated
+    /// without them.
     /// <para>
     /// Not for a value tuple, or a collection of them: without its fields there is nothing left of one,
     /// and the flow would go on with default values where it should hear that the read has failed.
@@ -160,16 +168,16 @@ internal static class AsyncResponseJson
             || Array.Exists(type.GetGenericArguments(), HoldsValueTuple);
 
     /// <summary>
-    /// Deserializes with default settings (case-sensitive property matching, like the bare
-    /// <c>JsonSerializer.Deserialize&lt;T&gt;(json)</c> these callsites used before).
+    /// Deserializes with default settings: property names match case-sensitively, as with a bare
+    /// <c>JsonSerializer.Deserialize&lt;T&gt;(json)</c>.
     /// </summary>
     public static T? Deserialize<T>(string json)
         => JsonSerializer.Deserialize(json, GetTypeInfo<T>(Default));
 
     /// <summary>
-    /// Serializes with default settings straight to UTF-8 bytes — the wire form without the
-    /// UTF-16 string detour. Used by the in-memory channel's per-waiter wire materialization,
-    /// where the string round-trip doubled the publish-path allocations.
+    /// Serializes with default settings straight to UTF-8 bytes — the wire form without the UTF-16
+    /// string detour. Used by the in-memory channel's per-waiter wire materialization, where a
+    /// string round-trip would double the publish-path allocations.
     /// </summary>
     internal static byte[] SerializeToUtf8Bytes<T>(T value)
     {
@@ -180,6 +188,10 @@ internal static class AsyncResponseJson
         catch (NotSupportedException ex) when (!IsRegistrationGuidance(ex))
         {
             throw MemberRegistrationGuidance(typeof(T), ex);
+        }
+        catch (Exception unwritable) when (JsonSafety.MarkQuoting(unwritable))
+        {
+            throw; // Never reached: the filter marks and passes.
         }
     }
 
@@ -207,12 +219,11 @@ internal static class AsyncResponseJson
             // Collectible-context (plugin) types are deliberately NOT special-cased here: the
             // runtime's serializer pins a collectible AssemblyLoadContext through process-wide
             // static caches (member accessors) no matter which JsonSerializerOptions instance is
-            // used — verified empirically against .NET 10 with a fresh options per call — so a
-            // per-call options copy would add cost without restoring unloadability. The library's
-            // own type caches skip collectible types (see UnresolvableTypeNames call sites); the
-            // supported plugin pattern keeps payload/service CONTRACT types in a non-collectible
-            // contracts assembly, under which nothing here ever sees a collectible type. See
-            // AsyncResponseTypeResolution docs.
+            // used (.NET 10 included), so a per-call options copy would add cost without restoring
+            // unloadability. The library's own type caches skip collectible types (see
+            // UnresolvableTypeNames call sites); the supported plugin pattern keeps payload/service
+            // CONTRACT types in a non-collectible contracts assembly, under which nothing here ever
+            // sees a collectible type. See AsyncResponseTypeResolution docs.
             return options.GetTypeInfo(type);
         }
         catch (NotSupportedException ex)
@@ -229,6 +240,12 @@ internal static class AsyncResponseJson
             guidance.Data[RegistrationGuidanceMarker] = true;
             throw guidance;
         }
+        catch (Exception contractFault) when (JsonSafety.MarkBodyFree(contractFault))
+        {
+            // Never reached: the filter marks and passes. A contract that cannot be built has seen none of the
+            // payload, so what is wrong with the type may be said (see JsonSafety).
+            throw;
+        }
     }
 
     private const string RegisterResolverCall =
@@ -237,7 +254,7 @@ internal static class AsyncResponseJson
     /// <summary>
     /// The JIT half of the guidance. Reflection-based metadata is enabled, and it backs every
     /// option set the library owns, so the failure is not a missing startup registration — telling
-    /// the app it runs trimmed/Native AOT, and that registering a context will help, sent the
+    /// the app it runs trimmed/Native AOT, and that registering a context will help, would send the
     /// reader after a fix that cannot work for a type the serializer refuses in every mode.
     /// </summary>
     private const string ReflectionEnabledAdvice =
@@ -314,18 +331,27 @@ internal static class AsyncResponseJson
     {
         public JsonTypeInfo? GetTypeInfo(Type type, JsonSerializerOptions options)
         {
-            var info = ((IJsonTypeInfoResolver)AsyncResponseJsonContext.Default).GetTypeInfo(type, options);
-            if (info is not null)
-                return info;
-
-            foreach (var resolver in AsyncResponseJsonSerialization.Resolvers)
+            try
             {
-                info = resolver.GetTypeInfo(type, options);
+                var info = ((IJsonTypeInfoResolver)AsyncResponseJsonContext.Default).GetTypeInfo(type, options);
                 if (info is not null)
                     return info;
-            }
 
-            return _reflectionResolver?.GetTypeInfo(type, options);
+                foreach (var resolver in AsyncResponseJsonSerialization.Resolvers)
+                {
+                    info = resolver.GetTypeInfo(type, options);
+                    if (info is not null)
+                        return info;
+                }
+
+                return _reflectionResolver?.GetTypeInfo(type, options);
+            }
+            catch (Exception contractFault) when (JsonSafety.MarkBodyFree(contractFault))
+            {
+                // Never reached (see AsyncResponseJson.GetTypeInfo). A member declared as object, a job's argument for
+                // one, has the contract of the value's own type built here in the middle of a write.
+                throw;
+            }
         }
     }
 }

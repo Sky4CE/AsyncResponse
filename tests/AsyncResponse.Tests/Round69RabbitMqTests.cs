@@ -76,17 +76,17 @@ public sealed class Round69RabbitMqTests
     [Theory]
     [InlineData(QueueKind.Classic, false, 1, 1)]
     [InlineData(QueueKind.Quorum42, false, 1, 1)]
-    // A quorum queue counts what it hands out, not what is started. Ten returns are proof enough by themselves,
-    // fewer can be deploys; a higher cap is the application's word.
-    [InlineData(QueueKind.Quorum313, false, 2, 10)]
-    [InlineData(QueueKind.Quorum313, false, 12, 12)]
-    [InlineData(QueueKind.Quorum42, false, 2, 10)]
-    [InlineData(QueueKind.Quorum42, false, 12, 12)]
-    [InlineData(QueueKind.Quorum43, false, 2, 10)]
-    [InlineData(QueueKind.Quorum43, false, 12, 12)]
-    [InlineData(QueueKind.Quorum313, true, 5, 20)] // the count starts again behind the dead-letter exchange
-    [InlineData(QueueKind.Quorum42, true, 5, 10)]
-    [InlineData(QueueKind.Quorum43, true, 5, 10)]
+    // A quorum queue counts what it hands out, not what is started. Two returns more than the prefetch count (16) are proof
+    // enough by themselves, fewer happen to healthy jobs; a higher cap is the application's word.
+    [InlineData(QueueKind.Quorum313, false, 2, 18)]
+    [InlineData(QueueKind.Quorum313, false, 20, 20)]
+    [InlineData(QueueKind.Quorum42, false, 2, 18)]
+    [InlineData(QueueKind.Quorum42, false, 20, 20)]
+    [InlineData(QueueKind.Quorum43, false, 2, 18)]
+    [InlineData(QueueKind.Quorum43, false, 20, 20)]
+    [InlineData(QueueKind.Quorum313, true, 5, 36)] // the count starts again behind the dead-letter exchange
+    [InlineData(QueueKind.Quorum42, true, 5, 18)]
+    [InlineData(QueueKind.Quorum43, true, 5, 18)]
     public async Task AJobThatKillsItsProcess_IsGivenUpWithoutRunning_InTheEnd(QueueKind kind, bool retryCycle, int cap, int expectedRuns)
     {
         // Red-on-old: the pre-execution check only saw `redelivered`, which never says more than
@@ -149,11 +149,11 @@ public sealed class Round69RabbitMqTests
     }
 
     [Theory]
-    [InlineData(2, 9, true)]
-    [InlineData(2, 10, false)]
-    [InlineData(12, 11, true)]
-    [InlineData(12, 12, false)]
-    public async Task AQuorumQueuesOwnCount_SpeaksAgainstAJobFromTenReturnsOn(int cap, int returned, bool runs)
+    [InlineData(2, 17, true)]
+    [InlineData(2, 18, false)]
+    [InlineData(20, 19, true)]
+    [InlineData(20, 20, false)]
+    public async Task AQuorumQueuesOwnCount_SpeaksAgainstAJob_FromTwoReturnsMoreThanThePrefetchCountOn(int cap, int returned, bool runs)
     {
         var logger = new LevelLogger();
         var channel = new RecordingChannel();
@@ -302,14 +302,14 @@ public sealed class Round69RabbitMqTests
     [Fact]
     public async Task JobsPrefetchedBehindAJobThatIsGivenUp_StillRun()
     {
-        // The first job has killed its process ten times. Each time the broker took back all sixteen deliveries
+        // The first job has killed its process eighteen times. Each time the broker took back all sixteen deliveries
         // of the consumer and counted one for every one of them, although it only ever ran the first.
         var channel = new RecordingChannel();
         var ran = new ConcurrentQueue<ulong>();
         await using var dispatcher = NewDispatcher(delivery => Record(ran, delivery), channel, cap: 2);
 
         for (ulong tag = 1; tag <= 16; tag++)
-            await dispatcher.HandleAsync(Counted(tag, 10), channel, CancellationToken.None);
+            await dispatcher.HandleAsync(Counted(tag, 18), channel, CancellationToken.None);
 
         Assert.Equal(Enumerable.Range(2, 15).Select(tag => (ulong)tag), ran);
         Assert.Equal((1UL, "reject"), channel.Settlements.First());
@@ -326,13 +326,13 @@ public sealed class Round69RabbitMqTests
         var channel = new RecordingChannel();
         var ran = new ConcurrentQueue<ulong>();
         await using var dispatcher = NewDispatcher(delivery => Record(ran, delivery), channel, cap: next == "a cap of one" ? 1 : 2);
-        await dispatcher.HandleAsync(Counted(1, 10), channel, CancellationToken.None);
+        await dispatcher.HandleAsync(Counted(1, 18), channel, CancellationToken.None);
 
         await dispatcher.HandleAsync(
             next switch
             {
-                "one prefetch further back" => Counted(17, 10),
-                "a higher count" => Counted(2, 11),
+                "one prefetch further back" => Counted(17, 18),
+                "a higher count" => Counted(2, 19),
                 "a cap of one" => Counted(2, 1),
                 _ => NewDelivery(2, redelivered: true, headers: Deaths(Queue, "rejected", 2))
             },
@@ -613,7 +613,7 @@ public sealed class Round69RabbitMqTests
         var channel = new RecordingChannel();
         await using var dispatcher = NewDispatcher(_ => throw new InvalidOperationException("the job fails"), channel, cap: 5, logger: logger);
 
-        await dispatcher.HandleAsync(OnlyCopy(failsNow ? NewDelivery(1) : Counted(1, 10)), channel, CancellationToken.None);
+        await dispatcher.HandleAsync(OnlyCopy(failsNow ? NewDelivery(1) : Counted(1, 18)), channel, CancellationToken.None);
 
         var copy = Assert.Single(channel.Published);
         Assert.Equal(("dlx", "rk"), (copy.Exchange, copy.RoutingKey));
@@ -914,7 +914,7 @@ public sealed class Round69RabbitMqTests
         return RabbitMqMessageDispatcher.Create(
             (delivery, _) => handler(delivery),
             options,
-            new RabbitMqSubscriberOptions { MaxDeliveryAttempts = cap, BackgroundDrainTimeout = inFlightWait ?? HangGuard },
+            new RabbitMqSubscriberOptions { MaxDeliveryAttempts = cap, BackgroundDrainTimeout = inFlightWait ?? HangGuard, RedeliveryDelay = TimeSpan.Zero },
             logger ?? new LevelLogger(),
             Queue,
             RabbitMqSubscriberRole.Worker,

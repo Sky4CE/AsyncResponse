@@ -94,7 +94,7 @@ public sealed class Round34NewApiTests
         {
             // The server stores validate a connection string alongside the budget; identifiers
             // default valid.
-            options.GetType().GetProperty("ConnectionString")?.SetValue(options, "Server=localhost;Database=asyncresponse");
+            options.GetType().GetProperty("ConnectionString")?.SetValue(options, "Data Source=localhost"); // The one keyword every client of these knows.
         }
     }
 

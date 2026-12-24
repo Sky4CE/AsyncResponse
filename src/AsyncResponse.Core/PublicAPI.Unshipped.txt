@@ -158,6 +158,8 @@ AsyncResponse.InMemoryWorkerTransportOptions.DelayedJobCapacity.get -> int
 AsyncResponse.InMemoryWorkerTransportOptions.DelayedJobCapacity.set -> void
 AsyncResponse.InMemoryWorkerTransportOptions.MaxDeliveryAttempts.get -> int
 AsyncResponse.InMemoryWorkerTransportOptions.MaxDeliveryAttempts.set -> void
+AsyncResponse.InMemoryWorkerTransportOptions.MaxWaitingJobs.get -> int
+AsyncResponse.InMemoryWorkerTransportOptions.MaxWaitingJobs.set -> void
 AsyncResponse.InMemoryWorkerTransportOptions.QueueCapacity.get -> int
 AsyncResponse.InMemoryWorkerTransportOptions.QueueCapacity.set -> void
 AsyncResponse.InMemoryWorkerTransportOptions.RetryBaseDelay.get -> System.TimeSpan

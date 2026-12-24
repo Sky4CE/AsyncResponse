@@ -179,8 +179,8 @@ internal static class RabbitMqBoundedClose
     /// <summary>
     /// Awaits <paramref name="close"/> (a close, or the consumer cancel or dispose around it) for at
     /// most <paramref name="budget"/>; <c>false</c> when the budget lapsed first. The abandoned close
-    /// keeps running and its eventual fault is observed. A close that fails within the budget throws,
-    /// as before.
+    /// keeps running and its eventual fault is observed. A close that fails within the budget throws
+    /// what it failed with.
     /// </summary>
     public static async Task<bool> WithinAsync(Task close, TimeSpan budget)
     {
@@ -191,8 +191,9 @@ internal static class RabbitMqBoundedClose
         }
         catch (TimeoutException)
         {
-            // Not a filter on IsCompleted: a close finishing between the timer firing and the
-            // filter running made the filter false, so the TimeoutException escaped as a fault.
+            // Not a filter on IsCompleted: a close can finish between the timer firing and the
+            // filter running. The filter would then be false, and the TimeoutException would escape
+            // as a fault.
             if (close.IsCompleted)
             {
                 await close.ConfigureAwait(false);
@@ -317,7 +318,10 @@ internal interface IRabbitMqChannel : IAsyncDisposable
     Task BasicQosAsync(ushort prefetchCount, CancellationToken cancellationToken = default);
     ValueTask BasicPublishAsync(string exchange, string routingKey, BasicProperties properties, ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default);
 
-    /// <summary>Starts consuming. <paramref name="handler"/> runs for one delivery at a time, in arrival order (<see cref="RabbitMqDeliveryPump"/>).</summary>
+    /// <summary>
+    /// Starts consuming. <paramref name="handler"/> is given one delivery after the other, in arrival order, the next when its
+    /// task has completed (<see cref="RabbitMqDeliveryPump"/>).
+    /// </summary>
     Task<RabbitMqConsumer> BasicConsumeAsync(string queue, Func<RabbitMqDelivery, Task> handler, CancellationToken cancellationToken = default);
     Task BasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default);
     ValueTask BasicAckAsync(ulong deliveryTag, CancellationToken cancellationToken = default);
@@ -412,9 +416,9 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerCon
             {
                 // The queue was deleted, or its node went down. The broker redelivers nothing from a
                 // deleted queue: what was received exists only here, and dropped here it is lost. All
-                // of it runs and settles on this channel first, and only then may the subscriber give
-                // the channel up and consume again. Should the channel die before that, the rest still
-                // runs, beside the next consumer.
+                // of it is started first, and only then may the subscriber give the channel up and
+                // consume again. What still waits then, or runs because the channel died before that,
+                // goes on beside the next consumer.
                 pump.CompleteWithOnlyCopies();
                 _ = pump.Completion.ContinueWith(
                     static (_, ended) => ((TaskCompletionSource<string>)ended!).TrySetResult("the broker canceled the consumer (basic.cancel): its queue was deleted, or the queue's node went down"),
@@ -492,14 +496,14 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerCon
 /// <summary>
 /// An active consumer subscription. <see cref="Terminated"/> completes (with a reason) when the
 /// broker cancels the consumer or the channel shuts down — cases that stop deliveries forever
-/// without failing any pending call. After a cancel because the queue is gone it waits until all
-/// deliveries received have been handled: the broker has no other copy of them.
+/// without failing any pending call. After a cancel because the queue is gone it waits until the handler
+/// has been given all deliveries received: the broker has no other copy of them.
 /// </summary>
 internal sealed record RabbitMqConsumer(string ConsumerTag, Task<string> Terminated)
 {
     /// <summary>
-    /// Completes once the consumer is over and none of its handlers runs any more; never faults.
-    /// Later than <see cref="Terminated"/> by whatever the handler still running needs.
+    /// Completes once the consumer is over and its handler's last task has completed (<see cref="RabbitMqDeliveryPump.Completion"/>);
+    /// never faults. Later than <see cref="Terminated"/> by whatever the handler still running needs.
     /// </summary>
     public Task HandlersDone { get; init; } = Task.CompletedTask;
 }
@@ -521,8 +525,43 @@ internal sealed record RabbitMqDelivery(
     ReadOnlyMemory<byte> Body,
     CancellationToken CancellationToken)
 {
+    private int _settled;
+
     /// <summary>The consumer that received it.</summary>
     public RabbitMqDeliveryPump? Source { get; init; }
+
+    /// <summary>When it arrived, as a <see cref="System.Diagnostics.Stopwatch"/> timestamp.</summary>
+    public long ArrivedAt { get; set; }
+
+    /// <summary>The context it arrived under.</summary>
+    public ExecutionContext? Context { get; set; }
+
+    /// <summary>It is still held when its handler's task has completed (<see cref="RabbitMqDeliveryPump.Keep"/>).</summary>
+    public bool IsKept { get; set; }
+
+    /// <summary>Somebody has settled it, or is about to.</summary>
+    public bool IsSettled => Volatile.Read(ref _settled) != 0;
+
+    /// <summary>
+    /// <c>true</c> for the one who may settle it. RabbitMQ closes the channel over a second settlement of the same delivery,
+    /// and with it goes every other delivery on it.
+    /// </summary>
+    public bool TrySettle() => Interlocked.Exchange(ref _settled, 1) == 0;
+
+    /// <summary>
+    /// When it was first tried too early: the channel could not say who is to get the response
+    /// (<see cref="RabbitMqChannelRefusals"/>), or the flow it wakes up was still running.
+    /// </summary>
+    public long? RefusedAt { get; set; }
+
+    /// <summary>The channel could not be reached when it was refused last.</summary>
+    public bool RefusedByOutage { get; set; }
+
+    /// <summary><see cref="RefusedAt"/> has been set anew, because the channel was back.</summary>
+    public bool RefusedAnew { get; set; }
+
+    /// <summary>The response in it, once it has been read: its text, and the correlation id if it has one.</summary>
+    public (string Json, string? CorrelationId)? Response { get; set; }
 
     /// <summary>
     /// Set while only an alarm keeps the delivery from the park queue: the failure it is parked for. When its turn

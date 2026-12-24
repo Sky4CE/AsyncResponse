@@ -119,9 +119,10 @@ public sealed class RedisWorkerTransport : IWorkerTransport
     /// <summary>
     /// The capacity the publish is held to. A job that is running may fill the worker stream up to twice
     /// <see cref="RedisAsyncResponseTransportOptions.StreamMaxLength"/>: every job in the stream holds a place
-    /// that only its own end gives back, so in a full stream a job that has to enqueue another one before it
-    /// can end (a flow's wake-up, a follow-up) was refused, failed, and was in the end dead-lettered with
-    /// nothing wrong with it. Once more the capacity is room for one such job from every place.
+    /// that only its own end gives back. Held to the plain capacity, a job that has to enqueue another one
+    /// before it can end (a flow's wake-up, a follow-up) would be refused in a full stream, fail, and in the
+    /// end be dead-lettered with nothing wrong with it. Once more the capacity is room for one such job from
+    /// every place.
     /// </summary>
     private static long? CapacityOfThisPublish(long? capacity)
         => WorkerJobScope.Current is null || capacity is not { } entries

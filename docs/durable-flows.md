@@ -185,7 +185,11 @@ Inside a transaction:
    body settles whether the write committed — the execution continues from it, or, if another
    writer moved the ledger meanwhile, is abandoned before that body runs.
 3. **The flow class resolves from DI by its persisted type name** — register the class itself
-   and treat its name like a recovery-callback name: rename only with a forwarding type.
+   and treat its name like a recovery-callback name: rename only with a forwarding type. **Deploy a
+   new flow class to every replica that reads the worker queue before anything starts it**, in a
+   deployment of its own or with the start behind a flag: a replica that does not have it yet takes
+   the start job all the same, fails it, and can use up its delivery attempts (see
+   [operations](operations.md#best-practices)).
 
 Everything else — what your `ExecuteAsync` does between steps, conditionals, loops, computed
 values — is ordinary C#. Values that must stay stable across resumes (computed dates, generated
@@ -217,9 +221,52 @@ is still executing (e.g. `Task.WhenAll` over steps; child flows and timers are s
 Parallel work may report progress and set values: overlapping `ReportProgressAsync` and
 `SetValueAsync` calls write one after the other. The last message wins, and each value is kept.
 
-The trigger of an awaited step cannot suspend the run, because the next execution would wait for the
-answer to a request that was never sent: a long timer or an unfinished child flow inside one throws an
-`InvalidOperationException`, so await it in a step of its own before.
+Await every call. When a flow returns while a local step is still running, the engine waits for the step's
+body and stores its result, and when the body fails, so does the attempt. An awaited step or a timer that
+the flow does not wait for any more is given up when the run ends, also one inside a local step: a warning
+names the step, and an answer that comes later is ignored. So a flow may limit a wait with `Task.WhenAny`,
+but the step's own `timeout` is the better limit. It survives a restart, and with it the engine knows that
+the run goes on: for code that runs beside an open step it takes the run to be waiting, so if that code
+ends the process every time, the run never comes to its [delivery limit](#what-happens-when-things-die). A
+trigger that is still running at the end is waited for, for a minute at most. If it hangs, the attempt
+fails, and the next one waits for the answer. So give what a trigger calls a time limit. A child flow is
+started all the same, and the run waits for it. Once a run has ended, a call that was left running writes
+nothing and runs nothing any more, and throws.
+
+**A trigger sends the request, and an `until` predicate judges a message.** A local step (`StepAsync`) may
+run in both, and does so once per run. In a predicate that is at the first message that gets there; at the
+later ones its result comes from the checkpoint. A trigger runs again, under a new correlation id, when its
+step has timed out, and a step inside it is skipped then. So **never put the request itself into a step**:
+nothing would be sent the second time, and the run would wait for the answer to an id that nobody knows. A
+warning names both steps when that may have happened.
+
+Nothing that waits can run there. In a trigger an `AwaitStepAsync`, an unfinished child flow and a timer
+longer than `TimerInProcessThreshold` (10 seconds by default, whatever the transport) throw an
+`InvalidOperationException`, because the next execution would wait for the answer to a request that was
+never sent. In a predicate an `AwaitStepAsync`, an unfinished child flow and any timer do, because every
+later message would have to wait too. Give them a step before or after this one. The attempt ends as a
+retriable failure, and the run goes on once the flow is corrected. In a predicate it costs the message in
+hand, though, which counts as progress: if that was the answer, the step waits until its deadline.
+`GetValue`, `SetValueAsync` and `ReportProgressAsync` work in both.
+
+**A waiting step does not hold up the worker queue.** While a step waits for its answer, the subscriber
+goes on with the next job, so an approval that takes a weekend stops nothing, and a step may wait for a
+job of the same application. The run keeps its delivery open and its lease renewed meanwhile, which is
+why each replica lets a limited number of flows wait like that (`WorkerSubscriber.MaxWaitingJobs`, 256 by
+default; on RabbitMQ also `PrefetchCount`, 16 by default; see
+[transport semantics](transport-semantics.md#identical-everywhere)). When the answer is there,
+the flow goes on as soon as the job that is running then has ended or waits itself. The step's `until`
+predicate does not wait for a turn: it runs whenever a message comes, possibly beside another job.
+
+**Kafka is the exception: there a waiting flow holds its partition.** The jobs behind it run only once it has ended or
+given up. A step must not wait for a worker job of the same application there, because that job may be behind the
+flow itself: the step then waits until its time-out. How many partitions to plan for, and what helps long
+timers, is in [transport semantics](transport-semantics.md#kafka).
+
+Hold no lock across an awaited step, a timer or a child flow when other jobs need the same one: such a job
+gets the place of the waiting flow, blocks on the lock there, and the flow cannot go on and release it. The
+engine ends that only after five minutes, when a flow that has not got a place is handed over to a fresh
+delivery: its code unwinds, `finally` blocks included, and the run goes on from its last checkpoint.
 
 A `TransactionScope` held across an awaited step, a timer or a child flow does not cover it: the engine's
 wake-ups are never part of your transaction, and when the run is suspended there, the scope rolls your own
@@ -259,8 +306,9 @@ public sealed class ReportFlow(
 
 One idempotency note: side effects in `until` predicates fire once per *received message*, and
 side effects in step bodies fire once per *step execution* — which, under crash-resume, is
-at-least-once. A duplicate "progress 50%" toast is usually fine; if a side effect must be truly
-once, put it in its own checkpointed `StepAsync`.
+at-least-once. A duplicate "progress 50%" toast is usually fine; put a side effect that must not be
+repeated into its own checkpointed `StepAsync`. That works inside the predicate too, once for the whole
+wait: name the step after the message (`$"announce-{r.State}"`) when several messages have one each.
 
 **Tenant, principal, trace id.** With an `IAsyncResponseContextPropagator` registered, a run keeps the
 ambient context it was started with: it is captured by `StartAsync`, stored in the ledger, and restored
@@ -363,11 +411,9 @@ if (audit.Status == FlowRunStatus.Failed)
     await flow.ReportProgressAsync($"Audit failed; continuing ({audit.LastMessage})");
 ```
 
-Do not hand-roll child waits by combining `AwaitStepAsync` with `IDurableFlows.StartAsync`. That
-keeps the parent worker busy while the child waits in the same worker queue; a single-worker
-transport (including the in-memory transport used in tests) can starve the child. The child-flow
-primitive parks the parent first, so parent → child → grandchild chains are deadlock-free under the
-same worker.
+Do not hand-roll child waits by combining `AwaitStepAsync` with `IDurableFlows.StartAsync`. The parent
+would keep its delivery open, and its lease renewed, for as long as the child runs. The child-flow
+primitive parks the parent instead: it holds nothing while its child runs, however deep the chain is.
 
 ## Durable timers and scheduling
 
@@ -388,20 +434,22 @@ property makes every failure mode collapse into "run it again":
 |---|---|
 | Process crashes **before** a step | Worker redelivery re-runs the flow; completed steps skip; the step runs normally. This relies on the worker subscriber's default `AckAfterHandlerCompletes`: the wake job stays unacknowledged until the handler finishes |
 | The worker subscriber uses **early ACK** (`UseAckAfterEnqueue`) | Refused at startup: a crash after the ACK but before execution would strand the run as `Running` with no lease, no queued job, and no way to discover it. `DurableFlowOptions.AllowEarlyAckWorkerSubscriber = true` accepts that risk — a stranded run then waits for an operator `ResumeAsync(flowId)` (a run already awaiting a step also self-heals when its response arrives and recovery re-enqueues it) |
-| Process crashes **while awaiting** a remote step | The re-run **re-attaches** to the in-flight wait via the persisted correlation-id breadcrumb — the request is *not* re-sent; progress keeps streaming. One unavoidable sliver: a response already claimed for delivery at the instant of the crash (or whose recovery registration a cancelled execution's teardown deleted as it arrived) cannot be replayed, so the re-attached wait ends at the step timeout and the idempotent step restarts fresh. Waiter disposal first drains an in-flight delivery (bounded by the channel's `DisposalDrainTimeout`); if that budget lapses, the wait faults as *indeterminate* and the step restarts fresh immediately instead of re-attaching to a possibly consumed correlation id |
-| The host **stops** while a step awaits its response (a deploy) | The step waits on for a moment, in which an answer still completes it here: five seconds at most, less where the [worker transport](transport-semantics.md) has less time to stop. (A step that the flow only reaches after that is left to the next process, before its request is sent.) Then the wait is handed over like a timer's: the run checkpoints, publishes an immediate wake-up and acknowledges its delivery, so a wait that spans many deploys spends no delivery attempts. The step's recovery registration stays, and an answer that lands before the next process waits is recovered into the checkpoint. A refusal that lands in that gap (an exception, or a payload whose `OnRecovery()` says `Fail`) ends the run, as for any lost waiter, without the flow's own handling of it. The next process re-attaches with the deadline the step was given at first. See [Compensation](#compensation) for what flow code sees |
-| The **flow store is down** when the response arrives | The channel has already forgotten the response, so the execution keeps it and tries to store it until the store takes it: at most ten seconds apart, up to the step's deadline, with one last attempt when the host stops. The attempt then ends as a lost lease, and the redelivery continues from the stored result. A failure that the remote system reports is kept in the same way. A response the store can **never** take (the ledger would exceed `MaxStateBytes`, or JSON cannot write it) ends the run as `Failed`, with a message that names the step and, for the size, both numbers: sending the request again would repeat an operation that has succeeded and bring the same response. Return a reference to large data instead |
+| Process crashes **while awaiting** a remote step | The re-run **re-attaches** to the in-flight wait via the persisted correlation-id breadcrumb — the request is *not* re-sent; progress keeps streaming. Another process takes the wait up once the lease of the dead one is over, a minute or so later. An answer that lands before that is recovered into the checkpoint, and a refusal ends the run without the flow's own handling of it, as at a host stop (below). One unavoidable sliver: a response already claimed for delivery at the instant of the crash (or whose recovery registration a cancelled execution's teardown deleted as it arrived) cannot be replayed, so the re-attached wait ends at the step timeout and the idempotent step restarts fresh. Waiter disposal first drains an in-flight delivery (bounded by the channel's `DisposalDrainTimeout`); if that budget lapses, the wait faults as *indeterminate* and the step restarts fresh immediately instead of re-attaching to a possibly consumed correlation id |
+| Processes crash **again and again** while a flow waits in them | That costs the run no delivery attempts, although NATS, SQS and Azure Service Bus count every delivery and nobody can set their count back: the re-run finds the wait in its ledger, publishes a fresh wake-up, acknowledges the old one, and waits under the new. A timer that waits in process does the same. That is for a run that **gets on**. After [five executions in a row that led nowhere](durable-flow-state-stores.md#lease-contention-and-deployments-that-change-the-lease-duration) it keeps its message and reaches the limit: a step that times out every time, a flow that fails while it waits, or one whose own code ends the process. A *trigger* that ends the process does so only once per timeout of its step, because the next execution finds the step waiting |
+| The host **stops** while a step awaits its response (a deploy) | The step waits on for a moment, in which an answer still completes it here: five seconds at most, less where the [worker transport](transport-semantics.md) has less time to stop. (A step that the flow only reaches after that is left to the next process, before its request is sent.) Then the wait is handed over like a timer's: the run checkpoints, publishes an immediate wake-up and acknowledges its delivery, so a wait that spans many deploys spends no delivery attempts. (A run that has its answer by then, and only waits for its turn behind another job, is handed over in the same way.) The step's recovery registration stays, and an answer that lands before the next process waits is recovered into the checkpoint. A refusal that lands in that gap (an exception, or a payload whose `OnRecovery()` says `Fail`) ends the run, as for any lost waiter, without the flow's own handling of it. The next process re-attaches with the deadline the step was given at first. See [Compensation](#compensation) for what flow code sees |
+| The **flow store is down** when the response arrives | The channel has already forgotten the response, so the execution keeps it and tries to store it until the store takes it: at most ten seconds apart, up to the step's deadline, with one last attempt when the host stops. The attempt then ends as a lost lease, and the redelivery continues from the stored result. A failure that the remote system reports is kept in the same way. A response the store can **never** take (the ledger would exceed `MaxStateBytes`, or JSON cannot write it) ends the run as `Failed`, with a message that names the step and, for the size, both numbers: sending the request again would repeat an operation that has succeeded and bring the same response. A ledger that has no room for that message either keeps what fits of it, and the log has the rest. Return a reference to large data instead |
+| The **channel is down** when the flow reaches an awaited step | The step has not begun: nothing is sent, the attempt ends with the channel's exception, and the redelivery comes to the step again. Flow code cannot take it for a failed step (see [Compensation](#compensation)) |
 | A **redelivery repeats faster than an awaited step's timeout** | The step's fault deadline is persisted when the wait is first armed, so each re-attach arms only the remainder of the original window. A deadline that already elapsed faults the step immediately (after checking whether recovery completed it in the gap) |
 | Process is **down** when a progress/success response arrives | `OnRecovery() == Resume` routes the materialized payload to the auto-registered recovery callback: it finds the step by correlation id, checkpoints the payload, clears the pending wait, and re-enqueues the run. A payload that classifies a progress message as `KeepWaiting` fires nothing and keeps the registration armed, so only the terminal response resumes the run |
 | A response is recovered **while an execution is still waiting for it** | The channel could not reach the waiting process for a moment (a dropped connection), so recovery in another process checkpointed the response. The wake-up it publishes finds the waiting execution's lease alive and is acknowledged as a duplicate, so the waiting execution looks for itself: one minute into the wait, then at doubling gaps of at most 15 minutes, an awaited step reads its own ledger. It continues with the recovered result, without sending the request again. The same look ends the wait once someone else has ended or suspended the run |
 | Process is down when a **failed** response arrives | `OnRecovery() == Fail` routes to the auto-registered **failure** callback: the run is marked `Failed` — a failure is never resumed as a success |
 | The **terminal** response itself was the lost message | Its payload is already the step result. The resumed run skips that completed await and continues; it neither waits on a consumed correlation id nor re-sends the request |
 | The same flow job is delivered to two replicas | Atomic start preserves the first input, and the execution lease lets one worker run. The duplicate is acknowledged without entering flow code **once the store shows the lease being renewed or taken over** (proof of a live holder); a lease that never changes belongs to a dead owner, so the delivery waits for its *persisted* expiry — even when this deployment configures a shorter `ExecutionLeaseDuration` — and resumes from the last checkpoint. See [lease contention](durable-flow-state-stores.md#lease-contention-and-deployments-that-change-the-lease-duration) |
-| The broker redelivers the job whose handler is **still running** | A broker in-flight ceiling lapsed under the handler (Pub/Sub `MaxTotalAckExtension`, RabbitMQ `consumer_timeout`, the SQS 12-hour cap, a Kafka rebalance), so the contending delivery *is* the holder's own job — the last copy of the wake-up. The lease records the job driving it (`WorkerJobEnvelope.JobId`), so such a delivery is never acknowledged as a duplicate: a transport that can delay re-publishes it as the same job just past the holder's lease; otherwise it is handed back with `DurableFlowLeaseContendedException` (`IsHeldByOwnJob`), which Kafka retries without counting a failed attempt. Counted on `asyncresponse.flow.own_job_redeliveries` and logged as a warning — shorten the park (`DurableFlowOptions.MaxInProcessParkDuration`) or raise the ceiling |
+| The broker redelivers the job whose handler is **still running** | A broker in-flight ceiling lapsed under the handler (Pub/Sub `MaxTotalAckExtension`, RabbitMQ `consumer_timeout`, the SQS 12-hour cap, a Kafka rebalance), so the contending delivery *is* the holder's own job — the last copy of the wake-up. The lease records the job driving it (`WorkerJobEnvelope.JobId`), so such a delivery is never acknowledged as a duplicate: a transport that can delay re-publishes it as the same job just past the holder's lease; otherwise it is handed back with `DurableFlowLeaseContendedException` (`IsHeldByOwnJob`), which Kafka and RabbitMQ retry without counting a failed attempt. Counted on `asyncresponse.flow.own_job_redeliveries`, and logged as a warning where it is handed back — shorten the park (`DurableFlowOptions.MaxInProcessParkDuration`) or raise the ceiling |
 | The process **dies mid-`StartAsync`** | Publishing the start job is the start's commit point, and the job carries the initial ledger: `IDurableFlowExecutor.CreateAndExecuteAsync` creates the run (insert-if-absent) before executing it. A crash **before** the publish leaves nothing behind; a crash **after** it leaves a job that creates and runs the flow — never a `Running` ledger that nothing will execute. The starter also writes the ledger after publishing; if that write fails transiently, `GetStateAsync` may return null until the worker creates it, and `StartAsync` still returns the id. Past the publish only a start the job would not run either throws: a `DurableFlowIdConflictException` found by that create, or a `FlowStateTooLargeException`/`ArgumentException` a store's preflight missed. A caller-chosen id already bound to different work is refused with `DurableFlowIdConflictException` before anything is published, whenever the existing ledger can be read |
 | `StartAsync`'s **publish fails** | After its retry ladder (or at once, [inside a transaction](#starting-a-flow-inside-a-transaction)), `StartAsync` throws **`DurableFlowNotDispatchedException`** and **nothing was persisted**. Its `FlowId` is the id the start would have used (including a generated one): if the publish did land, retrying with that id dedupes against the run it created, whereas a fresh generated id would start a second run — supply deterministic ids wherever the caller may retry. The caller's own token firing during the publish ends the ladder with an `OperationCanceledException` that also carries the id (message and `Exception.Data["FlowId"]`). A start job over the ingress envelope budget throws `WorkerJobTooLargeException` unretried. On Kafka, a job that cannot fit `message.max.bytes` minus the dead-letter burial headers surfaces as `DurableFlowNotDispatchedException` — do not retry it; raise the producer's `message.max.bytes` (see [Kafka](transport-semantics.md#kafka)) |
 | A child flow is running | The parent run is parked as `Running`; the child's terminal state re-enqueues the parent, which reloads the child and continues |
-| A **child run dead-letters** (a retriable failure exhausts the transport's delivery attempts) | The child stays `Running` and the parent stays suspended — **the child's DLQ entry is the alarm**. Replay it (on RabbitMQ strip its `x-death` header first — see [troubleshooting](troubleshooting.md#rabbitmq-startup-warns-about-maxdeliveryattempts-or-a-poison-message-loops-forever)), call `ResumeAsync(childFlowId)`, or `ResumeAsync(parentFlowId)`, which re-enqueues the child. The parent resumes once the child reaches a terminal state |
+| A **child run dead-letters** (a retriable failure exhausts the transport's delivery attempts) | The child stays `Running` and the parent stays suspended — **the child's DLQ entry is the alarm**. Call `ResumeAsync(childFlowId)`, or `ResumeAsync(parentFlowId)`, which re-enqueues the child, or replay the entry (on RabbitMQ without the headers that count its attempts — see [troubleshooting](troubleshooting.md#rabbitmq-startup-warns-about-maxdeliveryattempts-or-a-poison-message-loops-forever)). The parent resumes once the child reaches a terminal state |
 | You want a dead-lettered run to **wait for you** | A `Running` run can be resurrected at any time by a late response or recovery — by design. To take manual control, set its status to `FlowRunStatus.Suspended` in the flow store: wake-ups, resumes, and failure signals are ignored while suspended (a parent awaiting a suspended child keeps waiting). A recovered **terminal** response is checkpointed into the suspended ledger *without waking it*; non-terminal ones keep the recovery registration armed. When ready, set it back to `Running` and call `ResumeAsync(flowId)`. **Park only runs that are not mid-execution**: the store write bumps the revision, so an executing worker fails its next checkpoint (logged as a lost execution lease) and everything after its last checkpoint replays on un-park, side effects included. A worker that is only waiting for a step's response is safe to suspend: within about 15 minutes it notices, hands its delivery back, and leaves the recovery registration armed for the response |
 | The **child's ledger expired** while the parent was suspended | The parent step fails terminally with `DurableFlowFailedException` (`"has no state (expired or deleted)"`) instead of re-running the child's side effects — the child's outcome is unknowable. Size `StateExpiry` beyond the longest child idle time; the TTL refreshes on every checkpoint |
 | The **parent's ledger expired** while suspended | Every wait of a descendant (a timer sleep or an awaited step, however short) stamps a **retention floor** (`FlowState.RetainUntilUtc`: the end of the wait plus `StateExpiry`) on the run and every `Running` ancestor up to the root — on an ancestor a tenth of `StateExpiry` further out, so the next waits of the same child do not rewrite its ledger again — and every later write of a non-terminal run keeps its TTL at or above that floor. The extension is **part of the park**: if an ancestor cannot be written (a store outage, or losing every revision race against it), the park fails with nothing published and the redelivery retries it. The walk reads ancestors through `LoadCurrentAsync` before stopping at one that is not `Running` or already covered, detects cycles, and fails the run terminally (`DurableFlowFailedException`) on a cycle or past 256 levels. Only waits propagate: a child that runs nothing but local steps does not extend its parent, so size `StateExpiry` above the longest stretch of local steps a child runs without a wait. An expired run cannot be resumed: the executor logs a warning and no-ops |
@@ -443,10 +491,48 @@ terminal exception, throw a retriable one, or run compensating steps first.
 ## Compensation
 
 The flow state tells you exactly which steps completed (`FlowState.Steps`), so compensation is
-explicit and local: catch the failure in the flow, run compensating steps (guarded by their own
-names, awaited through `AwaitStepAsync` if remote), then throw `DurableFlowFailedException` to
-close the run. You author the undo logic next to the steps it undoes; what you don't get is an
-engine deriving the compensation sequence for you.
+explicit and local: catch the failure in the flow, **store the decision to compensate**, run compensating
+steps (guarded by their own names, awaited through `AwaitStepAsync` if remote), then throw
+`DurableFlowFailedException` to close the run. You author the undo logic next to the steps it undoes; what
+you don't get is an engine deriving the compensation sequence for you.
+
+```csharp
+// The decision, asked for first: every replay starts from the top, and a step that threw has
+// left nothing behind.
+var failure = flow.GetValue<string>("charge-failed");
+if (failure is null)
+{
+    try
+    {
+        await flow.StepAsync("charge", () => _payments.ChargeAsync(order, token), token);
+    }
+    catch (Exception ex) when (ex is not (DurableFlowInterruptedException or DurableFlowLeaseLostException)
+        && !token.IsCancellationRequested)
+    {
+        failure = ex.Message;
+        await flow.SetValueAsync("charge-failed", failure);   // stored before anything is undone
+    }
+}
+
+if (failure is not null)
+{
+    await flow.AwaitChildFlowAsync<RefundFlow, Order>("refund", order);
+    throw new DurableFlowFailedException($"Charge failed and was refunded: {failure}");
+}
+
+await flow.StepAsync("ship", () => _shipping.ShipAsync(order, token), token);
+```
+
+**Why the decision is stored.** A completed step answers every replay from its checkpoint; a step that
+threw leaves nothing, and the next replay runs it again. A replay in the middle of the compensation is no
+rare event: a child flow and a long timer always cause one, an awaited refund does at every deploy. The
+charge that was refused a minute ago may succeed then, the `catch` is never entered, and the refunded order
+ships. With the decision in the value bag, asked for before the `try`, every replay goes on with the refund.
+(A step can also return its failure as data. That is memoized like any result, and a branch on it is taken
+again by every replay.)
+
+`token` is the token you pass along, `ApplicationStopping` for example; without one, leave that half of the
+filter out. The filter matters in both of its parts.
 
 **Do not compensate on an interruption.** A `catch (Exception)` around a step also catches this
 *attempt* being interrupted rather than the work failing:
@@ -457,58 +543,52 @@ engine deriving the compensation sequence for you.
   step (which first gets a few seconds more for its answer). The wait is handed over like a hop (checkpoint, immediate wake-up, delivery acknowledged), so a
   long wait does not burn a delivery attempt per deploy; if that wake-up cannot be published, or an
   already-stopping host comes to a timer or takes up an earlier execution's wait, the delivery is handed
-  back for redelivery instead. This holds even when the step's own token is `ApplicationStopping`.
+  back for redelivery instead. This holds even when the step's own token is `ApplicationStopping`;
+- the **host stopping** while a call was given a token that the stop has cancelled with it
+  (`ApplicationStopping` passed along). Every context call hands the delivery back then, and so does a step
+  whose body ends because of that token.
 
-Both are raised as `DurableFlowInterruptedException`, which derives from
-`OperationCanceledException`, so the usual filter excludes it along with caller-token
-cancellations. The checkpoints are intact and the work is about to be replayed; a hand-back is not
-a failed attempt (nothing is checkpointed over the ledger, no span is marked as an error), though
-observers still get `OnRunAttemptFailedAsync`.
+All of them are raised as `DurableFlowInterruptedException`. The checkpoints are intact and the work is
+about to be replayed; a hand-back is not a failed attempt (nothing is checkpointed over the ledger, no span
+is marked as an error), though observers still get `OnRunAttemptFailedAsync`.
+
+**Do not exclude every `OperationCanceledException`.** The interruption is one, but so is the most common
+failure of a remote call: when `HttpClient.Timeout` runs out, `HttpClient` throws a `TaskCanceledException`.
+That is a failure of the step, to be compensated or to be passed over like any other. A cancellation that
+you have asked for yourself is told apart by your token, which is the second half of the filter.
 
 The same goes for this attempt **losing the run**: its execution lease lapsed (a store outage, a
 GC or VM pause longer than the lease) or another worker took it over, or a checkpoint was refused
 because someone else wrote the ledger first (a lost-subscriber recovery, a failure signal, an
-operator suspending the run). That is raised as `DurableFlowLeaseLostException`. It derives from
-`InvalidOperationException` — what lease loss surfaced as before the type existed — so the
-`OperationCanceledException` filter does **not** exclude it on its own: name it too. Compensating
+operator suspending the run). That is raised as `DurableFlowLeaseLostException`. Compensating
 on it runs the refund on a deposed worker, outside any step and fenced by nothing, while the
-takeover replays the charge (idempotently, returning the existing charge) and carries on as paid:
-
-```csharp
-try
-{
-    await flow.StepAsync("charge", () => _payments.ChargeAsync(order));
-}
-catch (Exception ex) when (ex is not (OperationCanceledException or DurableFlowLeaseLostException))
-{
-    await flow.StepAsync("refund", () => _payments.RefundAsync(order));
-    throw new DurableFlowFailedException("Charge failed; refunded.", ex);
-}
-```
-
+takeover replays the charge (idempotently, returning the existing charge) and carries on as paid.
 A lost lease is sticky like an interruption — every later context call throws it again, so a
 swallowed one cannot checkpoint anything — and the executor never fails the run over it.
 
-**Compensate inside a step, as above.** Two kinds of exception pass the filter although no step
+**Compensate through the context, as above.** Two kinds of exception pass the filter although no step
 failed, both of them the infrastructure's own (`NpgsqlException`, `SqlException`, a timeout, …):
 
 - **a checkpoint the store could not write.** The step's body has run, and this attempt has given the
   run up all the same;
 - **a failed call the engine made on its own account**: reading or creating a child's ledger, keeping a
-  parent's ledger alive for the wait of its child, or taking up a wait again whose request is already
-  out.
+  parent's ledger alive for the wait of its child, or registering a wait with the channel, whether the
+  request is already out or has yet to be sent.
 
-Either way the attempt is over and the redelivery replays the step. Inside `StepAsync` the refund is
-safe: that call throws again instead of running its body, `DurableFlowLeaseLostException` after a lost
-checkpoint and the same exception once more after a failed call. Called directly from the `catch`, the
-refund goes out, while the replay finds the charge made and carries on as paid. A flow that throws
-`DurableFlowFailedException` over a failed call of the second kind is overruled with a warning, and the
-attempt is retried. (A child that has *failed* is a result, not such a call: it reaches the `catch` as
-`DurableFlowFailedException`, and compensating for it is right.)
+Either way the attempt is over and the redelivery replays the step. The next context call, here the one that
+stores the decision, throws instead of doing its work: `DurableFlowLeaseLostException` after a lost
+checkpoint and the same exception once more after a failed call. So nothing is undone. A refund called
+directly from the `catch` goes out, while the replay finds the charge made and carries on as paid. A flow
+that throws `DurableFlowFailedException` over a failed call of the second kind is overruled with a warning,
+and the attempt is retried. (Two failures of the same calls are the step's own: a child that has *failed*,
+which reaches the `catch` as `DurableFlowFailedException`, and a wait the channel refuses for good, over a
+timeout no timer can keep or a payload type without `OnRecovery()`.)
 
 The interruption is sticky: flow code that swallows it gets it again from its next context call,
 a body that returns after swallowing it is not marked completed, and converting it into another
-exception (`DurableFlowFailedException` included) is logged as a warning and overruled.
+exception (`DurableFlowFailedException` included) is logged as a warning and overruled. A failed call of the
+engine's own is sticky in the same way. (Where the stop has only refused a report or a value, a body that
+goes on without it has done its work, and its step is completed.)
 
 An awaited step that host stop interrupts keeps its lost-subscriber recovery registration, so a
 response that lands in the downtime is recovered into the checkpoint, and the next execution
@@ -519,9 +599,11 @@ the in-memory transport, whose wake-ups die with the process. An execution that 
 while it waits (a flow-store outage longer than the lease, or a run someone else suspended) stops
 waiting, and keeps the registration for the same reason. It first reads the ledger once, for at most
 30 seconds: nothing re-attaches to a run that has ended or is gone, so the registration goes with it.
-The lease can also be lost inside the `until` predicate, when its `ReportProgressAsync` is refused.
-That message counts as progress, so report progress for progress messages only: an answer the
-predicate fails on this way is consumed. Cancelling the step's own `CancellationToken` ends the wait
+The attempt can also turn out to be over inside the `until` predicate: when one of its calls to the context
+is refused, when the token of the stopping host cancels one, or when it calls something that waits. The wait
+ends then, with its registration kept, and that message counts as progress. So report progress for progress
+messages only, and pass no host token there: an answer the predicate fails on this way is consumed, and the
+step waits until its deadline. Cancelling the step's own `CancellationToken` ends the wait
 and removes the registration, unless the host is stopping: that decides, whichever token it reached
 first.
 
@@ -536,19 +618,22 @@ pipelines of a dozen-plus steps across SQL jobs, orchestrators, and ticketing sy
 try
 {
     await flow.AwaitStepAsync<DagRunResult>("run-lineage",
-        trigger: cid => _dags.TriggerLineageAsync(cid),
+        trigger: cid => _dags.TriggerLineageAsync(cid, token),
         until: r => r.State is not DagRunState.Queued and not DagRunState.Running,
-        timeout: TimeSpan.FromMinutes(30));
+        timeout: TimeSpan.FromMinutes(30),
+        cancellationToken: token);
 }
-catch (Exception ex) when (ex is not (OperationCanceledException or DurableFlowLeaseLostException))
+catch (Exception ex) when (ex is not (DurableFlowInterruptedException or DurableFlowLeaseLostException)
+    && !token.IsCancellationRequested)
 {
     await flow.ReportProgressAsync($"lineage failed ({ex.Message}); continuing");
 }
 ```
 
-The filter matters: without it this also swallows the run parking and the host stopping
-(`DurableFlowInterruptedException`), turning a redeploy into "lineage failed", and a takeover
-(`DurableFlowLeaseLostException`). The step is recorded as faulted-not-completed and the flow
+The filter matters (see [Compensation](#compensation)): without it this also swallows the run parking and
+the host stopping (`DurableFlowInterruptedException`), turning a redeploy into "lineage failed", and a
+takeover (`DurableFlowLeaseLostException`). One that excludes every cancellation instead sinks the run
+whenever the HTTP call in the trigger times out. The step is recorded as faulted-not-completed and the flow
 moves on. If the run is later resumed, a faulted awaited step restarts fresh — which is what you
 want for a best-effort stage. The fault also retires the step's correlation id: a response or
 failure the remote side sends for it **after** the timeout — even one that reaches a registration
@@ -634,6 +719,8 @@ For pure unit tests of flow logic, `IDurableFlowContext` is an interface you can
 - `FlowState.Attempts` counts **executions** of the run — every time the executor picks it up,
   including resumes after a suspension or a re-enqueue — not only failures. A parent that suspends
   for three children will legitimately show four-plus attempts on a fully successful run.
+  `FlowState.AttemptsWithoutProgress` is the number to watch for a run that is stuck: how many of the
+  last executions in a row have led nowhere.
 - Child flow relationships are visible in state: the parent step has `ChildFlowId`, and the child
   run has `ParentFlowId`/`ParentStepName`.
 - `flow.SetValueAsync(key, value)` checkpoints arbitrary values immediately, public fields included, so
@@ -721,7 +808,8 @@ lifetime (100 steps of 1 KiB: ~6 MB written for a 115 KB final ledger; 400 steps
   cap (and the DynamoDB store's default is 256 KiB, under its 350 KB cap), while a value you set
   there is refused when the store validates its options at startup. A failure is never refused for
   the size of its own text: an exception message longer than 8,192 characters is cut, with a marker,
-  before it enters the ledger (`LastMessage`, a step's `Message`); the logs keep all of it.
+  before it enters the ledger (`LastMessage`, a step's `Message`), and a ledger that has reached its cap
+  records the failure with as much of the text as there is room for, or none; the logs keep all of it.
 
 Measured with the production serializer, retaining about 1 KiB per step and serializing once after
 each step — four times the steps cost about sixteen times the bytes:
@@ -796,7 +884,8 @@ The API encodes the *checkpointed-flow pattern*, extracted from years of product
   **breadcrumb**, then runs your trigger. That ordering is the whole trick: "breadcrumb exists"
   implies "someone is listening", so a crash on either side of the send re-attaches or safely
   restarts — never a lost run, never a double-send. A failure raised *after* the send but outside
-  the wait (a throwing `IDurableFlowExecutionObserver.OnStepWaitingAsync`, a logger) fails the
+  the wait (a throwing `IDurableFlowExecutionObserver.OnStepWaitingAsync`, a logger, a context call inside
+  the predicate that the store or the engine refuses) fails the
   attempt but keeps the breadcrumb and the recovery registration, so an answer that lands in between
   is checkpointed, and the redelivery re-attaches (or faults at the persisted deadline) instead of
   sending the request again; only a genuine step failure restarts a step fresh.

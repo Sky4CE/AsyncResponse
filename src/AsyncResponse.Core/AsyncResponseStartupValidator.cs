@@ -216,12 +216,12 @@ internal static class AsyncResponsePackageVersions
     /// is signed with Core's key. The process-wide list spans every
     /// <see cref="AssemblyLoadContext"/>: a context that loaded a Core copy of its own — an
     /// isolated plugin carrying its own AsyncResponse packages — binds its packages to that copy,
-    /// never to this Core, so its assemblies are skipped whatever their version. The one
-    /// exception is the Abstractions assembly <paramref name="core"/> itself binds to: a plugin
-    /// context that carries its own Core but lets Abstractions fall back to the default context
-    /// runs THAT Core on the host's Abstractions, so from the plugin Core's side the host's
-    /// context holds another Core, and skipping all of it dropped the very Abstractions it runs
-    /// on — an older plugin Core on the host's newer Abstractions binds silently and passed.
+    /// never to this Core, so its assemblies are skipped whatever their version. The one exception
+    /// is the Abstractions assembly <paramref name="core"/> itself binds to. A plugin context that
+    /// carries its own Core but lets Abstractions fall back to the default context runs THAT Core
+    /// on the host's Abstractions. From the plugin Core's side the host's context holds another
+    /// Core, and skipping all of it would drop the very Abstractions the plugin Core runs on: an
+    /// older plugin Core on the host's newer Abstractions binds silently, and would pass.
     /// </summary>
     internal static IReadOnlyList<LoadedPackage> Loaded(Assembly core, IReadOnlyList<Assembly> assemblies)
     {
@@ -440,33 +440,34 @@ internal sealed class AsyncResponseStartupValidator(
 
         ValidateSingleFlowOptions();
         // The engine's own option bounds, at startup: the executor is built lazily inside the first
-        // flow job, so a bad knob otherwise first threw inside the worker transport's retry loop.
+        // flow job, so a bad knob would otherwise first throw inside the worker transport's retry
+        // loop.
         if (_flowOptions?.LastOrDefault() is { } engineOptions)
             FlowStateConcurrency.ValidateOptions(engineOptions);
         ValidateEarlyAckDeclarations();
         WarnIfAWaitInsideAStepOutlivesTheLedger();
 
         // Construct the flow store once, here: every provider store validates its options in its
-        // constructor, but the store is otherwise resolved only inside per-execution scopes — so a
-        // misconfigured table name (or any other store option) previously passed startup and first
-        // threw inside the worker transport's retry loop, burning a real production run to the
-        // delivery cap. Constructors do no I/O by convention; the scope disposes what it built —
-        // asynchronously, like every runtime flow scope: a scoped application store that
-        // implements only IAsyncDisposable makes a synchronous scope disposal throw, which failed
-        // the host start although every execution path would have disposed it cleanly.
-        // (Null only in unit tests that construct the validator directly; DI always supplies it.)
+        // constructor, but the store is otherwise resolved only inside per-execution scopes. A
+        // misconfigured table name (or any other store option) would then pass startup and first
+        // throw inside the worker transport's retry loop, burning a real production run to the
+        // delivery cap. Constructors do no I/O by convention. The scope disposes what it built
+        // asynchronously, like every runtime flow scope: a scoped application store that implements
+        // only IAsyncDisposable makes a synchronous scope disposal throw, and that would fail the
+        // host start over a store that every execution path disposes cleanly. (Null only in unit
+        // tests that construct the validator directly; DI always supplies it.)
         if (_serviceProvider is not null)
         {
             await using var scope = _serviceProvider.CreateAsyncScope();
             var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
 
-            // The one I/O a start makes on a store's behalf, and only for a store that asks for
-            // it: a backend configuration the store REFUSES (the Cosmos DB store on an account
-            // below Session consistency) otherwise surfaced nowhere a deploy would see it —
-            // StartAsync publishes first and tolerates store faults after the publish, so every
-            // start was accepted and its job failed in the workers until it dead-lettered. The
-            // probe throws for the refusal only; an unreachable backend never fails the start.
-            // The same for the channel. Only one that registers a probe is built here for it.
+            // The one I/O a start makes on a store's behalf, and only for a store that asks for it:
+            // a backend configuration the store REFUSES (the Cosmos DB store on an account below
+            // Session consistency) would otherwise surface nowhere a deploy sees it. StartAsync
+            // publishes first and tolerates store faults after the publish, so every start would be
+            // accepted and its job would fail in the workers until it is dead-lettered. The probe
+            // throws for the refusal only; an unreachable backend never fails the start. The same
+            // for the channel. Only one that registers a probe is built here for it.
             var channels = scope.ServiceProvider.GetServices<IResponseChannelStartupProbe>();
             try
             {
@@ -492,10 +493,10 @@ internal sealed class AsyncResponseStartupValidator(
     /// <summary>
     /// The engine resolves <see cref="DurableFlowOptions"/> through <c>GetRequiredService</c> — the
     /// LAST registration — while this validator enumerates them. A second <c>WithDurableFlows</c>
-    /// call for the SAME store type (a provider helper followed by the generic overload to adjust
-    /// a common setting) registers two forwards that the store-count check collapses into one,
-    /// and the validator then judged the first while the engine ran on the second. Fail on the
-    /// duplicate instead; the checks below read the last one, like the engine.
+    /// call for the SAME store type (a provider helper followed by the generic overload to adjust a
+    /// common setting) registers two forwards that the store-count check collapses into one, and
+    /// the settings of the first call would be silently ignored. So a duplicate fails the start.
+    /// The checks below read the last one, like the engine.
     /// </summary>
     private void ValidateSingleFlowOptions()
     {
@@ -513,15 +514,15 @@ internal sealed class AsyncResponseStartupValidator(
     /// <summary>
     /// Every consumer resolves ONE <see cref="IAsyncResponseCallbackAuthorizer"/> — the last
     /// registration — so a second <c>AuthorizeCallbacks</c> call (a module's allowlist followed by
-    /// the application's) silently discarded the first: its targets were refused, recovery
+    /// the application's) would silently discard the first: its targets would be refused, recovery
     /// callbacks for them logged and dropped as permanent failures, and their worker jobs
-    /// redelivered to the dead-letter queue. Same class as the duplicate
-    /// <see cref="DurableFlowOptions"/> check, so the same answer: fail on the duplicate.
-    /// The same instance registered twice drops nothing and passes.
+    /// redelivered to the dead-letter queue. So a duplicate fails the start, like duplicate
+    /// <see cref="DurableFlowOptions"/>. The same instance registered twice drops nothing and
+    /// passes.
     /// <para>
-    /// Resolved inside a scope of its own, like every runtime consumer resolves the authorizer:
-    /// the interface puts no constraint on its lifetime, and injecting the enumerable into this
-    /// singleton made a directly registered SCOPED authorizer fail the host start under scope
+    /// Resolved inside a scope of its own, like every runtime consumer resolves the authorizer: the
+    /// interface puts no constraint on its lifetime. With the enumerable injected into this
+    /// singleton, a directly registered SCOPED authorizer would fail the host start under scope
     /// validation (<c>ValidateScopes</c>, which the Testing harness always sets) with "Cannot
     /// consume scoped service". (Null only in unit tests that construct the validator directly.)
     /// </para>
@@ -548,9 +549,9 @@ internal sealed class AsyncResponseStartupValidator(
 
     /// <summary>
     /// An application that registers flows needs its authorizer to allow the flow engine's own methods: every
-    /// start and wake-up is a worker job for one of them, every recovered response a callback to one. An
-    /// authorizer that refuses them passed the start-up; <c>StartAsync</c> then returned an id for every
-    /// flow, and each job was refused until it was dead-lettered.
+    /// start and wake-up is a worker job for one of them, every recovered response a callback to one. With an
+    /// authorizer that refuses them, <c>StartAsync</c> would return an id for every flow, and each job would
+    /// be refused until it is dead-lettered. So the host does not start.
     /// </summary>
     private void ThrowIfFlowExecutorRefused(IAsyncResponseCallbackAuthorizer authorizer)
     {

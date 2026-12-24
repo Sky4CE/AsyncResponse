@@ -43,18 +43,9 @@ public static class AsyncResponseCoreServiceCollectionExtensions
         services.TryAddSingleton<WorkerJobExecutor>();
         // The ingress and the builder name a missing channel themselves: the host constructs every
         // hosted service before it starts the first one, so with a transport's subscribers (they take
-        // the ingress) or an application service that takes the builder, the container failed on an
-        // internal interface before the startup validator could say what to register.
-        services.TryAddSingleton<IAsyncResponseIngress>(provider => new AsyncResponseIngress(
-            provider.GetService<IRawAsyncResponsePublisher>()
-                ?? throw new InvalidOperationException(AsyncResponseStartupValidator.NoChannelGuidance),
-            provider.GetRequiredService<IAsyncResponsePublisher>(),
-            provider.GetRequiredService<WorkerJobExecutor>(),
-            provider.GetRequiredService<AsyncResponseContextPropagation>(),
-            provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<AsyncResponseIngress>>(),
-            provider.GetService<TimeProvider>(),
-            provider.GetService<IAsyncResponseCallbackAuthorizer>(),
-            provider.GetService<IOptions<AsyncResponseOptions>>()));
+        // the ingress) or an application service that takes the builder, the container would fail on
+        // an internal interface before the startup validator can say what to register.
+        services.TryAddSingleton<IAsyncResponseIngress>(AsyncResponseIngress.Create);
         services.TryAddSingleton<IAsyncResponseBuilder>(provider => new AsyncResponseBuilder(
             provider.GetService<IAsyncResponseSubscriber>()
                 ?? throw new InvalidOperationException(AsyncResponseStartupValidator.NoChannelGuidance),
@@ -143,9 +134,9 @@ public static class AsyncResponseCoreServiceCollectionExtensions
     /// Registers a durable flow class for execution: adds it to DI (scoped, unless the app
     /// pre-registered it with another lifetime) and records a statically-typed execution route the
     /// flow executor prefers over reflection-based type-name resolution. Registration is optional
-    /// on JIT deployments (unregistered flows resolve reflectively as before) and required for
-    /// flows executed in trimmed/Native AOT apps, where persisted type names cannot root code.
-    /// The route is for this input type only: register a class that accepts several once for each.
+    /// on JIT deployments (an unregistered flow is resolved by reflection) and required for flows
+    /// executed in trimmed/Native AOT apps, where persisted type names cannot root code. The route
+    /// is for this input type only: register a class that accepts several once for each.
     /// </summary>
     /// <typeparam name="TFlow">The flow class; its full name is the persisted <see cref="FlowState.FlowTypeName"/>.</typeparam>
     /// <typeparam name="TInput">The flow input type, persisted as JSON with the flow state.</typeparam>
@@ -171,7 +162,8 @@ public static class AsyncResponseCoreServiceCollectionExtensions
     /// <summary>
     /// Starts <typeparamref name="TFlow"/> on a cron schedule. Occurrences carry deterministic run
     /// ids (<c>sched:{name}:{occurrenceUtc}</c>), so any number of replicas can run the scheduler
-    /// and the flow store's atomic create guarantees exactly one run per occurrence — no leader
+    /// and the flow store's atomic create guarantees exactly one run per occurrence, given the same
+    /// time-zone data on every replica (see <see cref="ScheduledFlowOptions.TimeZone"/>) — no leader
     /// election. Occurrences missed while no replica was up are skipped (at-most-once schedule).
     /// The flow type is also registered for statically-typed (AOT-safe) execution, exactly like
     /// <see cref="WithDurableFlow{TFlow, TInput}"/>.
@@ -228,11 +220,11 @@ public static class AsyncResponseCoreServiceCollectionExtensions
         if (options.StartupRedriveWindow < TimeSpan.Zero)
             throw new ArgumentException($"{nameof(ScheduledFlowOptions)}.{nameof(ScheduledFlowOptions.StartupRedriveWindow)} cannot be negative (zero disables the startup probe).", nameof(configure));
 
-        // Validate the FINAL occurrence id against the WHOLE portable contract now — length,
-        // bytes, characters, surrounding spaces — by running the id the scheduler will actually
-        // mint through the same check the store's create uses. Duplicating one of those rules here
-        // let a name containing '/' (or enough multi-byte characters) register cleanly and then
-        // fail on every occurrence at 3 a.m., logged and dropped.
+        // Validate the FINAL occurrence id against the WHOLE portable contract now — length, bytes,
+        // characters, surrounding spaces — by running the id the scheduler will actually mint
+        // through the same check the store's create uses. With only one of those rules repeated
+        // here, a name containing '/' (or enough multi-byte characters) would register cleanly and
+        // then fail at every occurrence, logged and dropped.
         var occurrenceId = ScheduledFlowService.OccurrenceFlowId(name, DateTimeOffset.UnixEpoch);
         if (FlowStateConcurrency.FlowIdNotPortable(occurrenceId) is { } rejection)
         {
@@ -373,8 +365,8 @@ public static class AsyncResponseCoreServiceCollectionExtensions
         services.TryAddSingleton<IRecoveryStateStore>(provider => provider.GetRequiredService<InMemoryRecoveryStateStore>());
         // The scanner is the capability of the store the channel actually WRITES to — which is
         // whatever IRecoveryStateStore resolves, not necessarily the built-in one (an app may
-        // register its own store, before or after this call). Bound to the built-in instance, a
-        // custom store left the watchdog scanning an empty map and publishing a clean pass forever.
+        // register its own store, before or after this call). Bound to the built-in instance, the
+        // watchdog would scan an empty map next to a custom store and publish a clean pass forever.
         // A store without the capability yields the non-scanning sentinel — never null, which
         // containers other than Microsoft.Extensions.DI reject from a factory — and the watchdog
         // idles on it as documented.

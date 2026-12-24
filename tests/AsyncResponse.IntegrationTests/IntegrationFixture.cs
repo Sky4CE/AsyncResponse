@@ -67,6 +67,11 @@ public abstract class IntegrationFixture : IAsyncLifetime
     public HttpClient PostgreSqlClient { get; private protected set; } = null!;
     public HttpClient PostgreSqlEarlyAckClient { get; private protected set; } = null!;
     public string PostgreSqlConnectionString { get; private protected set; } = null!;
+    /// <summary>
+    /// The two servers of the PostgreSQL pair, when the batch declared it: a primary and its streaming standby.
+    /// The failover test changes their roles, and no other test uses them.
+    /// </summary>
+    public (Uri First, Uri Second) PostgreSqlPair { get; private protected set; }
     public string MySqlConnectionString { get; private protected set; } = null!;
     public string MongoDbConnectionString { get; private protected set; } = null!;
     public HttpClient SqlServerClient { get; private protected set; } = null!;
@@ -120,6 +125,29 @@ public abstract class IntegrationFixture : IAsyncLifetime
             ?? throw new InvalidOperationException("The Aspire 'kafka' resource reported no connection string.");
         var amqp = App.GetEndpoint("rabbitmq", "amqp");
         RabbitMqConnectionString = $"amqp://guest:guest@{amqp.Host}:{amqp.Port}/";
+        await UntilRabbitMqAnswersAsync(RabbitMqConnectionString);
+    }
+
+    /// <summary>
+    /// The container's port takes connections seconds before the broker behind it does. The sample apps go on
+    /// trying; a run whose first test talks to the broker itself has to wait here.
+    /// </summary>
+    private static async Task UntilRabbitMqAnswersAsync(string address)
+    {
+        var factory = new RabbitMQ.Client.ConnectionFactory { Uri = new Uri(address) };
+        var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            try
+            {
+                await using var connection = await factory.CreateConnectionAsync();
+                return;
+            }
+            catch (RabbitMQ.Client.Exceptions.BrokerUnreachableException) when (System.Diagnostics.Stopwatch.GetElapsedTime(startedAt) < StartupTimeout)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(250));
+            }
+        }
     }
 
     /// <summary>Resolves the Service Bus emulator for a batch that declared it.</summary>
@@ -252,6 +280,9 @@ public abstract class IntegrationFixture : IAsyncLifetime
             $"Host={endpoint.Host};Port={endpoint.Port};Username=postgres;Password=postgres;Database=asyncresponse;" +
             "Maximum Pool Size=40;No Reset On Close=true;Max Auto Prepare=20";
     }
+
+    private protected void WirePostgreSqlPair()
+        => PostgreSqlPair = (App.GetEndpoint("postgres-pair", "first"), App.GetEndpoint("postgres-pair", "second"));
 
     private protected void WireMySqlConnectionString()
     {

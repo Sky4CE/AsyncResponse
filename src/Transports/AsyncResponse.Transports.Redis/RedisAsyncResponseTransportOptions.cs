@@ -44,7 +44,7 @@ public sealed class RedisAsyncResponseTransportOptions
     public string ResponseConsumerGroup { get; set; } = "asyncresponse-responses";
 
     /// <summary>Response stream handling options.</summary>
-    public RedisSubscriberOptions ResponseSubscriber { get; } = new();
+    public RedisSubscriberOptions ResponseSubscriber { get; } = new() { MaxConcurrency = 16 };
 
     /// <summary>
     /// Consumer name used inside Redis consumer groups. When null, the package generates a stable
@@ -89,16 +89,17 @@ public sealed class RedisAsyncResponseTransportOptions
     /// before it can end would otherwise be refused, fail, and in the end be dead-lettered.
     /// </para>
     /// <para>
-    /// Earlier versions appended with <c>XADD … MAXLEN ~ N</c>, which trimmed by length alone and
-    /// deleted unread and in-flight jobs, with no dead-letter copy, once the backlog passed the cap.
-    /// Only the worker group is consulted: another consumer group an operator attaches to the
-    /// worker stream does not hold entries back, and loses each entry once the worker group
-    /// settles it.
+    /// The stream is never trimmed by length: <c>XADD … MAXLEN ~ N</c> would delete unread and
+    /// in-flight jobs, with no dead-letter copy, once the backlog passes the cap. Only the worker
+    /// group is consulted: another consumer group an operator attaches to the worker stream does not
+    /// hold entries back, and loses each entry once the worker group settles it.
     /// </para>
     /// <para>
-    /// The library bounds only its own worker publishes. The response stream is written by the
-    /// response producers, which must apply their own <c>XADD … MAXLEN ~</c>; the response ingress
-    /// only ACKs, and never deletes, its entries.
+    /// The library bounds only its own worker publishes. The response stream is written by the response
+    /// producers, and the response ingress only ACKs, and never deletes, its entries. So the producers have to
+    /// trim it, in a way that spares the responses nobody has read yet: by age, <c>XADD … MINID ~</c> with an id
+    /// older than the longest time the ingress may be behind. <c>MAXLEN</c> goes by the length alone and deletes
+    /// unread and pending responses once the ingress is further behind than that.
     /// </para>
     /// </summary>
     public long? StreamMaxLength { get; set; } = 100_000;

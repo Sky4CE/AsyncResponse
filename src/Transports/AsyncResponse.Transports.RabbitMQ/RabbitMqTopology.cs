@@ -119,13 +119,13 @@ internal static class RabbitMqTopology
 
         if (!string.IsNullOrWhiteSpace(correlationId))
         {
-            // The native correlation-id is an AMQP shortstr — at most 255 UTF-8 bytes, and the
-            // client throws while serializing a longer one, so every publish of such an id failed.
-            // The library's portable bound (MaxCorrelationIdLength, 400 UTF-16 units) allows longer
-            // ids, and only ~86 characters above U+0800 already exceed 255 bytes. Omitted then;
-            // the header (a longstr) still carries the id, and the worker subscriber reads it from
-            // the body anyway. Never truncated or hashed: the response extractor reads the native
-            // value FIRST, so a mangled one would route the response to no waiter.
+            // The native correlation-id is an AMQP shortstr: at most 255 UTF-8 bytes, and the
+            // client throws while serializing a longer one, which would fail the publish. The
+            // library's portable bound (MaxCorrelationIdLength, 400 UTF-16 units) allows longer
+            // ids: 86 characters above U+0800 already exceed 255 bytes. Such an id is left out
+            // here; the header (a longstr) still carries it, and the worker subscriber reads it
+            // from the body anyway. Never truncated or hashed: the response extractor reads the
+            // native value FIRST, so a mangled one would route the response to no waiter.
             if (Encoding.UTF8.GetByteCount(correlationId) <= MaxNativeCorrelationIdBytes)
                 properties.CorrelationId = correlationId;
             if (!string.IsNullOrWhiteSpace(correlationHeader))

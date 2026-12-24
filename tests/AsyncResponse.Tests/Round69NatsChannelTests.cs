@@ -109,12 +109,13 @@ public sealed class Round69NatsChannelTests
         var channel = CreateChannel(connection.CreateClient());
 
         await PublishAsync(channel, PublishKind.Response);
-        // The first message told the client to listen on; the first answer alone had been read, so a
-        // probe asked for the waiter's. From the second one on, the message itself is enough.
+        // The first message told the client to listen on. Only the first answer to it had been read, so it was
+        // sent once more; a waiter that answers a probe need not have received it. From the second one on, once
+        // is enough.
         await PublishAsync(channel, PublishKind.Response);
 
         Assert.Equal(
-            [(Probe: false, All: false), (Probe: true, All: true), (Probe: false, All: true)],
+            [(Probe: false, All: false), (Probe: false, All: true), (Probe: false, All: true)],
             connection.Sent.Select(sent => (sent.Probe, sent.All)).ToArray());
         _registrations.Verify(s => s.GetAllAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -451,7 +452,7 @@ public sealed class Round69NatsChannelTests
 
         await client.RequestAsync("subj", """{"Success":true}""", probe: false, TimeSpan.FromSeconds(1), CancellationToken.None);
         await client.SubscribeAsync("subj", _ => { }, CancellationToken.None);
-        await new NatsRawRequester(connection.Object).PublishReplyAsync("reply", CancellationToken.None);
+        await new NatsRawRequester(connection.Object).PublishReplyAsync("_INBOX.reply", CancellationToken.None);
 
         Assert.Equal(["""{"Success":true}""", ""], connection.Written);
         Assert.Equal(["""{"stream":"S"}""", """{"Success":true}"""], connection.ReadBack);

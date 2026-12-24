@@ -109,7 +109,8 @@ builder.Services.AddSingleton<INatsConnection>(
     {
         Url = natsUrl,
         LoggerFactory = provider.GetRequiredService<ILoggerFactory>(), // NATS.Net logs nothing without it
-        PingInterval = TimeSpan.FromSeconds(60) // finds a dead connection sooner than the default 2 minutes
+        PingInterval = TimeSpan.FromSeconds(60), // finds a dead connection sooner than the default 2 minutes
+        IgnoreAuthErrorAbort = true // otherwise two refused logins in a row end the connection for good
     }));
 
 builder.Services.AddAsyncResponse()
@@ -136,6 +137,11 @@ and the transport always write and read plain UTF-8 text. Earlier builds used th
 you upgrade such an application, stop every host with an earlier build first, because it acknowledges new
 jobs and responses without being able to read them (and if the registry does not write strings as JSON,
 let the streams run empty before that).
+
+Set `NatsOpts.IgnoreAuthErrorAbort = true` wherever the server checks logins. Without it NATS.Net gives a
+connection up for good when the same login is refused twice in a row, which a server whose authentication
+comes back a few seconds after the server itself is enough for. The process then takes no jobs and no
+responses until it is restarted; an Error in the log says so.
 
 For TLS use `tls://` URLs. A `nats://` URL upgrades only if the server's plaintext greeting offers TLS,
 so it can stay in plaintext. One `tls://` or `wss://` URL in a comma-separated list requires TLS for
@@ -302,6 +308,8 @@ builder.Services.AddAsyncResponse()
         options.ResponseExchange = "orders.response";
         options.ResponseQueue = "orders.response";
         options.ResponseRoutingKey = "orders.response";
+        options.DeadLetterExchange = "orders.dead"; // without one, a message that is given up is dropped
+        options.DeadLetterQueue = "orders.dead";
         options.DeclareTopology = true;
     })
     .WithInMemoryDurableFlows();
@@ -315,9 +323,12 @@ Give every deployment that shares a virtual host all six names of its own. Queue
 separate two deployments: both queues are bound to the one default exchange with the one default
 routing key, so each gets a copy of every job, and both run it.
 
-`WorkerSubscriber.MaxDeliveryAttempts` defaults to `0` (unlimited requeues) on RabbitMQ. A quorum queue
-counts the attempts of a failing handler; on a classic queue a cap above 2 also needs a TTL-retry
-dead-letter cycle, which the library never declares (see [RabbitMQ semantics](transport-semantics.md#rabbitmq)).
+`WorkerSubscriber.MaxDeliveryAttempts` defaults to `0` (unlimited requeues, `RedeliveryDelay` apart) on
+RabbitMQ; on RabbitMQ 4.0-4.2 a quorum queue ends them after 20 by itself. A quorum queue counts the attempts
+of a failing handler, so a cap of 5 works there; on a classic queue a cap above 2 also needs a TTL-retry
+dead-letter cycle, which the library never declares. A durable flow that waits keeps one of
+`WorkerSubscriber.PrefetchCount` (16) messages: raise it above the number of flows that wait at the same time on
+one replica (see [RabbitMQ semantics](transport-semantics.md#rabbitmq)).
 
 ### Azure Service Bus transport
 
@@ -416,7 +427,8 @@ builder.Services.AddSingleton<INatsConnection>(
     provider => new NatsConnection(new NatsOpts
     {
         Url = natsUrl,
-        LoggerFactory = provider.GetRequiredService<ILoggerFactory>() // NATS.Net logs nothing without it
+        LoggerFactory = provider.GetRequiredService<ILoggerFactory>(), // NATS.Net logs nothing without it
+        IgnoreAuthErrorAbort = true // otherwise two refused logins in a row end the connection for good
     }));
 
 builder.Services.AddAsyncResponse()
@@ -568,6 +580,11 @@ builder.Services.AddAsyncResponse()
         options.ResponseExchange = "orders-response";
         options.ResponseRoutingKey = "orders-response";
         options.ResponseQueue = "orders-response";
+        // Without a dead-letter exchange a message that is given up is dropped.
+        options.DeadLetterExchange = "orders-dead";
+        options.DeadLetterQueue = "orders-dead";
+        // More than the flows that wait for an answer or a timer at the same time on one replica.
+        options.WorkerSubscriber.PrefetchCount = 64;
     })
     .WithPostgreSqlDurableFlows(options =>
     {

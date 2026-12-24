@@ -61,7 +61,8 @@ public sealed class DbChannelStoreCoverageGapTests
 
     private static async Task QueuedBehindTheGateAsync(object store, Func<Task> ensureCreated)
     {
-        var gate = (SemaphoreSlim)Field(store, "_ensureGate").GetValue(store)!;
+        var firstUse = Field(store, "_ensureGate").GetValue(store)!;
+        var gate = (SemaphoreSlim)Field(firstUse, "_gate").GetValue(firstUse)!;
         await gate.WaitAsync();
         Task ensure;
         try

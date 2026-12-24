@@ -12,10 +12,11 @@ internal static class SqsOptionsValidator
         Required(options.CorrelationIdAttribute, nameof(options.CorrelationIdAttribute));
         Required(options.DefaultReplyTargetName, nameof(options.DefaultReplyTargetName));
 
-        // Half a static credential pair fell back to the ambient AWS credential chain (env,
-        // profile, instance or pod role) without a word: the process authenticated as a different
-        // principal than configured — failing later with an AccessDenied that hid the cause, or
-        // silently working with another role's permissions. Names the options, never the values.
+        // With half a static credential pair the client would fall back to the ambient AWS
+        // credential chain (env, profile, instance or pod role) without a word. The process would
+        // authenticate as another principal than the configured one: it would fail later with an
+        // AccessDenied that hides the cause, or silently work with another role's permissions.
+        // Names the options, never the values.
         if (string.IsNullOrWhiteSpace(options.AccessKey) != string.IsNullOrWhiteSpace(options.SecretKey))
         {
             throw new InvalidOperationException(
@@ -25,8 +26,9 @@ internal static class SqsOptionsValidator
         }
 
         // Every correlated publish writes this attribute name, and SQS rejects a SendMessage with
-        // an invalid one — non-retryably — so a name it can never accept failed every correlated
-        // publish (and every external responder told to use it) after a clean startup.
+        // an invalid one, non-retryably. Unchecked, such a name would let the host start cleanly,
+        // and then every correlated publish would fail, as would that of every external responder
+        // told to use it.
         if (!SqsWorkerTransport.IsValidMessageAttributeName(options.CorrelationIdAttribute))
         {
             throw new InvalidOperationException(
@@ -35,10 +37,9 @@ internal static class SqsOptionsValidator
                 "periods, and no 'AWS.' or 'Amazon.' prefix (reserved in any casing).");
         }
 
-        // A queue string that is not a URL goes to GetQueueUrl as a NAME. Without CreateQueues
-        // nothing checked it against the SQS name rule, so a string that can never resolve — an
-        // ARN, a dotted name, a stray space — passed startup: the subscriber then retried
-        // GetQueueUrl forever and every publish failed.
+        // A queue string that is not a URL goes to GetQueueUrl as a NAME. Unchecked, one that can
+        // never resolve (an ARN, a dotted name, a stray space) would let the host start, and then
+        // the subscriber would retry GetQueueUrl for ever and every publish would fail.
         foreach (var (queue, optionName) in new[]
                  {
                      (options.WorkerQueue!, nameof(options.WorkerQueue)),
@@ -107,11 +108,10 @@ internal static class SqsOptionsValidator
                         "which collides with a live worker/response queue. Rename the queues or change the suffix.");
                 }
 
-                // Provisioning also creates the derived name (the queue's own name is checked
-                // above for every mode), and SQS rejects a bad one with a deterministic 400 — a
-                // 77-character name plus "-dlq" (81), or a suffix with a '.' in it — which
-                // surfaced only after the whole provisioning retry budget, minutes into host
-                // startup.
+                // Provisioning also creates the derived name (the queue's own name is checked above
+                // for every mode), and SQS rejects a bad one with a deterministic 400: a
+                // 77-character name plus "-dlq" (81), or a suffix with a '.' in it. Refused here,
+                // the error names the options to change.
                 if (!SqsQueueAddress.IsValidQueueName(deadLetterQueue))
                 {
                     throw new InvalidOperationException(
@@ -126,9 +126,10 @@ internal static class SqsOptionsValidator
         {
             Required(options.FifoMessageGroupIdFallback, nameof(options.FifoMessageGroupIdFallback));
 
-            // Correlation ids go through ToMessageGroupId; the fallback is sent as it is, so a
-            // value SQS rejects failed every uncorrelated FIFO publish — every durable-flow job
-            // among them — with a non-retryable 400, after a clean startup.
+            // Correlation ids go through ToMessageGroupId, but the fallback is sent as it is.
+            // Unchecked, a value SQS rejects would let the host start cleanly and then fail every
+            // uncorrelated FIFO publish, every durable-flow job among them, with a non-retryable
+            // 400.
             if (!SqsWorkerTransport.IsValidMessageGroupId(options.FifoMessageGroupIdFallback))
             {
                 throw new InvalidOperationException(
@@ -157,6 +158,11 @@ internal static class SqsOptionsValidator
         var optionPath = role is SqsSubscriberRole.Worker
             ? $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.WorkerSubscriber)}"
             : $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.ResponseSubscriber)}";
+
+        if (subscriberOptions.MaxConcurrency < 1)
+            throw new InvalidOperationException($"{optionPath}.{nameof(SqsSubscriberOptions.MaxConcurrency)} must be at least 1.");
+        if (subscriberOptions.MaxWaitingJobs < 0)
+            throw new InvalidOperationException($"{optionPath}.{nameof(SqsSubscriberOptions.MaxWaitingJobs)} cannot be negative.");
 
         if (subscriberOptions.VisibilityTimeout is { } visibilityTimeout
             && (visibilityTimeout <= TimeSpan.Zero || visibilityTimeout > MaxVisibilityTimeout))
@@ -196,11 +202,9 @@ internal static class SqsOptionsValidator
         switch (subscriberOptions.AckMode)
         {
             case SqsAckMode.AckAfterHandlerCompletes:
-                // ShutdownTimeout is spent at shutdown even without a background drain: settling the
-                // message in hand, then the visibility-renewal join on its batch (which the hand-back
-                // of the unstarted messages overlaps), wait it out between them against a degraded
-                // endpoint, exactly as its own XML doc says ("at shutdown one ShutdownTimeout counts
-                // against the host's budget").
+                // ShutdownTimeout is spent at shutdown even without a background drain: against a
+                // degraded endpoint, settling what is in hand, joining the visibility renewals and
+                // handing back what never started wait it out between them.
                 ShutdownBudgetValidator.Validate(
                     "SQS",
                     $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.HostShutdownTimeout)}",
@@ -228,14 +232,14 @@ internal static class SqsOptionsValidator
                 // The receive loop stops with the host token and the SDK client needs no bounded
                 // close, but shutdown spends BOTH the background drain and one ShutdownTimeout for a
                 // delete still in flight and handing a batch's unstarted messages back (there is no
-                // renewal to join in early ACK; Azure Service Bus parity) — validating only the drain
-                // let a raised ShutdownTimeout blow the host budget and cut the drain off.
-                // The worker and response subscribers are two hosted services that the host stops
-                // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK both stop
-                // paths are summed (Kafka/RabbitMQ parity): each validated alone let the second
-                // subscriber's drain be cut off with already-deleted messages still queued, which
-                // SQS cannot redeliver. An ack-after-handler sibling is not added, as on the other
-                // transports: one early-ACK role may use the whole budget, and must keep starting.
+                // renewal to join in early ACK). With the drain alone counted, a raised
+                // ShutdownTimeout could overrun the host budget and cut the drain off.
+                // The worker and response subscribers are two hosted services that the host stops ONE
+                // AFTER THE OTHER inside one budget, so with both roles in early ACK both stop paths
+                // are summed. Each of them alone can fit while the second drain gets only what the
+                // first has left, and it is then cut off with already-deleted messages still queued,
+                // which SQS cannot redeliver. An ack-after-handler sibling is not added, as on the
+                // other transports: one early-ACK role may use the whole budget.
                 var shutdownPath = $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.ShutdownTimeout)}";
                 var (other, otherPath) = role is SqsSubscriberRole.Worker
                     ? (transportOptions.ResponseSubscriber, $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.ResponseSubscriber)}")
@@ -276,8 +280,8 @@ internal static class SqsOptionsValidator
     /// The pairs the exact collision guards cannot decide: a queue name and a queue URL sharing its
     /// queue name (<see cref="SqsQueueAddress.MayBeSameQueue"/>), among the worker and response
     /// queues, the dead-letter queues <see cref="SqsAsyncResponseOptions.CreateQueues"/> derives,
-    /// and the named reply targets. Failing on them rejected a legitimate cross-account pair — at
-    /// startup, or from <c>GetReplyTarget</c> on every enqueue — so the worker subscriber warns
+    /// and the named reply targets. Failing on them would refuse a legitimate cross-account pair,
+    /// at startup or from <c>GetReplyTarget</c> on every enqueue, so the worker subscriber warns
     /// about each at startup instead.
     /// </summary>
     public static IEnumerable<string> PossibleQueueCollisions(SqsAsyncResponseOptions options)

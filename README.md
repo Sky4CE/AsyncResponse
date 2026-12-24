@@ -456,6 +456,8 @@ builder.Services.AddAsyncResponse()
         options.WorkerQueue = "orders-worker";
         options.ResponseQueue = "orders-response";
         options.CorrelationIdProperty = "correlationId";
+        // The Redis channel refuses a response without a waiter for up to 90 s after a reconnect; five attempts outlast that.
+        options.ResponseSubscriber.RedeliveryDelay = TimeSpan.FromSeconds(25);
     })
     .WithInMemoryDurableFlows();
 ```
@@ -639,7 +641,7 @@ operation already started elsewhere; its `WaitAsync()` takes no trigger.
 ## Deliver responses, recover, enqueue workers
 
 ```csharp
-// Feed raw broker/webhook JSON into the transport-neutral ingress:
+// Feed raw broker/webhook JSON into the transport-neutral ingress (authenticate a webhook's caller first):
 await ingress.HandleResponseMessageAsync(messageBodyJson, correlationIdFromHeaders);
 
 // In-process publishers can call the publisher directly with typed payloads:
@@ -672,20 +674,23 @@ cancellation, and the watchdog are covered in the [docs](#documentation).
 - Every wait has a timeout (defaulted when unset) and a single-winner terminal state, so abandoned
   waiters clean themselves up — no leaked registrations under load.
 
-BenchmarkDotNet, a **22-scenario correctness stress harness**, and NBomber load tests run in CI on
-code pushes to `main`; per-commit trends with regression alerting are published to the
+BenchmarkDotNet, a **22-scenario correctness stress harness**, and NBomber load tests run on GitHub on
+code pushes to `main`; per-commit trends are published to the
 [live benchmark dashboard](https://sky4ce.github.io/AsyncResponse/dev/bench/). Methodology:
 [docs/operations.md](docs/operations.md).
 
 ## How it's tested
 
-**12,800+ test executions per CI run** — 10,200+ unit and 2,600+ integration cases against real
-servers. The only skips are declared ones: capability-gated conformance facts (the delayed-delivery
-timing contract skips on the five transports without native scheduling — Redis, NATS, Kafka,
-RabbitMQ, and Google Pub/Sub — and the second-listener contract on the three channels that have no
-such listener or forbid one: in-memory, SQL Server, and NATS) and two explicit opt-out switches
+**56,000+ test executions per CI run** — 8,900+ unit cases, each on .NET 8 and .NET 10 and on Linux,
+Windows and macOS, and 3,100+ integration cases against real servers. The only skips are declared ones:
+conformance facts about something a provider does not have
+([listed with the reasons](docs/operations.md#behavioral-contracts)), two explicit opt-out switches
 (`ASYNCRESPONSE_SKIP_AOT_GATE` for the Native AOT gate, `ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS` for
-the Oracle/Cosmos shards). The unit suite dogfoods the shipped
+the Oracle/Cosmos shards), and two Cosmos DB tests that depend on where they run.
+`LeaseChecks_OnTimesReadBackWithALocalKind_JudgeTheInstantNotTheTicks` needs a local time other than UTC,
+so on a hosted runner it runs only in a job that sets `TZ`;
+`CosmosPackageStore_ServesLeasesFromAContainerWithoutIndexing` needs a real account, because the
+emulator refuses such a container. The unit suite dogfoods the shipped
 [`AsyncResponse.Testing`](docs/testing.md) harness: durable timers, cron schedules,
 production-sized timeouts, crash-at-every-checkpoint matrices, and restart-recovery scenarios all
 run on its virtual clock — multi-day sleeps and seven-day timeouts elapse in milliseconds, so the
@@ -720,19 +725,22 @@ runs instead of 660:
 | Contract | Facts | Providers | Cases |
 | --- | ---: | ---: | ---: |
 | Channel conformance | 42 | 6 channels | 282 |
-| Transport conformance | 17 | 11 transports | 187 |
+| Transport conformance | 24 | 11 transports | 264 |
 | Durable-flow store contract | one composed contract | 10 stores | 10 |
 
 The channel contract pins live delivery, `Until` predicates, timeouts, correlation-id isolation and
 reuse, progress streams, mixed-type and polymorphic fan-out, straggler drops, crash-then-recovery
 routing, answers that arrive while a predicate is still busy, recovery beside a second listener,
 malformed bodies that are never quoted, and disposal semantics. The transport contract pins
-exactly-once delivery of a successful job and its settlement in both ACK modes, ambient-context
-restoration, redelivery after a transient failure, poison-message bounds, early-ACK execution, large
-payloads, concurrency, durability across a consumer outage, idle-shutdown latency, and what the
-publisher's own transaction does to a job. The store contract pins the atomic revision/lease protocol
-with one caller and with many at once, TTL expiry, lease expiry and steal after a worker dies, large
-state, and rejection of a newer schema version.
+exactly-once delivery of a successful job and its settlement in both ACK modes, the redelivery of a job
+whose host is gone, ambient-context restoration, redelivery after a transient failure, poison-message
+bounds, early-ACK execution, large payloads, concurrency, durability across a consumer outage,
+idle-shutdown latency, and what the publisher's own transaction does to a job. For durable flows it pins
+that a waiting flow does not hold up the queue and keeps its own job, that a sleeping run survives a
+deploy and then awaits its child, and that one busy waiter does not delay the answers of others. The
+store contract pins the atomic revision/lease protocol with one caller and with many at once, TTL
+expiry, lease expiry and steal after a worker dies, large state, and rejection of a newer schema version;
+every store that replicas can share also has to run a cron occurrence once for two of them.
 
 Transports differ in *where* a guarantee comes from — a subscriber knob, a redrive policy, a
 subscription `DeadLetterPolicy` — and in payload ceilings, so the suite sizes and gates each fact per
@@ -744,26 +752,32 @@ delivery). The per-transport details are in [transport semantics](docs/transport
 Everything above runs against real servers orchestrated by .NET Aspire: Redis, NATS, PostgreSQL,
 SQL Server, MongoDB (single-node replica set), MySQL, Oracle, RabbitMQ, and Kafka containers, plus the
 official Azure Service Bus and Google Pub/Sub emulators, the Cosmos DB emulator, and LocalStack for
-AWS SQS and DynamoDB. A separate app-driven suite exercises the **shipped sample black-box over
-HTTP**, with a dedicated early-ACK app instance per transport, so the packages are proven through
-a real host boundary as well as through in-process wiring.
+AWS SQS and DynamoDB. A PostgreSQL primary with a streaming standby goes through a **real failover**
+behind an address that moves, with three hosts at work. A separate app-driven suite exercises the
+**shipped sample black-box over HTTP**, with a dedicated early-ACK app instance per transport, so the
+packages are proven through a real host boundary as well as through in-process wiring.
 
 ### Beyond the providers
 
-- A CI job reruns the Redis channel and Redis Streams transport tests against **Valkey** on every
-  invocation and weekly, the weekly run also against Redis 6.2, the oldest supported version; Dragonfly
-  is validated by running the real channel and transport against a live server.
+- Every CI run repeats a set of Redis channel and Redis Streams transport tests against **Valkey** and
+  against Redis 6.2, the oldest supported version; Dragonfly is validated by running the real channel and
+  transport against a live server. A [weekly run](docs/operations.md#the-weekly-ci-run) adds RabbitMQ 4,
+  MariaDB, and the contracts on the packages' .NET 8 build.
 - **The same integration suite runs against a Native AOT SUT**: the sample publishes fully
   trimmed and the Aspire harness boots the native binary for the NATS and PostgreSQL pairs (the
   rest run as JIT apps), proving the packages inside a real trimmed app against real brokers, not
   just under the analyzers. The vendor matrix in [docs/aot.md](docs/aot.md) says what is verified
   natively for each driver.
+- **The packages' .NET 8 assemblies can meet the same servers**: with `ASYNCRESPONSE_ITEST_TFM=net8.0`
+  the integration suite builds its hosts on .NET 8. RabbitMQ and MySQL can be replaced by another
+  version or a compatible server ([docs/operations.md](docs/operations.md#other-frameworks-and-server-versions)).
 - **Unit tests run on Linux, Windows, and macOS** in CI; the wire-format tests pin byte-for-byte
   JSON compatibility between the source-generated serializer paths and the reflection-based
   output they replaced.
 - A **stress harness** asserts correctness invariants under storm load (zero lost, crossed,
-  duplicated, or leaked responses) and fails CI on violation; NBomber load profiles include a
-  destructive recovery scenario.
+  duplicated, or leaked responses) in every CI run: a violation fails CI, and a release needs a green CI
+  run. The benchmark and NBomber load-test workflows are separate, and a failure there stops no release;
+  the load profiles include a destructive recovery scenario.
 - Focused tests also cover option validation, ACK-mode dispatch, metric/span emission, callback
   authorization, unsupported-schema rejection, and recovery cleanup.
 - **CodeQL** static analysis runs on pushes to `main`, on pull requests, and weekly against the

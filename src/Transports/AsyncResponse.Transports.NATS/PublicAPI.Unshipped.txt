@@ -81,8 +81,12 @@ AsyncResponse.Transports.NATS.NatsSubscriberOptions.BackgroundWorkerCount.get ->
 AsyncResponse.Transports.NATS.NatsSubscriberOptions.BackgroundWorkerCount.set -> void
 AsyncResponse.Transports.NATS.NatsSubscriberOptions.BatchSize.get -> int
 AsyncResponse.Transports.NATS.NatsSubscriberOptions.BatchSize.set -> void
+AsyncResponse.Transports.NATS.NatsSubscriberOptions.MaxConcurrency.get -> int
+AsyncResponse.Transports.NATS.NatsSubscriberOptions.MaxConcurrency.set -> void
 AsyncResponse.Transports.NATS.NatsSubscriberOptions.MaxDeliveryAttempts.get -> int
 AsyncResponse.Transports.NATS.NatsSubscriberOptions.MaxDeliveryAttempts.set -> void
+AsyncResponse.Transports.NATS.NatsSubscriberOptions.MaxWaitingJobs.get -> int
+AsyncResponse.Transports.NATS.NatsSubscriberOptions.MaxWaitingJobs.set -> void
 AsyncResponse.Transports.NATS.NatsSubscriberOptions.NatsSubscriberOptions() -> void
 AsyncResponse.Transports.NATS.NatsSubscriberOptions.OnBackgroundFailure.get -> System.Func<AsyncResponse.Transports.NATS.NatsBackgroundFailureContext!, System.Threading.Tasks.ValueTask>?
 AsyncResponse.Transports.NATS.NatsSubscriberOptions.OnBackgroundFailure.set -> void

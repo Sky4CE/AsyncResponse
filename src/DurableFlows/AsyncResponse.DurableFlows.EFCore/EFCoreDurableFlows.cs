@@ -1,10 +1,13 @@
+using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using AsyncResponse;
 using AsyncResponse.DurableFlows.EFCore;
 using AsyncResponse.DurableFlows.Internal;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -51,19 +54,19 @@ public sealed class EFCoreDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     /// How often <see cref="EFCoreFlowStateStore{TContext}.TryCreateAsync"/> opportunistically runs a
     /// budgeted prune of expired rows: batches of 1000 until one comes back short or
     /// <see cref="PruneBudget"/> lapses (loads already treat expired state as absent; pruning
-    /// bounds table growth). Zero or negative prunes on every save. Default: 5 minutes.
+    /// bounds table growth). Zero or negative prunes on every create. Default: 5 minutes.
     /// </summary>
     public TimeSpan PruneInterval { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// Wall-clock budget one opportunistic prune may spend draining expired rows in batches of
-    /// 1000 after its first batch (the first always runs). A single batch per interval capped
-    /// cleanup at ~3 rows/second, which any busier instance outgrew forever; the prune now drains
-    /// batches until one comes back short or this budget lapses, and reports the outcome on the
-    /// <c>AsyncResponse</c> meter (<c>asyncresponse.flow_state.pruned_rows</c>,
-    /// <c>prune_failures</c>, <c>prune_budget_exhausted</c>) and the store's logger. The create
-    /// that triggers the prune waits for it, so this bounds that create's added latency. Zero
-    /// keeps the historical single batch. Default: 2 seconds.
+    /// Wall-clock budget of one opportunistic prune. The prune deletes expired rows in batches of
+    /// 1000 until one comes back short or this budget lapses; the first batch always runs, and
+    /// zero means that batch alone. One batch per default interval is about 3 rows per second,
+    /// and the table of an instance that creates flows faster than that grows without end. The
+    /// create that triggers the prune waits for it, so the budget also bounds that create's added
+    /// latency. The outcome is reported on the <c>AsyncResponse</c> meter
+    /// (<c>asyncresponse.flow_state.pruned_rows</c>, <c>prune_failures</c>,
+    /// <c>prune_budget_exhausted</c>) and the store's logger. Default: 2 seconds.
     /// </summary>
     public TimeSpan PruneBudget { get; set; } = DurableFlowStoreShared.DefaultPruneBudget;
 
@@ -287,9 +290,10 @@ public static class EFCoreDurableFlowModelBuilderExtensions
             entity.Property(r => r.UpdatedAtUtc).HasColumnName("updated_at_utc");
             // The default keeps migrations emitting DEFAULT 0 (dropping it would be a schema diff in
             // every application), but a default alone makes EF treat revision 0 — every create's —
-            // as "let the database generate it" and leave the column out of the INSERT, so a table
+            // as "let the database generate it" and leave the column out of the INSERT. A table
             // provisioned without the default (the shape the sibling packages document and accept)
-            // rejected every new flow. ValueGeneratedNever: the INSERT always names the column.
+            // would then reject every new flow. ValueGeneratedNever: the INSERT always names the
+            // column.
             entity.Property(r => r.Revision).HasColumnName("revision").HasDefaultValue(0L).ValueGeneratedNever();
             entity.Property(r => r.LeaseId).HasColumnName("lease_id").HasMaxLength(64);
             entity.Property(r => r.LeaseExpiresAtUtc).HasColumnName("lease_expires_at_utc");
@@ -320,8 +324,11 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     /// <summary>Insert attempts one <see cref="TryCreateAsync"/> makes before it trusts a duplicate-key failure.</summary>
     private const int MaxCreateAttempts = 2;
 
+    // The pool may be the application's own, and until the address has moved a new connection leads to the same server.
+    private readonly Throttle _poolClears = new(TimeSpan.FromSeconds(10));
     private long _lastPruneTicks;
     private volatile bool _modelChecked;
+    private volatile bool _lacksSkipLocked;
 
     public EFCoreFlowStateStore(IServiceScopeFactory scopeFactory, IOptions<EFCoreDurableFlowOptions> options, ILogger<EFCoreFlowStateStore<TContext>>? logger = null)
     {
@@ -333,27 +340,43 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         DurableFlowStoreShared.ValidatePruneBudget(_options.PruneBudget, nameof(EFCoreDurableFlowOptions));
     }
 
-    public async Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
+    public Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
+        => LoadRunAsync(flowId, mustBeCurrent: false, cancellationToken);
+
+    /// <summary>
+    /// <see cref="LoadAsync"/>, but a run that is there counts only from a server that takes
+    /// writes, too: a standby may have an older copy of it.
+    /// </summary>
+    Task<FlowState?> IFlowStateStore.LoadCurrentAsync(string flowId, CancellationToken cancellationToken)
+        => LoadRunAsync(flowId, mustBeCurrent: true, cancellationToken);
+
+    private async Task<FlowState?> LoadRunAsync(string flowId, bool mustBeCurrent, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
-        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
-        await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
+        return await RunAsync(async (db, token) =>
+        {
+            if (EndsInIgnoredSpace(db, flowId))
+                return null;
 
-        var now = DateTime.UtcNow;
-        // Named-record projection, not an anonymous type: anonymous projections lower to the
-        // RequiresUnreferencedCode Expression.New(ctor, args, members) overload, which ILC trim
-        // analysis rejects in Native AOT publishes even though the Roslyn analyzer stays quiet.
-        var record = await Records(lease.Context)
-            .AsNoTracking()
-            .Where(r => r.FlowId == flowId && r.ExpiresAtUtc > now)
-            .Select(r => new StateRow(r.StateJson, r.Revision))
-            .FirstOrDefaultAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        if (record is null)
-            return null;
-
-        return DurableFlowStoreShared.ReadState(flowId, record.StateJson, record.Revision);
+            // Named-record projection, not an anonymous type: anonymous projections lower to the
+            // RequiresUnreferencedCode Expression.New(ctor, args, members) overload, which ILC trim
+            // analysis rejects in Native AOT publishes even though the Roslyn analyzer stays quiet.
+            var record = await AskAsync(
+                db,
+                (context, ask) =>
+                {
+                    var now = DateTime.UtcNow;
+                    return Records(context)
+                        .AsNoTracking()
+                        .Where(r => r.FlowId == flowId && r.ExpiresAtUtc > now)
+                        .Select(r => new StateRow(r.StateJson, r.Revision))
+                        .FirstOrDefaultAsync(ask);
+                },
+                mustBeCurrent,
+                $"The state of durable flow {DurableFlowStoreShared.Quoted(flowId)}",
+                token).ConfigureAwait(false);
+            return record is null ? null : DurableFlowStoreShared.ReadState(flowId, record.StateJson, record.Revision);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -368,9 +391,14 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     {
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "EF Core");
-        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
-        await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
-        var db = lease.Context;
+        var revision = state.Revision;
+        return await RunAsync((db, token) => TryCreateCoreAsync(db, flowId, stateJson, revision, ttl, token), cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryCreateCoreAsync(TContext db, string flowId, string stateJson, long revision, TimeSpan ttl, CancellationToken cancellationToken)
+    {
+        if (FlowIdCollationRules.CaseFoldingProvider(db.Database.ProviderName) is { } provider)
+            DurableFlowStoreShared.RefuseIgnoredSpace(flowId, provider.Name);
 
         if (DurableFlowStoreShared.ShouldPrune(ref _lastPruneTicks, _options.PruneInterval))
             await DurableFlowStoreShared.PruneQuietlyAsync(() => PruneExpiredAsync(db, cancellationToken), _options.PruneBudget, "EF Core", _logger, cancellationToken).ConfigureAwait(false);
@@ -378,22 +406,24 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         // Two tries. An insert that collides with a row that is NOT live — one that expired after
         // this attempt's replace judged it live, or one a peer's prune deleted before the check
         // below could see it — is neither "exists" nor a failure: the next attempt replaces the
-        // expired row in place, or inserts into the gap. Answering "exists" there made the executor
-        // load the ledger, find it expired, and acknowledge the start job, so the new run was never
-        // created; rethrowing cost the job a delivery attempt for a create that would now succeed.
+        // expired row in place, or inserts into the gap. On "exists" the executor would load the
+        // ledger, find it expired, and acknowledge the start job, and the new run would never be
+        // created; rethrown, the failure would cost the job a delivery attempt for a create that
+        // can succeed now.
         for (var attempt = 1; ; attempt++)
         {
             // Read per attempt and AFTER the prune, which may run for up to PruneBudget: a `now`
-            // taken before it judged a row that expired meanwhile as live, so the replace missed it.
+            // taken before it would judge a row that has expired meanwhile as live, and the replace
+            // would miss it.
             var now = DateTime.UtcNow;
 
             // Replace an expired ledger IN PLACE, in one statement (sibling parity: PostgreSQL
-            // `ON CONFLICT ... DO UPDATE ... WHERE expired`, SQL Server/Oracle `MERGE ... WHEN MATCHED
-            // ... WHERE`). Delete-then-insert spanned two transactions, and a failure between them
-            // destroyed the expired row with no replacement. The lease columns are cleared as the
-            // siblings clear them: the replaced ledger is a fresh, unleased run.
+            // `ON CONFLICT ... DO UPDATE ... WHERE expired`, SQL Server/Oracle
+            // `MERGE ... WHEN MATCHED ... WHERE`). Delete-then-insert would span two transactions, and
+            // a failure between them would destroy the expired row with no replacement. The lease
+            // columns are cleared as the siblings clear them: the replaced ledger is a fresh, unleased
+            // run.
             var expiresAtUtc = DurableFlowStoreShared.AddSaturating(now, ttl);
-            var revision = state.Revision;
             var replaced = RowCount(
                 await Records(db)
                     .Where(r => r.FlowId == flowId && r.ExpiresAtUtc <= now)
@@ -421,6 +451,11 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
             {
                 await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
                 return true;
+            }
+            // What a server that takes no writes says of the row proves nothing.
+            catch (DbUpdateException refusal) when (IsRefusedWrite(refusal, db))
+            {
+                throw;
             }
             catch (DbUpdateException) when (attempt < MaxCreateAttempts)
             {
@@ -462,31 +497,35 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         DurableFlowStoreShared.ValidateUpdate(flowId, state, expectedRevision, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "EF Core");
         var revision = state.Revision;
-        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
-        await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
-        var now = DateTime.UtcNow;
-        var expiresAtUtc = DurableFlowStoreShared.AddSaturating(now, ttl);
-        var query = Records(lease.Context).Where(r =>
-            r.FlowId == flowId
-            && r.Revision == expectedRevision
-            && r.ExpiresAtUtc > now
-            && (leaseId == null || (r.LeaseId == leaseId && r.LeaseExpiresAtUtc > now)));
-        var updated = await query.ExecuteUpdateAsync(setters => setters
-                .SetProperty(r => r.StateJson, stateJson)
-                .SetProperty(r => r.ExpiresAtUtc, expiresAtUtc)
-                .SetProperty(r => r.UpdatedAtUtc, now)
-                .SetProperty(r => r.Revision, revision), cancellationToken)
-            .ConfigureAwait(false);
-        if (RowCount(updated, "checkpoint") > 0)
-            return true;
+        return await RunAsync(async (db, token) =>
+        {
+            if (EndsInIgnoredSpace(db, flowId))
+                return false;
 
-        // A strategy that retries (EnableRetryOnFailure) sends the statement again when its answer was lost,
-        // without knowing whether the server had applied it, and the copy of an applied checkpoint matches
-        // no row: the revision has moved, by its own doing. Answered as a lost race that ended the execution,
-        // and after the checkpoint that marks a step as waiting that meant before the step's request was
-        // sent: the next execution waited the whole step timeout for an answer nobody had been asked for.
-        return lease.Context.Database.CreateExecutionStrategy().RetriesOnFailure
-            && await IsStoredAsync(lease.Context, flowId, stateJson, revision, leaseId, cancellationToken).ConfigureAwait(false);
+            var now = DateTime.UtcNow;
+            var expiresAtUtc = DurableFlowStoreShared.AddSaturating(now, ttl);
+            var query = Records(db).Where(r =>
+                r.FlowId == flowId
+                && r.Revision == expectedRevision
+                && r.ExpiresAtUtc > now
+                && (leaseId == null || (r.LeaseId == leaseId && r.LeaseExpiresAtUtc > now)));
+            var updated = await query.ExecuteUpdateAsync(setters => setters
+                    .SetProperty(r => r.StateJson, stateJson)
+                    .SetProperty(r => r.ExpiresAtUtc, expiresAtUtc)
+                    .SetProperty(r => r.UpdatedAtUtc, now)
+                    .SetProperty(r => r.Revision, revision), token)
+                .ConfigureAwait(false);
+            if (await HasChangedAsync(db, updated, "checkpoint", flowId, token).ConfigureAwait(false))
+                return true;
+
+            // A strategy that retries (EnableRetryOnFailure) sends the statement again when its answer was lost,
+            // without knowing whether the server had applied it, and the copy of an applied checkpoint matches no
+            // row: the revision has moved, by its own doing. Answered as a lost race, that would end the
+            // execution. After the checkpoint that marks a step as waiting, the step's request is not sent yet,
+            // and the next execution would wait the whole step timeout for an answer nobody was asked for.
+            return db.Database.CreateExecutionStrategy().RetriesOnFailure
+                && await IsStoredAsync(db, flowId, stateJson, revision, leaseId, token).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Whether the ledger is the very checkpoint this call has sent (see <see cref="DurableFlowStoreShared.IsThisCheckpoint"/>).</summary>
@@ -507,37 +546,53 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     public Task<bool> TryRenewLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
         => UpdateLeaseAsync(flowId, leaseId, leaseDuration, acquire: false, cancellationToken);
 
-    public async Task ReleaseLeaseAsync(string flowId, string leaseId, CancellationToken cancellationToken = default)
-    {
-        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
-        await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
-        await Records(lease.Context)
-            .Where(r => r.FlowId == flowId && r.LeaseId == leaseId)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(r => r.LeaseId, (string?)null)
-                .SetProperty(r => r.LeaseExpiresAtUtc, (DateTime?)null), cancellationToken)
-            .ConfigureAwait(false);
-    }
+    public Task ReleaseLeaseAsync(string flowId, string leaseId, CancellationToken cancellationToken = default)
+        => RunAsync(
+            async (db, token) =>
+            {
+                if (EndsInIgnoredSpace(db, flowId))
+                    return false;
+
+                var released = await Records(db)
+                    .Where(r => r.FlowId == flowId && r.LeaseId == leaseId)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(r => r.LeaseId, (string?)null)
+                        .SetProperty(r => r.LeaseExpiresAtUtc, (DateTime?)null), token)
+                    .ConfigureAwait(false);
+
+                // A lease that is somebody else's by now is no failure. One that a former primary does not know is:
+                // the run's next wake-up would wait for its end.
+                return await HasChangedAsync(db, released, "lease release", flowId, token).ConfigureAwait(false);
+            },
+            cancellationToken);
 
     /// <inheritdoc />
     public async Task<FlowLeaseObservation?> ObserveLeaseAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
-        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
-        await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
 
         // The two lease columns exactly as stored — deliberately no comparison with `now`, unlike
         // every other query in this store: an expired lease nobody has taken over must keep
         // reading as the same lease, because the engine's proof of a live holder is that two
-        // observations DIFFER. Whether it has lapsed stays UpdateLeaseAsync's call. A no-tracking
-        // named-record projection (see LoadAsync for why not an anonymous type), so state_json is
-        // never selected and nothing is cached on the per-operation context.
-        var row = await Records(lease.Context)
-            .AsNoTracking()
-            .Where(r => r.FlowId == flowId)
-            .Select(r => new LeaseRow(r.LeaseId, r.LeaseExpiresAtUtc))
-            .FirstOrDefaultAsync(cancellationToken)
-            .ConfigureAwait(false);
+        // observations DIFFER. Whether it has lapsed stays UpdateLeaseAsync's call. For the same
+        // reason only a server that takes writes may answer: an older answer from a standby, followed
+        // by one from the primary, differs without any holder. A no-tracking named-record projection
+        // (see LoadAsync for why not an anonymous type), so state_json is never selected and nothing
+        // is cached on the per-operation context.
+        var row = await RunAsync(
+            async (db, token) => EndsInIgnoredSpace(db, flowId)
+                ? null
+                : await AskAsync(
+                    db,
+                    (context, ask) => Records(context)
+                        .AsNoTracking()
+                        .Where(r => r.FlowId == flowId)
+                        .Select(r => new LeaseRow(r.LeaseId, r.LeaseExpiresAtUtc))
+                        .FirstOrDefaultAsync(ask),
+                    mustBeCurrent: true,
+                    $"The lease of durable flow {DurableFlowStoreShared.Quoted(flowId)}",
+                    token).ConfigureAwait(false),
+            cancellationToken).ConfigureAwait(false);
 
         // Providers disagree on the kind a zone-less column reads back with (SQLite and SQL Server:
         // Unspecified; Npgsql timestamptz: Utc). UpdateLeaseAsync wrote a UTC instant, and the
@@ -548,17 +603,194 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
-        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
-        await using var lease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
+        return await RunAsync(async (db, token) =>
+        {
+            if (EndsInIgnoredSpace(db, flowId))
+                return false;
 
-        var deleted = await Records(lease.Context)
-            .Where(r => r.FlowId == flowId)
-            .ExecuteDeleteAsync(cancellationToken)
-            .ConfigureAwait(false);
-        return RowCount(deleted, "delete") > 0;
+            var deleted = await Records(db)
+                .Where(r => r.FlowId == flowId)
+                .ExecuteDeleteAsync(token)
+                .ConfigureAwait(false);
+            return await HasChangedAsync(db, deleted, "delete", flowId, token).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task<int> PruneExpiredAsync(TContext db, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs one operation on a context of its own, and again when the server has rolled it back (see
+    /// <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>). PostgreSQL does that to a checkpoint that meets the
+    /// run's own lease renewal where the role or the database raises <c>default_transaction_isolation</c> above READ
+    /// COMMITTED. A write that a former primary refuses empties the pool (see <see cref="ServerRules"/>).
+    /// </summary>
+    private Task<T> RunAsync<T>(Func<TContext, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+        => DurableFlowStoreShared.RepeatRolledBackAsync(
+            async token =>
+            {
+                using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
+                await using var lease = await LeaseContextAsync(token).ConfigureAwait(false);
+                try
+                {
+                    return await operation(lease.Context, token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (IsRefusedWrite(ex, lease.Context) && LeaveServer(lease.Context))
+                {
+                    throw;
+                }
+            },
+            ServerRules.IsRolledBack,
+            cancellationToken);
+
+    private static bool IsRefusedWrite(Exception exception, TContext db)
+        => ServerRules.Of(db.Database.ProviderName) is { } server && ServerRules.Has(exception, server.IsRefusedWrite);
+
+    /// <summary>Empties the pool of the context's connections. Always <c>false</c>, for the filter of an exception that is passed on.</summary>
+    private bool LeaveServer(TContext db)
+    {
+        if (_poolClears.TryPass())
+            ServerRules.ClearPool(db.Database.GetDbConnection());
+        return false;
+    }
+
+    /// <summary>
+    /// Asks <paramref name="question"/>, and where its answer counts only from a server that takes writes, whether this
+    /// one does: always with <paramref name="mustBeCurrent"/>, else only when there is no such row. An execution strategy
+    /// repeats both or neither, since a repeat may go to another server.
+    /// </summary>
+    private async Task<T?> AskAsync<T>(
+        TContext db,
+        Func<TContext, CancellationToken, Task<T?>> question,
+        bool mustBeCurrent,
+        string subject,
+        CancellationToken cancellationToken)
+        where T : class
+    {
+        if (ServerRules.Of(db.Database.ProviderName) is not { } server)
+            return await question(db, cancellationToken).ConfigureAwait(false);
+
+        return await db.Database.CreateExecutionStrategy().ExecuteAsync(
+            async token =>
+            {
+                var answer = await question(db, token).ConfigureAwait(false);
+                if (answer is null || mustBeCurrent)
+                    await RefuseReadOnlyServerAsync(db, server, subject, token).ConfigureAwait(false);
+                return answer;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Throws when the server behind the operation's connection takes no writes, and empties the pool.</summary>
+    private async Task RefuseReadOnlyServerAsync(TContext db, ServerRules server, string subject, CancellationToken cancellationToken)
+    {
+        // Through EF Core, so that the application's logging and interceptors see it like any other command.
+        var answer = await db.GetService<IRawSqlCommandBuilder>()
+            .Build(server.RefusesWritesSql)
+            .ExecuteScalarAsync(
+                new RelationalCommandParameterObject(
+                    db.GetService<IRelationalConnection>(), null, null, db, db.GetService<IRelationalCommandDiagnosticsLogger>()),
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (Convert.ToInt32(answer, CultureInfo.InvariantCulture) == 0)
+            return;
+
+        LeaveServer(db);
+        throw new ReadOnlyServerException(subject, server.Name);
+    }
+
+    /// <summary>
+    /// Whether a write that is decided by its row count has changed the row. "No" from a server that may pass over a
+    /// write it would have refused counts only when it takes writes: "no" to a renewal gives a healthy lease up.
+    /// </summary>
+    private async Task<bool> HasChangedAsync(TContext db, int affected, string operation, string flowId, CancellationToken cancellationToken)
+    {
+        if (RowCount(affected, operation) > 0)
+            return true;
+
+        if (ServerRules.Of(db.Database.ProviderName) is { MissesQuietly: true } server)
+            await RefuseReadOnlyServerAsync(db, server, $"The {operation} of durable flow {DurableFlowStoreShared.Quoted(flowId)}", cancellationToken).ConfigureAwait(false);
+        return false;
+    }
+
+    /// <summary>Whether the id ends in a space that this server does not see (see <see cref="DurableFlowStoreShared.EndsInIgnoredSpace"/>): no run can have it.</summary>
+    private static bool EndsInIgnoredSpace(TContext db, string flowId)
+        => DurableFlowStoreShared.EndsInIgnoredSpace(flowId) && FlowIdCollationRules.CaseFoldingProvider(db.Database.ProviderName) is not null;
+
+    /// <summary>
+    /// Deletes one bounded batch of expired rows, without those that another session holds where the server has a way to
+    /// leave them out: waiting for one would keep the create this rides on waiting too, up to the command timeout.
+    /// </summary>
+    private async Task<int> PruneExpiredAsync(TContext db, CancellationToken cancellationToken)
+    {
+        if (!_lacksSkipLocked && ServerRules.Of(db.Database.ProviderName) is { PruneSql: { } pruneSql } server && FindColumns(db) is { } columns)
+        {
+            var sql = pruneSql(columns.Table, columns.Key, columns.Expiry, DurableFlowStoreShared.PruneBatchSize);
+            try
+            {
+                return server.PrunesInTwoSteps
+                    ? await PruneInTwoStepsAsync(db, sql, columns.ExpiryType, cancellationToken).ConfigureAwait(false)
+                    : await db.Database.ExecuteSqlRawAsync(sql, [NowParameter(db, columns.ExpiryType)], cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ServerRules.IsUnknownSyntax(ex))
+            {
+                _lacksSkipLocked = true;
+            }
+        }
+
+        return await PruneInAnyDialectAsync(db, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Locks the expired rows that nobody else holds, and deletes exactly these while the locks last.</summary>
+    private static Task<int> PruneInTwoStepsAsync(TContext db, string lockSql, RelationalTypeMapping expiryType, CancellationToken cancellationToken)
+        => db.Database.CreateExecutionStrategy().ExecuteAsync(
+            async token =>
+            {
+                await using var transaction = await db.Database.BeginTransactionAsync(token).ConfigureAwait(false);
+                var expired = new List<string>();
+                await using (var command = db.Database.GetDbConnection().CreateCommand())
+                {
+                    command.Transaction = transaction.GetDbTransaction();
+                    command.CommandText = lockSql;
+                    if (db.Database.GetCommandTimeout() is { } timeout)
+                        command.CommandTimeout = timeout;
+                    command.Parameters.Add(NowParameter(db, expiryType));
+                    await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+                    while (await reader.ReadAsync(token).ConfigureAwait(false))
+                        expired.Add(reader.GetString(0));
+                }
+
+                if (expired.Count == 0)
+                    return 0;
+
+                var pruned = await Records(db).Where(r => expired.Contains(r.FlowId)).ExecuteDeleteAsync(token).ConfigureAwait(false);
+                await transaction.CommitAsync(token).ConfigureAwait(false);
+                return pruned;
+            },
+            cancellationToken);
+
+    /// <summary>The time, bound the way EF Core binds a value it compares with the expiry column.</summary>
+    private static DbParameter NowParameter(TContext db, RelationalTypeMapping expiryType)
+    {
+        using var command = db.Database.GetDbConnection().CreateCommand();
+        return expiryType.CreateParameter(command, "@now", DateTime.UtcNow, nullable: false);
+    }
+
+    /// <summary>The names the application's model gives the table and the two columns the prune needs, quoted; <c>null</c> when it maps no table.</summary>
+    private static (string Table, string Key, string Expiry, RelationalTypeMapping ExpiryType)? FindColumns(TContext db)
+    {
+        var quote = db.GetService<ISqlGenerationHelper>();
+        if (db.Model.FindEntityType(typeof(DurableFlowStateRecord)) is not { } entity
+            || StoreObjectIdentifier.Create(entity, StoreObjectType.Table) is not { } table
+            || entity.FindProperty(nameof(DurableFlowStateRecord.FlowId))?.GetColumnName(table) is not { } key
+            || entity.FindProperty(nameof(DurableFlowStateRecord.ExpiresAtUtc)) is not { } expiry
+            || expiry.GetColumnName(table) is not { } expiryColumn
+            || expiry.FindTypeMapping() is not RelationalTypeMapping expiryType)
+        {
+            return null;
+        }
+
+        return (quote.DelimitIdentifier(table.Name, table.Schema), quote.DelimitIdentifier(key), quote.DelimitIdentifier(expiryColumn), expiryType);
+    }
+
+    private static async Task<int> PruneInAnyDialectAsync(TContext db, CancellationToken cancellationToken)
     {
         // One bounded batch per call; DurableFlowStoreShared.PruneQuietlyAsync repeats it under
         // the PruneBudget while batches come back full (policy shared by all relational stores):
@@ -575,8 +807,8 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         // DELETE's own predicate; SQL Server reads the batch from row versions under RCSI). With
         // the predicate on the target, a replaced row no longer qualifies — sibling parity with
         // `DELETE TOP … WHERE expired` and the ctid re-check. The batch is taken in expiry order,
-        // which the expires index serves directly (flow-id order made each batch sort or walk the
-        // whole expired backlog), and an ordered Take keeps providers from warning about it.
+        // which the expires index serves directly (in flow-id order each batch would sort or walk
+        // the whole expired backlog), and an ordered Take keeps providers from warning about it.
         var now = DateTime.UtcNow;
         var batch = Records(db)
             .Where(x => x.ExpiresAtUtc <= now)
@@ -589,12 +821,12 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     }
 
     /// <summary>
-    /// A row count the store decides on, refused when the provider could not report one. A SQL
-    /// Server session that starts with <c>SET NOCOUNT ON</c> (<c>sp_configure 'user options', 512</c>,
-    /// or a connection-level setting) reports -1 for every statement, and read as "no rows" that
-    /// turned every acquire, renewal, checkpoint and delete into a lost race although the row was
-    /// written — runs churned through lease contention into the dead-letter queue with no hint at
-    /// the cause.
+    /// A row count the store decides on, refused when the provider could not report one. A SQL Server
+    /// session that starts with <c>SET NOCOUNT ON</c> (<c>sp_configure 'user options', 512</c>, or a
+    /// connection-level setting) reports -1 for every statement. Read as "no rows", that would turn
+    /// every acquire, renewal, checkpoint and delete into a lost race although the row was written,
+    /// and runs would churn through lease contention into the dead-letter queue with no hint at the
+    /// cause.
     /// </summary>
     private static int RowCount(int affected, string operation)
         => affected >= 0
@@ -608,9 +840,9 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     /// <summary>
     /// Every query the store runs starts here — reads, <c>ExecuteUpdate</c>/<c>ExecuteDelete</c>, and
     /// the prune's batch subquery. The application's global query filters are switched off: the
-    /// ledger is keyed by flow id alone, so no filter can be right for it, and an app-wide one (a
-    /// tenant filter applied to every entity type) hid rows written under another tenant — the
-    /// worker's create collided with a row it could not see and dead-lettered every start job.
+    /// ledger is keyed by flow id alone, so no filter can be right for it. An app-wide one (a tenant
+    /// filter applied to every entity type) would hide rows written under another tenant, and the
+    /// worker's create would collide with a row it cannot see until the start job is dead-lettered.
     /// </summary>
     private static IQueryable<DurableFlowStateRecord> Records(TContext db) => db.Set<DurableFlowStateRecord>().IgnoreQueryFilters();
 
@@ -622,22 +854,25 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         CancellationToken cancellationToken)
     {
         DurableFlowStoreShared.ValidateLeaseArgs(flowId, leaseId, leaseDuration);
+        return await RunAsync(async (db, token) =>
+        {
+            if (EndsInIgnoredSpace(db, flowId))
+                return false;
 
-        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
-        await using var contextLease = await LeaseContextAsync(cancellationToken).ConfigureAwait(false);
-        var now = DateTime.UtcNow;
-        var leaseExpiresAtUtc = DurableFlowStoreShared.AddSaturating(now, leaseDuration);
-        var query = Records(contextLease.Context).Where(r =>
-            r.FlowId == flowId
-            && r.ExpiresAtUtc > now
-            && (acquire
-                ? r.LeaseId == null || r.LeaseExpiresAtUtc <= now || r.LeaseId == leaseId
-                : r.LeaseId == leaseId && r.LeaseExpiresAtUtc > now));
-        var updated = await query.ExecuteUpdateAsync(setters => setters
-                .SetProperty(r => r.LeaseId, leaseId)
-                .SetProperty(r => r.LeaseExpiresAtUtc, leaseExpiresAtUtc), cancellationToken)
-            .ConfigureAwait(false);
-        return RowCount(updated, acquire ? "lease acquire" : "lease renewal") > 0;
+            var now = DateTime.UtcNow;
+            var leaseExpiresAtUtc = DurableFlowStoreShared.AddSaturating(now, leaseDuration);
+            var query = Records(db).Where(r =>
+                r.FlowId == flowId
+                && r.ExpiresAtUtc > now
+                && (acquire
+                    ? r.LeaseId == null || r.LeaseExpiresAtUtc <= now || r.LeaseId == leaseId
+                    : r.LeaseId == leaseId && r.LeaseExpiresAtUtc > now));
+            var updated = await query.ExecuteUpdateAsync(setters => setters
+                    .SetProperty(r => r.LeaseId, leaseId)
+                    .SetProperty(r => r.LeaseExpiresAtUtc, leaseExpiresAtUtc), token)
+                .ConfigureAwait(false);
+            return await HasChangedAsync(db, updated, acquire ? "lease acquire" : "lease renewal", flowId, token).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -667,7 +902,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 if (checkMapping)
                 {
                     EnsureMapped(context);
-                    holdsConnection = await SetReadCommittedAsync(context, cancellationToken).ConfigureAwait(false);
+                    holdsConnection = await HoldConnectionAsync(context, cancellationToken).ConfigureAwait(false);
                 }
 
                 return new ContextLease(context, scope, ownsContext, holdsConnection);
@@ -687,19 +922,22 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     }
 
     /// <summary>
-    /// On SQL Server, puts the operation's connection at READ COMMITTED. A pooled session keeps the
+    /// Opens the operation's connection and keeps it to the end of the operation: whether the server takes writes has to
+    /// be asked of the one that has given the answer (see <see cref="ServerRules"/>).
+    /// <para>
+    /// On SQL Server it also puts that connection at READ COMMITTED. A pooled session keeps the
     /// isolation level its last user set, and this store shares the application's pool: at SNAPSHOT a
     /// checkpoint that meets the run's own lease renewal fails with an update conflict (error 3960), and
     /// the finished step runs again; at READ UNCOMMITTED a load can answer with a checkpoint that never
-    /// commits. EF Core writes the statements here, so the level takes a round trip of its own, and the
-    /// connection stays open from it to the end of the operation. It is the first statement on a
-    /// connection that may have died in the pool, which a raw command does not retry: the application's
-    /// execution strategy has to be asked for.
+    /// commits. EF Core writes the statements here, so the level takes a round trip of its own. It is the
+    /// first statement on a connection that may have died in the pool, which a raw command does not retry:
+    /// the application's execution strategy has to be asked for.
+    /// </para>
     /// </summary>
     /// <returns>Whether the context's connection was opened, and is the lease's to close.</returns>
-    private static async ValueTask<bool> SetReadCommittedAsync(TContext context, CancellationToken cancellationToken)
+    private static async ValueTask<bool> HoldConnectionAsync(TContext context, CancellationToken cancellationToken)
     {
-        if (!FlowIdCollationRules.IsSqlServer(context.Database.ProviderName))
+        if (ServerRules.Of(context.Database.ProviderName) is null)
             return false;
 
         await context.Database.CreateExecutionStrategy().ExecuteAsync(
@@ -707,6 +945,9 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
             static async (database, token) =>
             {
                 await database.OpenConnectionAsync(token).ConfigureAwait(false);
+                if (!FlowIdCollationRules.IsSqlServer(database.ProviderName))
+                    return;
+
                 try
                 {
                     await database.ExecuteSqlRawAsync("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;", token).ConfigureAwait(false);
@@ -723,14 +964,14 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
 
     /// <summary>
     /// The host-start half of <see cref="EnsureMapped"/>. The mapping check reads the model and
-    /// the provider name — no I/O — yet it used to run only inside the first operation's context
-    /// lease, and the flow starter publishes first and tolerates a store fault after the publish:
-    /// a context that does not map the ledger, or leaves flow_id on a case-folding collation,
-    /// accepted every start and dead-lettered every job. Asked here, it fails the host start.
+    /// the provider name, no I/O. If only the first operation made it, it would come too late:
+    /// the flow starter publishes first and tolerates a store fault after the publish, so a
+    /// context that does not map the ledger, or leaves flow_id on a case-folding collation, would
+    /// accept every start and dead-letter every job.
     /// <para>
     /// Only the mapping refusal throws. Obtaining the context is the application's code (its
-    /// factory, its constructor) and may legitimately need what only a running host provides;
-    /// a failure there is logged and left to the first operation, which reports it as before.
+    /// factory, its constructor) and may legitimately need what only a running host provides; a
+    /// failure there is logged and left to the first operation, which reports it.
     /// </para>
     /// </summary>
     async Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)

@@ -119,14 +119,42 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     private readonly IMongoCollection<MongoFlowStateDocument> _currentCollection;
     private readonly MongoDbDurableFlowOptions _options;
     private readonly FirstUseGate _firstUse = new();
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
     private readonly IMongoClient? _ownedClient;
+    private readonly TimeSpan _replicationWait;
     private volatile bool _created;
+
+    // The index work of the first use. It belongs to the store, not to the operation that came first, and
+    // goes on when that one leaves (see BuildTtlIndexAsync). Touched under the first-use gate only.
+    private Task? _indexWork;
     private volatile bool _linearizableUnsupported;
     private int _linearizableFallbackReported;
     private readonly ILogger<MongoDbFlowStateStore>? _logger;
 
-    /// <summary>The clock of the host-start check's limit (test seam). Expiry and leases run on the server's.</summary>
+    /// <summary>The clock of the time limits on the driver's calls (test seam). Expiry and leases run on the server's.</summary>
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
+    /// <summary>
+    /// The time limit of a call: what the relational stores get from their drivers. This driver waits for a
+    /// reply without one unless the application configures it (<c>socketTimeoutMS</c>), and on a connection
+    /// that ended without a word, as behind a firewall that forgot it, that is until the operating system
+    /// gives up, about 15 minutes on Linux. A checkpoint would keep its worker and a <c>StartAsync</c> its
+    /// caller for as long, and a renewal would outlast the lease it is for.
+    /// <para>
+    /// The driver drops the connection of a call that is given up, so the next one is not handed the dead one.
+    /// Whether a write that is given up takes effect is unknown, and it may still do so a little later: the
+    /// revision and the lease it names keep it from changing the ledger of another execution.
+    /// </para>
+    /// Settable only so a test against a real server can shorten it.
+    /// </summary>
+    internal TimeSpan CommandTimeLimit { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The limit of a write. The server may answer one only when its replication wait has lapsed, and that
+    /// answer says that the write is done, so no limit comes before it.
+    /// </summary>
+    private TimeSpan WriteTimeLimit => CommandTimeLimit + _replicationWait;
 
     /// <summary>
     /// DI construction path: also claims the collection in the container's cross-component
@@ -184,14 +212,34 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         // only hide a competitor's newer write, which the revision/lease filters reject anyway —
         // except on the no-write paths and wherever a load would answer "absent", which read
         // linearizably (see LoadCurrentAsync and LoadCoreAsync).
-        // Majority with a BOUND (see MongoWriteConcerns): a bare WMajority carried no wtimeout, so
-        // on a primary-secondary-arbiter set with its secondary down every checkpoint blocked
-        // indefinitely — and it discarded the operator's own wtimeoutMS/journal besides.
+        // Majority with a bound (see MongoWriteConcerns): without one every checkpoint would wait for
+        // ever on a primary-secondary-arbiter set whose secondary is down. What the application
+        // configured itself, wtimeoutMS and journal, stays.
+        var writeConcern = MongoWriteConcerns.BoundedMajority(database);
+        _replicationWait = writeConcern.WTimeout.GetValueOrDefault();
         _collection = database.GetCollection<MongoFlowStateDocument>(_options.CollectionName)
             .WithReadPreference(ReadPreference.Primary)
-            .WithWriteConcern(MongoWriteConcerns.BoundedMajority(database));
+            .WithWriteConcern(writeConcern);
         _currentCollection = _collection.WithReadConcern(ReadConcern.Linearizable);
         _ownedClient = ownedClient;
+        _lifetimeToken = _lifetime.Token;
+    }
+
+    /// <summary>
+    /// Runs one call of the driver under <paramref name="limit"/>. When that lapses, the error also says what
+    /// the driver knows of the servers: for a deployment that cannot be reached the driver reports it itself,
+    /// but not before its own server selection timeout, 30 s by default.
+    /// </summary>
+    private async Task<T> CallAsync<T>(Func<CancellationToken, Task<T>> call, TimeSpan limit, string what, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await BoundedCall.RunAsync(call, limit, what, cancellationToken, Clock).ConfigureAwait(false);
+        }
+        catch (TimeoutException ex) when (ex.InnerException is TimeoutException && _database.Client?.Cluster?.Description is { } servers)
+        {
+            throw new TimeoutException($"{ex.Message} The driver's view of the servers is {servers}.", ex.InnerException);
+        }
     }
 
     public Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
@@ -227,17 +275,17 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         // live one. All lease fencing below uses the same authority.
         var document = current
             ? await FindLinearizableAsync(flowId, cancellationToken).ConfigureAwait(false)
-            : await _collection.Find(BuildLiveFilter(flowId)).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            : await FindPlainlyAsync(flowId, cancellationToken).ConfigureAwait(false);
 
         // Callers acknowledge a wake-up on null, so "absent" must not come from a plain read
         // alone. A primary that a partition has deposed without its noticing still answers plain
         // reads, and misses a ledger the new primary created or extended: the recovery callback
-        // then returned "no state found", the dispatcher deleted its registration, and the only
-        // copy of the response was gone with the run still Running. Absence (and expiry, which the
-        // live filter folds into it) is confirmed by the same bounded linearizable read
-        // LoadCurrentAsync uses, and a set that cannot confirm fails the load rather than
-        // answering null. A load that finds a document costs nothing extra — like the Cosmos
-        // store, which asks its write path before reporting absence.
+        // would then return "no state found", the dispatcher would delete its registration, and
+        // the only copy of the response would be gone with the run still Running. Absence (and
+        // expiry, which the live filter folds into it) is confirmed by the same bounded
+        // linearizable read LoadCurrentAsync uses, and a set that cannot confirm fails the load
+        // rather than answering null. A load that finds a document costs nothing extra — like the
+        // Cosmos store, which asks its write path before reporting absence.
         if (document is null && !current && !_linearizableUnsupported)
             document = await FindLinearizableAsync(flowId, cancellationToken).ConfigureAwait(false);
 
@@ -250,7 +298,12 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
             // reads as absent (DynamoDB refuses the same shape). One id-only probe, on this path only.
             // Neither the reaper nor a create (BuildExpiredReplaceFilter) ever removes such a
             // document, so the id stays blocked until an operator does: the reason carries the cleanup.
-            if (await _collection.CountDocumentsAsync(BuildMalformedExpiryFilter(flowId), new CountOptions { Limit = 1 }, cancellationToken).ConfigureAwait(false) > 0)
+            var malformed = await CallAsync(
+                token => _collection.CountDocumentsAsync(BuildMalformedExpiryFilter(flowId), new CountOptions { Limit = 1 }, token),
+                CommandTimeLimit,
+                LoadCall,
+                cancellationToken).ConfigureAwait(false);
+            if (malformed > 0)
                 throw new FlowStateUnreadableException(flowId, MalformedExpiryReason(_options.CollectionName));
 
             return null;
@@ -258,8 +311,8 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
 
         // BuildLiveFilter already excluded expired documents server-side, so reaching here with a
         // document means the ledger is present and live. A missing required field is therefore an
-        // unreadable ledger, not an absent one — returning null for it acknowledged the only
-        // wake-up of a run still sitting in the collection.
+        // unreadable ledger, not an absent one: null for it would acknowledge the only wake-up of
+        // a run still sitting in the collection.
         if (document.Revision is not { } revision)
             throw new FlowStateUnreadableException(flowId, "its stored document has no revision");
 
@@ -269,6 +322,16 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         return DurableFlowStoreShared.ReadState(flowId, document.StateJson, revision);
     }
 
+    private const string LoadCall = "The MongoDB durable-flow store's load of a ledger";
+
+    /// <summary>The live-filter read with the read concern the application configured.</summary>
+    private async Task<MongoFlowStateDocument?> FindPlainlyAsync(string flowId, CancellationToken cancellationToken)
+        => await CallAsync(
+            token => _collection.Find(BuildLiveFilter(flowId)).FirstOrDefaultAsync(token),
+            CommandTimeLimit,
+            LoadCall,
+            cancellationToken).ConfigureAwait(false);
+
     /// <summary>The live-filter read of <see cref="LoadCurrentAsync"/> (see its remarks).</summary>
     private async Task<MongoFlowStateDocument?> FindLinearizableAsync(string flowId, CancellationToken cancellationToken)
     {
@@ -276,10 +339,13 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         {
             try
             {
-                return await _currentCollection
-                    .Find(BuildLiveFilter(flowId), new FindOptions { MaxTime = MongoWriteConcerns.DefaultMajorityTimeout })
-                    .FirstOrDefaultAsync(cancellationToken)
-                    .ConfigureAwait(false);
+                return await CallAsync(
+                    token => _currentCollection
+                        .Find(BuildLiveFilter(flowId), new FindOptions { MaxTime = MongoWriteConcerns.DefaultMajorityTimeout })
+                        .FirstOrDefaultAsync(token),
+                    CommandTimeLimit,
+                    LoadCall,
+                    cancellationToken).ConfigureAwait(false);
             }
             catch (MongoCommandException ex) when (RejectsLinearizableReads(ex))
             {
@@ -288,7 +354,7 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
             }
         }
 
-        return await _collection.Find(BuildLiveFilter(flowId)).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        return await FindPlainlyAsync(flowId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The server's rejection of a replica-set-only read concern on a standalone node.</summary>
@@ -314,10 +380,9 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     /// <summary>
     /// Whether the server refused the <c>linearizable</c> read concern ITSELF — a fixed answer about
     /// what it supports, which the store may remember and read plainly from then on: a standalone
-    /// (<c>NotAReplicaSet</c>), or a Mongo-compatible service without linearizable reads (Amazon
-    /// DocumentDB rejects the level; its primary reads are current anyway). Since every load that
-    /// finds no ledger now confirms the absence this way, a service like that otherwise failed each
-    /// one — a child flow's first start included. A replica set's transient answers are never taken
+    /// (<c>NotAReplicaSet</c>), or a Mongo-compatible service without linearizable reads. Every load that
+    /// finds no ledger confirms the absence this way, so each of them would fail there otherwise, a child
+    /// flow's first start included. A replica set's transient answers are never taken
     /// for it: a step-down or recovering node, an exceeded time limit, majority reads not available
     /// yet, a network error — those mean "cannot confirm now" and fail the load.
     /// </summary>
@@ -379,12 +444,7 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         // Step 1: atomically replace an expired ledger in place. Filter and assignments both
         // evaluate on $$NOW, so exactly one competing creator wins and every loser then sees the
         // fresh future expiry.
-        var replaced = await _collection.UpdateOneAsync(
-            BuildExpiredReplaceFilter(flowId),
-            BuildStateUpdate(stateJson, state.Revision, ttl, resetLease: true),
-            options: null,
-            cancellationToken).ConfigureAwait(false);
-        if (replaced.ModifiedCount > 0)
+        if (await ReplaceExpiredAsync(flowId, stateJson, state.Revision, ttl, cancellationToken).ConfigureAwait(false))
             return true;
 
         // Step 2: the id was absent (or the expired document was TTL-purged after step 1 looked):
@@ -396,18 +456,23 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         var serverNow = await ReadServerNowAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _collection.InsertOneAsync(
-                new MongoFlowStateDocument
+            var ledger = new MongoFlowStateDocument
+            {
+                FlowId = flowId,
+                StateJson = stateJson,
+                ExpiresAtUtc = DurableFlowStoreShared.AddSaturating(serverNow, ttl),
+                UpdatedAtUtc = serverNow,
+                Revision = state.Revision
+            };
+            return await CallAsync(
+                async token =>
                 {
-                    FlowId = flowId,
-                    StateJson = stateJson,
-                    ExpiresAtUtc = DurableFlowStoreShared.AddSaturating(serverNow, ttl),
-                    UpdatedAtUtc = serverNow,
-                    Revision = state.Revision
+                    await _collection.InsertOneAsync(ledger, options: null, token).ConfigureAwait(false);
+                    return true;
                 },
-                options: null,
+                WriteTimeLimit,
+                CreateCall,
                 cancellationToken).ConfigureAwait(false);
-            return true;
         }
         catch (MongoWriteException ex) when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
         {
@@ -415,13 +480,25 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
             // between step 1 and this insert. Answering "exists" for it sends the executor to load
             // a ledger that reads as absent, and the start job is acknowledged with no run
             // created — so replace it once more before conceding the id to a live owner.
-            var retried = await _collection.UpdateOneAsync(
-                BuildExpiredReplaceFilter(flowId),
-                BuildStateUpdate(stateJson, state.Revision, ttl, resetLease: true),
-                options: null,
-                cancellationToken).ConfigureAwait(false);
-            return retried.ModifiedCount > 0;
+            return await ReplaceExpiredAsync(flowId, stateJson, state.Revision, ttl, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private const string CreateCall = "The MongoDB durable-flow store's creation of a ledger";
+
+    /// <summary>Puts a new ledger in the place of an expired one; <c>false</c> when there is none to replace.</summary>
+    private async Task<bool> ReplaceExpiredAsync(string flowId, string stateJson, long revision, TimeSpan ttl, CancellationToken cancellationToken)
+    {
+        var replaced = await CallAsync(
+            token => _collection.UpdateOneAsync(
+                BuildExpiredReplaceFilter(flowId),
+                BuildStateUpdate(stateJson, revision, ttl, resetLease: true),
+                options: null,
+                token),
+            WriteTimeLimit,
+            CreateCall,
+            cancellationToken).ConfigureAwait(false);
+        return replaced.ModifiedCount > 0;
     }
 
     public async Task<bool> TryUpdateAsync(
@@ -436,10 +513,14 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "MongoDB");
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
-        var result = await _collection.UpdateOneAsync(
-            BuildCheckpointFilter(flowId, expectedRevision, leaseId),
-            BuildStateUpdate(stateJson, state.Revision, ttl, resetLease: false),
-            options: null,
+        var result = await CallAsync(
+            token => _collection.UpdateOneAsync(
+                BuildCheckpointFilter(flowId, expectedRevision, leaseId),
+                BuildStateUpdate(stateJson, state.Revision, ttl, resetLease: false),
+                options: null,
+                token),
+            WriteTimeLimit,
+            "The MongoDB durable-flow store's checkpoint",
             cancellationToken).ConfigureAwait(false);
         // ModifiedCount is safe here (unlike lease renewal): a checkpoint always bumps the
         // revision, so a matched document is always modified.
@@ -460,7 +541,11 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         var update = Builders<MongoFlowStateDocument>.Update
             .Unset(item => item.LeaseId)
             .Unset(item => item.LeaseExpiresAtUtc);
-        await _collection.UpdateOneAsync(filter, update, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await CallAsync(
+            token => _collection.UpdateOneAsync(filter, update, cancellationToken: token),
+            WriteTimeLimit,
+            "The MongoDB durable-flow store's release of a lease",
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -476,11 +561,14 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         // call, on the server clock. Read from the primary like every ledger read (the collection
         // handle is pinned at construction), so a lagging secondary can never replay a stale
         // lease as "unchanged"; the projection keeps state_json off the wire.
-        var document = await _collection
-            .Find(Builders<MongoFlowStateDocument>.Filter.Eq(item => item.FlowId, flowId))
-            .Project<MongoFlowStateDocument>(BuildLeaseProjection())
-            .FirstOrDefaultAsync(cancellationToken)
-            .ConfigureAwait(false);
+        var document = await CallAsync(
+            token => _collection
+                .Find(Builders<MongoFlowStateDocument>.Filter.Eq(item => item.FlowId, flowId))
+                .Project<MongoFlowStateDocument>(BuildLeaseProjection())
+                .FirstOrDefaultAsync(token),
+            CommandTimeLimit,
+            "The MongoDB durable-flow store's look at a lease",
+            cancellationToken).ConfigureAwait(false);
 
         // BSON dates are UTC milliseconds and the driver materializes them as DateTimeKind.Utc.
         return DurableFlowStoreShared.LeaseObservation(document?.LeaseId, document?.LeaseExpiresAtUtc);
@@ -491,8 +579,10 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
-        var result = await _collection.DeleteOneAsync(
-            Builders<MongoFlowStateDocument>.Filter.Eq(item => item.FlowId, flowId),
+        var result = await CallAsync(
+            token => _collection.DeleteOneAsync(Builders<MongoFlowStateDocument>.Filter.Eq(item => item.FlowId, flowId), token),
+            WriteTimeLimit,
+            "The MongoDB durable-flow store's removal of a ledger",
             cancellationToken).ConfigureAwait(false);
         return result.DeletedCount > 0;
     }
@@ -507,26 +597,96 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         // index silently delete the ack-sequence counter — see MongoOwnershipLedger.
         if (_options.UseOwnershipLedger)
         {
-            await MongoOwnershipLedger.ClaimAsync(
-                _database,
-                ComponentName,
-                [(_options.CollectionName, nameof(_options.CollectionName))],
+            await CallAsync(
+                async token =>
+                {
+                    await MongoOwnershipLedger.ClaimAsync(
+                        _database,
+                        ComponentName,
+                        [(_options.CollectionName, nameof(_options.CollectionName))],
+                        token).ConfigureAwait(false);
+                    return true;
+                },
+                WriteTimeLimit,
+                "The MongoDB durable-flow store's claim of its collection",
                 cancellationToken).ConfigureAwait(false);
         }
 
         // No AutoCreateIndexes/UseOwnershipLedger fast-path: with both disabled there is no DDL and
-        // no ledger claim, but the TTL-reaper VERIFICATION must still run once — an early-out on the
-        // flag pair skipped it for exactly the locked-down deployment (operator-provisioned indexes,
-        // no ledger writes) it exists to protect, and the collection grew without bound with no error
-        // and no log line.
+        // no ledger claim, but the TTL-reaper VERIFICATION must still run once. An early-out on the
+        // flag pair would skip it for exactly the locked-down deployment (operator-provisioned
+        // indexes, no ledger writes) it exists to protect, and the collection would grow without
+        // bound with no error and no log line.
         var indexes = await ListIndexesAsync(tolerateUnauthorized: _options.AutoCreateIndexes, cancellationToken).ConfigureAwait(false);
         if (FindIndexDefect(indexes) is { } defect)
             throw new InvalidOperationException(defect);
 
         if (_options.AutoCreateIndexes)
-            await CreateTtlIndexAsync(indexes, cancellationToken).ConfigureAwait(false);
+            await BuildTtlIndexAsync(indexes, cancellationToken).ConfigureAwait(false);
+        else
+            _created = true;
+    }
+
+    /// <summary>
+    /// Creates the TTL index and ends the first use, but waits for the index no longer than for any other call.
+    /// On a large collection a build takes as long as it takes, and no operation needs it: until it is there,
+    /// expired ledgers stay longer. A failure that comes at once (no right to create indexes, another index in the
+    /// way) still fails the first use.
+    /// </summary>
+    private async Task BuildTtlIndexAsync(List<BsonDocument>? indexes, CancellationToken cancellationToken)
+    {
+        if (_indexWork is not { IsCompleted: false } work)
+        {
+            work = _indexWork = CreateTtlIndexAsync(indexes, _lifetimeToken);
+            // Observed here, for an operation that leaves before it has failed.
+            _ = work.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        try
+        {
+            await work.WaitAsync(CommandTimeLimit, Clock, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!work.IsCompleted)
+        {
+            SafeLog.Try((Logger: _logger, Collection: _options.CollectionName, Limit: CommandTimeLimit), static state => state.Logger?.LogWarning(
+                "The TTL index of the MongoDB durable-flow collection '{Collection}' is still being built after {Limit}. Flows go on meanwhile; until it is ready, expired ledgers are not removed.",
+                state.Collection,
+                state.Limit));
+            // Before the report, which takes it back when the work fails. By now it may have failed already.
+            _created = true;
+            _ = ReportIndexWorkAsync(work);
+            return;
+        }
 
         _created = true;
+    }
+
+    /// <summary>Says how index work ended that the first use did not wait for. After a failure the next operation tries again.</summary>
+    private async Task ReportIndexWorkAsync(Task work)
+    {
+        try
+        {
+            await work.ConfigureAwait(false);
+            SafeLog.Try((Logger: _logger, Collection: _options.CollectionName), static state => state.Logger?.LogInformation(
+                "The TTL index of the MongoDB durable-flow collection '{Collection}' is ready.",
+                state.Collection));
+        }
+        catch (Exception) when (_lifetimeToken.IsCancellationRequested)
+        {
+            // The store was disposed; a build that has begun goes on without it.
+        }
+        catch (Exception ex)
+        {
+            _created = false;
+            SafeLog.Try((Logger: _logger, Error: ex, Collection: _options.CollectionName), static state => state.Logger?.LogWarning(
+                state.Error,
+                "The TTL index of the MongoDB durable-flow collection '{Collection}' could not be created; the next operation tries again. Until it exists, expired ledgers are not removed.",
+                state.Collection));
+        }
     }
 
     /// <summary>
@@ -536,10 +696,9 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     /// </summary>
     private async Task CreateTtlIndexAsync(List<BsonDocument>? indexes, CancellationToken cancellationToken)
     {
-        var indexName = $"{_options.CollectionName}_expires_idx";
         var model = new CreateIndexModel<MongoFlowStateDocument>(
             Builders<MongoFlowStateDocument>.IndexKeys.Ascending(item => item.ExpiresAtUtc),
-            new CreateIndexOptions { Name = indexName, ExpireAfter = TimeSpan.Zero });
+            new CreateIndexOptions { Name = TtlIndexName, ExpireAfter = TimeSpan.Zero });
         // Do not drop or rewrite a conflicting application-owned index. MongoDB reports the
         // mismatch and startup fails, leaving the operator to correct schema intentionally —
         // unless what conflicts is the reaper this store needs under another name: the index
@@ -552,11 +711,11 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         // the same): createIndexes carries the handle's write concern, and under the bounded
         // majority even a no-op one — the index already exists — waits for the set's last optime
         // to reach a majority. On a set that cannot acknowledge majority (a
-        // primary-secondary-arbiter set with its secondary down) every attempt held the gate for
-        // the whole wtimeout and then threw, so a host that started during the degradation could
-        // not even read a ledger (status queries, loads) — every operation runs this first, and
-        // _created never latched. Index DDL is idempotent, and a build a failover rolled back
-        // reruns at the next start.
+        // primary-secondary-arbiter set with its secondary down) every attempt would hold the
+        // gate for the whole wtimeout and then throw. Every operation runs this first, so a host
+        // that starts during the degradation could not even read a ledger (status queries,
+        // loads). Index DDL is idempotent, and a build a failover rolled back reruns at the next
+        // start.
         try
         {
             await _collection.WithWriteConcern(MongoWriteConcerns.PrimaryAcknowledged(_database)).Indexes
@@ -572,9 +731,9 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
 
     /// <summary>
     /// The host-start half of <see cref="ProvisionAsync"/>'s refusals. The flow starter publishes
-    /// first and tolerates store faults after the publish, so on a collection the store refuses every
-    /// start was accepted, and its job then failed in the workers until it was dead-lettered. Asked
-    /// here, the refusal fails the start, where a deploy sees it.
+    /// first and tolerates store faults after the publish, so if only the first operation refused a
+    /// collection, every start would be accepted, and its job would fail in the workers until it is
+    /// dead-lettered. Asked here, the refusal fails the start, where a deploy sees it.
     /// <para>
     /// It only reads: the ownership claim and the TTL index are written at first use. And only a
     /// refusal throws; a database that cannot be read within <see cref="StartupProbeBudget"/> is
@@ -648,18 +807,24 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     }
 
     /// <summary>
-    /// Why the store refuses the collection by its indexes, or <c>null</c>. One listing serves both
-    /// checks: the collation refusal, and (with AutoCreateIndexes off) the TTL verification. With
-    /// AutoCreateIndexes on, a deployment whose credentials may create but not list indexes (no
-    /// listing) keeps working — unverified, as before the refusal existed.
+    /// Why the store refuses the collection by its indexes, or <c>null</c>: the collation of its <c>_id</c>,
+    /// an index that can keep the TTL index out, and (with AutoCreateIndexes off) a missing TTL index. With
+    /// AutoCreateIndexes on, a deployment whose credentials may create but not list indexes (no listing)
+    /// works, unverified.
     /// </summary>
     private string? FindIndexDefect(List<BsonDocument>? indexes)
     {
         if (indexes is null)
             return null;
 
-        return FindFoldingCollation(indexes)
-            ?? (_options.AutoCreateIndexes || HasTtlIndex(indexes) ? null : MissingTtlIndex());
+        if (FindFoldingCollation(indexes) is { } folding)
+            return folding;
+        if (HasTtlIndex(indexes))
+            return null;
+
+        return indexes.Find(IsInTheWayOfTheTtlIndex) is { } index
+            ? TtlIndexKeptOut(index)
+            : _options.AutoCreateIndexes ? null : MissingTtlIndex();
     }
 
     /// <summary>
@@ -671,8 +836,15 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     {
         try
         {
-            using var cursor = await _collection.Indexes.ListAsync(cancellationToken).ConfigureAwait(false);
-            return await cursor.ToListAsync(cancellationToken).ConfigureAwait(false);
+            return await CallAsync(
+                async token =>
+                {
+                    using var cursor = await _collection.Indexes.ListAsync(token).ConfigureAwait(false);
+                    return await cursor.ToListAsync(token).ConfigureAwait(false);
+                },
+                CommandTimeLimit,
+                "The MongoDB durable-flow store's list of its indexes",
+                cancellationToken).ConfigureAwait(false);
         }
         catch (MongoCommandException ex) when (ex.Code == NamespaceNotFound)
         {
@@ -721,7 +893,7 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     /// <summary>
     /// The refusal of an operator-provisioned collection without the TTL reaper this store depends
     /// on: MongoDB is its ONLY cleanup mechanism (no application-side pruning exists), so without one
-    /// the collection grew without bound, with no error and no log line. Cosmos and DynamoDB refuse a
+    /// the collection grows without bound, with no error and no log line. Cosmos and DynamoDB refuse a
     /// missing server-side reaper the same way.
     /// </summary>
     private string MissingTtlIndex()
@@ -733,15 +905,42 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     /// <summary>
     /// Whether the collection carries a TTL reaper on the expiry timestamp, whatever it is named:
     /// a single-field index on <c>expires_at_utc</c> with <c>expireAfterSeconds</c> set (any value — a
-    /// delayed reap is bounded; a missing one is unbounded growth).
+    /// delayed reap is bounded; a missing one is unbounded growth). One with a filter does not count: it
+    /// never removes the ledgers outside it.
     /// </summary>
     private static bool HasTtlIndex(List<BsonDocument> indexes)
-        => indexes.Exists(index =>
+        => indexes.Exists(static index =>
             index.Contains("expireAfterSeconds")
+            && !index.Contains("partialFilterExpression")
             && index.TryGetValue("key", out var key)
             && key is BsonDocument keyDocument
             && keyDocument.ElementCount == 1
             && keyDocument.Contains("expires_at_utc"));
+
+    /// <summary>The name the store gives its own TTL index.</summary>
+    private string TtlIndexName => $"{_options.CollectionName}_expires_idx";
+
+    /// <summary>
+    /// Whether <paramref name="index"/> can keep the TTL index out of a collection that has none (see
+    /// <see cref="HasTtlIndex"/>): by its key, or by the name the store gives its own. Its options do not matter.
+    /// From MongoDB 5.0 on, two indexes on one key may differ in their filter or in being sparse or unique; before,
+    /// the second one is refused, and with it every operation of the store.
+    /// </summary>
+    private bool IsInTheWayOfTheTtlIndex(BsonDocument index)
+        => (_options.AutoCreateIndexes && index.TryGetValue("name", out var name) && name == TtlIndexName)
+            || (index.TryGetValue("key", out var key)
+                && key is BsonDocument { ElementCount: 1 } keyDocument
+                && keyDocument.TryGetValue("expires_at_utc", out var direction)
+                && direction.IsNumeric
+                && direction.ToDouble() == 1);
+
+    private string TtlIndexKeptOut(BsonDocument index)
+        => $"The MongoDB durable-flow collection '{_options.CollectionName}' has no TTL index on 'expires_at_utc' (one with a " +
+           "partialFilterExpression does not count: it leaves the ledgers that do not match), and its index " +
+           $"'{index.GetValue("name", BsonNull.Value)}' can keep one from being created. The TTL index is the store's only cleanup " +
+           "mechanism; without it expired flow ledgers accumulate forever. Drop that index, which the store does not use. With " +
+           $"{nameof(MongoDbDurableFlowOptions.AutoCreateIndexes)} the store then creates the TTL index itself; without, create it: " +
+           "createIndex({ expires_at_utc: 1 }, { expireAfterSeconds: 0 }).";
 
     /// <summary>
     /// Server clock for the one write that cannot compute it in place: plain inserts evaluate no
@@ -752,14 +951,14 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     /// </summary>
     private async Task<DateTime> ReadServerNowAsync(CancellationToken cancellationToken)
     {
-        var reply = await _database.RunCommandAsync<BsonDocument>(
-            new BsonDocument("hello", 1),
-            ReadPreference.Primary,
+        var reply = await CallAsync(
+            token => _database.RunCommandAsync<BsonDocument>(new BsonDocument("hello", 1), ReadPreference.Primary, token),
+            CommandTimeLimit,
+            "The MongoDB durable-flow store's look at the server's clock",
             cancellationToken).ConfigureAwait(false);
         // Defensive: a mongo-compatible endpoint omitting localTime — or answering with a
         // non-date value (only BsonDateTime implements ToUniversalTime; every other BsonValue
-        // throws) — falls back to the app clock, the pre-server-clock behavior, instead of
-        // failing every create.
+        // throws) — falls back to the app clock instead of failing every create.
         return reply.TryGetValue("localTime", out var localTime) && localTime is BsonDateTime serverTime
             ? serverTime.ToUniversalTime()
             : DateTime.UtcNow;
@@ -775,10 +974,14 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         DurableFlowStoreShared.ValidateLeaseArgs(flowId, leaseId, leaseDuration);
 
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        var result = await _collection.UpdateOneAsync(
-            BuildLeaseFilter(flowId, leaseId, acquire),
-            BuildLeaseUpdate(leaseId, leaseDuration),
-            options: null,
+        var result = await CallAsync(
+            token => _collection.UpdateOneAsync(
+                BuildLeaseFilter(flowId, leaseId, acquire),
+                BuildLeaseUpdate(leaseId, leaseDuration),
+                options: null,
+                token),
+            WriteTimeLimit,
+            acquire ? "The MongoDB durable-flow store's acquisition of a lease" : "The MongoDB durable-flow store's renewal of a lease",
             cancellationToken).ConfigureAwait(false);
         // MatchedCount, not ModifiedCount: matching the filter proves this owner held (or could
         // take) the lease — the atomic update then applied. A renewal that lands in the same
@@ -840,10 +1043,10 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     }
 
     /// <summary>
-    /// The revision a checkpoint replaces. Every write stores a number, except the creates of earlier
-    /// releases under a host that had registered a string format for <c>long</c>: those stored it as
-    /// text. A create stores revision 0 and nothing else, so a revision that is text is that one,
-    /// whatever format the host had chosen, and this checkpoint makes it a number.
+    /// The revision a checkpoint replaces. Every write of this store is a number, but a stored
+    /// revision can be text: older releases created ledgers in the format a host had registered for
+    /// <c>long</c>. A create stores revision 0 and nothing else, so text stands for 0, whatever
+    /// format it is in, and this checkpoint makes it a number.
     /// </summary>
     private static FilterDefinition<MongoFlowStateDocument> RevisionFilter(long expectedRevision)
     {
@@ -933,6 +1136,11 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     /// <summary>Disposes the Mongo client when the store created (and therefore owns) it.</summary>
     public void Dispose()
     {
+        if (_lifetime.IsCancellationRequested)
+            return;
+
+        _lifetime.Cancel();
+        _lifetime.Dispose();
         _firstUse.Dispose();
         (_ownedClient as IDisposable)?.Dispose();
     }
@@ -947,10 +1155,10 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
 /// <para>
 /// The instants are pinned to BSON dates (<see cref="UtcBsonDateSerializer"/>), whatever
 /// <see cref="DateTime"/> serializer the host registered globally: every expiry and lease filter
-/// compares them with <c>$$NOW</c>, and the TTL monitor reaps only dates. Under a host-wide
-/// String or Document representation the insert path wrote a string, which by BSON type order
-/// never compares above <c>$$NOW</c> — every new ledger read as absent (its start or child job was
-/// acknowledged "nothing to execute") and was never reaped.
+/// compares them with <c>$$NOW</c>, and the TTL monitor reaps only dates. Under a host-wide String
+/// or Document representation an insert would write a string, which by BSON type order never
+/// compares above <c>$$NOW</c>: every new ledger would read as absent (its start or child job
+/// acknowledged with "nothing to execute") and would never be reaped.
 /// </para>
 /// <para>
 /// The revision is pinned the same way (<see cref="RevisionBsonSerializer"/>): checkpoints compare it
@@ -992,9 +1200,9 @@ internal sealed class MongoFlowStateDocument
 /// <summary>
 /// The ledger's revision as a BSON Int64, whatever <see cref="long"/> serializer the host registered
 /// globally; the numeric twin of <see cref="UtcBsonDateSerializer"/>, set on the member for the same
-/// reasons. Under a host-wide string format a create stored "0" and every checkpoint looked for text,
-/// while the update pipeline wrote numbers: from the second checkpoint on none matched, and each
-/// redelivery ended as a lost lease until the run was dead-lettered.
+/// reasons. Under a host-wide string format a create would store "0" and every checkpoint would look
+/// for text, while the update pipeline writes numbers: from the second checkpoint on none would
+/// match, and each redelivery would end as a lost lease until the run is dead-lettered.
 /// <para>Reads the text too (the driver's serializer parses it), for ledgers created that way.</para>
 /// </summary>
 internal sealed class RevisionBsonSerializer : SerializerBase<long?>

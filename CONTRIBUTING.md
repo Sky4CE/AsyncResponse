@@ -78,6 +78,23 @@ public API") or `dotnet format analyzers`. This is the API-review gate, not a br
 notes. `CHANGELOG.md` tracks work that has landed on `main` but not shipped: add user-visible
 changes under `[Unreleased]`.
 
+### CI scripts and workflows
+
+The decisions CI takes (what is retried, what may be released, whether the packages are complete) live in
+`scripts/`, each with a self-test in `scripts/tests` that needs neither .NET nor a network. Run
+`bash scripts/tests/<name>.test.sh` after a change, and list a new one in `ci.yml`. The scripts have to work
+with macOS's bash 3.2 as well as on Linux.
+
+A job whose token can write to the repository must not build, test or run a tool, because those run code from
+packages. Measure in one job and publish from a second one that only downloads the result.
+`scripts/tests/workflows.test.sh` checks this.
+
+### Releases
+
+Maintainers release by tagging a commit of `main`:
+[docs/operations.md](docs/operations.md#releasing) has the steps, what to do when a push fails half-way, and
+the GitHub and nuget.org settings the release relies on.
+
 ---
 
 ## Conventions

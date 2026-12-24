@@ -47,6 +47,12 @@ internal sealed record NatsJobDelivery(
     /// the body of a message whose headers it cannot parse. <c>null</c> when it kept the body.
     /// </summary>
     public Func<CancellationToken, Task<string>>? ReadStoredBodyAsync { get; init; }
+
+    /// <summary>
+    /// Which message of its stream this is: its sequence, and when the stream stored it, because a stream that was
+    /// deleted and created again counts from one once more. <c>null</c> when the client could not tell.
+    /// </summary>
+    public (ulong Sequence, DateTimeOffset StoredAt)? StoredAs { get; init; }
 }
 
 /// <summary>
@@ -84,6 +90,22 @@ internal interface INatsJetStreamTransport
     /// </summary>
     Task<TimeSpan> EnsureConsumerAsync(string stream, string subject, IReadOnlyCollection<string> furtherSubjects, string durable, TimeSpan ackWait, int maxDeliveryAttempts, CancellationToken cancellationToken)
         => EnsureConsumerAsync(stream, subject, durable, ackWait, maxDeliveryAttempts, cancellationToken);
+
+    /// <summary>
+    /// How many unacknowledged messages an existing consumer may have, over all hosts, when
+    /// <see cref="EnsureConsumerAsync(string, string, string, TimeSpan, int, CancellationToken)"/> last found it: not
+    /// positive for no limit, <c>null</c> for a consumer that call has created. <c>null</c> by default, so that
+    /// out-of-package fakes keep compiling.
+    /// </summary>
+    long? MaxAckPending(string stream, string durable) => null;
+
+    /// <summary>
+    /// To be called after a failure: reports, once, that the client has given the connection up for good. Does
+    /// nothing by default, so that out-of-package fakes keep compiling.
+    /// </summary>
+    void ReportGivenUpConnection()
+    {
+    }
 
     /// <summary>How long the client waits for the reply to one JetStream request, once the request is sent.</summary>
     TimeSpan RequestTimeout => TimeSpan.FromSeconds(5);
@@ -130,9 +152,9 @@ internal static class NatsTransportText
     public static readonly NatsUtf8PrimitivesSerializer<string> Utf8 = NatsUtf8PrimitivesSerializer<string>.Default;
 
     /// <summary>
-    /// The object or array inside <paramref name="text"/> when it is one JSON string: what a host of an
-    /// older version on a connection with a JSON registry has written, and may have left on the stream.
-    /// Any other text is returned as it is.
+    /// The object or array inside <paramref name="text"/> when it is one JSON string: a host of an
+    /// older version writes that on a connection with a JSON registry, and such messages may still be
+    /// on the stream. Any other text is returned as it is.
     /// </summary>
     public static string Unquote(string text)
     {
@@ -154,6 +176,11 @@ internal static class NatsTransportText
 /// <summary>Production <see cref="INatsJetStreamTransport"/> over a NATS <see cref="INatsJSContext"/>.</summary>
 internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, ILogger? _logger = null, int _streamReplicas = 1, NatsPublishPermissions? _permissions = null) : INatsJetStreamTransport, IDisposable
 {
+    private readonly NatsGivenUpConnection? _givenUp = _jetStream.Connection is { } connection ? new NatsGivenUpConnection(connection, _logger) : null;
+
+    /// <inheritdoc />
+    public void ReportGivenUpConnection() => _givenUp?.ReportAndPass();
+
     /// <summary>Lets go of the application's connection.</summary>
     public void Dispose() => _permissions?.Dispose();
 
@@ -167,9 +194,9 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         {
             MaxMsgs = maxMessages ?? -1,
             // Work-queue retention removes each message once it is acked, so the stream only ever
-            // holds the unprocessed backlog. Limits retention kept acked messages forever, letting
-            // MaxMsgs eviction silently discard the oldest *unprocessed* jobs once the cap filled
-            // up with already-acked traffic.
+            // holds the unprocessed backlog. Limits retention would keep acked messages forever:
+            // once they fill the stream up to MaxMsgs, it refuses new jobs, or evicts the oldest
+            // *unprocessed* ones, by its discard policy.
             Retention = StreamConfigRetention.Workqueue,
             // If the unprocessed backlog itself reaches MaxMsgs, refuse new publishes (a failed
             // PubAck the publisher's retry/exception path surfaces) instead of silently evicting
@@ -197,21 +224,21 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
             NumReplicas = _streamReplicas
         };
 
-        // Retention is NOT required here: a DLQ provisioned by an earlier build (work-queue
-        // retention) cannot be changed in place — JetStream makes retention immutable — and it
-        // still accepts burials until it fills; failing the whole subscriber over it would be
-        // worse. Keep running and tell the operator how to migrate.
+        // Retention is NOT required here. A DLQ that already exists with work-queue retention
+        // cannot be changed in place — JetStream makes retention immutable — and it still
+        // accepts burials until it fills; failing the whole subscriber over it would be worse.
+        // Keep running and tell the operator how to migrate.
         return EnsureStreamAsync(stream, subject, config, retentionIsRequired: false, cancellationToken);
     }
 
     /// <summary>
-    /// Creates the stream when it is missing and otherwise leaves it exactly as it is. This ran as
-    /// a create-or-UPDATE with the minimal config above, and a JetStream update replaces the whole
-    /// configuration: every subscriber start (and every first publish) reset whatever an operator
-    /// had tuned on the live stream — replicas back to 1, max age / max bytes / max message size
-    /// back to unlimited, the duplicate window back to its default. An existing stream is only
-    /// checked for what this transport cannot work without; the rest of any drift is reported,
-    /// never overwritten.
+    /// Creates the stream when it is missing and otherwise leaves it exactly as it is. Never a
+    /// create-or-UPDATE: a JetStream update replaces the whole configuration, so with the minimal
+    /// config above every subscriber start (and every first publish) would reset whatever an
+    /// operator has tuned on the live stream — replicas back to 1, max age / max bytes / max
+    /// message size back to unlimited, the duplicate window back to its default. An existing
+    /// stream is only checked for what this transport cannot work without; the rest of any drift
+    /// is reported, never overwritten.
     /// </summary>
     private async Task EnsureStreamAsync(string stream, string subject, StreamConfig desired, bool retentionIsRequired, CancellationToken cancellationToken)
     {
@@ -270,15 +297,15 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
                 // Without work-queue retention acked jobs are never removed: the stream fills with
                 // finished work until MaxMsgs rejects every publish (or, with Discard=Old, evicts
                 // jobs nobody has run yet). Retention cannot be changed on a live stream, so there
-                // is nothing to repair here — fail, as the rejected update did before.
+                // is nothing to repair here: fail.
                 throw new InvalidOperationException(
                     $"NATS stream '{stream}' already exists with {existing.Retention} retention; this transport requires {desired.Retention} retention, " +
                     "and JetStream does not allow changing the retention policy of an existing stream. " +
                     "Delete the stream (after draining it) so this host can recreate it, or configure a different stream name.");
             }
 
-            // Guarded, like the drift lines below: a logging provider that throws here failed every
-            // attempt of the subscriber, which then consumed nothing.
+            // Guarded, like the drift lines below: a logging provider that throws here would fail
+            // every attempt of the subscriber, which would then consume nothing.
             SafeLog.Try(() => _logger?.LogWarning(
                 "The NATS dead-letter stream {Stream} has {Retention} retention instead of limits retention (an existing stream's retention policy is immutable). " +
                 "It keeps its current configuration; to migrate, delete and let this host recreate it (its messages are dead letters — export first if needed).",
@@ -320,12 +347,12 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
     }
 
     /// <summary>
-    /// Creates the consumer when it is missing and otherwise leaves it exactly as it is. This ran
-    /// as a create-or-UPDATE with the minimal config below on every subscriber attempt (every
-    /// fast-empty rebuild included), even with CreateStreams off, and a JetStream update replaces
-    /// the whole configuration: an operator's MaxAckPending, BackOff or metadata reverted on every
-    /// start, and an operator-provisioned durable differing in an immutable field failed every
-    /// start forever. An existing consumer is only checked for what this transport cannot work
+    /// Creates the consumer when it is missing and otherwise leaves it exactly as it is. Never a
+    /// create-or-UPDATE: this runs on every subscriber attempt (every fast-empty rebuild
+    /// included), even with CreateStreams off, and a JetStream update replaces the whole
+    /// configuration. An operator's MaxAckPending, BackOff or metadata would revert on every
+    /// start, and an operator-provisioned durable that differs in an immutable field would fail
+    /// every start. An existing consumer is only checked for what this transport cannot work
     /// without (the streams follow the same rule), and its own ack wait is returned so the
     /// heartbeat follows the consumer rather than the options.
     /// </summary>
@@ -339,8 +366,8 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         if (existing is null)
         {
             // Filtered, because without a filter a consumer takes every message of its stream. On one
-            // that captures more than this transport's subject it acknowledged other applications'
-            // messages, and a dead-letter copy could come back to it as a new job.
+            // that captures more than this transport's subject it would acknowledge other
+            // applications' messages, and a dead-letter copy could come back to it as a new job.
             var delivered = await SubjectsToDeliverAsync(stream, subject, furtherSubjects, cancellationToken).ConfigureAwait(false);
             var config = new ConsumerConfig(durable)
             {
@@ -351,7 +378,11 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
                 AckWait = ackWait,
                 // Redelivery attempts are bounded by the dispatcher (via NumDelivered + Terminate), so the
                 // consumer itself is left unlimited rather than silently swallowing the last attempt.
-                MaxDeliver = -1
+                MaxDeliver = -1,
+                // No limit either: a durable flow that waits keeps its message unacknowledged, and once the waiting
+                // ones have used up the server's default (1000, for all hosts together) no job is delivered any
+                // more. How many a host holds is bounded by its own options.
+                MaxAckPending = -1
             };
 
             try
@@ -372,6 +403,7 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         }
 
         VerifyExistingConsumer(stream, subject, durable, existing, maxDeliveryAttempts);
+        _maxAckPending[(stream, durable)] = existing.MaxAckPending;
         await ReportFilterDriftAsync(stream, subject, furtherSubjects, durable, existing, cancellationToken).ConfigureAwait(false);
 
         // The server reports its resolved ack wait (30 s when none was set); a non-positive value
@@ -380,9 +412,9 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
 
         // A BackOff consumer enforces BackOff[n] as the ack wait of its n-th redelivery (the last
         // step for every later one) and reports only BackOff[0] as its AckWait. A non-ascending
-        // BackOff — [30s, 5s] — gave a redelivered message a 5 s window while the heartbeat renewed
-        // every 10 s from the reported 30 s, so it lapsed under a live handler and redelivered to a
-        // peer. The heartbeat must beat the shortest window any delivery can get.
+        // BackOff — [30s, 5s] — gives a redelivered message a 5 s window. Renewed every 10 s, by
+        // the reported 30 s, it would lapse under a live handler and redeliver to a peer. The
+        // heartbeat must beat the shortest window any delivery can get.
         if (existing.Backoff is { Count: > 0 } backoff)
         {
             foreach (var step in backoff)
@@ -397,6 +429,11 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
 
         return liveAckWait;
     }
+
+    private readonly ConcurrentDictionary<(string Stream, string Durable), long> _maxAckPending = new();
+
+    /// <inheritdoc />
+    public long? MaxAckPending(string stream, string durable) => _maxAckPending.TryGetValue((stream, durable), out var limit) ? limit : null;
 
     /// <summary>
     /// <paramref name="subject"/>, and those of <paramref name="furtherSubjects"/> that
@@ -421,9 +458,9 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
 
     /// <summary>
     /// Reports an existing consumer that delivers more or less than one this transport would create.
-    /// More: it has no filter, as every one an earlier version created, and its stream carries other
-    /// subjects as well (on a stream of its own it needs none). Less: it is filtered, and a named reply
-    /// target's subject was put on the stream later. Advisory: nothing here fails the subscriber.
+    /// More: it has no filter, and its stream carries other subjects as well (on a stream of its own it
+    /// needs none). Less: it is filtered, and a named reply target's subject was put on the stream
+    /// later. Advisory: nothing here fails the subscriber.
     /// </summary>
     private async Task ReportFilterDriftAsync(string stream, string subject, IReadOnlyCollection<string> furtherSubjects, string durable, ConsumerConfig existing, CancellationToken cancellationToken)
     {
@@ -490,11 +527,9 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
     /// <summary>
     /// A live ack wait that differs from <see cref="NatsAsyncResponseTransportOptions.AckWait"/> is
     /// not an error: the heartbeat renews at a third of the SHORTER of the two, so it always lands
-    /// inside the consumer's real window. This was a throw when the live value sat at or below a
-    /// third of the configured one — so raising AckWait (30 s to 2 min, for long handlers) failed
-    /// every subscriber attempt inside the supervisor, which retried it at Warning forever while
-    /// nothing consumed; and just above that line the heartbeat ran from the configured value
-    /// against the shorter live window, one stall away from redelivering under live handlers.
+    /// inside the consumer's real window. As an error it would stop the subscriber for good as soon
+    /// as somebody raises AckWait (30 s to 2 min, for long handlers): the consumer keeps its old
+    /// value, every attempt fails on it, and nothing is consumed.
     /// </summary>
     private void ReportAckWaitDrift(string stream, string durable, TimeSpan liveAckWait, TimeSpan ackWait)
     {
@@ -554,8 +589,8 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         }
 
         // A headers-only consumer delivers every message without its body. The ingress reads an
-        // empty body as unparsable and acknowledges it without dispatch, so every job was removed
-        // from the work-queue stream with no NAK and no dead-letter copy.
+        // empty body as unparsable and acknowledges it without dispatch, so every job would be
+        // removed from the work-queue stream with no NAK and no dead-letter copy.
         if (existing.HeadersOnly)
         {
             throw new InvalidOperationException(
@@ -620,16 +655,23 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
     /// Duplicate=true means JetStream already holds this Nats-Msg-Id — the SUCCESS case for the
     /// stable id the worker transport stamps outside its retry loop, precisely so a retry after a
     /// lost PubAck is deduplicated rather than enqueuing the same worker job twice. Throwing there
-    /// burned the whole retry ladder (every attempt gets the same answer — it is a JetStream
-    /// decision, not a blip) and reported a publish failure for a job that is queued and WILL run,
-    /// so the caller re-published under a fresh id and the job executed twice. Only a real API
-    /// error is a failure.
+    /// would burn the whole retry ladder (every attempt gets the same answer — it is a JetStream
+    /// decision, not a blip) and report a publish failure for a job that is queued and WILL run,
+    /// so the caller would re-publish under a fresh id and the job would execute twice. Only a
+    /// real API error is a failure.
     /// </summary>
     internal static void EnsureAccepted(PubAckResponse ack)
     {
         if (ack.Error is not null)
             throw new NatsJSApiException(ack.Error);
     }
+
+    /// <summary>
+    /// How often the server gives a sign of life during a fetch. The client ends one that has missed two: the
+    /// consumer's leader has moved, say, and nobody holds the request any more. That leaves the largest message
+    /// six seconds to arrive, a little more than the client gives the publish of it.
+    /// </summary>
+    private static readonly TimeSpan IdleHeartbeat = TimeSpan.FromSeconds(3);
 
     /// <summary>Runs the FetchNoWaitAsync operation.</summary>
     public async IAsyncEnumerable<NatsJobDelivery> FetchNoWaitAsync(
@@ -639,7 +681,7 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var consumer = await GetConsumerAsync(stream, durable, cancellationToken).ConfigureAwait(false);
-        var fetchOpts = new NatsJSFetchOpts { MaxMsgs = maxMessages };
+        var fetchOpts = new NatsJSFetchOpts { MaxMsgs = maxMessages, IdleHeartbeat = IdleHeartbeat };
 
         await foreach (var message in consumer.FetchNoWaitAsync<string>(opts: fetchOpts, serializer: NatsTransportText.Utf8, cancellationToken: cancellationToken).ConfigureAwait(false))
             yield return ToDelivery(message, stream);
@@ -654,7 +696,8 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var consumer = await GetConsumerAsync(stream, durable, cancellationToken).ConfigureAwait(false);
-        var fetchOpts = new NatsJSFetchOpts { MaxMsgs = maxMessages, Expires = expires };
+        // The server refuses a heartbeat longer than half the wait.
+        var fetchOpts = new NatsJSFetchOpts { MaxMsgs = maxMessages, Expires = expires, IdleHeartbeat = expires / 2 < IdleHeartbeat ? expires / 2 : IdleHeartbeat };
 
         await foreach (var message in consumer.FetchAsync<string>(opts: fetchOpts, serializer: NatsTransportText.Utf8, cancellationToken: cancellationToken).ConfigureAwait(false))
             yield return ToDelivery(message, stream);
@@ -692,7 +735,8 @@ internal sealed class NatsJetStreamTransportAdapter(INatsJSContext _jetStream, I
             // Unlike the settlements above (deliberately uncancelable: a settlement decision
             // already taken must reach the server), a progress heartbeat is advisory — the
             // renewal loop's token cancels one that stalls, so the batch never waits on it.
-            ProgressAsync = cancellationToken => captured.AckProgressAsync(cancellationToken: cancellationToken)
+            ProgressAsync = cancellationToken => captured.AckProgressAsync(cancellationToken: cancellationToken),
+            StoredAs = captured.Metadata is { } metadata ? (metadata.Sequence.Stream, metadata.Timestamp) : null
         };
         if (captured.Error is not { } error)
             return delivery;
@@ -794,8 +838,8 @@ internal static class NatsTransportRetry
 
         // The client refuses a message above the server's max_payload before sending it, on every
         // attempt alike: a decision, not a blip, even though it is a NatsException too. So is a missing
-        // permission.
-        if (exception is NatsPayloadTooLargeException or NatsPublishForbiddenException)
+        // permission, and a connection that the client has given up.
+        if (exception is NatsPayloadTooLargeException or NatsPublishForbiddenException or NatsConnectionFailedException)
             return false;
 
         return exception is NatsException or TimeoutException && exception is not OperationCanceledException;

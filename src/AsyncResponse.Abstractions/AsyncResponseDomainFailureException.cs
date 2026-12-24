@@ -18,7 +18,7 @@ namespace AsyncResponse;
 /// </summary>
 public sealed class AsyncResponseDomainFailureException : Exception
 {
-    /// <summary>Runs the AsyncResponseDomainFailureException operation.</summary>
+    /// <summary>Creates the exception for a payload that declined to resume the flow.</summary>
     public AsyncResponseDomainFailureException(
         string? correlationId,
         string? payloadTypeFullName,

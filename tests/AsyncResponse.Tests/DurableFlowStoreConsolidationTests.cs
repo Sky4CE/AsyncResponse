@@ -124,7 +124,7 @@ public sealed class DurableFlowStoreConsolidationTests
         Assert.Equal("SqliteDurableFlowOptions.MaxStateBytes must be positive when configured.", nonPositiveBudget.Message);
 
         var sqlServer = Assert.Throws<InvalidOperationException>(
-            () => new SqlServerDurableFlowOptions { ConnectionString = "cs", MaxStateBytes = -1 }.Validate());
+            () => new SqlServerDurableFlowOptions { ConnectionString = "Server=db", MaxStateBytes = -1 }.Validate());
         Assert.Equal("SqlServerDurableFlowOptions.MaxStateBytes must be positive when configured.", sqlServer.Message);
     }
 

@@ -469,7 +469,7 @@ internal sealed class RebalancingKafkaConsumer
                 revoked = [.. _assignment.Select(partition => new Confluent.Kafka.TopicPartitionOffset(partition, Confluent.Kafka.Offset.Unset))];
             }
 
-            Adapter.OnPartitionsRemoved(revoked); // while still assigned, as the client calls it
+            Adapter.OnPartitionsRevoked(revoked); // while still assigned, as the client calls it
             lock (_gate)
             {
                 _assignment.Clear();

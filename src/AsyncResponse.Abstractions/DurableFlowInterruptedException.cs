@@ -9,7 +9,8 @@ namespace AsyncResponse;
 /// wake-up is already published and the next delivery replays from the checkpoints);</item>
 /// <item>the host is stopping and the delivery is handed back to the worker transport, to be
 /// redelivered after the restart: a wait whose hand-over cannot be published, a timer reached or a
-/// wait taken up again on a host that was stopping already, or a wake-up still waiting for another
+/// wait taken up again on a host that was stopping already, a call given a token that the stop has
+/// cancelled with it (<c>ApplicationStopping</c> passed along), or a wake-up still waiting for another
 /// worker's execution lease. The step's checkpoint is left untouched, so the replay waits out the
 /// remainder; an awaited step also keeps its lost-subscriber recovery registration, which catches a
 /// response that lands meanwhile. Flow code that swallows the exception gets it again from every
@@ -18,11 +19,15 @@ namespace AsyncResponse;
 /// <para>
 /// Nothing went wrong with the work, so flow code must let it propagate: a catch-all that treats
 /// it as a step failure runs compensation — or throws <see cref="DurableFlowFailedException"/> and
-/// terminally fails the run — because of a deploy. It derives from
-/// <see cref="OperationCanceledException"/>, so the usual
-/// <c>catch (Exception ex) when (ex is not OperationCanceledException)</c> filter already excludes
-/// it, together with the caller-token cancellations that mean the same thing ("stop this
-/// execution", never "the step failed").
+/// terminally fails the run — because of a deploy. The filter for a failed step names this type and
+/// <see cref="DurableFlowLeaseLostException"/>, and asks the token that flow code passes along, if it does:
+/// <c>catch (Exception ex) when (ex is not (DurableFlowInterruptedException or DurableFlowLeaseLostException)
+/// &amp;&amp; !token.IsCancellationRequested)</c>.
+/// </para>
+/// <para>
+/// It derives from <see cref="OperationCanceledException"/>. Do not exclude that type as a whole: an
+/// <c>HttpClient</c> whose <c>Timeout</c> has run out throws one too (<c>TaskCanceledException</c>), and that
+/// is a failure of the step like any other.
 /// </para>
 /// </summary>
 public class DurableFlowInterruptedException : OperationCanceledException

@@ -17,7 +17,7 @@ internal enum SqlServerSubscriberRole
 /// <c>RenewAsync</c> extends the claim's lease (<c>locked_until</c>) by the original lock timeout,
 /// fenced on the claim's <c>lock_id</c>, abandoning the attempt when its token fires (the heartbeat
 /// bounds every attempt so a hung one is retried inside the lease); it returns <c>false</c> when the fence no longer matches
-/// (the lease lapsed and another subscriber re-claimed the row).
+/// (the lease lapsed and another subscriber re-claimed the row). It and <c>NakAsync</c> write what <see cref="Count"/> says.
 /// </remarks>
 internal sealed record SqlServerTransportDelivery(
     Guid Id,
@@ -28,7 +28,17 @@ internal sealed record SqlServerTransportDelivery(
     Func<ValueTask> AckAsync,
     Func<TimeSpan, ValueTask> NakAsync,
     Func<Exception, bool, CancellationToken, ValueTask<bool>> DeadLetterAsync,
-    Func<CancellationToken, ValueTask<bool>> RenewAsync);
+    Func<CancellationToken, ValueTask<bool>> RenewAsync)
+{
+    /// <summary>How old the lease was when the claim was handed out (see <see cref="DbLateClaim"/>).</summary>
+    public TimeSpan LeaseAge { get; init; }
+
+    /// <summary>What the row is to say of how often the job was attempted.</summary>
+    public DbAttemptCount Count { get; init; } = new(Attempt);
+
+    /// <summary>A response's correlation id, once somebody has asked for it.</summary>
+    public DbCorrelationId? CorrelationId { get; set; }
+}
 
 /// <summary>Small SQL adapter for the SQL Server transport queue table.</summary>
 internal sealed class SqlServerTransportStore : IDisposable
@@ -50,24 +60,23 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// its three logical queues share one table and are told apart by nothing but this column.
     /// <c>queue = @queue</c> alone is not exact in two independent ways: SQL Server pads the shorter
     /// operand of an equality comparison with spaces (under EVERY collation, binary ones included),
-    /// so <c>'worker '</c> answers a query for <c>'worker'</c>; and on a table an older build or a
-    /// hand-written migration left with the server's default collation, the comparison also folds
-    /// case, accent, and width.
+    /// so <c>'worker '</c> answers a query for <c>'worker'</c>; and on a table whose queue column
+    /// has the server's default collation, as a hand-written migration or an older table may have
+    /// it, the comparison also folds case, accent, and width.
     /// <para>
-    /// The second comparison closes both. Appending a non-blank sentinel to each side makes the
-    /// last character non-blank, so the padding SQL Server may add can no longer bridge two
-    /// different strings — <c>'worker .'</c> versus <c>'worker. '</c> differ at the seventh
-    /// character — and the explicit collation makes the comparison ordinal whatever the column's
-    /// own collation is. The first comparison is kept as the seekable driver, so the claim index is
-    /// still used and this only filters the rows it returns.
+    /// The second comparison closes both. Appending a non-blank sentinel to each side makes the last
+    /// character non-blank, so the padding SQL Server may add cannot bridge two different strings —
+    /// <c>'worker .'</c> versus <c>'worker. '</c> differ at the seventh character — and the explicit
+    /// collation makes the comparison ordinal whatever the column's own collation is. The first
+    /// comparison is kept as the seekable driver, so the claim index is still used and this only
+    /// filters the rows it returns.
     /// </para>
     /// <para>
-    /// Verified on SQL Server 2022, which is also why the shape is this one and not the more
-    /// obvious <c>DATALENGTH(queue) = DATALENGTH(@queue)</c>: byte counts are meaningless across
-    /// types, so that form silently matches NOTHING on a <c>varchar</c> column, and pushing the
-    /// explicit collation onto the driver comparison costs the index seek on a case-folding column.
-    /// This form keeps an Index Seek on both, and was measured exact against <c>nvarchar</c>
-    /// binary, <c>nvarchar</c> case-insensitive, and <c>varchar</c> columns alike.
+    /// Keep this shape. The more obvious <c>DATALENGTH(queue) = DATALENGTH(@queue)</c> silently
+    /// matches NOTHING on a <c>varchar</c> column, because byte counts are meaningless across types,
+    /// and the explicit collation on the driver comparison would cost the index seek on a
+    /// case-folding column. This form is exact and keeps its Index Seek on <c>nvarchar</c> columns,
+    /// binary or case-insensitive, and on <c>varchar</c> columns alike.
     /// </para>
     /// <para>
     /// Exactness belongs HERE rather than in a post-claim re-check: a row the query returns has
@@ -79,6 +88,7 @@ internal sealed class SqlServerTransportStore : IDisposable
         "queue = @queue AND queue + N'.' = @queue + N'.' COLLATE Latin1_General_100_BIN2";
 
     private readonly string _connectionString;
+    private readonly SqlServerFormerPrimary _formerPrimary;
     private readonly SqlServerAsyncResponseTransportOptions _options;
     private readonly ILogger<SqlServerTransportStore>? _logger;
     private readonly SemaphoreSlim _ensureGate = new(1, 1);
@@ -97,6 +107,7 @@ internal sealed class SqlServerTransportStore : IDisposable
         _logger = logger;
         SqlServerTransportOptionsValidator.ValidateCommon(_options);
         _connectionString = _options.ConnectionString!;
+        _formerPrimary = new SqlServerFormerPrimary(_connectionString);
         Schema = Quote(_options.SchemaName);
         MessageTable = $"{Schema}.{Quote(_options.MessageTable)}";
         _lifetimeToken = _lifetime.Token;
@@ -108,31 +119,30 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// <summary>
     /// Raised after a row is inserted, with the logical queue name. Same-process subscribers use it
     /// to wake immediately instead of waiting out their empty-poll delay; SQL Server has no
-    /// LISTEN/NOTIFY, so cross-process wakes rely on polling. A NAK raises nothing (PostgreSQL
-    /// parity), and neither does a delayed publish (see <see cref="WakesSubscribers"/>): after a
-    /// handler failure, as after a delayed publish, the row is not claimable until its delay has
-    /// passed, so a wake sent then only sent every same-process subscriber into a claim that found
-    /// nothing. A stopping host's NAK carries no delay, but the subscribers a wake could reach are
-    /// stopping too; a peer finds that row by polling.
+    /// LISTEN/NOTIFY, so cross-process wakes rely on polling. Neither a NAK nor a delayed publish
+    /// raises it (see <see cref="WakesSubscribers"/>): after a handler failure, as after a delayed
+    /// publish, the row is not claimable until its delay has passed, so a wake would only send
+    /// every same-process subscriber into a claim that finds nothing. A stopping host's NAK carries
+    /// no delay, but the subscribers a wake could reach are stopping too; a peer finds that row by
+    /// polling.
     /// </summary>
     public event Action<string?>? MessagePublished;
 
     /// <summary>
-    /// The clock of the startup-DDL retry-after window (see <see cref="DdlLockTimeoutBackoff"/>) and of the
-    /// time limits on a settlement (test seam).
+    /// The clock of the startup-DDL retry-after window (see <see cref="DdlLockTimeoutBackoff"/>), of the age of a
+    /// claim and of the time limits on a settlement (test seam).
     /// </summary>
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     /// <summary>
-    /// Ensures the queue table exists — and, when this store owns the schema, is indexed — before
-    /// the first statement that needs it. One attempt runs at a time, shared by every caller that
-    /// arrives while it runs, and it runs under the store's own lifetime, not a caller's token: the
-    /// attempt can be the hour-bounded first index build on an existing table, and a publish whose
-    /// request token fired partway — after a retry-after window it is as often a request as the
-    /// subscriber that reaches the gate first — cancelled and rolled it back after the table's writes
-    /// had been blocked all that time, for the next caller to start from scratch (PostgreSQL parity).
-    /// A caller's token bounds only its own wait; the attempt is bounded by its command timeouts and
-    /// the store's disposal.
+    /// Ensures the queue table exists — and, when this store owns the schema, is indexed — before the
+    /// first statement that needs it. One attempt runs at a time, shared by every caller that arrives
+    /// while it runs, and it runs under the store's own lifetime, not a caller's token. The attempt
+    /// can be the hour-bounded first index build on an existing table. After a retry-after window a
+    /// publish reaches the gate first as often as the subscriber does, and its request token could
+    /// fire partway: that would cancel and roll the attempt back after the table's writes had been
+    /// blocked all that time, for the next caller to start from scratch. A caller's token bounds only
+    /// its own wait; the attempt is bounded by its command timeouts and the store's disposal.
     /// </summary>
     public async Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
     {
@@ -177,9 +187,10 @@ internal sealed class SqlServerTransportStore : IDisposable
 
     private async Task RunEnsureAttemptAsync()
     {
+        using var driver = new DbDriverToken(_lifetimeToken);
         try
         {
-            await EnsureCreatedCoreAsync(_lifetimeToken).ConfigureAwait(false);
+            await OnPrimaryAsync(EnsureCreatedCoreAsync(driver.Token)).ConfigureAwait(false);
         }
         finally
         {
@@ -213,7 +224,11 @@ internal sealed class SqlServerTransportStore : IDisposable
             // workflow), and _created stays unlatched so a later operation re-verifies once the
             // migration lands.
             if (!await ObjectExistsAsync(connection, cancellationToken).ConfigureAwait(false))
+            {
+                if (await IsReadOnlyAsync(connection, cancellationToken).ConfigureAwait(false))
+                    throw _formerPrimary.Refuse($"Whether the queue table '{_options.SchemaName}.{_options.MessageTable}' exists");
                 return;
+            }
 
             await VerifyRelationsAsync(connection, transaction: null, selfCreated: false, cancellationToken).ConfigureAwait(false);
             await WarnIfClaimIndexMissingAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -281,20 +296,20 @@ internal sealed class SqlServerTransportStore : IDisposable
 
         // 2. The index builds, only for an absent index, in a transaction of their own under an
         //    application lock scoped to this table. The dequeue index is (queue, available_at,
-        //    created_at) and the claim orders by exactly that tail (PostgreSQL round-42 parity), so a
-        //    claim is one ordered index descent that stops at the first unleased row. The previous
-        //    pair — "<table>_claim_idx" over (queue, available_at, locked_until, created_at) behind
-        //    ORDER BY created_at — could not serve its own ordering past the available_at range: the
-        //    plan either sorted the whole ready set (U-locking every row it scanned under
-        //    UPDLOCK/READPAST, so competing claimers skipped them all and slept EmptyPollDelay) or
-        //    walked created_idx with lookups through every older row of the OTHER logical queues
-        //    (retained dead letters, delayed jobs), so draining a burst cost its square. A table
-        //    created by an older build keeps its "<table>_claim_idx"; nothing reads it any more and
-        //    nothing here drops it — see docs/sqlserver.md.
+        //    created_at) and the claim orders by exactly that tail, so a claim is one ordered index
+        //    descent that stops at the first unleased row. Keep the two alike. With another column
+        //    between available_at and created_at, or an ORDER BY created_at, the index cannot serve
+        //    the ordering past the available_at range: on every claim the plan would sort the whole
+        //    ready set (U-locking every row it scans under UPDLOCK/READPAST, so competing claimers
+        //    skip them all and sleep EmptyPollDelay) or walk created_idx with lookups through every
+        //    older row of the OTHER logical queues (retained dead letters, delayed jobs), and
+        //    draining a burst would cost its square. An older table can still have a
+        //    "<table>_claim_idx": nothing reads it, and nothing here drops it (see
+        //    docs/sqlserver.md).
         //
-        //    On a table an older build created, a first build is an offline CREATE INDEX over every
-        //    retained row, holding a table S lock that blocks every write for as long as it runs
-        //    (see IndexBuildSql) — up to an hour. Under the schema-wide lock that blocked every host
+        //    On a table that has rows already, a first build is an offline CREATE INDEX over every
+        //    one of them, holding a table S lock that blocks every write for as long as it runs (see
+        //    IndexBuildSql) — up to an hour. Under the schema-wide lock it would keep every host
         //    starting meanwhile from initializing ANY AsyncResponse store on the schema, the channel
         //    and flow store included; under this one only this table's own builders wait. The index
         //    state is read only once the lock is held: another host may have built an index
@@ -343,14 +358,15 @@ internal sealed class SqlServerTransportStore : IDisposable
                 cancellationToken).ConfigureAwait(false);
 
             // ANY other failure of the build latches the retry-after window, not just a lock
-            // timeout: a build that failed on a full log (9002) or filegroup (1105), or outran its
-            // command timeout, blocked the table's writes for as long as it ran, and without the
-            // latch every later operation of every host re-ran it at once. The table-scoped
-            // application lock latches only when it was not granted (see
+            // timeout: a build that fails on a full log (9002) or filegroup (1105), or outruns its
+            // command timeout, blocks the table's writes for as long as it runs, and without the
+            // latch every later operation of every host would run it again at once. The
+            // table-scoped application lock latches only when it was not granted (see
             // LatchesOnTableLockFailure): that step runs on every auto-create start, and a
-            // transient connection fault landing on it held nothing — latching it failed every
-            // operation of the host for 30–60 s with an error no retry policy retries. Only the
-            // store's disposal cancels the attempt (see EnsureCreatedAsync), which latches nothing.
+            // transient connection fault landing on it holds nothing, but latched it would fail
+            // every operation of the host for 30–60 s with an error no retry policy retries. Only
+            // the store's disposal cancels the attempt (see EnsureCreatedAsync), which latches
+            // nothing.
             if (!cancellationToken.IsCancellationRequested
                 && (tableDdlRunning || (tableLockRunning && LatchesOnTableLockFailure(ex))))
                 BackOffDdlAfterTableWorkFailure(ex);
@@ -470,17 +486,16 @@ internal sealed class SqlServerTransportStore : IDisposable
 
     /// <summary>
     /// The index-build batch (run by <see cref="EnsureCreatedAsync"/> through
-    /// <see cref="LongRunningDdlCommand"/>, only when an index is absent), building whichever of the
-    /// dequeue index (<paramref name="readyIndex"/>) and the <c>created_at</c> index
-    /// (<paramref name="createdIndex"/>) is not null. Both belong here: on an existing table either
-    /// is an offline build over every retained row, and one left in the short batch under SqlClient's
-    /// 30 s default and no lock bound timed out (-2, which latched nothing), rolled back, and was
-    /// retried by every later operation. Its lock WAIT is bounded (<see cref="DdlLockTimeoutMilliseconds"/>):
-    /// while a build's S request waits behind in-flight writers, every later write to the table
-    /// queues behind it, so the wait is a queue outage. The session setting is restored in the same
-    /// batch (a lock-timeout error ends only its statement), before the post-commit verification
-    /// reuses the connection. The guards stay: an operator's concurrent <c>ONLINE</c> build may land
-    /// between the existence check and this batch.
+    /// <see cref="LongRunningDdlCommand"/>, only when an index is absent), building whichever of the dequeue
+    /// index (<paramref name="readyIndex"/>) and the <c>created_at</c> index
+    /// (<paramref name="createdIndex"/>) is not null. Both belong here: on an existing table either is an
+    /// offline build over every retained row, and one left in the short batch, under SqlClient's 30 s default
+    /// and with no lock bound, would time out (-2, which latches nothing there), roll back, and be run again
+    /// by every later operation. Its lock WAIT is bounded (<see cref="DdlLockTimeoutMilliseconds"/>): while a
+    /// build's S request waits behind in-flight writers, every later write to the table queues behind it, so
+    /// the wait is a queue outage. The session setting is restored in the same batch (a lock-timeout error
+    /// ends only its statement), before the post-commit verification reuses the connection. The guards stay:
+    /// an operator's concurrent <c>ONLINE</c> build may land between the existence check and this batch.
     /// </summary>
     internal static string IndexBuildSql(string messageTable, string? readyIndex, string? createdIndex)
     {
@@ -524,26 +539,25 @@ internal sealed class SqlServerTransportStore : IDisposable
 
     /// <summary>
     /// The shortest retry-after window a failed startup-DDL attempt latches; the actual window is
-    /// jittered up to twice this (30–60 s) — PostgreSQL <c>RetryAfter</c> parity. Without it every
-    /// operation on the host started the next attempt at once, and a lock held for minutes stalled
-    /// the whole queue — every host's writes, queued behind each attempt's lock request — in
-    /// back-to-back 5 s cycles, the k-th caller queued on the gate waiting k × 5 s to fail, and a
-    /// build that failed for another reason re-ran, write block and all, on every operation. 30 s
-    /// keeps one host's attempts to a small fraction of the table's time; the jitter keeps a fleet
-    /// started together from retrying in lockstep (the application lock would chain their waits back
-    /// to back), and the 60 s ceiling bounds how long this host stays unable to publish or claim once
+    /// jittered up to twice this (30–60 s). Without it the next operation on the host would start the
+    /// next attempt at once. A lock held for minutes would then stall the whole queue in back-to-back
+    /// 5 s cycles, every host's writes queued behind each attempt's lock request, and a build that
+    /// fails for another reason would run again, write block and all, on every operation. 30 s keeps
+    /// one host's attempts to a small fraction of the table's time; the jitter keeps a fleet started
+    /// together from retrying in lockstep (the application lock would chain their waits back to
+    /// back), and the 60 s ceiling bounds how long this host stays unable to publish or claim once
     /// the cause is gone.
     /// </summary>
     internal static readonly TimeSpan DdlLockTimeoutBackoff = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// The command timeout of DDL whose run time grows with the table — the first build of an index
-    /// on an existing one — in seconds (PostgreSQL parity). Not SqlClient's 30 s default: the build
-    /// is one-time, and one that outran it rolled back and was retried by every later operation,
-    /// blocking writes for another full timeout each time and never finishing. Not unbounded either:
-    /// a connection that never answers would leave every later operation on the host waiting behind
-    /// it. An hour is an order of magnitude past what a queue table's index build takes; a larger
-    /// table gets the index ahead of the rollout (docs/sqlserver.md).
+    /// on an existing one — in seconds. Not SqlClient's 30 s default: the build is one-time, and one
+    /// that outruns it would roll back and start over at the next attempt, blocking writes for
+    /// another full timeout each time and never finishing. Not unbounded either: a connection that
+    /// never answers would leave every later operation on the host waiting behind it. An hour is an
+    /// order of magnitude past what a queue table's index build takes; a larger table gets the index
+    /// ahead of the rollout (docs/sqlserver.md).
     /// </summary>
     internal const int LongRunningDdlCommandTimeoutSeconds = 3600;
 
@@ -633,6 +647,13 @@ internal sealed class SqlServerTransportStore : IDisposable
         return (int)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1;
     }
 
+    private static async Task<bool> IsReadOnlyAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = SqlServerFormerPrimary.IsReadOnlySql;
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+    }
+
     /// <summary>
     /// Operator-managed schema: warns (read-only, never fails) when no index on the queue table can
     /// serve the claim (PostgreSQL / MongoDB parity). Without one every claim scans or sorts under
@@ -662,7 +683,7 @@ internal sealed class SqlServerTransportStore : IDisposable
 
         SafeLog.Try(() => logger.LogWarning(
             "SQL Server transport table {Schema}.{Table} has no usable index keyed (queue, available_at, created_at) — the claim's " +
-            "order — and AutoCreateSchema is disabled. A table carrying only the previous build's {ClaimIndex} (queue, available_at, " +
+            "order — and AutoCreateSchema is disabled. A table carrying only the {ClaimIndex} of an earlier version (queue, available_at, " +
             "locked_until, created_at) cannot serve that order: every claim sorts the ready set under UPDLOCK on every poll tick — " +
             "performance only; create the dequeue index over (queue, available_at, created_at) as described in docs/sqlserver.md.",
             _options.SchemaName,
@@ -674,11 +695,10 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// Whether the queue table carries an index that serves the claim's
     /// <c>ORDER BY available_at, created_at</c> behind its queue equality: a usable (enabled, real,
     /// unfiltered) index whose first three keys are exactly <c>queue</c>, <c>available_at</c>,
-    /// <c>created_at</c>, ascending — whatever its name. "Any index leading on <c>queue</c>" was
-    /// satisfied by the previous build's <c>_claim_idx</c> over (queue, available_at, locked_until,
-    /// created_at), whose <c>locked_until</c> between the two sort columns forces a Top-N sort that
-    /// U-locks every ready row it scans — exactly the table a migration written for that build
-    /// leaves behind — and by a disabled index, which serves nothing.
+    /// <c>created_at</c>, ascending — whatever its name. An index that merely leads on <c>queue</c>
+    /// is not enough. An older table's <c>_claim_idx</c> over (queue, available_at, locked_until,
+    /// created_at) has <c>locked_until</c> between the two sort columns, which forces a Top-N sort
+    /// that U-locks every ready row it scans; and a disabled index serves nothing.
     /// </summary>
     internal const string DequeueIndexQuery =
         """
@@ -732,12 +752,11 @@ internal sealed class SqlServerTransportStore : IDisposable
                     new("dead_letter_reason", "nvarchar(max)", Nullable: true)
                 ],
                 PrimaryKey: ["id"]),
-                // Only on the table this build created (PostgreSQL-sibling parity): the DDL's
-                // index guard is name-only, so a pre-existing same-name index with the WRONG
-                // definition silently suppressed the CREATE and cost the claim its seek. An
-                // operator-owned table keeps its own indexing strategy — the same philosophy as
-                // the unconstrained queue column — because indexes are claim performance, not
-                // correctness.
+                // Only on the table this build created: the DDL's index guard is name-only, so a
+                // pre-existing same-name index with the WRONG definition would silently suppress
+                // the CREATE and cost the claim its seek. An operator-owned table keeps its own
+                // indexing strategy — the same philosophy as the unconstrained queue column —
+                // because indexes are claim performance, not correctness.
                 .. selfCreated
                     ? (SqlServerRelationVerifier.ExpectedObject[])
                     [
@@ -763,19 +782,20 @@ internal sealed class SqlServerTransportStore : IDisposable
     {
         // Read here, before the first await (see DbAmbientTransaction.Current).
         var ambient = DbAmbientTransaction.Current;
-        await InsertAsync(id, queue, payload, headers, deadLetterReason: null, notify: WakesSubscribers(delay), cancellationToken, delay, IfJoined(ambient)).ConfigureAwait(false);
+        await OnPrimaryAsync(InsertAsync(
+            id, queue, payload, headers, deadLetterReason: null, notify: WakesSubscribers(delay), cancellationToken, delay, IfJoined(ambient))).ConfigureAwait(false);
 
-        // The row is committed: nothing after this line may fail the publish. A prune that threw
-        // (a 1205 deadlock victim, a 1222 lock timeout, the caller's token firing mid-DELETE)
-        // reported a FAILED publish for a job that is already claimable — and the transient-fault
-        // retry then re-inserted it once a subscriber had consumed and deleted the first copy: one
-        // job, run twice. The prune swallows its own failures. Inside the caller's transaction, where
+        // The row is committed: nothing after this line may fail the publish. A prune that throws (a
+        // 1205 deadlock victim, a 1222 lock timeout, the caller's token firing mid-DELETE) would
+        // report a FAILED publish for a job that is already claimable, and the transient-fault retry
+        // would insert it again once a subscriber has consumed and deleted the first copy: one job,
+        // run twice. So the prune swallows its own failures. Inside the caller's transaction, where
         // the row is not committed yet, it is not awaited: it starts once that transaction has ended
         // (see DbDeadLetterPrune).
         await DbDeadLetterPrune.RunIfDueAsync(
             ref _lastDeadLetterPruneStamp,
             _options.DeadLetterRetention,
-            PruneDeadLetterBatchAsync,
+            PruneOnPrimaryAsync,
             _logger,
             "SQL Server",
             ambient,
@@ -796,29 +816,48 @@ internal sealed class SqlServerTransportStore : IDisposable
 
     /// <summary>
     /// Whether a publish raises <see cref="MessagePublished"/>: only when its row is claimable at
-    /// once. A delayed row is not claimable until its delay has passed (the NAK's reasoning), so the
-    /// wake sent every same-process subscriber of the queue into a claim that found nothing — on
-    /// every durable-flow timer park and redelay hop and every delayed enqueue. The row is picked up
-    /// by the first poll tick after it falls due.
+    /// once. A delayed row is not claimable until its delay has passed, so the wake would send every
+    /// same-process subscriber of the queue into a claim that finds nothing — on every durable-flow
+    /// timer park and redelay hop and every delayed enqueue. The row is picked up by the first poll
+    /// tick after it falls due.
     /// </summary>
     internal static bool WakesSubscribers(TimeSpan? delay) => delay is null;
 
     /// <summary>
     /// Opens every batch that uses <c>READPAST</c>. SQL Server refuses that hint under SERIALIZABLE
     /// (error 650), and a pooled session keeps the isolation level its last user set: an application
-    /// that published inside a <see cref="System.Transactions.TransactionScope"/> (SERIALIZABLE unless
-    /// told otherwise), or ran such a transaction of its own over the same connection string, left it
-    /// to the next claim. The pool hands out the session it got back last, so the claims of a whole
-    /// subscriber kept failing on that one.
+    /// that publishes inside a <see cref="System.Transactions.TransactionScope"/> (SERIALIZABLE unless
+    /// told otherwise), or runs such a transaction of its own over the same connection string, leaves
+    /// it to the next claim. The pool hands out the session it got back last, so without this the
+    /// claims of a whole subscriber would keep failing on that one.
     /// </summary>
     private const string ReadCommitted = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;";
 
-    public async Task<SqlServerTransportDelivery?> TryClaimAsync(string queue, TimeSpan lockTimeout, CancellationToken cancellationToken)
+    /// <summary>Claims the next row, or answers <c>null</c> when none is due.</summary>
+    /// <param name="queue">The queue to claim from.</param>
+    /// <param name="lockTimeout">The lease.</param>
+    /// <param name="cancellationToken">The claim loop's stop. What a claim takes after that goes back (see <see cref="DbLateClaim"/>).</param>
+    /// <param name="exceptFor">
+    /// Names the rows to leave alone (see <see cref="DbMessageDispatcherBase.RowsInDoubt"/>). It is asked at the last
+    /// moment, once the claim has its connection: in an outage that can take so long that leases end meanwhile.
+    /// </param>
+    public async Task<SqlServerTransportDelivery?> TryClaimAsync(
+        string queue,
+        TimeSpan lockTimeout,
+        CancellationToken cancellationToken,
+        Func<IReadOnlyCollection<Guid>?>? exceptFor = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        return await DbLateClaim.HandOutAsync(
+            () => OnPrimaryAsync(ClaimAsync(queue, lockTimeout, exceptFor)), lockTimeout, "SQL Server", Clock, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<SqlServerTransportDelivery?> ClaimAsync(string queue, TimeSpan lockTimeout, Func<IReadOnlyCollection<Guid>?>? exceptFor)
+    {
         var lockId = Guid.NewGuid();
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenConnectionAsync(CancellationToken.None).ConfigureAwait(false);
+        var rowsInHand = exceptFor?.Invoke();
         await using var command = connection.CreateCommand();
         // READPAST skips rows other subscribers hold UPDLOCK on — SQL Server's equivalent of
         // PostgreSQL's FOR UPDATE SKIP LOCKED — so competing consumers never block on each other.
@@ -827,6 +866,13 @@ internal sealed class SqlServerTransportStore : IDisposable
         // sorting. It equals publish order for every row that was neither delayed nor NAKed (both
         // columns default to the same SYSUTCDATETIME()); a delayed or redelivered row queues by
         // when it became due instead of jumping ahead of everything published while it waited.
+        //
+        // Whoever may insert rows chooses their attempt count. The largest one stays what it is, since an overflow
+        // would fail every claim of the queue on that row, and a negative one counts as none, or it would never
+        // reach its cap.
+        //
+        // The rows to leave alone are one text: SQL Server takes 2,100 parameters at most, and it would compile a plan
+        // for every number of them.
         command.CommandText =
             $"""
             {ReadCommitted}
@@ -835,22 +881,33 @@ internal sealed class SqlServerTransportStore : IDisposable
                 FROM {MessageTable} WITH (UPDLOCK, ROWLOCK, READPAST)
                 WHERE {ExactQueueMatch}
                   AND available_at <= SYSUTCDATETIME()
-                  AND (locked_until IS NULL OR locked_until <= SYSUTCDATETIME())
+                  AND (locked_until IS NULL OR locked_until <= SYSUTCDATETIME()){(rowsInHand is null ? "" : " AND CHARINDEX(CONVERT(nvarchar(36), id), @except_for) = 0")}
                 ORDER BY available_at, created_at
             )
             UPDATE next
-            SET attempts = attempts + 1,
+            SET attempts = CASE WHEN attempts < 0 THEN 1 WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END,
                 locked_until = {AddMilliseconds("@lock_timeout_ms")},
                 lock_id = @lock_id
             OUTPUT inserted.id, inserted.payload_json, inserted.headers_json, inserted.attempts;
+            IF @@ROWCOUNT = 0 {SqlServerFormerPrimary.IsReadOnlySql}
             """;
         command.Parameters.AddWithValue("@queue", queue);
         command.Parameters.AddWithValue("@lock_timeout_ms", (long)lockTimeout.TotalMilliseconds);
         command.Parameters.AddWithValue("@lock_id", lockId);
+        if (rowsInHand is not null)
+            AddText(command, "@except_for", string.Join(',', rowsInHand).ToUpperInvariant()); // as CONVERT writes them
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        // The lease may count from the start of the statement, whatever the statement then has to wait for.
+        var sent = Clock.GetTimestamp();
+        await using var reader = await command.ExecuteReaderAsync().ConfigureAwait(false);
+        if (!await reader.ReadAsync().ConfigureAwait(false))
+        {
+            // A former primary refuses a claim only when it finds a row to take. One that gets no more rows would say
+            // for ever that nothing is due.
+            if (await IsReadOnlyAsync(reader).ConfigureAwait(false))
+                throw _formerPrimary.Refuse($"Whether a job is due in queue '{queue}'");
             return null;
+        }
 
         var id = reader.GetGuid(0);
         var payload = reader.GetString(1);
@@ -862,6 +919,7 @@ internal sealed class SqlServerTransportStore : IDisposable
         // queue IS the requested one — no post-claim re-check, and therefore no row that gets
         // claimed, rejected, and released back to the head of the same ordering on every poll.
         var limits = new DbSettlementLimits(lockTimeout);
+        var count = new DbAttemptCount(attempt);
         return new SqlServerTransportDelivery(
             id,
             queue,
@@ -869,20 +927,76 @@ internal sealed class SqlServerTransportStore : IDisposable
             headers,
             attempt,
             () => SettleAsync(token => AckAsync(id, lockId, token), limits.Next(), "The SQL Server transport's ACK"),
-            delay => SettleAsync(token => NakAsync(id, lockId, delay, token), limits.Next(), "The SQL Server transport's release of a claim"),
+            delay => SettleAsync(token => NakAsync(id, lockId, delay, count.OnceReleased, token), limits.Next(), "The SQL Server transport's release of a claim"),
             (exception, deleteOriginal, token) => DeadLetterAsync(id, lockId, queue, payload, headers, exception, deleteOriginal, token),
-            token => RenewLeaseAsync(id, lockId, lockTimeout, token));
+            token => new ValueTask<bool>(OnPrimaryAsync(RenewLeaseAsync(id, lockId, lockTimeout, count.WhileHeld, count.OnlyWaits, token).AsTask())))
+        {
+            LeaseAge = Clock.GetElapsedTime(sent),
+            Count = count
+        };
     }
+
+    /// <summary>
+    /// Every statement of this store runs in here (the burial, which contains its failures, asks by itself). One that
+    /// is refused because the database is read-only empties the pool: the next one gets a connection to wherever the
+    /// address leads by then.
+    /// </summary>
+    private async Task<T> OnPrimaryAsync<T>(Task<T> statement)
+    {
+        try
+        {
+            return await statement.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
+        {
+            throw;
+        }
+    }
+
+    private async Task OnPrimaryAsync(Task statement)
+    {
+        try
+        {
+            await statement.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
+        {
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs a statement about the row of one claim, which ends with how many rows it changed and with whether this
+    /// database is read-only, and answers with the first. SQL Server refuses a write only when there is a row to
+    /// change, and a former primary that lags behind does not know the claim: that it found none says nothing, so it
+    /// is a transient failure there, and the question is asked again elsewhere.
+    /// </summary>
+    private async Task<int> ChangedRowsAsync(SqlCommand command, Guid id, CancellationToken cancellationToken)
+    {
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var changed = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? reader.GetInt32(0) : 0;
+        if (changed == 0 && await IsReadOnlyAsync(reader, cancellationToken).ConfigureAwait(false))
+            throw _formerPrimary.Refuse($"Whether message {id} still belongs to this claim");
+
+        return changed;
+    }
+
+    /// <summary>The answer to <see cref="SqlServerFormerPrimary.IsReadOnlySql"/> as the next result of a batch.</summary>
+    private static async Task<bool> IsReadOnlyAsync(SqlDataReader reader, CancellationToken cancellationToken = default)
+        => await reader.NextResultAsync(cancellationToken).ConfigureAwait(false)
+           && await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+           && reader.GetBoolean(0);
 
     public async IAsyncEnumerable<SqlServerTransportDelivery> ClaimBatchAsync(
         string queue,
         int batchSize,
         TimeSpan lockTimeout,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        Func<IReadOnlyCollection<Guid>?>? exceptFor = null)
     {
         for (var i = 0; i < batchSize; i++)
         {
-            var delivery = await TryClaimAsync(queue, lockTimeout, cancellationToken).ConfigureAwait(false);
+            var delivery = await TryClaimAsync(queue, lockTimeout, cancellationToken, exceptFor).ConfigureAwait(false);
             if (delivery is null)
                 yield break;
             yield return delivery;
@@ -954,47 +1068,55 @@ internal sealed class SqlServerTransportStore : IDisposable
     // On a connection that has died without a word a statement takes until SqlClient's command timeout, 30 s,
     // and by then the lease is over (see DbSettlementLimits).
     private async ValueTask SettleAsync(Func<CancellationToken, Task> call, TimeSpan limit, string what)
-        => await BoundedCall.RunAsync(call, limit, what, CancellationToken.None, Clock).ConfigureAwait(false);
+        => await BoundedCall.RunAsync(token => OnPrimaryAsync(call(token)), limit, what, CancellationToken.None, Clock).ConfigureAwait(false);
 
     private async Task AckAsync(Guid id, Guid lockId, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        command.CommandText = $"DELETE FROM {MessageTable} WHERE id = @id AND lock_id = @lock_id;";
+        command.CommandText =
+            $"""
+            DELETE FROM {MessageTable} WHERE id = @id AND lock_id = @lock_id;
+            SELECT @@ROWCOUNT;
+            {SqlServerFormerPrimary.IsReadOnlySql}
+            """;
         command.Parameters.AddWithValue("@id", id);
         command.Parameters.AddWithValue("@lock_id", lockId);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await ChangedRowsAsync(command, id, cancellationToken).ConfigureAwait(false);
     }
 
-    // The token is the heartbeat's per-attempt bound: a renew hung on a black-holed pooled
-    // connection, a failover, or a lock wait inherited SqlClient's 30 s command timeout, which
-    // outlasted the 20 s of lease left after the beat — the lease lapsed before the short-backoff
-    // retry ever ran. CommandTimeout is the backstop for a cancellation whose attention packet
-    // itself hangs on a dead socket.
-    private async ValueTask<bool> RenewLeaseAsync(Guid id, Guid lockId, TimeSpan lockTimeout, CancellationToken cancellationToken)
+    // The heartbeat waits for one attempt only for a third of the lease (see BoundedCall), so that
+    // another one fits in. CommandTimeout ends the statement itself at that time, should its
+    // cancellation hang on a dead socket.
+    //
+    // Only the row of a flow that waits gets a new place in the index: the columns that every renewal writes are in
+    // none, so the other renewals leave the indexes alone.
+    private async ValueTask<bool> RenewLeaseAsync(Guid id, Guid lockId, TimeSpan lockTimeout, int attempts, bool onlyWaits, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandTimeout = RenewCommandTimeoutSeconds(lockTimeout);
         // The row count comes from the SERVER (@@ROWCOUNT, which SET NOCOUNT does not affect), not
         // from ExecuteNonQuery: under a server-wide `user options` NOCOUNT (sp_configure 512) that
-        // returns -1, every successful renew read as "lease lost", the heartbeat stopped after its
-        // first beat, and a handler longer than the lease ran twice concurrently. (The dead-letter
-        // batch below reads its outcome the same way.)
+        // returns -1, and every successful renew would read as "lease lost". (The ACK, the release and
+        // the dead-letter batch read their outcome the same way.)
         command.CommandText =
             $"""
             UPDATE {MessageTable}
-            SET locked_until = {AddMilliseconds("@lock_timeout_ms")}
+            SET locked_until = {AddMilliseconds("@lock_timeout_ms")},
+                attempts = @attempts{(onlyWaits ? $", available_at = {AddMilliseconds("@lock_timeout_ms")}" : "")}
             WHERE id = @id AND lock_id = @lock_id;
             SELECT @@ROWCOUNT;
+            {SqlServerFormerPrimary.IsReadOnlySql}
             """;
         command.Parameters.AddWithValue("@id", id);
         command.Parameters.AddWithValue("@lock_id", lockId);
         command.Parameters.AddWithValue("@lock_timeout_ms", (long)lockTimeout.TotalMilliseconds);
-        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int renewed && renewed > 0;
+        command.Parameters.AddWithValue("@attempts", attempts);
+        return await ChangedRowsAsync(command, id, cancellationToken).ConfigureAwait(false) > 0;
     }
 
-    private async Task NakAsync(Guid id, Guid lockId, TimeSpan delay, CancellationToken cancellationToken)
+    private async Task NakAsync(Guid id, Guid lockId, TimeSpan delay, int attempts, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
@@ -1003,13 +1125,17 @@ internal sealed class SqlServerTransportStore : IDisposable
             UPDATE {MessageTable}
             SET available_at = {AddMilliseconds("@delay_ms")},
                 locked_until = NULL,
-                lock_id = NULL
+                lock_id = NULL,
+                attempts = @attempts
             WHERE id = @id AND lock_id = @lock_id;
+            SELECT @@ROWCOUNT;
+            {SqlServerFormerPrimary.IsReadOnlySql}
             """;
         command.Parameters.AddWithValue("@id", id);
         command.Parameters.AddWithValue("@lock_id", lockId);
         command.Parameters.AddWithValue("@delay_ms", (long)delay.TotalMilliseconds);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        command.Parameters.AddWithValue("@attempts", attempts);
+        await ChangedRowsAsync(command, id, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<bool> DeadLetterAsync(
@@ -1025,7 +1151,7 @@ internal sealed class SqlServerTransportStore : IDisposable
         if (!_options.DeadLetterEnabled)
         {
             if (deleteOriginal)
-                await AckAsync(id, lockId, CancellationToken.None).ConfigureAwait(false);
+                await OnPrimaryAsync(AckAsync(id, lockId, CancellationToken.None)).ConfigureAwait(false);
             return true;
         }
 
@@ -1040,20 +1166,23 @@ internal sealed class SqlServerTransportStore : IDisposable
         {
             if (!deleteOriginal)
             {
-                // The early ACK already deleted the row, so this copy is the job's only record and
-                // nothing comes back to write it later: a transient fault is retried like a publish.
-                // One id for every attempt, so a retry after a lost reply cannot write a second copy.
                 var copyId = Guid.NewGuid();
-                return await SqlServerTransportRetry.ExecuteAsync(
-                    async token =>
-                    {
-                        await InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, notify: false, token).ConfigureAwait(false);
-                        return true;
-                    },
-                    _options.PublishMaxAttempts,
-                    _options.PublishRetryBaseDelay,
-                    _options.PublishRetryMaxDelay,
-                    cancellationToken).ConfigureAwait(false);
+                var limits = new DbSettlementLimits(_options.LockTimeout);
+                await DbDeadLetterCopy.WriteAsync(
+                    () => SettleAsync(
+                        token => InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, notify: false, token),
+                        limits.Next(),
+                        "The SQL Server transport's dead-letter write").AsTask(),
+                    SqlServerTransientFaults.IsTransient,
+                    _options.LockTimeout,
+                    _options,
+                    sourceQueue,
+                    id,
+                    "SQL Server",
+                    _logger,
+                    Clock,
+                    stopping: cancellationToken).ConfigureAwait(false);
+                return true;
             }
 
             // The DLQ insert and the original-row delete must commit atomically: split across two
@@ -1066,9 +1195,10 @@ internal sealed class SqlServerTransportStore : IDisposable
             command.Transaction = transaction;
             // Delete FIRST and write the DLQ row only if the fence matched. A stale claim (the lease
             // lapsed and a peer re-claimed the row) must no-op here exactly as the fenced ack and
-            // NAK do; writing the row unconditionally buried a full copy of a message that is still
-            // live and may yet succeed under its new owner, so the DLQ showed a poison entry for
-            // work that completed — and an operator replaying it duplicated its side effects.
+            // NAK do. Written unconditionally, the row would bury a full copy of a message that is
+            // still live and may yet succeed under its new owner: the DLQ would show a poison entry
+            // for work that completed, and an operator replaying it would duplicate its side
+            // effects.
             command.CommandText =
                 $"""
                 SET NOCOUNT ON;
@@ -1081,6 +1211,7 @@ internal sealed class SqlServerTransportStore : IDisposable
                 END
                 ELSE
                     SELECT 0;
+                {SqlServerFormerPrimary.IsReadOnlySql}
                 """;
             command.Parameters.AddWithValue("@id", Guid.NewGuid());
             command.Parameters.AddWithValue("@queue", _options.DeadLetterQueue);
@@ -1089,7 +1220,7 @@ internal sealed class SqlServerTransportStore : IDisposable
             AddText(command, "@dead_letter_reason", reason);
             command.Parameters.AddWithValue("@source_id", id);
             command.Parameters.AddWithValue("@lock_id", lockId);
-            var buried = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int and 1;
+            var buried = await ChangedRowsAsync(command, id, cancellationToken).ConfigureAwait(false) == 1;
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
             // Zero means the fence was lost, not that the write failed. Report it as a
@@ -1108,6 +1239,8 @@ internal sealed class SqlServerTransportStore : IDisposable
         }
         catch (Exception ex)
         {
+            _formerPrimary.LeaveOn(ex);
+
             // Callers decide the redelivery consequence from the false return; log the cause here so
             // a failing dead-letter write is never silent.
             _logger?.LogError(
@@ -1121,22 +1254,25 @@ internal sealed class SqlServerTransportStore : IDisposable
 
     /// <summary>
     /// One bounded batch of the dead-letter retention prune (<see cref="DbDeadLetterPrune"/> throttles,
-    /// drains, and guards it). Bounded (SQL Server channel parity): the dead-letter rows share the
-    /// queue table with live claims, and an unbounded DELETE over a backlog past SQL Server's
-    /// ~5,000-lock escalation threshold takes a table X lock that READPAST cannot skip — every
-    /// claim, ACK and lease renewal blocked behind it for up to the command timeout, which is the
-    /// whole LockTimeout, so a live handler's lease lapsed and a peer re-ran its job concurrently.
-    /// Each batch is its own autocommit statement, so looping batches stays under escalation; the
-    /// loop is what lifts the old one-batch-per-window ceiling (1,000 rows a minute, which a poison
-    /// storm outgrew while retention was set). The count it returns is what ends the drain, so the
-    /// batch turns the row count back on for itself (<c>SqlServerDurableFlows.RowCountOn</c>
-    /// parity): under a server-wide NOCOUNT (<c>sp_configure 'user options', 512</c>)
-    /// <c>ExecuteNonQuery</c> returned -1 and every drain stopped after its first batch. The claim's
-    /// lock hints make it skip the rows another session has locked, so that a publish waiting for its
-    /// prune is not held up by somebody else's open transaction. They do not cover every wait:
-    /// READPAST applies to finding the rows, not to the index keys a delete then takes with them, and
-    /// an open transaction may hold one of those (a SERIALIZABLE read locks the next key as well).
-    /// That is why a publish inside a transaction does not wait for the prune at all.
+    /// drains, and guards it). Bounded, because the dead-letter rows share the queue table with live
+    /// claims: an unbounded DELETE over a backlog past SQL Server's ~5,000-lock escalation threshold
+    /// takes a table X lock that READPAST cannot skip. Every claim, ACK and lease renewal would block
+    /// behind it for up to the command timeout, as long as the default LockTimeout, so a live handler's
+    /// lease could lapse and a peer run its job concurrently. Each batch is its own autocommit
+    /// statement, so looping batches stays under escalation; without the loop, one batch per window
+    /// (1,000 rows a minute) would fall behind in a poison storm.
+    /// <para>
+    /// The count it returns is what ends the drain, so the batch turns the row count back on for
+    /// itself: under a server-wide NOCOUNT (<c>sp_configure 'user options', 512</c>)
+    /// <c>ExecuteNonQuery</c> returns -1, and every drain would stop after its first batch.
+    /// </para>
+    /// <para>
+    /// The claim's lock hints make it skip the rows another session has locked, so that a publish
+    /// waiting for its prune is not held up by somebody else's open transaction. They do not cover
+    /// every wait: READPAST applies to finding the rows, not to the index keys a delete then takes with
+    /// them, and an open transaction may hold one of those (a SERIALIZABLE read locks the next key as
+    /// well). That is why a publish inside a transaction does not wait for the prune at all.
+    /// </para>
     /// </summary>
     private async Task<int> PruneDeadLetterBatchAsync(TimeSpan retention, CancellationToken cancellationToken)
     {
@@ -1147,6 +1283,9 @@ internal sealed class SqlServerTransportStore : IDisposable
         command.Parameters.AddWithValue("@negative_retention_ms", -(long)retention.TotalMilliseconds);
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    private Task<int> PruneOnPrimaryAsync(TimeSpan retention, CancellationToken cancellationToken)
+        => OnPrimaryAsync(PruneDeadLetterBatchAsync(retention, cancellationToken));
 
     private async Task<SqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
     {
@@ -1176,8 +1315,7 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// (<c>LockTimeout</c>/3) rounded UP to whole seconds (CommandTimeout's unit, where 0 would mean
     /// "no limit"), so the backstop never fires before the token does.
     /// </summary>
-    internal static int RenewCommandTimeoutSeconds(TimeSpan lockTimeout)
-        => (int)Math.Clamp(Math.Ceiling(lockTimeout.TotalSeconds / 3), 1, int.MaxValue);
+    internal static int RenewCommandTimeoutSeconds(TimeSpan lockTimeout) => DbSettlementLimits.RenewalSeconds(lockTimeout);
 
     /// <summary>
     /// SQL expression adding a millisecond bigint parameter to the database clock. DATEADD only takes

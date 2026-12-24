@@ -233,18 +233,16 @@ public sealed class RedisTransportCoverageGapTests
     }
 
     /// <summary>
-    /// A dead-letter XADD that hangs past the reserve leaves entries still queued: the reserve
-    /// reports how many were left (Error). A worker that comes free afterwards does not run them —
-    /// it routes each through the same dead-letter + OnBackgroundFailure path.
+    /// A dead-letter XADD that hangs costs the stop half of its reserve, once: no further copy is
+    /// tried, and every entry still queued is logged by its id and reported. A worker that comes
+    /// free afterwards finds nothing left to run.
     /// </summary>
     [Fact]
-    public async Task Queued_ReserveLapsingWithEntriesStillQueued_ReportsTheLeftover_AndAFreedWorkerRoutesThem()
+    public async Task Queued_WhenACopyHangsAtAStop_EveryEntryIsReported_AndNothingIsLeftForAFreedWorker()
     {
         var database = new ScriptedStreamDatabase
         {
-            // The reserve's burial passes the reserve token: hang until it lapses. A worker's
-            // routing passes CancellationToken.None and is served at once.
-            AddGate = static token => token.CanBeCanceled ? Task.Delay(Timeout.InfiniteTimeSpan, token) : Task.CompletedTask
+            AddGate = static token => Task.Delay(Timeout.InfiniteTimeSpan, token)
         };
         var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -282,28 +280,26 @@ public sealed class RedisTransportCoverageGapTests
 
             await dispatcher.DisposeAsync().AsTask().WaitAsync(HangGuard);
 
-            Assert.True(logger.HasEntry(LogLevel.Error, "already-ACKed Redis message(s) on worker-stream were still queued when the reserved"));
-            Assert.Empty(database.Adds); // the reserve's only XADD hung until it lapsed
+            Assert.True(logger.HasEntry(LogLevel.Error, "already-ACKed message 2-0 on worker-stream was not started"));
+            Assert.True(logger.HasEntry(LogLevel.Error, "already-ACKed message 3-0 on worker-stream was not started"));
         }
         finally
         {
             releaseFirst.TrySetResult();
         }
 
-        // The freed worker routes 3-0 (never executing it): copy first, then the report.
         await WaitUntilAsync(() =>
         {
             lock (reports)
-                return reports.Any(report => report.MessageId == "3-0");
+                return reports.Count >= 2;
         });
 
         Assert.Equal(1, Volatile.Read(ref handlerRuns));
-        var copy = Assert.Single(database.Adds, add => RedisTransportTests.Field(add, "messageId") == "3-0");
-        Assert.Equal("drain_budget_lapsed_after_ack", RedisTransportTests.Field(copy, "reason"));
+        Assert.Empty(database.Adds);
         lock (reports)
         {
-            var report = Assert.Single(reports, report => report.MessageId == "3-0");
-            Assert.IsAssignableFrom<OperationCanceledException>(report.Exception);
+            Assert.Equal(["2-0", "3-0"], reports.Select(static report => report.MessageId));
+            Assert.All(reports, static report => Assert.IsAssignableFrom<OperationCanceledException>(report.Exception));
         }
     }
 

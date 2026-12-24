@@ -179,6 +179,45 @@ public sealed class Round69SharedHelperTests
         Assert.Equal(caller.Token, thrown.CancellationToken);
     }
 
+    /// <summary>
+    /// The client hears of the cancellation, but on another thread. What it does in its callback, and waits for there, is
+    /// not the business of whoever cancels: a host that stops its services, for one.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ABoundedCall_DoesNotRunTheClientsCallback_OnTheThreadThatCancels(bool whileTheCallBegins)
+    {
+        using var caller = new CancellationTokenSource();
+        var cancelling = 0;
+        var ranThere = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var call = BoundedCall.RunAsync(
+            token =>
+            {
+                token.Register(() => ranThere.TrySetResult(Volatile.Read(ref cancelling) == Environment.CurrentManagedThreadId));
+                if (whileTheCallBegins)
+                    Cancel();
+                return never.Task;
+            },
+            HangGuard,
+            "The probe",
+            caller.Token);
+        if (!whileTheCallBegins)
+            Cancel();
+
+        Assert.False(await ranThere.Task.WaitAsync(HangGuard));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.WaitAsync(HangGuard));
+
+        void Cancel()
+        {
+            Volatile.Write(ref cancelling, Environment.CurrentManagedThreadId);
+            caller.Cancel();
+            Volatile.Write(ref cancelling, 0);
+        }
+    }
+
     [Fact]
     public async Task CallersBehindAFailedFirstUse_AreAnsweredByThatFailure()
     {

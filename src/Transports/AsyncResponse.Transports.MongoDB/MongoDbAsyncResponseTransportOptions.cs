@@ -48,7 +48,7 @@ public sealed class MongoDbAsyncResponseTransportOptions
     public string ResponseQueue { get; set; } = "response";
 
     /// <summary>Response queue handling options.</summary>
-    public MongoDbSubscriberOptions ResponseSubscriber { get; } = new();
+    public MongoDbSubscriberOptions ResponseSubscriber { get; } = new() { MaxConcurrency = 16 };
 
     /// <summary>Logical queue name that receives poison messages and already-ACKed background failures.</summary>
     public string DeadLetterQueue { get; set; } = "deadletter";
@@ -66,7 +66,8 @@ public sealed class MongoDbAsyncResponseTransportOptions
     /// <summary>
     /// How long a claimed document remains locked before another subscriber may retry it. It also sets how
     /// long the server may take for a claim (this long, within 5 s and 5 min), and for how long an ACK or a
-    /// release that does not get through is repeated.
+    /// release that does not get through is repeated. The dead-letter copy of a job already ACKed at enqueue
+    /// is repeated for as long too, but for at least 90 s.
     /// </summary>
     public TimeSpan LockTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -99,10 +100,7 @@ public sealed class MongoDbAsyncResponseTransportOptions
         "DagJsonParameters.CorrelationId"
     ];
 
-    /// <summary>
-    /// Maximum attempts for MongoDB publish commands, and for writing the dead-letter copy of a job
-    /// already ACKed at enqueue. Set to 1 to disable these retries.
-    /// </summary>
+    /// <summary>Maximum attempts for MongoDB publish commands. Set to 1 to disable these retries.</summary>
     public int PublishMaxAttempts { get; set; } = 3;
 
     /// <summary>Initial delay before retrying a failed publish command.</summary>
@@ -118,9 +116,10 @@ public sealed class MongoDbAsyncResponseTransportOptions
     public TimeSpan SubscriberRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Bounds the wait for the change-stream listen task to join while a hosted subscriber stops.
-    /// The join completes in milliseconds when healthy; when it does not, the task is abandoned
-    /// anyway, so keep this short — it counts against the host's shutdown budget. Default: <c>5s</c>.
+    /// Bounds what a hosted subscriber waits for while it stops: the change-stream task, and beside it the
+    /// ACK or release of its last document (at most a third of <see cref="LockTimeout"/>). Both take
+    /// milliseconds when healthy; when they do not, they are abandoned anyway, so keep this short — it counts
+    /// against the host's shutdown budget. Default: <c>5s</c>.
     /// </summary>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -176,12 +175,21 @@ public enum MongoDbAckMode
 /// <summary>Describes a handler failure that happened after a MongoDB document was already acknowledged.</summary>
 public sealed class MongoDbBackgroundFailureContext
 {
-    internal MongoDbBackgroundFailureContext(string queue, string subscriberRole, int attempt, string? correlationId, Exception exception)
+    internal MongoDbBackgroundFailureContext(
+        string queue,
+        string subscriberRole,
+        int attempt,
+        string? correlationId,
+        string payload,
+        IReadOnlyDictionary<string, string> headers,
+        Exception exception)
     {
         Queue = queue;
         SubscriberRole = subscriberRole;
         Attempt = attempt;
         CorrelationId = correlationId;
+        Payload = payload;
+        Headers = headers;
         Exception = exception;
     }
 
@@ -197,6 +205,16 @@ public sealed class MongoDbBackgroundFailureContext
     /// <summary>The AsyncResponse correlation id, when one was available.</summary>
     public string? CorrelationId { get; }
 
+    /// <summary>
+    /// The document's payload, as it was published. When no dead-letter copy could be written, this report is the
+    /// job's last record: with <see cref="Headers"/> it can be stored and published again. The payload can hold
+    /// personal data, so it does not belong in a log.
+    /// </summary>
+    public string Payload { get; }
+
+    /// <summary>The document's headers. As confidential as <see cref="Payload"/>.</summary>
+    public IReadOnlyDictionary<string, string> Headers { get; }
+
     /// <summary>The exception thrown by the background handler.</summary>
     public Exception Exception { get; }
 }
@@ -208,13 +226,41 @@ public sealed class MongoDbSubscriberOptions
     public MongoDbAckMode AckMode { get; set; } = MongoDbAckMode.AckAfterHandlerCompletes;
 
     /// <summary>
-    /// Maximum documents claimed per subscriber loop pass. In the default
-    /// <see cref="MongoDbAckMode.AckAfterHandlerCompletes"/> mode the claimed documents are handled
-    /// one at a time, so this bounds claim round-trips, not handler concurrency. Use
-    /// <see cref="MongoDbAckMode.AckAfterEnqueue"/> (or run multiple subscriber instances) to
-    /// process messages in parallel. Default: <c>16</c>.
+    /// Maximum documents claimed per subscriber loop pass. They are claimed one by one, each when there is a place
+    /// for it, so this does not decide how many are handled at once: see <see cref="MaxConcurrency"/>, and
+    /// <see cref="MongoDbAckMode.AckAfterEnqueue"/>. Default: <c>16</c>.
     /// </summary>
     public int BatchSize { get; set; } = 16;
+
+    /// <summary>
+    /// How many documents this subscriber works on at once in
+    /// <see cref="MongoDbAckMode.AckAfterHandlerCompletes"/>. At least <c>1</c>. Default: <c>1</c>, and <c>16</c> on
+    /// <see cref="MongoDbAsyncResponseTransportOptions.ResponseSubscriber"/>.
+    /// <para>
+    /// On the worker subscriber: raise it only when jobs may run beside each other in one process. A durable
+    /// flow that only waits does not count (<see cref="MaxWaitingJobs"/>). On the response subscriber: each
+    /// response waits until its waiter has confirmed it, so this bounds how many responses per second one
+    /// replica delivers to waiters elsewhere. Within one replica, responses with the same correlation id keep
+    /// their order. The recovery callback of a response whose waiter is gone runs as part of its delivery, so
+    /// callbacks for different correlation ids run side by side; with <c>1</c> they run one at a time. Ignored in <see cref="MongoDbAckMode.AckAfterEnqueue"/>, where
+    /// <see cref="BackgroundWorkerCount"/> decides.
+    /// </para>
+    /// </summary>
+    public int MaxConcurrency { get; set; } = 1;
+
+    /// <summary>
+    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the
+    /// lease of their run) without keeping the worker subscriber from its next job, in
+    /// <see cref="MongoDbAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every wait holds up the
+    /// queue. Default: <c>256</c>. The response subscriber does not use it.
+    /// <para>
+    /// A waiting flow keeps its document claimed, because that is what wakes the run up again when the process
+    /// dies. That costs one renewal of the lease every third of
+    /// <see cref="MongoDbAsyncResponseTransportOptions.LockTimeout"/>. Past the limit the next waiting flow holds
+    /// up the jobs behind it, and a warning says so.
+    /// </para>
+    /// </summary>
+    public int MaxWaitingJobs { get; set; } = 256;
 
     /// <summary>
     /// Maximum delivery attempts before a failing document is deleted and written to the dead-letter

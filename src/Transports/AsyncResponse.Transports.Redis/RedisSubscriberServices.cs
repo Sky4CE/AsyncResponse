@@ -1,7 +1,9 @@
+using AsyncResponse.Internal;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using StackExchange.Redis;
+using System.Collections.Concurrent;
 
 namespace AsyncResponse.Transports.Redis;
 
@@ -10,8 +12,8 @@ internal abstract class RedisSubscriberService : BackgroundService
     /// <summary>
     /// Whether the payload is within the engine's inbound size budget. Overridden by the response
     /// ingress subscriber, which is the only role that parses the BODY to find a correlation id —
-    /// the worker role reads a header and never touches payload size. Default true so a role
-    /// without a budget behaves exactly as before.
+    /// the worker role reads a header and never touches payload size. True by default, for a role
+    /// that has no budget to keep.
     /// </summary>
     protected virtual bool IsWithinInboundBudget(string payload) => true;
 
@@ -25,6 +27,16 @@ internal abstract class RedisSubscriberService : BackgroundService
     private static readonly TimeSpan ConsumerRetirementBudget = TimeSpan.FromSeconds(5);
 
     private readonly IRedisStreamDatabase _database;
+
+    // The entries that this process works on or that only wait here, by id. A claim must not take them: when the
+    // heartbeat did not get through for a while, they look idle like any other.
+    private readonly ConcurrentDictionary<string, RedisEntryInHand> _held = new(StringComparer.Ordinal);
+
+    // Of the claim that sets the delivery count.
+    private RedisRefusal? _countRefusal;
+
+    // Whether the last heartbeat of anybody here failed, so that one outage is one warning.
+    private int _heartbeatFailing;
 
     /// <summary>Runs the RedisSubscriberService operation.</summary>
     protected RedisSubscriberService(
@@ -54,10 +66,9 @@ internal abstract class RedisSubscriberService : BackgroundService
     protected ILogger Logger { get; }
 
     /// <summary>
-    /// Clocks the pending-claim schedule, on its monotonic timestamp: scheduled on the wall clock,
-    /// a backward step (VM resume, an NTP correction) suspended every reclaim for the size of the
-    /// step, stranding failed entries and a crashed peer's entries that long. The system clock in
-    /// production; the seam exists for tests (SQS parity).
+    /// Clocks the heartbeats, the settlements and the pending-claim schedule. All of them measure elapsed time
+    /// on the monotonic timestamp, which a step of the wall clock (VM resume, an NTP correction) does not
+    /// move. The system clock in production; the seam exists for tests (SQS parity).
     /// </summary>
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
@@ -73,6 +84,9 @@ internal abstract class RedisSubscriberService : BackgroundService
     /// </summary>
     protected virtual bool IntakeClosed => false;
 
+    /// <summary>Host stop, for a worker subscriber (see <see cref="WorkerIntakeGate.HostStopping"/>).</summary>
+    protected virtual CancellationToken HostStopping => CancellationToken.None;
+
     /// <summary>
     /// The flow engine handed a delivery back (<see cref="RedisMessageDispatcher.HandBackSignalled"/>),
     /// or host stop has begun (<see cref="IntakeClosed"/>): either way the host IS stopping, so
@@ -85,11 +99,11 @@ internal abstract class RedisSubscriberService : BackgroundService
     protected abstract Task HandleMessageAsync(RedisStreamDelivery delivery, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
-    /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
-    /// background-exception handling — or never, when a fast stop discards the queued work —
-    /// instead of failing host startup synchronously.
+    /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>.
+    /// <c>BackgroundService.StartAsync</c> does not run <c>ExecuteAsync</c> inline
+    /// (Microsoft.Extensions.Hosting.Abstractions 10.0.0 and later), so a throw there would not
+    /// fail host startup: it surfaces only through the host's background-exception handling — or
+    /// never, when a fast stop discards the queued work.
     /// </summary>
     public override Task StartAsync(CancellationToken cancellationToken)
     {
@@ -102,13 +116,14 @@ internal abstract class RedisSubscriberService : BackgroundService
     {
         // The dispatcher — and with it the ACK-after-enqueue queue and its workers — belongs to
         // the hosted service, not to one supervised attempt. Disposing it IS the stop-time drain
-        // (wait BackgroundDrainTimeout, then cancel and dead-letter whatever is still queued), so
-        // owning it per attempt ran that drain on every read-loop failure of a host that was NOT
-        // stopping: an XREADGROUP that outlived OperationTimeout paused consumption for the drain
-        // budget and then buried queued, already-ACKed work as "drain budget lapsed" — or lost it
-        // outright when the dead-letter XADD rode the same stalled Redis. Nothing in it is per
-        // attempt (the stream adapter wraps the host's reconnecting multiplexer), so every rebuilt
-        // attempt feeds this one instance and only the host stop drains it (NATS parity).
+        // (wait BackgroundDrainTimeout, then cancel and dead-letter whatever is still queued). If
+        // an attempt owned it, that drain would run on every read-loop failure of a host that is
+        // NOT stopping: an XREADGROUP that outlives OperationTimeout would pause consumption for
+        // the drain budget and then bury queued, already-ACKed work as "drain budget lapsed" — or
+        // lose it outright when the dead-letter XADD rides the same stalled Redis. Nothing in it
+        // is per attempt (the stream adapter wraps the host's reconnecting multiplexer), so every
+        // rebuilt attempt feeds this one instance and only the host stop drains it (NATS parity).
+        using var stopping = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, HostStopping);
         var dispatcher = RedisMessageDispatcher.Create(
             HandleMessageAsync,
             _database,
@@ -117,12 +132,22 @@ internal abstract class RedisSubscriberService : BackgroundService
             Logger,
             Stream,
             ConsumerGroup,
-            SubscriberRole);
+            SubscriberRole,
+            Clock,
+            stopping.Token,
+            stoppingToken);
+
+        // Owned here for the same reason: a job that waits goes on while the loop is rebuilt. Early ACK has
+        // workers of its own and one entry in hand at a time.
+        var waitingLimit = SubscriberRole is RedisSubscriberRole.Worker ? SubscriberOptions.MaxWaitingJobs : 0;
+        var slots = SettlesAfterHandler
+            ? new DeliverySlots(SubscriberOptions.MaxConcurrency, waitingLimit, waitingLimit > 0 ? WarnThatWaitsHoldUpTheQueue : null)
+            : null;
 
         try
         {
             await SubscriberSupervisor.RunAsync(
-                attemptToken => RunSubscriberAsync(dispatcher, attemptToken),
+                attemptToken => RunSubscriberAsync(dispatcher, slots, attemptToken),
                 stoppingToken,
                 failures => AsyncResponseRetry.Backoff(
                     failures,
@@ -138,6 +163,10 @@ internal abstract class RedisSubscriberService : BackgroundService
         }
         finally
         {
+            // What still runs or waits settles for itself, and refreshes its entry until then.
+            if (slots is not null)
+                await slots.WhenAllEndedAsync().ConfigureAwait(false);
+
             // The loop has stopped for good: retire this process's consumer alongside the drain
             // (early-ACK entries were ACKed at enqueue, so the drain never touches its pending list).
             var retirement = RetireGeneratedConsumerAsync();
@@ -147,17 +176,16 @@ internal abstract class RedisSubscriberService : BackgroundService
     }
 
     /// <summary>
-    /// Every process start generates a fresh consumer name, and nothing ever removed the old ones,
-    /// so each group's consumer list grew by one entry per start and deploy for as long as the
-    /// stream lived. Once the loop has stopped for good this process deletes its own generated
-    /// consumer — only while that consumer has no pending entries, checked atomically on the
-    /// server, since deleting a consumer discards its pending list; after the loop only this
-    /// process ever claimed into the name, so that list can only have shrunk. A configured
+    /// Deletes the consumer that this process generated, once the loop has stopped for good. Every
+    /// process start generates a fresh name and nothing else removes the old ones, so each group's
+    /// consumer list would otherwise grow by one entry per start and deploy for as long as the stream
+    /// lives. It is deleted only while it has no pending entries, checked atomically on the server,
+    /// since deleting a consumer discards its pending list; after the loop only this process ever
+    /// claimed into the name, so that list can only have shrunk. A configured
     /// <see cref="RedisAsyncResponseTransportOptions.ConsumerName"/> is stable across restarts and
     /// left alone. Best effort, bounded by <see cref="ConsumerRetirementBudget"/> (and the adapter's
     /// OperationTimeout) so an unreachable Redis cannot stretch the host's stop: a failure leaves the
-    /// consumer behind exactly as before, and a crash still does (a periodic idle sweep is not
-    /// done). Never throws.
+    /// consumer behind, and so does a crash (there is no periodic idle sweep). Never throws.
     /// </summary>
     private async Task RetireGeneratedConsumerAsync()
     {
@@ -169,8 +197,8 @@ internal abstract class RedisSubscriberService : BackgroundService
         {
             using var budget = new CancellationTokenSource(ConsumerRetirementBudget);
             var deleted = await _database.TryDeleteIdleConsumerAsync(Stream, ConsumerGroup, consumerName, budget.Token).ConfigureAwait(false);
-            // SafeLog: this method never throws — a throwing logging provider faulted the
-            // hosted service's ExecuteTask at stop.
+            // SafeLog: this method never throws, and a throwing logging provider would fault
+            // the hosted service's ExecuteTask at stop.
             SafeLog.Try(() => Logger.LogDebug(
                 deleted
                     ? "Deleted Redis consumer {ConsumerName} from group {ConsumerGroup} on {Stream} at subscriber stop."
@@ -190,15 +218,24 @@ internal abstract class RedisSubscriberService : BackgroundService
         }
     }
 
-    private async Task RunSubscriberAsync(RedisMessageDispatcher dispatcher, CancellationToken stoppingToken)
+    private void WarnThatWaitsHoldUpTheQueue(int limit)
+        => SafeLog.Try(
+            (Logger, limit, Stream),
+            static s => s.Logger.LogWarning(
+                "{Count} jobs from {Stream} are waiting in this process without keeping the next one from running, as many as WorkerSubscriber.MaxWaitingJobs allows. From here on a waiting job holds up the queue until one of them goes on. Raise the option, or add replicas.",
+                s.limit,
+                s.Stream.ToString()));
+
+    private async Task RunSubscriberAsync(RedisMessageDispatcher dispatcher, DeliverySlots? slots, CancellationToken stoppingToken)
     {
         if (Options.CreateConsumerGroups)
             await EnsureConsumerGroupAsync(stoppingToken).ConfigureAwait(false);
 
         var consumerName = ResolveConsumerName(Options, SubscriberRole);
 
-        // SafeLog (NATS/SQS parity): a throwing logging provider here failed every supervised
-        // attempt before its first read, so the subscriber retried forever and consumed nothing.
+        // SafeLog (NATS/SQS parity): a throwing logging provider here would fail every
+        // supervised attempt before its first read, so the subscriber would retry forever and
+        // consume nothing.
         SafeLog.Try(() => Logger.LogInformation(
             "Redis subscriber started. Stream: {Stream}. Group: {ConsumerGroup}. Consumer: {ConsumerName}. Role: {Role}. AckMode: {AckMode}.",
             Stream.ToString(),
@@ -210,17 +247,26 @@ internal abstract class RedisSubscriberService : BackgroundService
         long? lastPendingClaim = null;
         while (!stoppingToken.IsCancellationRequested)
         {
+            // An entry that is read or claimed is counted, and nobody else can take it: there has to be a place
+            // for it first. Also throws what a delivery has failed with that nobody was waiting for.
+            if (slots is not null)
+            {
+                await slots.WaitForRoomAsync(stoppingToken).ConfigureAwait(false);
+                if (stoppingToken.IsCancellationRequested)
+                    break;
+            }
+
             // The flow engine handed a delivery back: the host IS stopping — the engine reacts to
             // ApplicationStopping, which fires before this subscriber's token — so read and claim
-            // nothing more; wait for the stop. Ending only the batch kept the loop going through
-            // the whole stop window: every flow wake-up read there was handed back too, pending on
-            // this stopping consumer with an attempt spent, where no live peer could take it
-            // before PendingMessageMinIdleTime — and past that, this host re-claimed its own
-            // hand-backs every PendingClaimInterval, each claim another attempt. (Early ACK: every
-            // one of them was already ACKed, so each became a dead-letter copy.) The worker's
-            // intake gate closes the same way at ApplicationStopping itself, before any hand-back:
-            // the wake-ups this host's own hand-overs publish are then left to a live replica
-            // instead of being taken here and handed back again.
+            // nothing more; wait for the stop. If only the batch ended, the loop would go on
+            // through the whole stop window. Every flow wake-up read there would be handed back
+            // too, pending on this stopping consumer with an attempt spent, where no live peer can
+            // take it before PendingMessageMinIdleTime — and past that, this host would claim its
+            // own hand-backs again every PendingClaimInterval, each claim another attempt. (Early
+            // ACK: every one of them is already ACKed, so each would become a dead-letter copy.)
+            // The worker's intake gate closes the same way at ApplicationStopping itself, before
+            // any hand-back: the wake-ups this host's own hand-overs publish are then left to a
+            // live replica instead of being taken here and handed back again.
             if (TakesNothingMore(dispatcher))
             {
                 await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(false);
@@ -237,26 +283,25 @@ internal abstract class RedisSubscriberService : BackgroundService
                 if (lastPendingClaim is not { } last || Clock.GetElapsedTime(last) >= SubscriberOptions.PendingClaimInterval)
                 {
                     var claimStarted = Clock.GetTimestamp();
-                    processed += await ClaimPendingAsync(dispatcher, consumerName, stoppingToken).ConfigureAwait(false);
+                    processed += await ClaimPendingAsync(dispatcher, slots, consumerName, stoppingToken).ConfigureAwait(false);
                     lastPendingClaim = claimStarted;
                 }
 
-                // Clamp the read to the dispatcher's FREE slots (ASB/SQS parity), not merely to
-                // "is there one": a full BatchSize read into a nearly-full early-ACK queue deferred
-                // the surplus into the PEL un-ACKed, every reclaim bumped its delivery count, and
-                // the pre-execution cap eventually dead-lettered healthy jobs whose handler never
-                // ran. The claim above may have taken the last slot.
-                var readCount = TakesNothingMore(dispatcher) ? 0 : Math.Min(ReadBatchSize, dispatcher.FreeCapacity);
+                // Clamp the read to what can be taken now (ASB/SQS parity), not merely to "is there
+                // room": an entry that has to be put off stays in the PEL un-ACKed, every reclaim bumps its
+                // delivery count, and the pre-execution cap buries a healthy job that never ran.
+                // The claim above may have taken the last place.
+                var readCount = TakesNothingMore(dispatcher) ? 0 : Math.Min(ReadBatchSize, slots?.Room ?? dispatcher.FreeCapacity);
                 if (readCount > 0)
                 {
-                    // A stop that landed during the claim above ends the pass here: the adapter
-                    // queues XREADGROUP the moment it is called, so reading with the cancelled
-                    // token still moved an entry into this stopping consumer's pending list, where
-                    // it waited out PendingMessageMinIdleTime before a peer could take it — and the
-                    // peer's claim spent another attempt.
+                    // A stop that landed during the claim above ends the pass here. An entry read
+                    // now would go into this stopping consumer's pending list and wait out
+                    // PendingMessageMinIdleTime before a peer could take it — and the peer's claim
+                    // would spend another attempt.
                     if (stoppingToken.IsCancellationRequested)
                         break;
 
+                    var takenAt = Clock.GetTimestamp();
                     var entries = await _database.StreamReadGroupAsync(
                         Stream,
                         ConsumerGroup,
@@ -264,12 +309,14 @@ internal abstract class RedisSubscriberService : BackgroundService
                         readCount,
                         stoppingToken).ConfigureAwait(false);
 
-                    processed += (await DispatchBatchAsync(
+                    processed += await DispatchAsync(
                         dispatcher,
+                        slots,
                         entries,
                         consumerName,
                         static _ => 1,
-                        stoppingToken).ConfigureAwait(false)).Processed;
+                        takenAt,
+                        stoppingToken).ConfigureAwait(false);
                 }
             }
 
@@ -279,32 +326,157 @@ internal abstract class RedisSubscriberService : BackgroundService
         }
     }
 
-    private async Task<RedisDispatchOutcome> DispatchEntryAsync(
+    /// <summary>
+    /// Works on what a read or a claim has handed out, and completes when more may be taken. Returns how many
+    /// entries that was progress on.
+    /// </summary>
+    private async Task<int> DispatchAsync(
         RedisMessageDispatcher dispatcher,
-        StreamEntry entry,
-        int attempt,
-        CancellationToken cancellationToken)
+        DeliverySlots? slots,
+        StreamEntry[] entries,
+        RedisValue consumerName,
+        Func<StreamEntry, int> attemptFor,
+        long takenAt,
+        CancellationToken stoppingToken)
     {
-        RedisStreamDelivery delivery;
+        if (slots is null)
+            return await DispatchBatchAsync(dispatcher, entries, consumerName, attemptFor, takenAt, stoppingToken).ConfigureAwait(false);
+
+        foreach (var entry in entries)
+        {
+            var attempt = attemptFor(entry);
+            var parsed = Parse(entry, attempt);
+
+            // Whoever had this entry before may have ended its process, and may do so again at once. Those that only wait
+            // here do not pay for it: their deliveries are out of the count before it runs.
+            if (attempt > 1)
+                await CorrectCountsAsync().ConfigureAwait(false);
+
+            // Known as taken before the next claim looks.
+            var inHand = new RedisEntryInHand(
+                attempt,
+                (count, givenUp) => ClaimIdsOnlyAsync([entry.Id], consumerName, count, givenUp),
+                Clock);
+            _held[entry.Id.ToString()] = inHand;
+
+            // Responses to one wait keep their order.
+            var key = SubscriberRole is RedisSubscriberRole.ResponseIngress && !string.IsNullOrEmpty(parsed.Delivery?.CorrelationId)
+                ? parsed.Delivery.CorrelationId
+                : null;
+            await slots.RunAsync(() => HoldAndHandleAsync(dispatcher, parsed, inHand, consumerName, takenAt, stoppingToken), key, stoppingToken).ConfigureAwait(false);
+        }
+
+        return entries.Length;
+    }
+
+    /// <summary>Takes the deliveries out of the count whose jobs have only just begun to wait.</summary>
+    private Task CorrectCountsAsync()
+        => Task.WhenAll(_held.Values.Where(static entry => entry.NeedsCorrection).Select(static entry => entry.CorrectAsync()));
+
+    /// <summary>
+    /// One delivery from the moment it was taken to its settlement: refreshes its entry throughout, waits for its
+    /// turn, and runs it.
+    /// </summary>
+    private async Task HoldAndHandleAsync(
+        RedisMessageDispatcher dispatcher,
+        ParsedEntry parsed,
+        RedisEntryInHand inHand,
+        RedisValue consumerName,
+        long takenAt,
+        CancellationToken stoppingToken)
+    {
+        var id = parsed.Entry.Id;
+        using var released = new CancellationTokenSource();
+        var heartbeat = KeepFromOthersAsync(() => [id], consumerName, takenAt, released.Token, inHand);
+        var outcome = default(RedisDispatchOutcome?);
         try
         {
-            delivery = CreateDelivery(entry, attempt);
+            var turn = DeliverySlot.TakeTurnAsync();
+            if (!turn.IsCompleted)
+                inHand.WaitsForItsTurn();
+            await turn.ConfigureAwait(false);
+
+            // That wait can be long, and the host may have begun to stop meanwhile. What has not started stays
+            // pending (Redis has no NAK), and once the heartbeat has ended it is free for a peer.
+            if (!stoppingToken.IsCancellationRequested && !TakesNothingMore(dispatcher))
+            {
+                await inHand.StartsAsync(DeliverySlot.Current!).ConfigureAwait(false);
+                outcome = await DispatchEntryAsync(dispatcher, parsed, stoppingToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            released.Cancel();
+            await heartbeat.ConfigureAwait(false);
+
+            // The entry stays pending. Its job may have ended in the middle of a wait, when its delivery is out of the count.
+            if (outcome is RedisDispatchOutcome.Failed or RedisDispatchOutcome.NotYet)
+                await inHand.EndsAsync(counts: outcome is RedisDispatchOutcome.Failed).ConfigureAwait(false);
+            _held.TryRemove(id.ToString(), out _);
+        }
+    }
+
+    /// <summary>
+    /// Starts the idle clock of entries in hand afresh, and sets how many deliveries of them Redis counts where
+    /// <paramref name="count"/> says so. A server that does not take the count still has to leave them here.
+    /// </summary>
+    private async Task ClaimIdsOnlyAsync(RedisValue[] ids, RedisValue consumerName, int? count, CancellationToken givenUp)
+    {
+        if (count is { } deliveries && _countRefusal is not { Holds: true })
+        {
+            try
+            {
+                await _database.StreamClaimIdsOnlyAsync(Stream, ConsumerGroup, consumerName, minIdleTimeInMilliseconds: 0, ids, deliveries, givenUp).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (RedisReplies.IsRefusal(ex))
+            {
+                if ((_countRefusal ??= new RedisRefusal(Clock)).Note())
+                {
+                    SafeLog.Try(
+                        (Logger, ex, Stream),
+                        static s => s.Logger.LogWarning(
+                            s.ex,
+                            "Redis refused XCLAIM with RETRYCOUNT on {Stream}. While a durable flow waits, every process that dies with it now costs it one of its MaxDeliveryAttempts. The command is tried again every {AskAgainAfter}.",
+                            s.Stream.ToString(),
+                            RedisRefusal.AskAgainAfter));
+                }
+            }
+        }
+
+        await _database.StreamClaimIdsOnlyAsync(Stream, ConsumerGroup, consumerName, minIdleTimeInMilliseconds: 0, ids, givenUp).ConfigureAwait(false);
+    }
+
+    /// <summary>An entry, and the delivery it makes or the reason why it makes none.</summary>
+    private readonly record struct ParsedEntry(StreamEntry Entry, RedisStreamDelivery? Delivery, Exception? Failure);
+
+    private ParsedEntry Parse(StreamEntry entry, int attempt)
+    {
+        try
+        {
+            return new ParsedEntry(entry, CreateDelivery(entry, attempt), null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // A foreign/malformed entry (or a trimmed tombstone) can never be handled; dead-letter and
-            // ACK it so it drains instead of poisoning the pending-claim loop forever.
-            //
             // Deliberately every non-cancellation exception, not just InvalidDataException:
-            // CreateDelivery also runs correlation-id extraction, and anything that escapes here
-            // leaves the entry in the PEL to be reclaimed and re-thrown every PendingClaimInterval,
-            // abandoning the rest of the claimed batch behind it — MaxDeliveryAttempts cannot help,
-            // because it is keyed on a delivery this path never constructed.
-            await dispatcher.DiscardUnprocessableAsync(Stream, ConsumerGroup, entry, ex, cancellationToken).ConfigureAwait(false);
-            return RedisDispatchOutcome.Processed;
+            // CreateDelivery also runs correlation-id extraction, and what escaped here would leave the entry
+            // in the PEL to be reclaimed and re-thrown every PendingClaimInterval. MaxDeliveryAttempts cannot
+            // help, because it is keyed on a delivery that was never constructed.
+            return new ParsedEntry(entry, null, ex);
         }
+    }
 
-        return await dispatcher.HandleAsync(delivery, cancellationToken).ConfigureAwait(false);
+    /// <summary>
+    /// Hands the delivery to the dispatcher. A foreign/malformed entry (or a trimmed tombstone) can never be
+    /// handled: it is dead-lettered and ACKed, so that it drains.
+    /// </summary>
+    private async Task<RedisDispatchOutcome> DispatchEntryAsync(RedisMessageDispatcher dispatcher, ParsedEntry parsed, CancellationToken cancellationToken)
+    {
+        if (parsed.Delivery is { } delivery)
+            return await dispatcher.HandleAsync(delivery, cancellationToken).ConfigureAwait(false);
+
+        await dispatcher.DiscardUnprocessableAsync(Stream, ConsumerGroup, parsed.Entry, parsed.Failure!, cancellationToken).ConfigureAwait(false);
+        return RedisDispatchOutcome.Processed;
     }
 
     private async Task EnsureConsumerGroupAsync(CancellationToken cancellationToken)
@@ -326,16 +498,11 @@ internal abstract class RedisSubscriberService : BackgroundService
 
     /// <summary>
     /// Whether settlement waits for the handler. Redis counts a delivery when XREADGROUP or XCLAIM
-    /// hands an entry over, not when a handler starts, and an ACK-after-handler batch runs
-    /// serially: every entry read or claimed behind a handler that kills the process (stack
-    /// overflow, OOM, FailFast) came back with its count bumped without ever having run — after
-    /// MaxDeliveryAttempts crashes the pre-execution cap dead-lettered up to BatchSize-1 healthy
-    /// batch-mates along with the poison one — and a handler that simply ran long (a flow timer
-    /// waiting in process) pinned the rest of its batch here, their idle clocks reset by the
-    /// heartbeat so no peer could take them. So this mode reads one entry at a time and claims
-    /// each reclaim candidate right before it runs, leaving the rest where nothing is counted and
-    /// any peer can take them (NATS parity). ACK-after-enqueue settles each entry as it is
-    /// accepted, so it keeps the batch.
+    /// hands an entry over, not when a handler starts. An entry that is taken before there is a place for it
+    /// would be counted without having run each time a handler kills the process, until the pre-execution cap
+    /// buried it, and behind a handler that runs long no peer could take it. So this mode reads one entry at a
+    /// time, once there is a place, and claims each reclaim candidate right before it runs (NATS parity).
+    /// ACK-after-enqueue settles each entry as it is accepted, so it takes them in batches.
     /// </summary>
     private bool SettlesAfterHandler => SubscriberOptions.AckMode is not RedisAckMode.AckAfterEnqueue;
 
@@ -343,6 +510,7 @@ internal abstract class RedisSubscriberService : BackgroundService
 
     private async Task<int> ClaimPendingAsync(
         RedisMessageDispatcher dispatcher,
+        DeliverySlots? slots,
         RedisValue consumerName,
         CancellationToken cancellationToken)
     {
@@ -366,8 +534,8 @@ internal abstract class RedisSubscriberService : BackgroundService
         if (pending.Length == 0 || cancellationToken.IsCancellationRequested || TakesNothingMore(dispatcher))
             return 0;
 
-        if (!SettlesAfterHandler)
-            return (await ClaimAndDispatchAsync(dispatcher, consumerName, pending, minIdleMs, cancellationToken).ConfigureAwait(false)).Processed;
+        if (slots is null)
+            return await ClaimAndDispatchAsync(dispatcher, slots, consumerName, pending, minIdleMs, cancellationToken).ConfigureAwait(false);
 
         // XPENDING still lists up to PendingClaimBatchSize candidates, so reclaim throughput does
         // not collapse to one entry per PendingClaimInterval — but each is XCLAIMed only right
@@ -376,6 +544,14 @@ internal abstract class RedisSubscriberService : BackgroundService
         var processed = 0;
         foreach (var candidate in pending)
         {
+            // Still in hand here. It is listed because its heartbeat did not get through for a while, and
+            // claimed now it would run a second time beside itself.
+            if (_held.ContainsKey(candidate.MessageId.ToString()))
+                continue;
+
+            // A run that has come back from a wait may have taken the place meanwhile.
+            await slots.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+
             // Stopping: claim nothing more — an unclaimed candidate keeps its count and stays
             // claimable by a peer.
             if (cancellationToken.IsCancellationRequested || TakesNothingMore(dispatcher))
@@ -399,26 +575,21 @@ internal abstract class RedisSubscriberService : BackgroundService
             if (current.Length == 0)
                 continue;
 
-            // The re-read took a round trip: a stop landing in it must not still claim (the
-            // adapter would queue the XCLAIM with the cancelled token, bumping the count of an
-            // entry that then sits in this stopping consumer's pending list).
+            // The re-read took a round trip: a stop landing in it must not still claim. That
+            // would bump the count of an entry that then sits in this stopping consumer's
+            // pending list.
             if (cancellationToken.IsCancellationRequested || TakesNothingMore(dispatcher))
                 break;
 
-            var result = await ClaimAndDispatchAsync(dispatcher, consumerName, current, minIdleMs, cancellationToken).ConfigureAwait(false);
-            processed += result.Processed;
-
-            // The flow engine handed a delivery back: the host is stopping, even if this
-            // subscriber's token has not been cancelled yet. Treated like the stop itself.
-            if (result.HandedBack)
-                break;
+            processed += await ClaimAndDispatchAsync(dispatcher, slots, consumerName, current, minIdleMs, cancellationToken).ConfigureAwait(false);
         }
 
         return processed;
     }
 
-    private async Task<BatchResult> ClaimAndDispatchAsync(
+    private async Task<int> ClaimAndDispatchAsync(
         RedisMessageDispatcher dispatcher,
+        DeliverySlots? slots,
         RedisValue consumerName,
         StreamPendingMessageInfo[] pending,
         long minIdleMs,
@@ -427,6 +598,7 @@ internal abstract class RedisSubscriberService : BackgroundService
         var pendingById = pending.ToDictionary(
             item => item.MessageId.ToString(),
             StringComparer.Ordinal);
+        var takenAt = Clock.GetTimestamp();
         var claimed = await _database.StreamClaimAsync(
             Stream,
             ConsumerGroup,
@@ -437,8 +609,8 @@ internal abstract class RedisSubscriberService : BackgroundService
 
         // Redis 6.2 answers XCLAIM with a nil entry for an id whose message was trimmed while still
         // pending (7.x drops it from the PEL instead). A nil entry has no id, so neither the
-        // dispatch path nor the JUSTID heartbeat can name it, and it stayed in the PEL to be
-        // re-claimed every cycle. When the reply is complete its order matches the request, so
+        // dispatch path nor the JUSTID heartbeat can name it, and it would stay in the PEL and be
+        // claimed again every cycle. When the reply is complete its order matches the request, so
         // the tombstones are ACKed by their pending ids here; a partial reply leaves them for the
         // next cycle. Either way only real entries are dispatched.
         if (Array.Exists(claimed, static entry => entry.Id.IsNull))
@@ -454,9 +626,9 @@ internal abstract class RedisSubscriberService : BackgroundService
                     try
                     {
                         await _database.StreamAcknowledgeAsync(Stream, ConsumerGroup, tombstoneId, CancellationToken.None).ConfigureAwait(false);
-                        // SafeLog: a throwing logging provider escaped the claim (the catch below
-                        // logs too), so the live entries of this claim were never dispatched and
-                        // the attempt failed.
+                        // SafeLog: a throwing logging provider would escape the claim (the catch
+                        // below logs too), so the live entries of this claim would never be
+                        // dispatched and the attempt would fail.
                         SafeLog.Try((Logger, TombstoneId: tombstoneId, Stream), static s => s.Logger.LogWarning(
                             "Redis pending entry {MessageId} on {Stream} was trimmed while still pending; ACKed the tombstone so it drains.",
                             s.TombstoneId.ToString(),
@@ -476,8 +648,9 @@ internal abstract class RedisSubscriberService : BackgroundService
             claimed = Array.FindAll(claimed, static entry => !entry.Id.IsNull);
         }
 
-        return await DispatchBatchAsync(
+        return await DispatchAsync(
             dispatcher,
+            slots,
             claimed,
             consumerName,
             entry =>
@@ -487,44 +660,35 @@ internal abstract class RedisSubscriberService : BackgroundService
                     : 1;
                 return Math.Max(1, priorDeliveries + 1);
             },
+            takenAt,
             cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>What a dispatched batch came to: the entries that counted as progress, and whether the flow engine handed one back because the host is stopping.</summary>
-    private readonly record struct BatchResult(int Processed, bool HandedBack);
-
-    private async Task<BatchResult> DispatchBatchAsync(
+    /// <summary>
+    /// Puts a batch into the early-ACK queue, entry by entry, and returns how many entries counted as progress.
+    /// Settling one can take a while when Redis is away, and until then the rest of the batch is refreshed too.
+    /// </summary>
+    private async Task<int> DispatchBatchAsync(
         RedisMessageDispatcher dispatcher,
         StreamEntry[] entries,
         RedisValue consumerName,
         Func<StreamEntry, int> attemptFor,
+        long takenAt,
         CancellationToken stoppingToken)
     {
         if (entries.Length == 0)
-            return default;
+            return 0;
 
-        // The batch is dispatched serially, and XREADGROUP/XCLAIM stamped every entry's idle
-        // clock at read time — so a slow handler lets the idle time of the later (still
-        // unprocessed) entries cross PendingMessageMinIdleTime, where a sibling's pending-claim
-        // scan steals and re-runs them concurrently, bumping their PEL delivery count toward the
-        // dead-letter cap on work that never once failed. While the batch is in flight, a
-        // heartbeat claims the unprocessed entries back to this consumer with XCLAIM JUSTID,
-        // which resets idle WITHOUT bumping the delivery count. The heartbeat is NOT tied to the
-        // stop token: a handler takes no token, so it outlives the stop signal, and cancelling its
-        // idle reset there let PendingMessageMinIdleTime lapse under the live handler on every
-        // rolling deploy — a peer's pending claim took the entry and ran it a second time while it
-        // was still executing here. It ends only when this loop has let go of the batch.
         var progress = new BatchProgress();
-        using var renewalCancellation = new CancellationTokenSource();
-        var renewalTask = RenewClaimLoopAsync(entries, consumerName, progress, stoppingToken, renewalCancellation.Token);
+        using var released = new CancellationTokenSource();
+        var heartbeat = KeepFromOthersAsync(() => StillHeld(entries, progress, stoppingToken), consumerName, takenAt, released.Token);
         var processed = 0;
         var handedBack = false;
         try
         {
             foreach (var entry in entries)
             {
-                // Stopping: do not start what has not started. The rest of the batch used to run
-                // on, handler after handler, past the stop signal; left unstarted it stays pending
+                // Stopping: do not start what has not started. Left unstarted it stays pending
                 // (Redis has no NAK), its idle clock no longer reset, for a peer to reclaim. A
                 // hand-back from the flow engine — here, or in an early-ACK worker — is the same
                 // signal, arriving before the token, and so is the worker's intake gate closing at
@@ -534,7 +698,7 @@ internal abstract class RedisSubscriberService : BackgroundService
 
                 try
                 {
-                    switch (await DispatchEntryAsync(dispatcher, entry, attemptFor(entry), stoppingToken).ConfigureAwait(false))
+                    switch (await DispatchEntryAsync(dispatcher, Parse(entry, attemptFor(entry)), stoppingToken).ConfigureAwait(false))
                     {
                         case RedisDispatchOutcome.Processed:
                             processed++;
@@ -555,72 +719,109 @@ internal abstract class RedisSubscriberService : BackgroundService
         }
         finally
         {
-            renewalCancellation.Cancel();
-            await renewalTask.ConfigureAwait(false);
+            released.Cancel();
+            await heartbeat.ConfigureAwait(false);
         }
 
-        return new BatchResult(processed, handedBack);
+        return processed;
     }
 
-    private async Task RenewClaimLoopAsync(
-        StreamEntry[] entries,
-        RedisValue consumerName,
-        BatchProgress progress,
-        CancellationToken stoppingToken,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// The entries of a batch from the first unsettled one on: the one the loop is inside plus everything still
+    /// waiting its turn. Once stopping, by the token or by the worker's intake gate, only the first of them: the
+    /// rest will not start here, so its idle clock is left to run for a peer's reclaim.
+    /// </summary>
+    private RedisValue[] StillHeld(StreamEntry[] entries, BatchProgress progress, CancellationToken stoppingToken)
     {
-        // ~PendingMessageMinIdleTime/3: two chances to land an idle reset inside every reclaim
-        // window even when one sweep is delayed by a slow round trip.
-        var interval = TimeSpan.FromMilliseconds(Math.Max(1, SubscriberOptions.PendingMessageMinIdleTime.TotalMilliseconds / 3));
+        var settled = progress.SettledCount;
+        var end = stoppingToken.IsCancellationRequested || IntakeClosed ? Math.Min(settled + 1, entries.Length) : entries.Length;
+        var held = new RedisValue[Math.Max(0, end - settled)];
+        for (var i = 0; i < held.Length; i++)
+            held[i] = entries[settled + i].Id;
+
+        return held;
+    }
+
+    /// <summary>
+    /// Keeps the entries that <paramref name="held"/> names from being taken by others for as long as they are in
+    /// hand here: a pending entry that has been idle for PendingMessageMinIdleTime is anybody's, and would be run
+    /// a second time beside itself and counted as another attempt. XCLAIM JUSTID with no minimum idle time starts
+    /// the idle clock afresh and counts nothing. The races are harmless: an entry ACKed meanwhile has left the
+    /// PEL, and the claim skips it.
+    /// <para>
+    /// A beat every third of that time leaves room for two that fail. A failed one is repeated soon, and neither
+    /// an attempt nor the pause after it may use up what is left (<see cref="HoldRenewalPace"/>). The heartbeat
+    /// is not tied to the stop: a handler outlives the stop signal, and so must the hold on its entry. It ends with
+    /// <paramref name="released"/> or once nothing is held any more, and never throws.
+    /// </para>
+    /// <para>
+    /// For a single entry <paramref name="inHand"/> says when a beat is due ahead of time, and what its count is.
+    /// </para>
+    /// </summary>
+    private async Task KeepFromOthersAsync(
+        Func<RedisValue[]> held,
+        RedisValue consumerName,
+        long takenAt,
+        CancellationToken released,
+        RedisEntryInHand? inHand = null)
+    {
+        var freeForOthersAfter = SubscriberOptions.PendingMessageMinIdleTime;
+        var interval = TimeSpan.FromMilliseconds(Math.Max(1, freeForOthersAfter.TotalMilliseconds / 3));
+
+        // Before the command that started the idle clock: its reply may have been long on its way.
+        var idleSince = takenAt;
+        var wait = interval - Clock.GetElapsedTime(takenAt);
+        var failures = 0;
         try
         {
             while (true)
             {
-                await Task.Delay(interval, cancellationToken).ConfigureAwait(false);
-
-                // Claim from the first unsettled entry onward: that covers the entry currently in
-                // the handler plus everything still waiting its turn. minIdle 0 resets the idle
-                // clock unconditionally, and the races are harmless — an entry ACKed while this
-                // sweep is in flight has left the PEL (the claim simply skips it), and a failed
-                // entry is settled before MarkSettled runs, so its post-failure idle countdown is
-                // never stretched. Once stopping — the token, or the worker's intake gate — only the
-                // entry in the handler is kept: the rest will not start here, so its idle clock is
-                // left to run for a peer's reclaim.
-                var settled = progress.SettledCount;
-                if (settled >= entries.Length)
+                wait = wait > TimeSpan.Zero ? wait : TimeSpan.Zero;
+                await (inHand is null ? Task.Delay(wait, Clock, released) : inHand.UntilDueAsync(wait, released)).ConfigureAwait(false);
+                var ids = held();
+                if (ids.Length == 0)
                     return;
 
-                var end = stoppingToken.IsCancellationRequested || IntakeClosed ? settled + 1 : entries.Length;
-                var remaining = new RedisValue[end - settled];
-                for (var i = settled; i < end; i++)
-                    remaining[i - settled] = entries[i].Id;
-
+                var beatAt = Clock.GetTimestamp();
                 try
                 {
-                    await _database.StreamClaimIdsOnlyAsync(
-                        Stream,
-                        ConsumerGroup,
-                        consumerName,
-                        minIdleTimeInMilliseconds: 0,
-                        remaining,
-                        cancellationToken).ConfigureAwait(false);
+                    await BoundedCall.RunAsync(
+                        givenUp => inHand is null ? ClaimIdsOnlyAsync(ids, consumerName, count: null, givenUp) : inHand.RefreshAsync(givenUp),
+                        HoldRenewalPace.AttemptLimit(interval, Left()),
+                        "Refreshing the idle time of a Redis entry",
+                        released,
+                        Clock).ConfigureAwait(false);
+                    idleSince = beatAt;
+                    failures = 0;
+                    wait = interval;
+                    Volatile.Write(ref _heartbeatFailing, 0);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (!released.IsCancellationRequested)
                 {
-                    // SafeLog: a throwing logging provider ended this heartbeat mid-batch (a peer
-                    // then reclaimed the queued entries) and failed the attempt at its join.
-                    SafeLog.Try((Logger, Error: ex, Count: remaining.Length, Stream), static s => s.Logger.LogWarning(
+                    failures++;
+
+                    // Once the hold is over by this clock, the entry belongs to whoever is first after the outage.
+                    var left = Left();
+                    wait = left > TimeSpan.Zero
+                        ? HoldRenewalPace.RetryDelay(failures, interval, left)
+                        : HoldRenewalPace.RetryDelay(1, interval, left: null);
+                    var level = failures == 1 && Interlocked.Exchange(ref _heartbeatFailing, 1) == 0 ? LogLevel.Warning : LogLevel.Debug;
+                    SafeLog.Try((Logger, Level: level, Error: ex, Count: ids.Length, Stream, Wait: wait), static s => s.Logger.Log(
+                        s.Level,
                         s.Error,
-                        "Failed to refresh the pending idle time of {EntryCount} Redis entries on {Stream}; a sibling may reclaim them while they are still queued here (at-least-once preserved).",
+                        "Failed to refresh the pending idle time of {EntryCount} Redis entries on {Stream}; trying again in {RetryDelay}. If it does not get through in time, a sibling may reclaim them while they are still in hand here (at-least-once preserved).",
                         s.Count,
-                        s.Stream.ToString()));
+                        s.Stream.ToString(),
+                        s.Wait));
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception) when (released.IsCancellationRequested)
         {
-            // The dispatch loop let go of the batch.
+            // Settled, or left for others.
         }
+
+        TimeSpan Left() => freeForOthersAfter - Clock.GetElapsedTime(idleSince);
     }
 
     private sealed class BatchProgress
@@ -687,11 +888,11 @@ internal abstract class RedisSubscriberService : BackgroundService
     /// <summary>
     /// <c>{machine}-{pid}-{guid}</c> within <see cref="MaxGeneratedConsumerNameLength"/>, with the
     /// MACHINE NAME giving up the characters. The process id and the GUID are the only parts that
-    /// make the name unique, and they sit at the end: the old head-keeping cut
-    /// (<c>name[..64]</c>) removed them first, so a 63-character host name — a Kubernetes pod
-    /// name, or any host at Linux's HOST_NAME_MAX — left every process on that host with the SAME
-    /// consumer identity. Consumers that share a name share one pending-entry list inside the
-    /// group: each could claim and acknowledge entries the other was still handling. The suffix is
+    /// make the name unique, and they sit at the end. A cut that keeps the head
+    /// (<c>name[..64]</c>) would remove them first: with a 63-character host name — a Kubernetes
+    /// pod name, or any host at Linux's HOST_NAME_MAX — every process on that host would have the
+    /// SAME consumer identity. Consumers that share a name share one pending-entry list inside the
+    /// group: each could claim and acknowledge entries the other is still handling. The suffix is
     /// at most 44 characters, so the machine name always keeps at least 20.
     /// </summary>
     internal static string ComposeGeneratedConsumerName(string machineName, int processId, Guid instance)
@@ -741,6 +942,9 @@ internal sealed class RedisWorkerSubscriber : RedisSubscriberService
 
     /// <inheritdoc />
     protected override bool IntakeClosed => _intake.IsClosed;
+
+    /// <inheritdoc />
+    protected override CancellationToken HostStopping => _intake.HostStopping;
 
     /// <summary>Handles the delivered message.</summary>
     protected override Task HandleMessageAsync(RedisStreamDelivery delivery, CancellationToken cancellationToken)

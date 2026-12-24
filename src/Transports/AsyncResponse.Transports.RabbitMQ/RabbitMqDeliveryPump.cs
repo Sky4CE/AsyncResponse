@@ -4,9 +4,9 @@ using System.Threading.Channels;
 namespace AsyncResponse.Transports.RabbitMQ;
 
 /// <summary>
-/// Runs one consumer's deliveries one at a time, in arrival order, outside the client's dispatch
-/// loop. RabbitMQ.Client tells a consumer everything on that one loop, in order: a handler running
-/// on it holds back the broker's cancel of the consumer until every delivery buffered ahead of the
+/// Hands one consumer's deliveries to its handler, in arrival order, outside the client's dispatch loop: the next one when
+/// the handler's task has completed. RabbitMQ.Client tells a consumer everything on that one loop, in order: a handler
+/// running on it holds back the broker's cancel of the consumer until every delivery buffered ahead of the
 /// notice has run, also when the broker has already given those jobs to another consumer (a quorum
 /// queue's <c>consumer_timeout</c> on RabbitMQ 4.3 and later). The client's own close and dispose
 /// wait for that loop too.
@@ -18,7 +18,7 @@ namespace AsyncResponse.Transports.RabbitMQ;
 internal sealed class RabbitMqDeliveryPump
 {
     /// <summary>Not single-reader: a stop takes what still waits behind a handler it cannot wait for (<see cref="TakeWaiting"/>).</summary>
-    private readonly Channel<QueuedDelivery> _queue = Channel.CreateUnbounded<QueuedDelivery>();
+    private readonly Channel<RabbitMqDelivery> _queue = Channel.CreateUnbounded<RabbitMqDelivery>();
     private readonly Func<RabbitMqDelivery, Task> _handler;
 
     /// <summary>Never disposed: deliveries keep its token, and without a timer it holds nothing to release.</summary>
@@ -26,11 +26,11 @@ internal sealed class RabbitMqDeliveryPump
 
     private volatile bool _holdsOnlyCopies;
 
-    /// <summary>When the delivery now being handled arrived, as a <see cref="Stopwatch"/> timestamp; 0 while none is.</summary>
-    private long _handledArrivedAt;
+    /// <summary>The deliveries the handler has been given and nobody has settled. Locked for every access, to <see cref="_setAside"/> as well.</summary>
+    private readonly HashSet<RabbitMqDelivery> _unsettled = new(ReferenceEqualityComparer.Instance);
 
-    /// <summary>The deliveries set aside (<see cref="TrySetAside"/>). Locked for every access.</summary>
-    private readonly List<QueuedDelivery> _setAside = [];
+    /// <summary>Those of them that are set aside (<see cref="TrySetAside"/>).</summary>
+    private readonly HashSet<RabbitMqDelivery> _setAside = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>Starts the pump for <paramref name="handler"/>.</summary>
     public RabbitMqDeliveryPump(Func<RabbitMqDelivery, Task> handler)
@@ -39,31 +39,44 @@ internal sealed class RabbitMqDeliveryPump
         Completion = Task.Run(RunAsync);
     }
 
-    /// <summary>Completes once the consumer is over and none of its handlers runs any more. Never faults.</summary>
+    /// <summary>
+    /// Completes once the consumer is over and the handler has been given everything it had received. Of a handler that
+    /// settles after its task has completed (<see cref="Keep"/>) some deliveries may go on. Never faults.
+    /// </summary>
     public Task Completion { get; }
 
     /// <summary>Cancelled once the broker has taken the consumer's unacknowledged deliveries back.</summary>
     public CancellationToken Revoked => _revoked.Token;
 
     /// <summary>
-    /// How long the oldest of this consumer's unacknowledged deliveries has been here: the one being handled, or one
-    /// set aside before it. Zero while there is none.
+    /// How long the oldest of this consumer's unacknowledged deliveries has been here, whether its handler runs, waits, or
+    /// has set it aside. Zero while there is none.
     /// </summary>
     public TimeSpan HeldFor
     {
         get
         {
-            var oldest = Volatile.Read(ref _handledArrivedAt);
-            lock (_setAside)
+            long oldest = 0;
+            lock (_unsettled)
             {
-                foreach (var waiting in _setAside)
+                foreach (var delivery in _unsettled)
                 {
-                    if (oldest == 0 || waiting.ArrivedAt < oldest)
-                        oldest = waiting.ArrivedAt;
+                    if (oldest == 0 || delivery.ArrivedAt < oldest)
+                        oldest = delivery.ArrivedAt;
                 }
             }
 
             return oldest == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(oldest);
+        }
+    }
+
+    /// <summary>How many deliveries the handler has been given and nobody has settled: each holds one of the consumer's prefetch count.</summary>
+    public int Unsettled
+    {
+        get
+        {
+            lock (_unsettled)
+                return _unsettled.Count;
         }
     }
 
@@ -73,7 +86,11 @@ internal sealed class RabbitMqDeliveryPump
     /// dropped: it stays unacknowledged, and the channel close requeues it.
     /// </summary>
     public void Enqueue(RabbitMqDelivery delivery)
-        => _queue.Writer.TryWrite(new QueuedDelivery(delivery, ExecutionContext.Capture(), Stopwatch.GetTimestamp()));
+    {
+        delivery.ArrivedAt = Stopwatch.GetTimestamp();
+        delivery.Context = ExecutionContext.Capture();
+        _queue.Writer.TryWrite(delivery);
+    }
 
     /// <summary>
     /// This process cancelled the consumer. What it received is still this process's to handle, so
@@ -88,13 +105,13 @@ internal sealed class RabbitMqDeliveryPump
     /// </summary>
     public void CompleteWithOnlyCopies()
     {
-        lock (_setAside)
+        lock (_unsettled)
         {
             _holdsOnlyCopies = true;
 
             // Those set aside come up now, while there is still something that hands them on.
-            foreach (var waiting in _setAside)
-                _queue.Writer.TryWrite(waiting);
+            foreach (var delivery in _setAside)
+                _queue.Writer.TryWrite(delivery);
             _setAside.Clear();
             _queue.Writer.TryComplete();
         }
@@ -104,6 +121,19 @@ internal sealed class RabbitMqDeliveryPump
     public bool HoldsOnlyCopies => _holdsOnlyCopies;
 
     /// <summary>
+    /// For a handler whose task completes before it has settled <paramref name="delivery"/>, because the next one may run
+    /// beside it: the delivery counts as held until <see cref="Release"/>. Called before the handler first awaits.
+    /// </summary>
+    public void Keep(RabbitMqDelivery delivery) => delivery.IsKept = true;
+
+    /// <summary>The delivery has been settled, or left to the broker.</summary>
+    public void Release(RabbitMqDelivery delivery)
+    {
+        lock (_unsettled)
+            _unsettled.Remove(delivery);
+    }
+
+    /// <summary>
     /// Sets the delivery being handled aside: it stays unacknowledged, the consumer goes on with the others, and it is
     /// handled once more, behind those that have arrived meanwhile, when <paramref name="until"/> has ended. It is not
     /// if the consumer has ended before: then the broker hands it to somebody else. Returns <c>false</c>, and does
@@ -111,27 +141,26 @@ internal sealed class RabbitMqDeliveryPump
     /// </summary>
     public bool TrySetAside(RabbitMqDelivery delivery, Task until)
     {
-        var arrivedAt = Volatile.Read(ref _handledArrivedAt);
-        var waiting = new QueuedDelivery(delivery, ExecutionContext.Capture(), arrivedAt == 0 ? Stopwatch.GetTimestamp() : arrivedAt);
-        lock (_setAside)
+        lock (_unsettled)
         {
             if (_holdsOnlyCopies)
                 return false;
 
-            _setAside.Add(waiting);
+            _setAside.Add(delivery);
         }
 
-        _ = TakeUpAgainAsync(waiting, until);
+        delivery.IsKept = true;
+        _ = TakeUpAgainAsync(delivery, until);
         return true;
     }
 
-    private async Task TakeUpAgainAsync(QueuedDelivery waiting, Task until)
+    private async Task TakeUpAgainAsync(RabbitMqDelivery delivery, Task until)
     {
         await until.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        lock (_setAside)
+        lock (_unsettled)
         {
-            if (_setAside.Remove(waiting))
-                _queue.Writer.TryWrite(waiting);
+            if (_setAside.Remove(delivery))
+                _queue.Writer.TryWrite(delivery);
         }
     }
 
@@ -139,8 +168,8 @@ internal sealed class RabbitMqDeliveryPump
     public List<RabbitMqDelivery> TakeWaiting()
     {
         var waiting = new List<RabbitMqDelivery>();
-        while (_queue.Reader.TryRead(out var queued))
-            waiting.Add(queued.Delivery);
+        while (_queue.Reader.TryRead(out var delivery))
+            waiting.Add(delivery);
         return waiting;
     }
 
@@ -151,11 +180,13 @@ internal sealed class RabbitMqDeliveryPump
     /// </summary>
     public void Revoke()
     {
-        lock (_setAside)
+        lock (_unsettled)
         {
             if (_holdsOnlyCopies)
                 return;
 
+            foreach (var delivery in _setAside)
+                _unsettled.Remove(delivery);
             _setAside.Clear();
         }
 
@@ -177,12 +208,15 @@ internal sealed class RabbitMqDeliveryPump
 
     private async Task RunAsync()
     {
-        await foreach (var queued in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
+        await foreach (var delivery in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            Volatile.Write(ref _handledArrivedAt, queued.ArrivedAt);
+            delivery.IsKept = false;
+            lock (_unsettled)
+                _unsettled.Add(delivery);
+
             try
             {
-                await InvokeAsync(queued).ConfigureAwait(false);
+                await InvokeAsync(delivery).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -191,19 +225,18 @@ internal sealed class RabbitMqDeliveryPump
                 // unacknowledged, unhandled, for as long as the channel lives.
             }
 
-            Volatile.Write(ref _handledArrivedAt, 0);
+            if (!delivery.IsKept)
+                Release(delivery);
         }
     }
 
-    private Task InvokeAsync(QueuedDelivery queued)
+    private Task InvokeAsync(RabbitMqDelivery delivery)
     {
-        if (queued.Context is null)
-            return _handler(queued.Delivery);
+        if (delivery.Context is null)
+            return _handler(delivery);
 
         Task? running = null;
-        ExecutionContext.Run(queued.Context, _ => running = _handler(queued.Delivery), null);
+        ExecutionContext.Run(delivery.Context, _ => running = _handler(delivery), null);
         return running!;
     }
-
-    private readonly record struct QueuedDelivery(RabbitMqDelivery Delivery, ExecutionContext? Context, long ArrivedAt);
 }

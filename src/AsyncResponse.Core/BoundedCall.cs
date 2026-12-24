@@ -17,7 +17,10 @@ internal static class BoundedCall
     /// Runs <paramref name="call"/> and gives up on it after <paramref name="limit"/> with a
     /// <see cref="TimeoutException"/>.
     /// <para>
-    /// The token handed to the call trips at the limit, and with <paramref name="cancellationToken"/>.
+    /// The token handed to the call trips at the limit, and with <paramref name="cancellationToken"/>, but always on a
+    /// pool thread. A client may work on a cancellation inside the callback: Npgsql opens a second connection there and
+    /// waits for it, for up to twice its connection timeout while the server is away. The thread that trips the caller's
+    /// token may be the one on which the host stops its services.
     /// The wait does not depend on the client honouring it: a call that goes on regardless is left
     /// behind, and what it ends with is observed and dropped. So the outcome of a call that lapsed is
     /// unknown — the message may have been published, the row written — and the call must own
@@ -38,7 +41,8 @@ internal static class BoundedCall
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var bound = new CancellationTokenSource();
+        var relay = cancellationToken.UnsafeRegister(static source => _ = TripAsync((CancellationTokenSource)source!), bound);
         Task<T> pending;
         try
         {
@@ -46,6 +50,7 @@ internal static class BoundedCall
         }
         catch
         {
+            relay.Dispose();
             bound.Dispose();
             throw;
         }
@@ -74,6 +79,7 @@ internal static class BoundedCall
         }
         finally
         {
+            relay.Dispose();
             if (settled || pending.IsCompleted)
                 bound.Dispose();
             else
@@ -99,24 +105,28 @@ internal static class BoundedCall
             cancellationToken,
             clock).ConfigureAwait(false);
 
-    /// <summary>
-    /// Tells an abandoned call to stop and observes how it ends. Never awaited: a client may run its
-    /// cancellation callbacks synchronously and block in them (Npgsql opens a second connection
-    /// there), which is why the token is not simply tripped on the caller's thread.
-    /// </summary>
+    /// <summary>Tells an abandoned call to stop and observes how it ends. Never awaited.</summary>
     private static async Task LeaveBehindAsync(Task pending, CancellationTokenSource bound)
+    {
+        await TripAsync(bound).ConfigureAwait(false);
+        await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        bound.Dispose();
+    }
+
+    /// <summary>
+    /// Trips <paramref name="source"/> on a pool thread, where the callbacks of a client library may block. What they
+    /// throw is dropped: the call they belong to is given up either way.
+    /// </summary>
+    internal static async Task TripAsync(CancellationTokenSource source)
     {
         try
         {
-            await bound.CancelAsync().ConfigureAwait(false);
+            await source.CancelAsync().ConfigureAwait(false);
         }
-        catch
+        catch (Exception)
         {
-            // A callback of the client library threw. The call is abandoned either way.
+            // See above. Or the call has just ended, and its source is disposed.
         }
-
-        await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        bound.Dispose();
     }
 
     private static string Describe(TimeSpan limit)

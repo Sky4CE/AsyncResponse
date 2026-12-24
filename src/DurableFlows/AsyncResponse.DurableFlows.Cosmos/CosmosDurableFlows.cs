@@ -103,8 +103,7 @@ public sealed class CosmosDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     /// </list>
     /// The same check runs when the host starts, where a refusal fails the start.
     /// Set it only for the Cosmos DB emulator (whose account default is Eventual) and for tests.
-    /// With it set the store provisions as it did before the refusal existed, without the
-    /// guarantees above. Default: <c>false</c>.
+    /// With it set the store runs without the guarantees above. Default: <c>false</c>.
     /// </summary>
     public bool AllowUnsafeAccountConfiguration { get; set; }
 
@@ -207,10 +206,10 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             // different process never received the writer's session token, so its read may be
             // served by a replica that has not applied the create yet (a plain 404, sub-status 0
             // — 1002 only answers a token the replica cannot satisfy) or by one still holding an
-            // older version whose expiry has since been extended. Inside that replication lag a
-            // live run's only wake-up was acknowledged as "no state". The write path answers
-            // authoritatively, and its 412 brings this client's session token up to the write
-            // region's, so the re-read below is current.
+            // older version whose expiry has since been extended. Inside that replication lag, a
+            // read alone would get a live run's only wake-up acknowledged as "no state". The
+            // write path answers authoritatively, and its 412 brings this client's session token
+            // up to the write region's, so the re-read below is current.
             for (var attempt = 0; ; attempt++)
             {
                 if (!await ExistsOnWritePathAsync(container, flowId, cancellationToken).ConfigureAwait(false))
@@ -242,10 +241,9 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         }
 
         // The document exists, so a missing required field is an unreadable ledger, not an
-        // absent one. Reporting it as absent let the executor ack the only wake-up of a run that
-        // is still sitting in the container — which is what a document without its expiry did:
-        // the field read back as DateTime.MinValue, and MinValue is "long expired". Only a
-        // well-formed, elapsed expiry reads as absent.
+        // absent one. Reported as absent, it would have the executor acknowledge the only
+        // wake-up of a run that is still sitting in the container. Only a well-formed, elapsed
+        // expiry reads as absent.
         if (document.ExpiresAtUtc is not { } expiresAtUtc)
             throw new FlowStateUnreadableException(flowId, "its stored document has no expiry");
 
@@ -323,9 +321,8 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     };
 
     /// <summary>
-    /// Provisioning's check that the account and the client can honour the store's contract,
-    /// made once and whatever the logging configuration. Two things are established, both from the
-    /// account's own properties:
+    /// Provisioning's check that the account and the client can honour the store's contract. Two
+    /// things are established, both from the account's own properties:
     /// <list type="bullet">
     /// <item>reads run at Session or Strong consistency (the level and the client's read strategy
     /// <see cref="ReadsAreSessionConsistentAsync"/> decides on). Below Session a read carries no
@@ -334,20 +331,18 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// older than the last acknowledged write (missing the breadcrumb a response matches, or still
     /// Suspended), and a ledger its server ttl hides fails as unreadable instead of reading as
     /// absent;</item>
-    /// <item>the account has one write region. With several there is no single authoritative
-    /// write path: two regions can each accept the same ETag-fenced lease write, and the account
+    /// <item>the account has one write region. With several there is no single authoritative write
+    /// path: two regions can each accept the same ETag-fenced lease write, and the account
     /// resolves them last-writer-wins after both workers have run.</item>
     /// </list>
     /// A configuration that fails either — or an account that cannot be read, which establishes
-    /// neither — is REFUSED: the store's first operation throws, and so does every later one until
-    /// the configuration is fixed (provisioning is not latched by a refusal, so each operation
-    /// reads the account again). The host start asks the same question first
-    /// (<see cref="IFlowStateStoreStartupProbe"/>). It used to be a warning, and
-    /// only when the store had a logger with warnings enabled; with none, the check was skipped
-    /// and the store served a stronger contract than the account could deliver.
-    /// <see cref="CosmosDurableFlowOptions.AllowUnsafeAccountConfiguration"/> keeps that old
-    /// behaviour for the emulator (its account default is Eventual, and a client override can only
-    /// weaken an account's level) and for tests: a warning, best effort.
+    /// neither — is REFUSED, because the store would promise more than the account can deliver.
+    /// The first operation throws, and so does every later one until the configuration is fixed
+    /// (provisioning is not latched by a refusal, so each operation reads the account again). The
+    /// host start asks the same question first (<see cref="IFlowStateStoreStartupProbe"/>). With
+    /// <see cref="CosmosDurableFlowOptions.AllowUnsafeAccountConfiguration"/> it is a warning
+    /// only, best effort: for the emulator (its account default is Eventual, and a client override
+    /// can only weaken an account's level) and for tests.
     /// </summary>
     private async Task EnsureAccountConfigurationAsync(CancellationToken cancellationToken)
     {
@@ -356,28 +351,38 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     }
 
     /// <summary>
-    /// The host-start half of <see cref="EnsureAccountConfigurationAsync"/>. The flow starter
-    /// publishes first and tolerates store faults after the publish, so on an account the store
-    /// refuses every start was still accepted, and its job then failed in the workers until it
-    /// dead-lettered: the refusal reached no one who was deploying. Asked at host start, it fails
-    /// the start. Only the refusal does — an account that cannot be read within
-    /// <see cref="StartupProbeBudget"/> is logged and left to the store's first operation, so an
-    /// unreachable Cosmos DB never keeps a host from starting.
+    /// The host-start half of <see cref="ProvisionAsync"/>'s refusals: the account, the container and the
+    /// client's serializer. The flow starter publishes first and tolerates store faults after the publish, so
+    /// a refusal that only the first operation raises lets every start be accepted, and its job fail in the
+    /// workers until it is dead-lettered. Asked here, it fails the start, where a deploy sees it.
+    /// <para>
+    /// It only reads: a missing database or container is created at first use. And only a refusal throws; an
+    /// account or container that cannot be read within <see cref="StartupProbeBudget"/> is logged and verified
+    /// by the store's first operation instead, so an unreachable Cosmos DB never keeps a host from starting.
+    /// </para>
     /// </summary>
     async Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
     {
+        // Asks nobody, so what it throws is no outage.
+        ValidateHostSerializer();
+
         string? refusal;
         try
         {
-            refusal = await FindAccountDefectAsync(cancellationToken)
-                .WaitAsync(StartupProbeBudget, cancellationToken)
-                .ConfigureAwait(false);
+            refusal = await BoundedCall.RunAsync<string?>(
+                async token => await FindAccountDefectAsync(token).ConfigureAwait(false)
+                    ?? FindContainerDefect(await ReadContainerAsync(token).ConfigureAwait(false)),
+                StartupProbeBudget,
+                "The read of the Cosmos DB account and the durable-flow container",
+                cancellationToken,
+                Clock).ConfigureAwait(false);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            SafeLog.Try(() => _logger?.LogWarning(
-                ex,
-                "The Cosmos DB durable-flow store could not read its account while the host started; the account configuration is verified by the store's first operation instead."));
+            SafeLog.Try((Logger: _logger, Error: ex, Container: _options.ContainerName), static state => state.Logger?.LogWarning(
+                state.Error,
+                "The Cosmos DB durable-flow store could not check its account and its container '{Container}' while the host started; both are verified by the store's first operation instead.",
+                state.Container));
             return;
         }
 
@@ -385,7 +390,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             throw new InvalidOperationException(refusal);
     }
 
-    /// <summary>Longest the host start waits for the account read before leaving the check to the first operation.</summary>
+    /// <summary>Longest the host start waits for the account and the container before leaving them to the first operation.</summary>
     internal static readonly TimeSpan StartupProbeBudget = TimeSpan.FromSeconds(10);
 
     /// <summary>
@@ -477,7 +482,11 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         $"{nameof(CosmosDurableFlowOptions)}.{nameof(CosmosDurableFlowOptions.AllowUnsafeAccountConfiguration)} turns this refusal into a " +
         "warning; it is meant for the Cosmos DB emulator and for tests, and leaves the store without the guarantee it names.";
 
-    private static async Task<CosmosFlowStateDocument?> ReadDocumentAsync(Container container, string flowId, CancellationToken cancellationToken)
+    /// <summary>The read of a load. A throttled one is waited out: given up, it costs the wake-up a delivery attempt.</summary>
+    private Task<CosmosFlowStateDocument?> ReadDocumentAsync(Container container, string flowId, CancellationToken cancellationToken)
+        => RideOutRefusalsAsync(() => ReadDocumentOnceAsync(container, flowId, cancellationToken), cancellationToken);
+
+    private static async Task<CosmosFlowStateDocument?> ReadDocumentOnceAsync(Container container, string flowId, CancellationToken cancellationToken)
     {
         try
         {
@@ -493,23 +502,23 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             // for conditions where the ledger still exists — 1002 ReadSessionNotAvailable (the
             // replicas in reach are behind the session token this client already holds, surfaced
             // once the SDK's session retries exhaust) and 1003/1004 (container/database
-            // recreated). Mapping those to null silently dropped a live run's only wake-up;
-            // letting them throw routes the delivery through retry/dead-letter instead. Sub-status
-            // 0 is still only what one replica says, which is why LoadAsync confirms it on the
-            // write path. (DynamoDB pins this contract point with ConsistentRead and MongoDB with
-            // primary reads; Cosmos cannot strengthen a read per request.)
+            // recreated). Read as null, those would silently drop a live run's only wake-up;
+            // thrown, they route the delivery through retry/dead-letter. Sub-status 0 is still
+            // only what one replica says, which is why LoadAsync confirms it on the write path.
+            // (DynamoDB pins this contract point with ConsistentRead and MongoDB with primary
+            // reads; Cosmos cannot strengthen a read per request.)
             return null;
         }
     }
 
     /// <summary>
-    /// Normalizes the document's instants to <see cref="DateTimeKind.Utc"/> once, as it is read,
-    /// so every comparison below is against the same instant <see cref="DateTime.UtcNow"/> names.
+    /// Normalizes the document's instants to <see cref="DateTimeKind.Utc"/> once, as it is read, so
+    /// every comparison below is against the same instant <see cref="DateTime.UtcNow"/> names.
     /// <see cref="DateTime"/> comparison ignores <see cref="DateTime.Kind"/>: a host serializer set
     /// to local time zone handling (Newtonsoft <c>DateTimeZoneHandling.Local</c>) hands back
-    /// <see cref="DateTimeKind.Local"/> values carrying LOCAL ticks, and on a UTC−5 host a live
-    /// 60-second lease compared as five hours expired — a second worker acquired it and ran the
-    /// same flow while its holder's renewals kept failing.
+    /// <see cref="DateTimeKind.Local"/> values carrying LOCAL ticks. On a UTC−5 host a live
+    /// 60-second lease would compare as five hours expired, and a second worker would acquire it
+    /// and run the same flow while its holder's renewals keep failing.
     /// </summary>
     private static CosmosFlowStateDocument AsUtc(CosmosFlowStateDocument document)
     {
@@ -533,7 +542,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "Cosmos DB");
         var revision = state.Revision;
         var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
-        return await RideOutMissingPrimaryAsync(
+        return await RideOutRefusalsAsync(
             () => CreateLedgerAsync(container, flowId, stateJson, revision, ttl, cancellationToken),
             cancellationToken).ConfigureAwait(false);
     }
@@ -626,7 +635,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         var revision = state.Revision;
         var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
         var sent = new StrongBox<bool>();
-        return await RideOutMissingPrimaryAsync(
+        return await RideOutRefusalsAsync(
             () => ReplaceLedgerAsync(container, flowId, stateJson, revision, expectedRevision, ttl, leaseId, sent, cancellationToken),
             cancellationToken).ConfigureAwait(false);
     }
@@ -662,8 +671,8 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 if (!(document.ExpiresAtUtc > now) || document.Revision != expectedRevision)
                     return false;
                 // Positive form (SQL-sibling parity: `lease_id = @lease_id AND lease_expires_at_utc > now()`
-                // is false for NULL). The negated `LeaseExpiresAtUtc <= now` was ALSO false for a
-                // null deadline, so a document with a lease id and no expiry passed the fence.
+                // is false for NULL). The negated `LeaseExpiresAtUtc <= now` is ALSO false for a null
+                // deadline, so it would let a document with a lease id and no expiry pass the fence.
                 if (leaseId is not null && !(document.LeaseId == leaseId && document.LeaseExpiresAtUtc > now))
                     return false;
                 if (attempt == MaxCheckpointAttempts)
@@ -688,9 +697,9 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             {
                 // Sub-status 0 only (LoadAsync's discriminator, for the same reason): a 404/1002
                 // ReadSessionNotAvailable from a lagging replica names a ledger that still exists.
-                // Reporting it as "gone" made the lease mark itself lost, the delivery redeliver,
-                // and the step's already-performed side effect run a second time. Letting the
-                // other sub-statuses throw routes the delivery through retry instead.
+                // Reported as "gone", it would make the lease mark itself lost and the delivery
+                // redeliver, and the step's already-performed side effect would run a second time.
+                // Letting the other sub-statuses throw routes the delivery through retry instead.
                 return false;
             }
             catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed)
@@ -713,9 +722,9 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// Whether the document found after a refused replace is what that replace sent. In gateway mode
     /// the SDK sends a write again after a dropped connection, without knowing whether the service had
     /// applied it, and the copy of an applied one meets the ETag its first copy moved. Taken for
-    /// another writer's ledger, that ended the execution, and after the checkpoint that marks a step as
-    /// waiting that meant before the step's request was sent: the next execution waited the whole step
-    /// timeout for an answer nobody had been asked for.
+    /// another writer's ledger, that would end the execution. After the checkpoint that marks a step as
+    /// waiting, the step's request is not sent yet, and the next execution would wait the whole step
+    /// timeout for an answer nobody was asked for.
     /// <para>
     /// The JSON carries the revision and the time stamp of its own write, so an equal one is this
     /// write. The lease has to be this execution's still: once another worker holds it, that worker
@@ -728,62 +737,77 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
            && (leaseId is null || document.LeaseId == leaseId);
 
     /// <summary>
-    /// Runs one request that only the partition's primary answers — a ledger write, or the question
-    /// <see cref="ExistsOnWritePathAsync"/> asks — and runs it again while there is no primary.
+    /// Runs one request — a ledger write, a load's read, or the question
+    /// <see cref="ExistsOnWritePathAsync"/> asks — and runs it again while it is refused without having
+    /// been carried out. There are two such refusals:
+    /// <list type="bullet">
+    /// <item>503/21015, no primary. While a partition's primary moves (a failover, an upgrade), the SDK
+    /// refreshes the addresses once and, finding none, fails the request within moments, before sending
+    /// anything. No other region can take it: the store runs on one write region.</item>
+    /// <item>429, too many requests: the container is over its throughput. The service answers so before it
+    /// changes anything, and says when to come back. The SDK has waited and repeated the request nine times
+    /// by then, unless the application has configured the client otherwise.</item>
+    /// </list>
     /// <para>
-    /// While a partition's primary moves (a failover, an upgrade), the SDK refreshes the addresses
-    /// once and, finding none, fails the request with 503/21015 within moments, before sending
-    /// anything. No other region can take it: the store runs on one write region. Letting that
-    /// through costs far more than the wait. A checkpoint that throws abandons the execution, and
-    /// the redelivery runs the finished step's body again. Any of the others spends a delivery
-    /// attempt when it throws, and a transport that redelivers at once (Azure Service Bus, five
-    /// attempts by default) can spend them all inside one failover and dead-letter the run's only
-    /// wake-up.
+    /// Letting either through costs far more than the wait. A checkpoint that throws abandons the
+    /// execution, and the redelivery runs the finished step's body again, which on a throttled container is
+    /// more load still. Any of the others spends a delivery attempt when it throws, and a transport that
+    /// redelivers at once (Azure Service Bus, five attempts by default) can spend them all inside one
+    /// failover or busy spell and dead-letter the run's only wake-up.
     /// </para>
     /// <para>
-    /// This one sub-status only: any other failure may follow a write the service applied. The
-    /// WHOLE request is repeated, a write's reads included, so revision, expiry, lease and ETag are
-    /// judged afresh on every pass. Renewals and releases stay out of it: the engine retries a
-    /// failed renewal itself until the lease deadline, and a lease nobody released expires.
+    /// These two only: any other failure may follow a write the service applied. The WHOLE request is
+    /// repeated, a write's reads included, so revision, expiry, lease and ETag are judged afresh on every
+    /// pass. Renewals and releases stay out of it: the engine retries a failed renewal itself until the
+    /// lease deadline, and a lease nobody released expires.
     /// </para>
     /// </summary>
-    private async Task<bool> RideOutMissingPrimaryAsync(Func<Task<bool>> request, CancellationToken cancellationToken)
+    private async Task<T> RideOutRefusalsAsync<T>(Func<Task<T>> request, CancellationToken cancellationToken)
     {
         var startedAt = Clock.GetTimestamp();
         for (var failures = 1; ; failures++)
         {
+            TimeSpan notBefore;
             try
             {
                 return await request().ConfigureAwait(false);
             }
             catch (CosmosException ex) when (
-                ex.StatusCode == HttpStatusCode.ServiceUnavailable
-                && ex.SubStatusCode == PrimaryNotFoundSubStatus
-                && Clock.GetElapsedTime(startedAt) < MissingPrimaryRetryBudget)
+                WasNotCarriedOut(ex)
+                && Clock.GetElapsedTime(startedAt) + (ex.RetryAfter ?? TimeSpan.Zero) < RefusalRetryBudget)
             {
+                notBefore = ex.RetryAfter ?? TimeSpan.Zero;
             }
 
+            // The growing, jittered pause comes on top of the service's own, which it hands to every caller alike.
             await Task.Delay(
-                AsyncResponseRetry.Backoff(failures, TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(2)),
+                notBefore + AsyncResponseRetry.Backoff(failures, TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(2)),
                 Clock,
                 cancellationToken).ConfigureAwait(false);
         }
     }
 
+    private static bool WasNotCarriedOut(CosmosException exception)
+        => exception.StatusCode == HttpStatusCode.TooManyRequests
+           || (exception.StatusCode == HttpStatusCode.ServiceUnavailable && exception.SubStatusCode == PrimaryNotFoundSubStatus);
+
     /// <summary>Sub-status of the SDK's 503 for a request that found no primary replica (<c>Server_PrimaryNotFound</c>).</summary>
     private const int PrimaryNotFoundSubStatus = 21015;
 
-    /// <summary>How long <see cref="RideOutMissingPrimaryAsync"/> keeps trying; past it the 503 surfaces.</summary>
-    internal static readonly TimeSpan MissingPrimaryRetryBudget = TimeSpan.FromSeconds(15);
+    /// <summary>
+    /// How long <see cref="RideOutRefusalsAsync"/> keeps trying, counted from the first try; past it, or when the
+    /// service asks for a longer pause than is left, the refusal surfaces.
+    /// </summary>
+    internal static readonly TimeSpan RefusalRetryBudget = TimeSpan.FromSeconds(15);
 
     /// <summary>
-    /// The clock of <see cref="RideOutMissingPrimaryAsync"/>'s waits (test seam). Expiry and lease
-    /// comparisons do not use it; see the time-authority note on this class.
+    /// The clock of <see cref="RideOutRefusalsAsync"/>'s waits and of the host-start check's limit (test seam).
+    /// Expiry and lease comparisons do not use it; see the time-authority note on this class.
     /// </summary>
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     public Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
-        => RideOutMissingPrimaryAsync(
+        => RideOutRefusalsAsync(
             () => UpdateLeaseAsync(flowId, leaseId, leaseDuration, acquire: true, cancellationToken),
             cancellationToken);
 
@@ -811,10 +835,10 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 // operator still has to inspect.
                 //
                 // The fields are removed, not set to null: the SDK writes a patch value through the
-                // host's serializer, and one that asks a value for its type fails on a null. It
-                // served every other write, so each release failed and the next wake-up waited the
-                // dead lease out. A remove fails on a path that is not there, so only what the
-                // ETag-fenced read has seen is removed.
+                // host's serializer, and one that asks a value for its type fails on a null. With
+                // such a serializer every other write works and each release would fail, so the
+                // next wake-up would wait the dead lease out. A remove fails on a path that is not
+                // there, so only what the ETag-fenced read has seen is removed.
                 List<PatchOperation> operations = [PatchOperation.Remove(LeaseIdPath)];
                 if (current.LeaseExpiresAtUtc is not null)
                     operations.Add(PatchOperation.Remove(LeaseExpiresAtPath));
@@ -857,7 +881,9 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
 
         try
         {
-            var current = await ReadLeaseAsync(container, flowId, cancellationToken).ConfigureAwait(false);
+            var current = await RideOutRefusalsAsync(
+                () => ReadLeaseAsync(container, flowId, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
             return DurableFlowStoreShared.LeaseObservation(current?.LeaseId, current?.LeaseExpiresAtUtc);
         }
         catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound && ex.SubStatusCode == 0)
@@ -911,7 +937,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// </para>
     /// </summary>
     private Task<bool> ExistsOnWritePathAsync(Container container, string flowId, CancellationToken cancellationToken)
-        => RideOutMissingPrimaryAsync(() => AskWritePathAsync(container, flowId, cancellationToken), cancellationToken);
+        => RideOutRefusalsAsync(() => AskWritePathAsync(container, flowId, cancellationToken), cancellationToken);
 
     private static async Task<bool> AskWritePathAsync(Container container, string flowId, CancellationToken cancellationToken)
     {
@@ -944,19 +970,17 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// <summary>
     /// The lease-relevant slice of one ledger document, read with a projecting point query so a
     /// lease acquire, heartbeat, or release never transfers <c>stateJson</c>. A point read has no
-    /// projection — it returned the whole document, StateJson included, and the follow-up
-    /// ReplaceItemAsync sent it all back — so an idle execution's every renewal (default: each
-    /// 20 seconds) moved and re-serialized the full ledger twice, proportional to its size.
-    /// Together with the conditional patches below, lease maintenance now costs O(lease fields)
-    /// on the wire regardless of ledger size. RU cost still depends on the service's accounting
-    /// for the loaded document; measure it (docs/durable-flow-state-stores.md).
+    /// projection: with one, and a replace of the document after it, every renewal of an idle
+    /// execution (default: each 20 seconds) would move the whole ledger over the wire twice. With
+    /// this query and the conditional patches below, lease maintenance costs O(lease fields) on
+    /// the wire regardless of ledger size. RU cost still depends on the service's accounting for
+    /// the loaded document; measure it (docs/durable-flow-state-stores.md).
     /// <para>
-    /// Only the SQL text is shared. A <see cref="QueryDefinition"/> is a mutable parameter bag —
-    /// <c>WithParameter</c> replaces the named parameter in place and returns the same instance —
-    /// so one static definition parameterized per call handed concurrent lease operations each
+    /// Only the SQL text is shared; every call builds its own <see cref="QueryDefinition"/>. That
+    /// is a mutable parameter bag: <c>WithParameter</c> replaces the named parameter in place and
+    /// returns the same instance. A shared one would hand concurrent lease operations each
     /// other's ids: flow A's query could execute with <c>@id = B</c> under A's partition key,
-    /// return no document, and fail a healthy renewal (which abandons and replays the run). Every
-    /// call builds its own definition.
+    /// return no document, and fail a healthy renewal (which abandons and replays the run).
     /// </para>
     /// </summary>
     private const string LeaseProjectionSql =
@@ -968,9 +992,9 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             new QueryDefinition(LeaseProjectionSql).WithParameter("@id", flowId),
             // EnableScanInQuery: the filter is on `id`, which is only auto-indexed under the
             // Consistent indexing mode. A container provisioned as a pure key-value store
-            // (IndexingMode.None) refuses the filtered query with a 400 unless scans are allowed,
-            // and every acquire, renewal, release and observation then failed while point reads
-            // kept working. The scan covers one document in one partition.
+            // (IndexingMode.None) refuses the filtered query with a 400 unless scans are allowed:
+            // every acquire, renewal, release and observation would fail while point reads keep
+            // working. The scan covers one document in one partition.
             requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKey(flowId), MaxItemCount = 1, EnableScanInQuery = true });
         while (iterator.HasMoreResults)
         {
@@ -996,9 +1020,8 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     }
 
     /// <summary>
-    /// A conditional partial update of the lease fields: fenced by the projection's ETag exactly
-    /// as the replace was, with no document content in the response (there is nothing the
-    /// caller reads back).
+    /// A conditional partial update of the lease fields: fenced by the projection's ETag, with
+    /// no document content in the response (there is nothing the caller reads back).
     /// </summary>
     private static Task PatchLeaseAsync(
         Container container,
@@ -1048,7 +1071,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         // First: an account the store refuses gets no database or container created on it.
         await EnsureAccountConfigurationAsync(cancellationToken).ConfigureAwait(false);
 
-        ContainerResponse container;
+        ContainerProperties? container;
         if (_options.AutoCreateContainer)
         {
             var database = await _client.CreateDatabaseIfNotExistsAsync(
@@ -1060,30 +1083,72 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             {
                 DefaultTimeToLive = -1
             };
-            container = await database.Database.CreateContainerIfNotExistsAsync(
+            var response = await database.Database.CreateContainerIfNotExistsAsync(
                 properties,
                 _options.Throughput,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+            container = response.Resource;
         }
         else
         {
-            container = await _client
-                .GetContainer(_options.DatabaseName, _options.ContainerName)
-                .ReadContainerAsync(cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
+            container = await ReadContainerAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        if (!string.Equals(container.Resource.PartitionKeyPath, _options.PartitionKeyPath, StringComparison.Ordinal))
-            throw new InvalidOperationException(
-                $"Cosmos container '{_options.ContainerName}' uses partition key '{container.Resource.PartitionKeyPath}', " +
-                $"but '{_options.PartitionKeyPath}' is required.");
-        if (container.Resource.DefaultTimeToLive is null)
-            throw new InvalidOperationException(
-                $"Cosmos container '{_options.ContainerName}' does not have TTL enabled. " +
-                "Enable container TTL (DefaultTimeToLive = -1) before using it for durable flows.");
+        if (FindContainerDefect(container) is { } defect)
+            throw new InvalidOperationException(defect);
 
         ValidateHostSerializer();
         _created = true;
+    }
+
+    /// <summary>The deployed container, or <c>null</c> when there is none.</summary>
+    private async Task<ContainerProperties?> ReadContainerAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var response = await _client
+                .GetContainer(_options.DatabaseName, _options.ContainerName)
+                .ReadContainerAsync(cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            return response.Resource;
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound && ex.SubStatusCode is 0 or OwnerNotFoundSubStatus)
+        {
+            // Any other 404 does not say that there is none: 1013, for one, that it is being created.
+            return null;
+        }
+    }
+
+    /// <summary>Sub-status of the 404 for a container whose database does not exist.</summary>
+    private const int OwnerNotFoundSubStatus = 1003;
+
+    /// <summary>
+    /// Why the store refuses its deployed container, or <c>null</c>. A missing one is no defect when the store may
+    /// create it.
+    /// </summary>
+    private string? FindContainerDefect(ContainerProperties? container)
+    {
+        if (container is null)
+        {
+            return _options.AutoCreateContainer
+                ? null
+                : $"Cosmos container '{_options.ContainerName}' does not exist in database '{_options.DatabaseName}' and " +
+                  $"{nameof(CosmosDurableFlowOptions.AutoCreateContainer)} is disabled. Create it with partition key " +
+                  $"'{_options.PartitionKeyPath}' and TTL enabled (DefaultTimeToLive = -1).";
+        }
+
+        // The list, not the single path, whose getter throws for a container that has several.
+        var paths = container.PartitionKeyPaths ?? [];
+        if (paths is not [var path] || !string.Equals(path, _options.PartitionKeyPath, StringComparison.Ordinal))
+        {
+            return $"Cosmos container '{_options.ContainerName}' uses partition key '{string.Join(", ", paths)}', " +
+                $"but '{_options.PartitionKeyPath}' is required.";
+        }
+
+        return container.DefaultTimeToLive is null
+            ? $"Cosmos container '{_options.ContainerName}' does not have TTL enabled. " +
+              "Enable container TTL (DefaultTimeToLive = -1) before using it for durable flows."
+            : null;
     }
 
     /// <summary>
@@ -1318,14 +1383,14 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// <summary>
     /// The server counts an item's ttl from <c>_ts</c>, the write instant TRUNCATED to whole Unix
     /// seconds, and hides the item from reads at <c>_ts + ttl</c>. Without this extra second a write
-    /// at hh:mm:ss.985 with ttl 1 was hidden 15 ms later (measured on the vnext emulator), so a
-    /// ledger vanished from reads up to a second BEFORE its logical <c>ExpiresAtUtc</c>: a live run
-    /// read as absent (Session) or unreadable (below Session), and a create over its id kept
-    /// answering 409 until the purge. With it, <c>_ts + ttl</c> is always past the logical expiry,
-    /// so an expiring ledger is first visible-and-expired (read as absent, reclaimed by
-    /// <see cref="TryCreateAsync"/>'s conditional replace) and only then hidden. The margin covers the
-    /// truncation only: it assumes this client's clock (which stamps <c>ExpiresAtUtc</c>) and the
-    /// service's (which stamps <c>_ts</c>) agree to within a second.
+    /// at hh:mm:ss.985 with ttl 1 would be hidden 15 ms later. A ledger could vanish from reads up to
+    /// a second BEFORE its logical <c>ExpiresAtUtc</c>: a live run would read as absent (Session) or
+    /// unreadable (below Session), and a create over its id would answer 409 until the purge. With it,
+    /// <c>_ts + ttl</c> is always past the logical expiry, so an expiring ledger is first
+    /// visible-and-expired (read as absent, reclaimed by <see cref="TryCreateAsync"/>'s conditional
+    /// replace) and only then hidden. The margin covers the truncation only: it assumes this client's
+    /// clock (which stamps <c>ExpiresAtUtc</c>) and the service's (which stamps <c>_ts</c>) agree to
+    /// within a second.
     /// </summary>
     private const int TimestampTruncationSeconds = 1;
 
@@ -1372,8 +1437,8 @@ internal sealed class CosmosFlowStateDocument
 
     /// <summary>
     /// Nullable so a document WITHOUT the field reads as what it is — corrupt — instead of
-    /// deserializing to <see cref="DateTime.MinValue"/>, which every check read as long expired.
-    /// The store always writes it.
+    /// deserializing to <see cref="DateTime.MinValue"/>, which every check would read as long
+    /// expired. The store always writes it.
     /// </summary>
     [JsonProperty("expiresAtUtc")]
     [System.Text.Json.Serialization.JsonPropertyName("expiresAtUtc")]
@@ -1423,8 +1488,8 @@ internal sealed class CosmosLeaseProjection
 
     /// <summary>
     /// Nullable so a document WITHOUT the field reads as what it is — corrupt — instead of
-    /// deserializing to <see cref="DateTime.MinValue"/>, which every check read as long expired.
-    /// The store always writes it.
+    /// deserializing to <see cref="DateTime.MinValue"/>, which every check would read as long
+    /// expired. The store always writes it.
     /// </summary>
     [JsonProperty("expiresAtUtc")]
     [System.Text.Json.Serialization.JsonPropertyName("expiresAtUtc")]

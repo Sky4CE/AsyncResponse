@@ -42,7 +42,8 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
     /// <summary>
     /// Creates the configured dispatcher. <paramref name="intakeGate"/> is the worker role's
     /// host-stop gate: from <c>ApplicationStopping</c> on, the early-ACK dispatcher holds every new
-    /// delivery for the client stop instead of acknowledging it.
+    /// delivery for the client stop instead of acknowledging it. <paramref name="clock"/> clocks the pauses
+    /// of the ack-after-handler dispatcher.
     /// </summary>
     public static GooglePubSubMessageDispatcher Create(
         Func<PubsubMessage, CancellationToken, Task> handler,
@@ -51,7 +52,8 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
         ILogger logger,
         string subscriptionId,
         GooglePubSubSubscriberRole role,
-        WorkerIntakeGate? intakeGate = null)
+        WorkerIntakeGate? intakeGate = null,
+        TimeProvider? clock = null)
     {
         ValidateOptions(transportOptions, subscriberOptions, role);
 
@@ -62,7 +64,8 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
                 subscriberOptions,
                 logger,
                 subscriptionId,
-                role)
+                role,
+                clock)
             : new QueuedGooglePubSubMessageDispatcher(
                 handler,
                 transportOptions,
@@ -109,9 +112,8 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
             case GooglePubSubAckMode.AckAfterHandlerCompletes:
                 // The stop drains the in-flight handlers for at most BackgroundDrainTimeout,
                 // clamped (not validated) to what the host budget leaves after the bounded client
-                // stop (ShutdownTimeout) — so ShutdownTimeout itself must fit: unvalidated, a
-                // raised value passed startup and the host killed the process mid-stop (SQS/Azure
-                // Service Bus parity).
+                // stop (ShutdownTimeout). So ShutdownTimeout itself must fit: a value above the
+                // host budget would have the host kill the process mid-stop.
                 ShutdownBudgetValidator.Validate(
                     "Pub/Sub",
                     $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.HostShutdownTimeout)}",
@@ -138,12 +140,12 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
 
                 // Pub/Sub spends the background drain plus the bounded subscriber-client stop
                 // (ShutdownTimeout) at shutdown; both must fit inside the host budget.
-                // The worker and response subscribers are two hosted services that the host stops
-                // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK both stop
-                // paths are summed (Kafka/RabbitMQ parity): each validated alone let the second
-                // subscriber's drain be cut off with already-ACKed messages still queued, which
-                // Pub/Sub cannot redeliver. An ack-after-handler sibling is not added: its wait
-                // yields to an early-ACK one (GooglePubSubSubscriberService.ResolveInFlightDrainBudget).
+                // The worker and response subscribers are two hosted services that the host stops ONE
+                // AFTER THE OTHER inside one budget, so with both roles in early ACK both stop paths are
+                // summed. Each of them alone can fit while the second drain gets only what the first has
+                // left, and it is then cut off with already-ACKed messages still queued, which Pub/Sub
+                // cannot redeliver. An ack-after-handler sibling is not added: its wait yields to an
+                // early-ACK one (GooglePubSubSubscriberService.ResolveInFlightDrainBudget).
                 var shutdownPath = $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.ShutdownTimeout)}";
                 var (other, otherPath) = role is GooglePubSubSubscriberRole.Worker
                     ? (transportOptions.ResponseSubscriber, $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.ResponseSubscriber)}")
@@ -204,13 +206,13 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
     /// <summary>
     /// Holds a delivery that must not start — it arrived during the stop's drain, the flow engine
     /// handed it back at host stop, or (early ACK) it arrived after the host stop began — until the
-    /// client stop, then hands it back. The streaming pull runs until the client is stopped, so a
-    /// Nack returned at once freed its flow-control slot at once and Pub/Sub redelivered the
-    /// message straight away — often to this same stream — for the whole stop window: a Nack storm
-    /// that spent a DeadLetterPolicy's delivery attempts on healthy backlog and on the flow
-    /// wake-ups handed over at the stop. Held, the delivery keeps its slot (the SDK keeps extending
-    /// its lease), so the pull stalls once the slots are full, and the client stop's
-    /// NackImmediately hands it back exactly once — one delivery attempt.
+    /// client stop, then hands it back. The streaming pull runs until the client is stopped. A Nack
+    /// returned at once would free its flow-control slot, and Pub/Sub would redeliver the message
+    /// straight away, often to this same stream, for the whole stop window: a Nack storm that
+    /// spends a DeadLetterPolicy's delivery attempts on healthy backlog and on the flow wake-ups
+    /// handed over at the stop. Held, the delivery keeps its slot (the SDK keeps extending its
+    /// lease), so the pull stalls once the slots are full, and the client stop's NackImmediately
+    /// hands it back exactly once — one delivery attempt.
     /// </summary>
     protected async Task<SubscriberClient.Reply> HoldUntilClientStopAsync(CancellationToken subscriberCancellationToken)
     {
@@ -250,12 +252,12 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
         {
             await _handler(message, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is DurableFlowInterruptedException || (logFailures && IsHostStop(ex, cancellationToken)))
+        catch (Exception ex) when (ex is DurableFlowInterruptedException || (logFailures && (IsHostStop(ex, cancellationToken) || IsNotYet(ex))))
         {
             // The inline (ACK-after-handler) path hands the delivery back on a host stop, and the
             // flow engine's hand-back is not a failure on the early-ACK path either (its caller
             // warns and surfaces it): nothing failed, so no error log and no error span on every
-            // rolling deploy.
+            // rolling deploy. Nor has a job failed whose flow is alive on it (see IsNotYet).
             throw;
         }
         catch (Exception ex)
@@ -282,8 +284,21 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
         => exception is OperationCanceledException
             && (subscriberCancellationToken.IsCancellationRequested || exception is DurableFlowInterruptedException);
 
-    /// <summary>Runs the NotifyBackgroundFailureAsync operation.</summary>
-    protected async ValueTask NotifyBackgroundFailureAsync(
+    /// <summary>
+    /// Whether <paramref name="exception"/> says that the flow this job wakes is alive on this very job, which Pub/Sub has
+    /// delivered a second time: past <c>MaxTotalAckExtension</c> it does so whether or not the first handler still runs.
+    /// </summary>
+    protected static bool IsNotYet(Exception exception)
+        => exception is DurableFlowLeaseContendedException { IsHeldByOwnJob: true };
+
+    /// <summary>Whether the application wants to hear of a job that is lost after its ACK.</summary>
+    protected bool ReportsBackgroundFailures => _subscriberOptions.OnBackgroundFailure is not null;
+
+    /// <summary>
+    /// Reports a lost job to <c>OnBackgroundFailure</c>. <c>true</c> when the callback ran to its end;
+    /// <c>false</c> when none is set, or it threw (logged). Never throws.
+    /// </summary>
+    protected async ValueTask<bool> NotifyBackgroundFailureAsync(
         PubsubMessage message,
         Exception exception,
         string subscriptionId,
@@ -291,7 +306,7 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
     {
         var callback = _subscriberOptions.OnBackgroundFailure;
         if (callback is null)
-            return;
+            return false;
 
         try
         {
@@ -300,6 +315,7 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
                 role.ToString(),
                 message,
                 exception)).ConfigureAwait(false);
+            return true;
         }
         catch (Exception callbackException)
         {
@@ -310,6 +326,7 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
                     "Pub/Sub background failure callback failed for already-ACKed message {MessageId} on {SubscriptionId}.",
                     state.MessageId,
                     state.subscriptionId));
+            return false;
         }
     }
 }
@@ -320,9 +337,28 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
     GooglePubSubSubscriberOptions subscriberOptions,
     ILogger logger,
     string subscriptionId,
-    GooglePubSubSubscriberRole role)
+    GooglePubSubSubscriberRole role,
+    TimeProvider? clock = null)
     : GooglePubSubMessageDispatcher(handler, transportOptions, subscriberOptions, logger, subscriptionId, role)
 {
+    /// <summary>
+    /// The longest pause between two looks at a flow that is alive already. A look asks the store every two seconds,
+    /// for up to 20, so it is not repeated at once. For as long the flow can wait when its process has died.
+    /// </summary>
+    internal static readonly TimeSpan BetweenLooks = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// For how long one delivery is kept like that. The client extends its deadline for <c>MaxTotalAckExtension</c>, and
+    /// the last look needs a part of it.
+    /// </summary>
+    private readonly TimeSpan _looksFor = subscriberOptions.MaxTotalAckExtension * 0.75;
+
+    /// <summary>Ends the pauses between two looks. Never disposed: without a timer it holds nothing to release.</summary>
+    private readonly CancellationTokenSource _noMoreLooks = new();
+
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly bool _isWorker = role is GooglePubSubSubscriberRole.Worker;
+
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _inFlight;
     private int _stopping;
@@ -346,10 +382,45 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
             return await HoldUntilClientStopAsync(subscriberCancellationToken).ConfigureAwait(false);
         }
 
+        // Pub/Sub counts deliveries only where a DeadLetterPolicy limits them, tells the count only then, and lets nobody
+        // set it back: a flow would lose one for every crash of a process it only waits in. The engine hears of it
+        // through a slot, and lets the flow wait under a fresh message. Also one that is alive, whose first delivery is
+        // past MaxTotalAckExtension: nothing takes the message back, and each time it comes again counts. Apart from that
+        // the slot has no meaning here, where the client decides how many deliveries run at once.
+        if (_isWorker && message.GetDeliveryAttempt() > 1)
+        {
+            DeliverySlot.SetCurrent(new DeliverySlot(new DeliverySlots(places: 1, waitingLimit: 1)) { IsRedelivery = true, EarlierHoldIsGone = true });
+            await DeliverySlot.TakeTurnAsync().ConfigureAwait(false);
+        }
+
+        var arrived = _clock.GetTimestamp();
         try
         {
-            await ExecuteHandlerAsync(message, subscriberCancellationToken).ConfigureAwait(false);
-            return SubscriberClient.Reply.Ack;
+            TimeSpan left;
+            do
+            {
+                try
+                {
+                    await ExecuteHandlerAsync(message, subscriberCancellationToken).ConfigureAwait(false);
+                    return SubscriberClient.Reply.Ack;
+                }
+                catch (Exception ex) when (IsNotYet(ex) && (left = _looksFor - _clock.GetElapsedTime(arrived)) > TimeSpan.Zero)
+                {
+                    // The flow has waited for longer than the client extends a deadline, and this second delivery
+                    // is what wakes it up from now on. A Nack would bring it straight back, for as long as
+                    // the flow waits, and each time one attempt closer to a DeadLetterPolicy's limit. So it is
+                    // kept as the first one was, and looked at again now and then: the flow may have ended,
+                    // or its process have died.
+                    SafeLog.Try(
+                        (Logger, message.MessageId),
+                        static state => state.Logger.LogDebug(
+                            "Pub/Sub message {MessageId} is the wake-up of a durable flow that is alive on it already; it is kept, and looked at again.",
+                            state.MessageId));
+                }
+            }
+            while (await WaitForAnotherLookAsync(left, subscriberCancellationToken).ConfigureAwait(false));
+
+            // The stop has begun meanwhile: held below, like a delivery that arrives during the drain.
         }
         catch (Exception ex) when (IsHostStop(ex, subscriberCancellationToken))
         {
@@ -386,17 +457,26 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
             _drained.TrySetResult();
     }
 
+    /// <summary><c>false</c> when there is to be none, because the subscriber stops or its client is gone.</summary>
+    private async Task<bool> WaitForAnotherLookAsync(TimeSpan left, CancellationToken subscriberCancellationToken)
+    {
+        using var over = CancellationTokenSource.CreateLinkedTokenSource(_noMoreLooks.Token, subscriberCancellationToken);
+        await Task.Delay(left < BetweenLooks ? left : BetweenLooks, _clock, over.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return !over.IsCancellationRequested;
+    }
+
     /// <summary>
     /// Waits, before the client is stopped, for the handlers already running. The SDK's stop hands
-    /// every message still in leasing back at once — any stop timeout under its 30-second
-    /// hard-stop window skips WaitForProcessing — so a job whose handler was still running lost its
-    /// ack-deadline extension, was redelivered to a peer mid-run, and its eventual Ack was dropped:
-    /// every in-flight job ran twice on every rolling deploy. Draining first keeps each running
-    /// handler's lease and lets its Ack reach the client's ack queue before the stop.
+    /// every message still in leasing back at once: any stop timeout under its 30-second hard-stop
+    /// window skips WaitForProcessing. Without this wait every job in flight would run twice on
+    /// every rolling deploy: its ack deadline would not be extended any more, a peer would get it
+    /// mid-run, and its eventual Ack would be dropped. Draining first keeps each running handler's
+    /// lease and lets its Ack reach the client's ack queue before the stop.
     /// </summary>
     public override async Task DrainInFlightAsync(TimeSpan budget, TimeProvider clock)
     {
         Interlocked.Exchange(ref _stopping, 1);
+        _noMoreLooks.Cancel();
         var inFlight = Volatile.Read(ref _inFlight);
         if (inFlight == 0)
             _drained.TrySetResult();
@@ -424,6 +504,7 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
     /// <summary>Releases anything still held, should the client stop never have been reached.</summary>
     public override ValueTask DisposeAsync()
     {
+        _noMoreLooks.Cancel();
         ReleaseHeldDeliveries();
         return ValueTask.CompletedTask;
     }
@@ -643,10 +724,9 @@ internal sealed class QueuedGooglePubSubMessageDispatcher : GooglePubSubMessageD
                     state.PendingCount,
                     state.RunningCount));
 
-            // The workers surface a lapsed entry only once one of them frees up — and with every
-            // worker still inside a handler that ignores the token, none does before this returns,
-            // the host finishes stopping and the process exits: the entries still queued vanished
-            // with no OnBackgroundFailure call at all. So the dispose surfaces them itself.
+            // A worker reports a lapsed entry only once it comes free. With every worker still inside a
+            // handler that ignores the token, none does before this returns and the process ends, so the
+            // dispose reports what is still queued itself.
             await SurfaceUndrainedAsync(surfacingReserve).ConfigureAwait(false);
 
             // The workers are still running and read _drainCancellation.Token each loop, so disposing
@@ -671,55 +751,53 @@ internal sealed class QueuedGooglePubSubMessageDispatcher : GooglePubSubMessageD
     }
 
     /// <summary>
-    /// Surfaces every entry still queued after the drain budget lapsed through
-    /// <c>OnBackgroundFailure</c>, within <paramref name="reserve"/>, and logs the loss at Error
-    /// with its count. The callback runs on the thread pool, not on the stop path: one that works
-    /// synchronously, or blocks for good, is cut off at the reserve like one that is slow
-    /// asynchronously. Entries left then are counted as lost.
+    /// Reports every entry still queued after the drain budget lapsed through <c>OnBackgroundFailure</c>,
+    /// and logs the loss at Error with its count. Waits for the reports for as long as
+    /// <paramref name="reserve"/> lasts (<see cref="UndrainedReports"/>).
     /// </summary>
     private async Task SurfaceUndrainedAsync(TimeSpan reserve)
     {
-        var started = Stopwatch.GetTimestamp();
-        var surfaced = 0;
-        while (true)
+        // All of them before the first report: a worker that comes free would take its turn with the rest.
+        var undrained = new List<PubsubMessage>();
+        while (_queue.Reader.TryRead(out var message))
         {
-            var remaining = reserve - Stopwatch.GetElapsedTime(started);
-            if (remaining <= TimeSpan.Zero || !_queue.Reader.TryRead(out var message))
-                break;
-
             Interlocked.Decrement(ref _pendingCount);
-            surfaced++;
-            try
-            {
-                await Task.Run(() => SurfaceLapsedAsync(message).AsTask()).WaitAsync(remaining).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                break;
-            }
+            undrained.Add(message);
         }
 
-        var lost = _queue.Reader.Count;
-        if (surfaced == 0 && lost == 0)
+        if (undrained.Count == 0)
             return;
 
+        var finished = await UndrainedReports.RunAsync(undrained, message => SurfaceLapsedAsync(message).AsTask(), reserve).ConfigureAwait(false);
         SafeLog.Try(
-            (Logger, _subscriptionId, surfaced, lost, reserve),
-            static state => state.Logger.LogError(
-                "The Pub/Sub ACK-after-enqueue drain budget for {SubscriptionId} lapsed with {Count} already-ACKed message(s) never handled — Pub/Sub cannot redeliver them. Surfaced {Surfaced} via OnBackgroundFailure within the reserved {Reserve}; {Lost} could not be surfaced before shutdown.",
-                state._subscriptionId,
-                state.surfaced + state.lost,
-                state.surfaced,
-                state.reserve,
-                state.lost));
+            (Logger, _subscriptionId, undrained.Count, finished, reserve, Reports: ReportsBackgroundFailures),
+            static state =>
+            {
+                if (state.Reports)
+                {
+                    state.Logger.LogError(
+                        "The Pub/Sub ACK-after-enqueue drain budget for {SubscriptionId} lapsed with {Count} already-ACKed message(s) never handled — Pub/Sub cannot redeliver them. Each goes to OnBackgroundFailure: {Finished} of the reports had finished within the reserved {Reserve}, and the end of the process cuts off the others.",
+                        state._subscriptionId,
+                        state.Count,
+                        state.finished,
+                        state.reserve);
+                }
+                else
+                {
+                    state.Logger.LogError(
+                        "The Pub/Sub ACK-after-enqueue drain budget for {SubscriptionId} lapsed with {Count} already-ACKed message(s) never handled — Pub/Sub cannot redeliver them. OnBackgroundFailure is not set, so they are lost; the warnings before this one name them.",
+                        state._subscriptionId,
+                        state.Count);
+                }
+            });
     }
 
-    private ValueTask SurfaceLapsedAsync(PubsubMessage message)
+    private ValueTask<bool> SurfaceLapsedAsync(PubsubMessage message)
     {
         SafeLog.Try(
             (Logger, message.MessageId, _subscriptionId),
             static state => state.Logger.LogWarning(
-                "Pub/Sub background handler for already-ACKed message {MessageId} on {SubscriptionId} was not started: the dispatcher's drain budget had lapsed. Surfacing via OnBackgroundFailure.",
+                "Pub/Sub background handler for already-ACKed message {MessageId} on {SubscriptionId} was not started: the drain budget had lapsed.",
                 state.MessageId,
                 state._subscriptionId));
 
@@ -739,10 +817,11 @@ internal sealed class QueuedGooglePubSubMessageDispatcher : GooglePubSubMessageD
             Interlocked.Increment(ref _runningCount);
 
             // Once the drain budget has lapsed, STOP executing. The token below cannot stop the
-            // real handler — it is the ingress, whose target takes no CancellationToken — so the
-            // loop kept starting fresh work past the budget and every message still queued at
-            // process exit vanished with no record (they were ACKed at enqueue, so Pub/Sub will not
-            // redeliver them). Route them through OnBackgroundFailure instead of losing them.
+            // real handler: it is the ingress, whose target takes no CancellationToken. Past the
+            // budget the loop would go on starting jobs that the end of the process cuts off, and
+            // every message still queued by then would vanish with no record (they were ACKed at
+            // enqueue, so Pub/Sub will not redeliver them). Route them through OnBackgroundFailure
+            // instead of losing them.
             if (_drainCancellation.IsCancellationRequested)
             {
                 await SurfaceLapsedAsync(message).ConfigureAwait(false);

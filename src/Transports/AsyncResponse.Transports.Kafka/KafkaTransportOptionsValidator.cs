@@ -32,14 +32,15 @@ internal static class KafkaTransportOptionsValidator
     /// <see cref="KafkaAsyncResponseTransportOptions.ConfigureConsumer"/>) for a rule librdkafka
     /// enforces only when the consumer is constructed: under the classic group protocol,
     /// <c>max.poll.interval.ms</c> must be at least <c>session.timeout.ms</c>. Construction happens
-    /// inside the supervised subscriber loop, so a violation used to start the host cleanly and then
-    /// fail every attempt forever with nothing consumed. Also for the settings the client accepts and
-    /// this transport cannot run with (<see cref="EnsureOffsetsAreCommitted"/>).
+    /// inside the supervised subscriber loop, so without this check the host would start and every attempt
+    /// fail, with nothing consumed. Also for the settings the client accepts and this transport cannot run
+    /// with (<see cref="EnsureOffsetsAreCommitted"/>, <see cref="EnsureEveryMessageIsReceived"/>).
     /// </summary>
     internal static void EnsureConsumerConfigAccepted(KafkaAsyncResponseTransportOptions options, KafkaSubscriberRole role)
     {
         var config = KafkaConsumerClientFactory.BuildConfig(options, role);
         EnsureOffsetsAreCommitted(config);
+        EnsureEveryMessageIsReceived(config, options, role);
         if (config.GroupProtocol is Confluent.Kafka.GroupProtocol.Consumer)
             return; // KIP-848: the session timeout is broker-side, and librdkafka skips this check.
 
@@ -89,6 +90,51 @@ internal static class KafkaTransportOptionsValidator
                 "enable.auto.offset.store = true (the client's default, when it is cleared)",
                 "a message would then be committed as soon as it is handed out, so a crash would lose the one being handled, and the client would refuse the transport's own offsets. " +
                 "Leave it at false");
+        }
+    }
+
+    /// <summary>
+    /// Refuses the consumer settings under which messages are skipped, lost or multiplied without any error. The
+    /// values are the client's own spellings; it reads those of <c>auto.offset.reset</c> in any case.
+    /// </summary>
+    private static void EnsureEveryMessageIsReceived(
+        Confluent.Kafka.ConsumerConfig config,
+        KafkaAsyncResponseTransportOptions options,
+        KafkaSubscriberRole role)
+    {
+        var (group, groupOption) = role is KafkaSubscriberRole.Worker
+            ? (options.WorkerConsumerGroup, nameof(KafkaAsyncResponseTransportOptions.WorkerConsumerGroup))
+            : (options.ResponseConsumerGroup, nameof(KafkaAsyncResponseTransportOptions.ResponseConsumerGroup));
+        if (!StringComparer.Ordinal.Equals(config.GroupId, group))
+        {
+            throw Refused(
+                nameof(KafkaAsyncResponseTransportOptions.ConfigureConsumer),
+                $"group.id = {config.GroupId ?? "nothing"}",
+                "it marks the responses that it puts back with the configured group, so two deployments that differ only here would put back each other's copies, twice as many every time. " +
+                $"Set {groupOption} instead");
+        }
+
+        // The client's own default is the end of the partition.
+        var reset = config.Get("auto.offset.reset");
+        if (reset?.ToLowerInvariant() is not ("earliest" or "smallest" or "beginning"))
+        {
+            throw Refused(
+                nameof(KafkaAsyncResponseTransportOptions.ConfigureConsumer),
+                $"auto.offset.reset = {reset ?? "nothing (the client's default is latest)"}",
+                "a partition of which the group has committed nothing yet would not be read from its beginning after a rebalance, so the messages in it that are not finished would be skipped. " +
+                "Leave it at earliest");
+        }
+
+        if (config.Get("dotnet.consumer.consume.result.fields") is { } fields
+            && fields != "all"
+            && fields.Split(',', StringSplitOptions.TrimEntries) is var received
+            && !(received.Contains("topic") && received.Contains("headers")))
+        {
+            throw Refused(
+                nameof(KafkaAsyncResponseTransportOptions.ConfigureConsumer),
+                $"dotnet.consumer.consume.result.fields = {fields}",
+                "it needs the topic of a message to commit it, and the headers to route a response. " +
+                "Name both, or leave the setting alone");
         }
     }
 

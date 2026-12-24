@@ -15,13 +15,12 @@ namespace AsyncResponse.Transports;
 /// is handed back again: under ack-after-handler a spent delivery attempt and a lock held until it
 /// lapses; under early ACK a wake-up already settled at enqueue, turned into a dead-letter copy (or
 /// lost, where the transport has no dead-letter destination). The worker subscribers are registered
-/// first and so stop last: the gap between ApplicationStopping and their own stop — the web host's
-/// drain, the response subscriber's stop — is the window in which this host took, and handed back,
-/// the very wake-ups its own hand-overs had just published for a live replica. Taking nothing new
-/// from ApplicationStopping on leaves them to that replica.
-/// Worker role only: a response subscriber keeps delivering to the waiters host stop deliberately
-/// does not interrupt. Without a registered lifetime the gate never closes — and nothing needs it
-/// to, since the engine hands back only on ApplicationStopping.
+/// first and so stop last. In the gap between ApplicationStopping and their own stop — the web host's
+/// drain, the response subscriber's stop — this host would take, and hand back, the very wake-ups its
+/// own hand-overs have just published for a live replica. Taking nothing new from ApplicationStopping
+/// on leaves them to that replica. Worker role only: a response subscriber keeps delivering to the
+/// waiters host stop deliberately does not interrupt. Without a registered lifetime the gate never
+/// closes — and nothing needs it to, since the engine hands back only on ApplicationStopping.
 /// </summary>
 internal sealed class WorkerIntakeGate
 {

@@ -598,7 +598,7 @@ public sealed class Round69TestkitTests
     }
 
     /// <summary>
-    /// Another limit. A parked run holds the only worker, the queue behind it is full, and the next start of
+    /// Another limit. A parked run keeps the only worker, the queue behind it is full, and the next start of
     /// the schedule waits for room: without a timer, until the test answers the run. The harness waited half a
     /// second of real time for it at every further step of the clock. (It counts the times it gave up, so
     /// nothing here is measured. The second schedule only sleeps: its timers must not renew the first one's
@@ -611,7 +611,11 @@ public sealed class Round69TestkitTests
             _ => [Schedule("every-minute", "* * * * *", StartRunAsync), Schedule("yearly", "0 0 1 1 *", StartRunAsync)],
             options =>
             {
-                options.Transport = transport => transport.QueueCapacity = 1;
+                options.Transport = transport =>
+                {
+                    transport.QueueCapacity = 1;
+                    transport.MaxWaitingJobs = 0;
+                };
                 options.DurableFlows = flows =>
                 {
                     // The parked run renews its lease, and each renewal is a step of the clock.
@@ -750,13 +754,17 @@ public sealed class Round69TestkitTests
     }
 
     /// <summary>
-    /// One run is parked and holds the only worker, and the other is still queued. The advice to move the
-    /// clock does not help there: it takes the parked run to its timeout.
+    /// One run is parked and keeps the only worker, because no run may wait without one, and the other is still
+    /// queued. The advice to move the clock does not help there: it takes the parked run to its timeout.
     /// </summary>
     [Fact]
     public async Task ATimedOutWait_NamesTheRunThatHoldsTheOnlyWorker()
     {
-        await using var harness = await StartAsync(ParkedFlow(), options => options.RealTimeGuard = ShortGuard);
+        await using var harness = await StartAsync(ParkedFlow(), options =>
+        {
+            options.RealTimeGuard = ShortGuard;
+            options.Transport = transport => transport.MaxWaitingJobs = 0;
+        });
         await RunAsync(harness, "waits", "holder");
         await WaitUntilAsync(() => ParkedCount(harness) == 1, "the first run never parked");
         var queued = await RunAsync(harness, "waits", "behind it");
@@ -764,7 +772,7 @@ public sealed class Round69TestkitTests
         var wait = await Assert.ThrowsAsync<TimeoutException>(() => queued.WaitForAwaitingStepAsync("remote"));
 
         Assert.Contains("'holder'", wait.Message, StringComparison.Ordinal);
-        Assert.Contains(nameof(InMemoryWorkerTransportOptions.WorkerCount), wait.Message, StringComparison.Ordinal);
+        Assert.Contains(nameof(InMemoryWorkerTransportOptions.MaxWaitingJobs), wait.Message, StringComparison.Ordinal);
     }
 
     // ---------------------------------------------------------------------------------------------

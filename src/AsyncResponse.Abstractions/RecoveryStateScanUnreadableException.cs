@@ -6,14 +6,14 @@ namespace AsyncResponse;
 /// cannot interpret: malformed JSON, an incomplete identity, or a schema version outside
 /// <see cref="RecoveryStateSchema.IsReadable"/>.
 /// <para>
-/// Unreadable is not absent. The callback of such a registration cannot run — a response for its
+/// Unreadable is not absent. The callback of such a registration cannot run: a response for its
 /// correlation id is refused with <see cref="RecoveryStateUnreadableException"/>, readable siblings
-/// included, and redelivered or dead-lettered — so a scan that silently skipped them
-/// attested a clean store: the recovery health check read <c>Healthy</c> while callbacks could not
-/// run. Thrown at the end rather than at the first unreadable record, so one corrupt record
-/// never hides the staleness of every readable one: the watchdog keeps what the scan yielded and
-/// reports <see cref="UnreadableCount"/> (the health check degrades on it), and any other caller
-/// sees an incomplete scan fail, as the scanner contract requires.
+/// included, and redelivered or dead-lettered. A scan that silently skipped it would attest a clean
+/// store, and the recovery health check would read <c>Healthy</c> while callbacks cannot run. It is
+/// thrown at the end rather than at the first unreadable record, so one corrupt record never hides
+/// the staleness of every readable one: the watchdog keeps what the scan yielded and reports
+/// <see cref="UnreadableCount"/> (the health check degrades on it), and any other caller sees an
+/// incomplete scan fail, as the scanner contract requires.
 /// </para>
 /// </summary>
 public sealed class RecoveryStateScanUnreadableException : InvalidOperationException

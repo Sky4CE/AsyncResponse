@@ -59,9 +59,9 @@ internal sealed class MongoNamespaceRegistry : IMongoNamespaceRegistry
     /// <summary>
     /// Stable identity of the cluster a database handle points at, for cross-component
     /// collection-ownership claims: same servers + same database name = same namespace space.
-    /// The one implementation every store's ownership claim calls, so a derivation drift (SRV
-    /// seedlist normalization, <c>DirectConnection</c>, host casing) can no longer desync the
-    /// keys and silently turn collision detection into a no-op.
+    /// Every store's claim has to build its key here. Two ways of building it (SRV seedlist
+    /// normalization, <c>DirectConnection</c>, host casing) would give one cluster two keys,
+    /// and collisions would go unnoticed.
     /// <para>
     /// Built from <see cref="MongoServerAddress.Host"/> and <see cref="MongoServerAddress.Port"/>,
     /// not from the address's <c>ToString()</c>: the driver redacts that to a fixed text (since

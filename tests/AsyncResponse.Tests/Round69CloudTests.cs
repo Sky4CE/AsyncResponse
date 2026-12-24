@@ -65,17 +65,18 @@ public sealed class Round69CloudTests
     [Fact]
     public async Task Sqs_ARenewalOnADeadConnection_DoesNotCostTheRestOfTheBatchItsVisibility()
     {
-        // The response subscriber takes a batch and works through it one by one; all of it is renewed.
+        // The response subscriber takes a batch. The second response goes to the same wait as the first, so
+        // it waits for it; both are renewed.
         var clock = new VirtualTimeProvider();
         var firstRenewal = clock.GetUtcNow() + TimeSpan.FromSeconds(20);
-        var lastChance = clock.GetUtcNow() + TimeSpan.FromSeconds(59);
+        var visibilityEnds = clock.GetUtcNow() + TimeSpan.FromSeconds(60);
         var handler = new ParkedHandler();
         var firstRenewals = 0;
         var secondRenewals = 0;
         var client = new FakeSqsClient();
-        client.Enqueue(SqsMessage("first", changeVisibility: (_, token) =>
+        client.Enqueue(SqsMessage("first", correlationId: "one-wait", changeVisibility: (_, token) =>
             Interlocked.Increment(ref firstRenewals) == 1 ? NoAnswer(token) : ValueTask.CompletedTask));
-        client.Enqueue(SqsMessage("second", changeVisibility: (_, _) =>
+        client.Enqueue(SqsMessage("second", correlationId: "one-wait", changeVisibility: (_, _) =>
         {
             Interlocked.Increment(ref secondRenewals);
             return ValueTask.CompletedTask;
@@ -90,11 +91,18 @@ public sealed class Round69CloudTests
         await handler.Parked.WaitAsync(HangGuard);
         await clock.AdvanceToTimerAsync(firstRenewal, "no renewal is planned");
         await UntilAsync(() => Volatile.Read(ref firstRenewals) == 1, "the first message is not renewed");
-        await clock.AdvanceToTimerAsync(
-            clock.GetUtcNow(),
-            lastChance,
-            "nothing gives the first message's renewal up, and the second one waits behind it until its visibility has ended");
-        await UntilAsync(() => Volatile.Read(ref secondRenewals) == 1, "the second message is not renewed");
+        await UntilAsync(
+            () =>
+            {
+                // Its heartbeat may have been planned a moment after the first one's.
+                if (Volatile.Read(ref secondRenewals) > 0)
+                    return true;
+
+                clock.Advance(TimeSpan.FromSeconds(1));
+                return clock.GetUtcNow() >= visibilityEnds;
+            },
+            "the second message is not renewed");
+        Assert.True(Volatile.Read(ref secondRenewals) > 0, "the second message waits behind the first one's renewal until its visibility has ended");
 
         handler.Release();
         await subscriber.StopAsync(CancellationToken.None).WaitAsync(HangGuard);
@@ -224,8 +232,8 @@ public sealed class Round69CloudTests
 
         var handedBack = 0;
         var client = new FakeSqsClient();
-        client.Enqueue(SqsMessage("handled", delete: Hang, changeVisibility: (_, _) => Hang()));
-        client.Enqueue(SqsMessage("unstarted", changeVisibility: (_, _) =>
+        client.Enqueue(SqsMessage("handled", correlationId: "one-wait", delete: Hang, changeVisibility: (_, _) => Hang()));
+        client.Enqueue(SqsMessage("unstarted", correlationId: "one-wait", changeVisibility: (_, _) =>
         {
             Interlocked.Increment(ref handedBack);
             return new ValueTask(never.Task);
@@ -237,7 +245,7 @@ public sealed class Round69CloudTests
             clock,
             _ => handlerFails ? Task.FromException(new InvalidOperationException("handler failed")) : Task.CompletedTask,
             logger,
-            worker: false, // the response subscriber takes both messages in one receive
+            worker: false, // the response subscriber takes both messages in one receive, and handles them in their order
             configure: options =>
             {
                 shutdownTimeout = options.ShutdownTimeout;
@@ -470,14 +478,15 @@ public sealed class Round69CloudTests
     private static SqsTransportDelivery SqsMessage(
         string messageId,
         Func<ValueTask>? delete = null,
-        Func<TimeSpan, CancellationToken, ValueTask>? changeVisibility = null)
+        Func<TimeSpan, CancellationToken, ValueTask>? changeVisibility = null,
+        string? correlationId = null)
         => new(
             FakeSqsClient.UrlFor("workers"),
             Body: messageId,
             messageId,
             $"{messageId}-receipt",
             ReceiveCount: 1,
-            new Dictionary<string, string>(StringComparer.Ordinal),
+            correlationId is null ? [] : new Dictionary<string, string>(StringComparer.Ordinal) { ["correlationId"] = correlationId },
             delete ?? (() => ValueTask.CompletedTask),
             changeVisibility ?? ((_, _) => ValueTask.CompletedTask));
 

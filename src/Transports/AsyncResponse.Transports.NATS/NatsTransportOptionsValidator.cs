@@ -27,7 +27,8 @@ internal static class NatsTransportOptionsValidator
         // Dots namespace a subject, but a leading, trailing or doubled '.' yields an EMPTY token
         // — a subject nats-server rejects with a non-fatal -ERR the failing call never sees
         // (NATS.Net only logs it and raises the connection's ServerError event), so the failure
-        // showed up as silent NoResponders at runtime rather than here (channel-options parity).
+        // would show up as silent NoResponders at runtime rather than here (channel-options
+        // parity).
         if (value.StartsWith('.') || value.EndsWith('.') || value.Contains("..", StringComparison.Ordinal))
             throw new InvalidOperationException(
                 $"{nameof(NatsAsyncResponseTransportOptions)}.{name} '{value}' must not begin or end with '.' or contain '..' (an empty NATS subject token).");
@@ -76,7 +77,8 @@ internal static class NatsTransportOptionsValidator
 
     /// <summary>
     /// A NATS header name is printable ASCII without ':' — NATS.Net refuses anything else on every
-    /// publish that carries the header, which the publish retry classified as transient.
+    /// publish that carries the header, and the publish retry would take that for a failure that
+    /// passes.
     /// </summary>
     private static void EnsureHeaderName(string value, string name)
     {
@@ -162,14 +164,13 @@ internal static class NatsTransportOptionsValidator
         EnsureNameLength(options.WorkerConsumer, nameof(options.WorkerConsumer));
         EnsureNameLength(options.ResponseConsumer, nameof(options.ResponseConsumer));
 
-        // Worker, response, and dead-letter traffic must never share a subject or a stream: a
-        // consumer an earlier version created has no subject filter, so a shared stream feeds every
-        // role every message (and a dead-letter republish landing back in the worker stream loops
-        // poison forever). Compare
-        // the RESOLVED names, as the Redis sibling does: stream defaulting sanitizes every
-        // non-[A-Za-z0-9-_] char to '_', so even distinct subjects ('a.b' vs 'a_b') can collide on
-        // one stream — which EnsureStreamAsync would then silently repoint to whichever role ran
-        // last.
+        // Worker, response, and dead-letter traffic must never share a subject or a stream. A
+        // consumer that already exists may have no subject filter, and a shared stream then feeds
+        // every role every message (and a dead-letter republish landing back in the worker stream
+        // loops poison forever). Compare the RESOLVED names, as the Redis sibling does: stream
+        // defaulting sanitizes every non-[A-Za-z0-9-_] char to '_', so even distinct subjects
+        // ('a.b' vs 'a_b') can collide on one stream — which captures the subject of whichever role
+        // created it, and is refused by the other at every attempt.
         var schema = new NatsTransportSubjectSchema(options);
 
         // Re-check the RESOLVED names: a prefix inside the cap can still derive an over-cap
@@ -190,8 +191,8 @@ internal static class NatsTransportOptionsValidator
 
         // AckWait is a server-side JetStream consumer deadline carried as nanoseconds on the wire,
         // but it ALSO arms the in-process ack-extension heartbeat's Task.Delay at one third of its
-        // value, so its real sink is the timer ceiling — under the persistence bound a legal
-        // multi-month value passed validation and then killed every batch with
+        // value, so its real sink is the timer ceiling. Under the persistence bound a legal
+        // multi-month value would pass validation and then kill every batch with
         // ArgumentOutOfRangeException from the heartbeat's delay. The retry delays arm in-process
         // Task.Delay timers too (timer ceiling).
         AsyncResponseChannelOptions.EnsureTimerBacked(options.AckWait, nameof(NatsAsyncResponseTransportOptions), nameof(options.AckWait));
@@ -238,9 +239,9 @@ internal static class NatsTransportOptionsValidator
         // with the host token and the connection teardown is not separately bounded. The worker
         // and response subscribers are two hosted services, and the host stops them ONE AFTER THE
         // OTHER (HostOptions.ServicesStopConcurrently defaults to false) inside one shutdown
-        // budget — each drain validated alone let two 20 s drains pass against 30 s, and the
-        // second one was cut off with its already-ACKed jobs still queued. With both roles in
-        // early ACK their drains are summed.
+        // budget, so with both roles in early ACK their drains are summed. Validated alone, two
+        // 20 s drains would pass against 30 s, and the second one would be cut off with its
+        // already-ACKed jobs still queued.
         var drain = ($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.BackgroundDrainTimeout)} ({role})", subscriber.BackgroundDrainTimeout);
         var (other, otherRole) = role switch
         {
@@ -268,9 +269,39 @@ internal static class NatsTransportOptionsValidator
             components);
     }
 
+    private static readonly TimeSpan LongestSettlementAtStop = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ShortestSettlementAtStop = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// How long a stop waits for settlements that get no answer. In early ACK the time is a part of the drain
+    /// budget that <see cref="ValidateSubscriber(NatsAsyncResponseTransportOptions, NatsSubscriberOptions, string)"/>
+    /// counts. Otherwise it is what the other subscriber's drain leaves of the host's budget: that drain reports jobs
+    /// that exist nowhere else any more, while an unsettled message comes back.
+    /// </summary>
+    public static TimeSpan SettlementTimeAtStop(NatsAsyncResponseTransportOptions transportOptions, NatsSubscriberOptions subscriber)
+    {
+        var time = LongestSettlementAtStop;
+        if (subscriber.AckMode is NatsAckMode.AckAfterEnqueue)
+        {
+            var quarter = subscriber.BackgroundDrainTimeout / 4;
+            return quarter < time ? quarter : time;
+        }
+
+        var other = ReferenceEquals(subscriber, transportOptions.WorkerSubscriber) ? transportOptions.ResponseSubscriber : transportOptions.WorkerSubscriber;
+        if (other.AckMode is NatsAckMode.AckAfterEnqueue && transportOptions.HostShutdownTimeout - other.BackgroundDrainTimeout is { } left && left < time)
+            time = left;
+        return time > ShortestSettlementAtStop ? time : ShortestSettlementAtStop;
+    }
+
     /// <summary>Validates the supplied options.</summary>
     public static void ValidateSubscriber(NatsSubscriberOptions subscriber, string role)
     {
+        if (subscriber.MaxConcurrency < 1)
+            throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.MaxConcurrency)} ({role}) must be positive.");
+
+        if (subscriber.MaxWaitingJobs < 0)
+            throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.MaxWaitingJobs)} ({role}) cannot be negative.");
+
         if (subscriber.BatchSize <= 0)
             throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.BatchSize)} ({role}) must be positive.");
 

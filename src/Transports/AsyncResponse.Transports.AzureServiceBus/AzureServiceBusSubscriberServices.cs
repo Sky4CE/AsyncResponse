@@ -12,6 +12,14 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
     /// <summary>The worker role's host-stop intake gate; <c>null</c> for the response role, which is never gated.</summary>
     private readonly WorkerIntakeGate? _intakeGate;
 
+    private readonly RenewalFailures _renewalFailures = new();
+
+    /// <summary>The receiver in use; <c>null</c> while there is none. Only the subscriber's own loop touches it.</summary>
+    private OpenReceiver? _receiver;
+
+    /// <summary>The deliveries taken in ack-after-handler mode that have not ended, those that wait included.</summary>
+    private int _openDeliveries;
+
     protected AzureServiceBusSubscriberService(
         IOptions<AzureServiceBusAsyncResponseOptions> options,
         IAzureServiceBusClient client,
@@ -24,9 +32,6 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
         Logger = logger;
         _intakeGate = intakeGate;
     }
-
-    /// <summary>Host stop has begun and this is the worker subscriber: take no new delivery.</summary>
-    private bool IntakeClosed => _intakeGate?.IsClosed == true;
 
     protected AzureServiceBusAsyncResponseOptions Options { get; }
     protected ILogger Logger { get; }
@@ -44,11 +49,11 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
     protected abstract Task HandleMessageAsync(AzureServiceBusTransportDelivery delivery, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
-    /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
-    /// background-exception handling — or never, when a fast stop discards the queued work —
-    /// instead of failing host startup synchronously.
+    /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>.
+    /// <c>BackgroundService.StartAsync</c> does not run <c>ExecuteAsync</c> inline
+    /// (Microsoft.Extensions.Hosting.Abstractions 10.0.0 and later), so a throw there would not
+    /// fail host startup: it surfaces only through the host's background-exception handling — or
+    /// never, when a fast stop discards the queued work.
     /// </summary>
     public override Task StartAsync(CancellationToken cancellationToken)
     {
@@ -62,7 +67,7 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
             // their late Complete here, and burn DeliveryCount toward MaxDeliveryAttempts.
             // SafeLog: a throwing logging provider must not fail host startup over an advisory.
             SafeLog.Try(() => Logger.LogWarning(
-                "Azure Service Bus {Role} subscriber for {Queue} prefetches {PrefetchCount} message(s) in AckAfterHandlerCompletes mode: buffered messages are locked but never renewed while they wait behind the running handler, so a slow handler lets their locks expire and they run twice. At most {MostWaiting} failed message(s) at a time wait for their RedeliveryDelay, any other is retried at once. Keep PrefetchCount × handler latency well under the queue's LockDuration, or set PrefetchCount = 0.",
+                "Azure Service Bus {Role} subscriber for {Queue} prefetches {PrefetchCount} message(s) in AckAfterHandlerCompletes mode: buffered messages are locked but never renewed while they wait behind the running handler, so a slow handler lets their locks expire and they run twice. At most {MostWaiting} failed message(s) and waiting durable flow(s) together may keep a place in that window: any other failed message is retried at once, and any other flow that waits holds up the queue. Keep PrefetchCount × handler latency well under the queue's LockDuration, or set PrefetchCount = 0.",
                 SubscriberRole,
                 QueueName,
                 SubscriberOptions.PrefetchCount,
@@ -89,131 +94,183 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
     {
         var queue = QueueName;
 
-        // The dispatcher outlives the supervised attempts below (SQS/Pub-Sub/NATS parity). In
-        // complete-after-enqueue mode it holds work Service Bus already COMPLETED, and disposing
-        // it runs the stop-time drain — so scoped to one attempt, any receive fault that outlived
-        // the SDK's retries (throttling, a communication problem) on a host that was NOT stopping
-        // paused consumption for the drain budget and then surfaced the still-queued work as
-        // lapsed, work Service Bus can never redeliver. It captures nothing per attempt: every
-        // settlement runs inside HandleAsync against the delivery's own receiver, so only host
-        // stop drains it.
+        // What the stop may spend, the way the validator counts it: one ShutdownTimeout for settling what is
+        // in hand, handing back what never started and joining the renewals, one for abandoning the messages
+        // that wait for their retry and closing the receiver. Without lock renewal it counts a single one,
+        // and they share it.
+        var closeBudget = new StopBudget(Options.ShutdownTimeout, Clock);
+        var settleBudget = RenewsLocks ? new StopBudget(Options.ShutdownTimeout, Clock) : closeBudget;
+
+        // The dispatcher outlives the supervised attempts below: under early ACK it holds jobs that Service
+        // Bus has already completed, and disposing it runs the stop-time drain. A receive fault that outlived
+        // the SDK's retries must not drain them on a host that goes on running. It captures nothing per
+        // attempt: every settlement goes through the delivery's own receiver.
         await using var dispatcher = AzureServiceBusMessageDispatcher.Create(
-            HandleMessageAsync,
+            CountsPlaces ? (delivery, token) => HandleThroughTheStopAsync(delivery, settleBudget, token) : HandleMessageAsync,
             Options,
             SubscriberOptions,
             Logger,
             queue,
             SubscriberRole);
 
-        await SubscriberSupervisor.RunAsync(
-            ct => RunSubscriberAsync(queue, dispatcher, ct),
-            stoppingToken,
-            failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
-            (ex, retryDelay) => Logger.LogWarning(
-                ex,
-                "Azure Service Bus subscriber failed for queue {Queue} ({Role}); retrying in {RetryDelay}.",
-                queue,
-                SubscriberRole,
-                retryDelay),
-            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+        // So do the places and the deliveries in them: a flow that waits goes on while the loop is rebuilt.
+        var slots = CountsPlaces ? CreateSlots(queue) : null;
+        using var intake = new DeliveryIntake(_intakeGate, stoppingToken);
+        try
+        {
+            await SubscriberSupervisor.RunAsync(
+                ct => RunSubscriberAsync(queue, dispatcher, slots, intake, settleBudget, closeBudget, ct),
+                stoppingToken,
+                failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
+                (ex, retryDelay) => Logger.LogWarning(
+                    ex,
+                    "Azure Service Bus subscriber failed for queue {Queue} ({Role}); retrying in {RetryDelay}.",
+                    queue,
+                    SubscriberRole,
+                    retryDelay),
+                healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+        }
+        finally
+        {
+            // The handlers take no token, so only their return, or the end of the host's budget, ends this
+            // wait. Until then they renew and settle through the receiver, which therefore closes last.
+            if (slots is not null)
+                await slots.WhenAllEndedAsync().ConfigureAwait(false);
+            await CloseReceiverInUseAsync(queue, closeBudget).ConfigureAwait(false);
+        }
     }
 
-    private async Task RunSubscriberAsync(string queue, AzureServiceBusMessageDispatcher dispatcher, CancellationToken stoppingToken)
-    {
-        await using var receiver = _client.CreateReceiver(queue, SubscriberOptions);
+    /// <summary>
+    /// Whether deliveries are worked on in <see cref="DeliverySlots"/>. Not under early ACK, where the
+    /// dispatcher's background workers run the handlers.
+    /// </summary>
+    private bool CountsPlaces => SubscriberOptions.AckMode is AzureServiceBusAckMode.AckAfterHandlerCompletes;
 
-        // SafeLog: a throwing logging provider here failed every supervised attempt before its
-        // first receive, so the subscriber retried forever and consumed nothing.
+    private DeliverySlots CreateSlots(string queue)
+    {
+        if (SubscriberRole is not AzureServiceBusSubscriberRole.Worker)
+            return new DeliverySlots(SubscriberOptions.MaxConcurrency, waitingLimit: 0);
+
+        // The message of a waiting flow keeps its place in the prefetch window, like a failed one that waits
+        // for its retry (AzureServiceBusRetryHold.MostWaiting).
+        var window = AzureServiceBusRetryHold.MostWaiting(SubscriberOptions.PrefetchCount);
+        var (option, advice) = window < SubscriberOptions.MaxWaitingJobs
+            ? ($"{nameof(AzureServiceBusAsyncResponseOptions.WorkerSubscriber)}.{nameof(AzureServiceBusSubscriberOptions.PrefetchCount)} ({SubscriberOptions.PrefetchCount})", "Set it to 0, or add replicas.")
+            : ($"{nameof(AzureServiceBusAsyncResponseOptions.WorkerSubscriber)}.{nameof(AzureServiceBusSubscriberOptions.MaxWaitingJobs)}", "Raise the option, or add replicas.");
+        return new DeliverySlots(SubscriberOptions.MaxConcurrency, Math.Min(window, SubscriberOptions.MaxWaitingJobs), limit =>
+            SafeLog.Try(
+                (Logger, queue, limit, option, advice),
+                static state => state.Logger.LogWarning(
+                    "{Limit} durable flows wait in process beside the jobs of the Azure Service Bus queue {Queue}, as many as {Option} allows. Another one waits now and holds up the jobs behind it, until one of them goes on. {Advice}",
+                    state.limit,
+                    state.queue,
+                    state.option,
+                    state.advice)));
+    }
+
+    private async Task RunSubscriberAsync(
+        string queue,
+        AzureServiceBusMessageDispatcher dispatcher,
+        DeliverySlots? slots,
+        DeliveryIntake intake,
+        StopBudget settleBudget,
+        StopBudget closeBudget,
+        CancellationToken stoppingToken)
+    {
+        // After a fault the one that was in use, when deliveries are still open on it (see below).
+        var (receiver, retries) = _receiver ??= new OpenReceiver(
+            _client.CreateReceiver(queue, SubscriberOptions),
+            new AzureServiceBusRetryHold(SubscriberOptions.RedeliveryDelay, SubscriberOptions.PrefetchCount, Clock, Logger, queue, () => WaitingFlows(slots)));
+
+        // SafeLog: a throwing logging provider would fail every attempt before its first receive.
         SafeLog.Try(() => Logger.LogInformation(
             "Azure Service Bus subscriber started. Queue: {Queue}. Role: {Role}. AckMode: {AckMode}.",
             queue,
             SubscriberRole,
             SubscriberOptions.AckMode));
 
-        // Service Bus locks — and, once a lock lapses, counts — every message a receive hands over,
-        // not the one a handler starts. ACK-after-handler works a batch serially, so every worker
-        // job received behind a handler that kills the process (stack overflow, OOM, FailFast)
-        // came back with its DeliveryCount bumped without ever having run, eating healthy
-        // batch-mates' MaxDeliveryAttempts budget, and a long handler kept up to
-        // MaxMessagesPerReceive - 1 jobs locked under the heartbeat while idle peers could have run
-        // them. One message per receive leaves the rest on the entity, where any peer can take it
-        // (NATS parity). Early ACK settles each message as it is accepted, so it keeps the batch.
-        // The response subscriber keeps it too — one receive round trip per response would cut
-        // response throughput — although its handler is not always short: a response whose
-        // waiter is gone runs that correlation's recovery callbacks inline, retries included, so
-        // with LockRenewalInterval = null slow callbacks can let batch-mates' locks lapse (a peer
-        // then runs their callbacks too, each lapse counted). Callbacks are at-least-once by
-        // contract; the default lock renewal covers the whole batch.
+        // Service Bus locks, and once a lock lapses counts, every message a receive hands over, not the one a
+        // handler starts. So an ACK-after-handler worker takes one job at a time: a handler that kills the
+        // process (stack overflow, OOM, FailFast) then costs no other job a delivery attempt, and the rest
+        // stays on the entity, where any peer can take it. Early ACK settles each message as it is accepted,
+        // so it takes a batch. So does the response subscriber, for as many as it has places for: one receive
+        // round trip per response would cut response throughput.
         var receiveSize = SubscriberOptions.AckMode is AzureServiceBusAckMode.AckAfterHandlerCompletes
             && SubscriberRole is AzureServiceBusSubscriberRole.Worker
                 ? 1
                 : Options.MaxMessagesPerReceive;
-
-        // What the stop may spend, the way the validator counts it: one ShutdownTimeout for settling
-        // the message in hand and handing the rest of its batch back, one for abandoning the messages
-        // that wait for their retry and closing the receiver. Without lock renewal it counts a single
-        // one, and they share it.
-        var closeBudget = new StopBudget(Options.ShutdownTimeout, Clock);
-        var settleBudget = RenewsLocks ? new StopBudget(Options.ShutdownTimeout, Clock) : closeBudget;
-        var retries = new AzureServiceBusRetryHold(SubscriberOptions.RedeliveryDelay, SubscriberOptions.PrefetchCount, Clock, Logger, queue);
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                // In early-ACK mode, receiving while the background queue is saturated would burn
-                // DeliveryCount via queue-full abandons, so wait for free capacity and never request
-                // more messages than the dispatcher can accept.
-                await dispatcher.WaitForCapacityAsync(stoppingToken).ConfigureAwait(false);
+                // Never request more messages than can be started, or under early ACK queued, right away: each
+                // of them is locked from the receive on, and giving one back costs a delivery attempt.
+                if (slots is null)
+                    await dispatcher.WaitForCapacityAsync(stoppingToken).ConfigureAwait(false);
+                else
+                    await slots.WaitForRoomAsync(stoppingToken).ConfigureAwait(false);
                 await retries.WaitForRoomAsync(stoppingToken).ConfigureAwait(false);
 
-                // Host stop has begun (ApplicationStopping), and the worker subscriber — registered
-                // first, so stopped last — would keep receiving until its own stop: every flow
-                // wake-up the engine's hand-overs had just published for a live replica, taken
-                // here, reached its first timer on this stopping host and was handed back again —
-                // under early ACK already completed, so lost. Checked before every receive (and
-                // before every dispatch, in DispatchBatchAsync); the hand-back latch below stays as
-                // the fallback for a host that registers no lifetime.
-                if (IntakeClosed)
+                if (stoppingToken.IsCancellationRequested)
+                    break;
+
+                // The worker subscriber is registered first, so it stops last. Until its own stop it receives
+                // nothing more once the host is stopping: among what it would take are the wake-ups that the
+                // flow engine has just published for a replica that goes on running.
+                if (intake.IsClosed)
                 {
-                    await StopReceivingUntilStoppedAsync(queue, "the host is stopping", stoppingToken).ConfigureAwait(false);
-                    return;
-                }
-
-                var maxMessages = Math.Min(receiveSize, dispatcher.FreeCapacity);
-
-                var messages = await receiver.ReceiveMessagesAsync(
-                    maxMessages,
-                    Options.ReceiveWaitTime,
-                    stoppingToken).ConfigureAwait(false);
-
-                if (await DispatchBatchAsync(dispatcher, messages, queue, retries, settleBudget, stoppingToken).ConfigureAwait(false))
-                {
-                    // The flow engine handed a delivery back: ApplicationStopping has fired and
-                    // this subscriber's own stop is next. Every job received from now on would be
-                    // interrupted the same way and left locked for a whole LockDuration — among
-                    // them the wake-ups the engine hands over for a replica still running to take
-                    // at once. So stop receiving for the rest of the attempt (Redis/NATS rule) and
-                    // wait for the stop.
                     await StopReceivingUntilStoppedAsync(
                         queue,
-                        "the flow engine handed a delivery back because the host is stopping",
+                        intake.HostIsStopping ? "the host is stopping" : "the flow engine handed a delivery back because the host is stopping",
                         stoppingToken).ConfigureAwait(false);
                     return;
                 }
+
+                var room = slots?.Room ?? dispatcher.FreeCapacity;
+                if (slots is not null && room == 0)
+                    continue; // a flow has come back from its wait in between, and has taken the place
+
+                var messages = await receiver.ReceiveMessagesAsync(
+                    Math.Min(receiveSize, room),
+                    Options.ReceiveWaitTime,
+                    stoppingToken).ConfigureAwait(false);
+                if (messages.Count == 0)
+                    continue;
+
+                if (slots is null)
+                {
+                    await EnqueueBatchAsync(dispatcher, messages, queue, retries, intake, settleBudget, stoppingToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                // Every message is started at once, so that its lock is renewed from here on, also while it
+                // waits for its turn.
+                var started = new Task[messages.Count];
+                for (var index = 0; index < messages.Count; index++)
+                {
+                    var key = OrderKeyOf(messages[index]);
+                    var delivery = messages[index] with { ResponseId = key };
+                    Interlocked.Increment(ref _openDeliveries);
+                    started[index] = slots.RunAsync(
+                        () => HandleDeliveryAsync(dispatcher, delivery, queue, retries, intake, settleBudget, stoppingToken),
+                        key,
+                        stoppingToken);
+                }
+
+                await Task.WhenAll(started).ConfigureAwait(false);
             }
         }
         finally
         {
-            // Whenever the host stop ends the attempt — an OCE out of the receive, or the loop
-            // condition after a batch whose handler outlived the stop — close under the budget
-            // the validator sums for it. Left to `await using`, ServiceBusReceiver.DisposeAsync
-            // closes with no token at all, so a namespace stalling the link drain held the stop
-            // past the host budget — and, after a receive fault, the retry. Bounded here, the later
-            // dispose waits for nothing: the receiver is closed, or its close has been given up.
-            // The messages waiting for their retry go first: their abandons need this receiver open.
-            var budget = stoppingToken.IsCancellationRequested ? closeBudget : new StopBudget(Options.ShutdownTimeout, Clock);
-            await retries.AbandonAllAsync(budget.Remaining()).ConfigureAwait(false);
-            await CloseReceiverAsync(receiver, queue, budget.Remaining()).ConfigureAwait(false);
+            // A message is renewed and settled through the receiver that took it, and a waiting flow can keep
+            // one for days. So a receiver with open deliveries stays: after a fault the next attempt goes on
+            // with it (the SDK opens its links again by itself), and a stop closes it after the last of them.
+            if (slots is null || slots.WhenAllEndedAsync().IsCompleted)
+            {
+                await CloseReceiverInUseAsync(
+                    queue,
+                    stoppingToken.IsCancellationRequested ? closeBudget : new StopBudget(Options.ShutdownTimeout, Clock)).ConfigureAwait(false);
+            }
         }
     }
 
@@ -230,6 +287,32 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
         await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Closes the receiver in use, if there is one, within <paramref name="budget"/>. The messages waiting for
+    /// their retry go first: their abandons need it open.
+    /// </summary>
+    private async Task CloseReceiverInUseAsync(string queue, StopBudget budget)
+    {
+        if (_receiver is not { } inUse)
+            return;
+
+        _receiver = null;
+        await inUse.Retries.AbandonAllAsync(budget.Remaining()).ConfigureAwait(false);
+        await CloseReceiverAsync(inUse.Receiver, queue, budget.Remaining()).ConfigureAwait(false);
+
+        try
+        {
+            // Waits for nothing: the receiver is closed, or its close has been given up and reported.
+            await inUse.Receiver.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            SafeLog.Try(
+                (Logger, ex, queue),
+                static state => state.Logger.LogDebug(state.ex, "Disposing the Azure Service Bus receiver for {Queue} failed.", state.queue));
+        }
+    }
+
     private async Task CloseReceiverAsync(IAzureServiceBusReceiver receiver, string queue, TimeSpan budget)
     {
         var shutdown = new CancellationTokenSource(budget, Clock);
@@ -237,7 +320,7 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
         {
             // The token bounds the link drain, the one step the SDK waits for; WaitAsync also
             // covers a close that ignores its token. Called even with nothing left: only a close
-            // given up here keeps the later `await using` dispose from waiting for the drain unbounded.
+            // given up here keeps the dispose after it from waiting for the drain unbounded.
             await receiver.CloseAsync(shutdown.Token).WaitAsync(budget, Clock).ConfigureAwait(false);
             shutdown.Dispose();
         }
@@ -256,152 +339,195 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
     }
 
     /// <summary>
-    /// Dispatches one received batch; returns <c>true</c> when the flow engine handed a delivery
-    /// back because the host is stopping, which ends the batch the way the stop itself does.
+    /// What <paramref name="delivery"/> keeps its order by. One that cannot be read has none; its handler runs
+    /// into the same, where a failure is dealt with.
     /// </summary>
-    private async Task<bool> DispatchBatchAsync(
+    private string? OrderKeyOf(AzureServiceBusTransportDelivery delivery)
+    {
+        try
+        {
+            return ResponseIdOf(delivery);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The correlation id of a response; <c>null</c> when it has none, and for a job.</summary>
+    protected virtual string? ResponseIdOf(AzureServiceBusTransportDelivery delivery) => null;
+
+    /// <summary>How many deliveries wait without a place: what is open beyond the places that are taken.</summary>
+    private int WaitingFlows(DeliverySlots? slots)
+        => slots is null
+            ? 0
+            : Math.Max(0, Volatile.Read(ref _openDeliveries) - (SubscriberOptions.MaxConcurrency - slots.Room));
+
+    /// <summary>
+    /// The handler, for the dispatcher that settles after it. One that returns during the stop gets a whole
+    /// budget for what is left to settle, however long it ran on.
+    /// </summary>
+    private async Task HandleThroughTheStopAsync(AzureServiceBusTransportDelivery delivery, StopBudget settleBudget, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await HandleMessageAsync(delivery, stoppingToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (stoppingToken.IsCancellationRequested)
+                settleBudget.Restart();
+        }
+    }
+
+    /// <summary>
+    /// Works on one delivery: waits for its turn, has it handled and settled, or gives it back when it is not
+    /// to start any more. Its lock is renewed for all of that time.
+    /// </summary>
+    private async Task HandleDeliveryAsync(
         AzureServiceBusMessageDispatcher dispatcher,
-        IReadOnlyList<AzureServiceBusTransportDelivery> messages,
+        AzureServiceBusTransportDelivery delivery,
         string queue,
         AzureServiceBusRetryHold retries,
+        DeliveryIntake intake,
         StopBudget settleBudget,
         CancellationToken stoppingToken)
     {
-        if (messages.Count == 0)
-            return false;
+        LockHold? hold = null;
+        var renewing = Task.CompletedTask;
 
-        var progress = new BatchProgress(messages.Count);
-        var next = 0;
-        var handedBack = false;
-        if (SubscriberOptions.AckMode is not AzureServiceBusAckMode.AckAfterHandlerCompletes
-            || SubscriberOptions.LockRenewalInterval is not { } renewalInterval)
+        // Not linked to the stop token: the handler keeps running when the host stops, since it takes no
+        // token, and with its lock left to lapse a peer would run the same job beside it.
+        using var ended = new CancellationTokenSource();
+        if (SubscriberOptions.LockRenewalInterval is { } renewalInterval)
         {
-            try
-            {
-                for (; next < messages.Count; next++)
-                {
-                    // The handler takes no token, so a stop cannot interrupt the message in hand —
-                    // but it must not START the rest of the batch: every fresh handler runs against
-                    // the host's shutdown budget, and in early-ACK mode every further enqueue
-                    // completes work the drain budget may then have to refuse. From
-                    // ApplicationStopping on the worker takes nothing new either: a message not yet
-                    // dispatched is abandoned below — under early ACK never completed first.
-                    if (stoppingToken.IsCancellationRequested || IntakeClosed)
-                        break;
-
-                    try
-                    {
-                        handedBack = await dispatcher.HandleAsync(
-                                Track(messages[next], next, progress, retries, settleBudget, stoppingToken),
-                                stoppingToken).ConfigureAwait(false)
-                            is AzureServiceBusDispatchOutcome.HandedBack;
-                    }
-                    finally
-                    {
-                        progress.MarkSettled();
-                    }
-
-                    if (handedBack)
-                        break;
-                }
-            }
-            finally
-            {
-                // No renewal join to overlap here, so on the stop path the hand-back and the
-                // receiver close after it share the ONE ShutdownTimeout the validator sums for
-                // them — each taking a whole one overran the host budget by a ShutdownTimeout. A
-                // hand-back while the subscriber is still live (a flow hand-back ended the batch)
-                // keeps its own bound: the close comes later, with the stop.
-                await HandBackUnstartedAsync(
-                    messages,
-                    Math.Max(next, progress.SettledCount),
-                    queue,
-                    stoppingToken.IsCancellationRequested ? settleBudget.Remaining() : Options.ShutdownTimeout).ConfigureAwait(false);
-            }
-
-            return handedBack;
+            hold = new LockHold();
+            renewing = RenewLockLoopAsync(delivery, hold, renewalInterval, queue, ended.Token);
         }
 
-        // The batch is processed serially, so a slow handler lets the peek locks of the later (still
-        // unsettled) messages expire and Service Bus redelivers them to a competing consumer while
-        // they are still queued here — systematic duplicate processing. While the batch is in flight,
-        // a background loop renews the lock of every unsettled message each interval.
-        // NOT linked to the stop token: the handler in flight when the host stops keeps running
-        // (it takes no token), and ending its renewal at that moment let its lock lapse under a
-        // live handler — a peer then ran the same job a second time and the late Complete failed
-        // with MessageLockLost. The renewal ends when the batch loop does (SQS/NATS parity).
-        using var renewalCancellation = new CancellationTokenSource();
-        var renewalTask = RenewLocksLoopAsync(messages, progress, renewalInterval, queue, renewalCancellation.Token);
+        // A response waits behind others to the same wait. Given back it would only come again and wait as
+        // long, each time one delivery attempt closer to the dead-letter queue.
+        var patience = hold is not null || SubscriberRole is not AzureServiceBusSubscriberRole.Worker
+            ? Timeout.InfiniteTimeSpan
+            : HoldRenewalPace.LongestWaitForTurn(delivery.LockLeft(Clock));
+        var handBack = Task.CompletedTask;
         try
         {
-            for (; next < messages.Count; next++)
+            if (!await intake.WaitForTurnAsync(patience, Clock).ConfigureAwait(false))
             {
-                // Same stop and intake rule as the renewal-free path above.
-                if (stoppingToken.IsCancellationRequested || IntakeClosed)
-                    break;
-
-                try
+                if (!intake.IsClosed)
                 {
-                    handedBack = await dispatcher.HandleAsync(
-                            Track(messages[next], next, progress, retries, settleBudget, stoppingToken),
-                            stoppingToken).ConfigureAwait(false)
-                        is AzureServiceBusDispatchOutcome.HandedBack;
-                }
-                finally
-                {
-                    progress.MarkSettled();
+                    SafeLog.Try(
+                        (Logger, MessageId: delivery.LogId, queue, patience),
+                        static state => state.Logger.LogDebug(
+                            "Azure Service Bus message {MessageId} on {Queue} is abandoned: it has waited {Patience} for its turn behind flows that went on, and its lock is not renewed (LockRenewalInterval).",
+                            state.MessageId,
+                            state.queue,
+                            state.patience));
                 }
 
-                if (handedBack)
-                    break;
+                hold?.SuppressRenewal();
+                handBack = HandBackUnstartedAsync([delivery], 0, queue, StepBudget(settleBudget, stoppingToken));
+            }
+            else if (hold is { IsLost: true })
+            {
+                // Service Bus delivers it again, or has done so: started here as well, it would run twice.
+                SafeLog.Try(
+                    (Logger, MessageId: delivery.LogId, queue),
+                    static state => state.Logger.LogInformation(
+                        "Azure Service Bus message {MessageId} on {Queue} is not started: its lock was lost while it waited for its turn, and Service Bus delivers it once more.",
+                        state.MessageId,
+                        state.queue));
+            }
+            else
+            {
+                // Service Bus counts every delivery, and nobody can set the count back: a flow would lose one for
+                // every crash of a process it only waits in. Told so, the engine lets it wait under a fresh message.
+                if (delivery.DeliveryCount > 1 && SubscriberRole is AzureServiceBusSubscriberRole.Worker && DeliverySlot.Current is { } slot)
+                    slot.IsRedelivery = true;
+
+                var outcome = await dispatcher.HandleAsync(Track(delivery, hold, retries, settleBudget, stoppingToken), stoppingToken).ConfigureAwait(false);
+                if (outcome is AzureServiceBusDispatchOutcome.HandedBack)
+                    intake.Close();
             }
         }
         finally
         {
-            renewalCancellation.Cancel();
-
-            // Hand back whatever never started — a stop, the intake gate, a flow hand-back, or a
-            // handler that exited through the stop's cancellation, cut the batch short (NATS rule: a message whose
-            // handler ran is past `next`). Started before the join below and bounded like it, so the
-            // two overlap and spend one ShutdownTimeout, not two. At the stop that is the one the
-            // settlement before them may have begun to spend, so the validator's sum stays true.
-            var budget = stoppingToken.IsCancellationRequested ? settleBudget.Remaining() : Options.ShutdownTimeout;
-            var handBack = HandBackUnstartedAsync(messages, Math.Max(next, progress.SettledCount), queue, budget);
-            try
-            {
-                // Cancellation exits the sweep between messages, so this normally completes at once.
-                // A renew still in flight does not hear it before the SDK's current try is over
-                // (60 s), hence the bound: an unbounded await here would let a degraded namespace
-                // hold the receive loop, and at shutdown the whole host budget.
-                await renewalTask.WaitAsync(budget, Clock).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                SafeLog.Try(
-                    (Logger, queue, SubscriberRole, budget),
-                    static state => state.Logger.LogWarning(
-                        "Azure Service Bus lock renewal for {Queue} ({Role}) did not stop within the shutdown budget ({ShutdownTimeout}); abandoning the renewal task.",
-                        state.queue,
-                        state.SubscriberRole,
-                        state.budget));
-            }
-
+            ended.Cancel();
+            await JoinRenewalAsync(renewing, queue, StepBudget(settleBudget, stoppingToken)).ConfigureAwait(false);
             await handBack.ConfigureAwait(false);
+            Interlocked.Decrement(ref _openDeliveries);
         }
+    }
 
-        return handedBack;
+    /// <summary>How long a step after the handler is waited for: a whole <c>ShutdownTimeout</c>, or what the stop has left of its one.</summary>
+    private TimeSpan StepBudget(StopBudget settleBudget, CancellationToken stoppingToken)
+        => stoppingToken.IsCancellationRequested ? settleBudget.Remaining() : Options.ShutdownTimeout;
+
+    /// <summary>
+    /// Waits for the renewal of a message that has ended. It normally completes at once. A renew still in
+    /// flight does not hear its cancelled token before the SDK's current try is over (60 s), hence the limit:
+    /// that would keep the place for as long, and hold the host's stop.
+    /// </summary>
+    private async Task JoinRenewalAsync(Task renewing, string queue, TimeSpan budget)
+    {
+        if (renewing.IsCompleted)
+            return;
+
+        try
+        {
+            await renewing.WaitAsync(budget, Clock).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            SafeLog.Try(
+                (Logger, queue, SubscriberRole, budget),
+                static state => state.Logger.LogWarning(
+                    "Azure Service Bus lock renewal for {Queue} ({Role}) did not stop within the shutdown budget ({ShutdownTimeout}); abandoning the renewal task.",
+                    state.queue,
+                    state.SubscriberRole,
+                    state.budget));
+        }
+    }
+
+    /// <summary>
+    /// Early ACK: hands a received batch to the background queue, one message after the other, and abandons
+    /// what the end of the intake leaves of it. Every further message would be completed at Service Bus for a
+    /// job that the drain may have to refuse.
+    /// </summary>
+    private async Task EnqueueBatchAsync(
+        AzureServiceBusMessageDispatcher dispatcher,
+        IReadOnlyList<AzureServiceBusTransportDelivery> messages,
+        string queue,
+        AzureServiceBusRetryHold retries,
+        DeliveryIntake intake,
+        StopBudget settleBudget,
+        CancellationToken stoppingToken)
+    {
+        var next = 0;
+        try
+        {
+            while (next < messages.Count && !intake.IsClosed)
+            {
+                var message = messages[next++];
+                await dispatcher.HandleAsync(Track(message, hold: null, retries, settleBudget, stoppingToken), stoppingToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            // At the stop it shares the one ShutdownTimeout with the receiver close after it.
+            await HandBackUnstartedAsync(messages, next, queue, StepBudget(settleBudget, stoppingToken)).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
     /// The delivery as the dispatcher settles it: every settlement is bounded once the subscriber is
     /// stopping (<see cref="StopBudget.SettleAsync"/>), a failed message waits for its retry instead of
-    /// being abandoned at once (<see cref="AzureServiceBusRetryHold"/>), and the renewal sweep hears
-    /// that a settlement is on its way.
+    /// being abandoned at once (<see cref="AzureServiceBusRetryHold"/>), and the renewal hears that a
+    /// settlement is on its way.
     /// <para>
-    /// Settlement runs inside <c>HandleAsync</c>, but the message counts as settled only after that
-    /// returns, so a renewal beat racing the Complete found it still unsettled, renewed a lock the
-    /// settle had just released and logged it as lost mid-processing — a false alarm on every such
-    /// race. A Complete or DeadLetter does not stop the renewing: the SDK waits 60 s on each try of a
+    /// A renewal beat that races the Complete finds the lock released by it, which is no loss of the lock. A
+    /// Complete or DeadLetter does not stop the renewing: the SDK waits 60 s on each try of a
     /// hanging one, as long as the default LockDuration, and a lock left to lapse meanwhile fails the
     /// next try with MessageLockLost — a finished, or given-up, job then runs again. An abandon does
     /// stop it: that job is to run again, and the wait before it never outlasts the lock.
@@ -409,8 +535,7 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
     /// </summary>
     private AzureServiceBusTransportDelivery Track(
         AzureServiceBusTransportDelivery delivery,
-        int index,
-        BatchProgress progress,
+        LockHold? hold,
         AzureServiceBusRetryHold retries,
         StopBudget settleBudget,
         CancellationToken stoppingToken)
@@ -418,30 +543,30 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
         {
             CompleteAsync = () =>
             {
-                progress.MarkSettlementSent(index);
+                hold?.MarkSettlementSent();
                 return settleBudget.SettleAsync(delivery.CompleteAsync(), "Completing the message", stoppingToken);
             },
             AbandonAsync = () =>
             {
-                progress.SuppressRenewal(index);
+                hold?.SuppressRenewal();
 
                 // Under early ACK this is a message the full background queue refused, not a failed one.
-                return SubscriberOptions.AckMode is AzureServiceBusAckMode.AckAfterHandlerCompletes && retries.TryHold(delivery)
+                return CountsPlaces && retries.TryHold(delivery)
                     ? ValueTask.CompletedTask
                     : settleBudget.SettleAsync(delivery.AbandonAsync(), "Abandoning the message", stoppingToken);
             },
             DeadLetterAsync = (reason, description) =>
             {
-                progress.MarkSettlementSent(index);
+                hold?.MarkSettlementSent();
                 return settleBudget.SettleAsync(delivery.DeadLetterAsync(reason, description), "Dead-lettering the message", stoppingToken);
             }
         };
 
     /// <summary>
-    /// Abandons the batch messages that were never started, so a peer can take them at once.
-    /// Left alone they stay locked for the rest of their lock although nothing is processing them,
-    /// stalling that work on every rolling deploy; the abandon counts the one delivery that lock
-    /// expiry would have counted anyway. Best-effort and bounded by <paramref name="budget"/>: a
+    /// Abandons messages that were never started, so that a peer can take them at once:
+    /// <paramref name="messages"/> from <paramref name="firstUnstarted"/> on. Left alone they stay locked for
+    /// the rest of their lock although nothing is processing them; the abandon counts the one delivery that
+    /// lock expiry would have counted anyway. Best-effort and bounded by <paramref name="budget"/>: a
     /// message that cannot be handed back simply redelivers when its lock lapses.
     /// </summary>
     private async Task HandBackUnstartedAsync(
@@ -481,7 +606,7 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
             catch (Exception ex)
             {
                 SafeLog.Try(
-                    (Logger, ex, delivery.MessageId, queue),
+                    (Logger, ex, MessageId: delivery.LogId, queue),
                     static state => state.Logger.LogWarning(
                         state.ex,
                         "Failed to hand unstarted Azure Service Bus message {MessageId} back to {Queue}; it redelivers when its lock lapses.",
@@ -491,16 +616,20 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
         }
     }
 
-    private async Task RenewLocksLoopAsync(
-        IReadOnlyList<AzureServiceBusTransportDelivery> messages,
-        BatchProgress progress,
+    /// <summary>
+    /// Renews the lock of one message until <paramref name="cancellationToken"/> says that it has ended, or
+    /// the lock is not to be renewed any more.
+    /// </summary>
+    private async Task RenewLockLoopAsync(
+        AzureServiceBusTransportDelivery message,
+        LockHold hold,
         TimeSpan renewalInterval,
         string queue,
         CancellationToken cancellationToken)
     {
         // A failed renew is repeated soon, not a whole interval later: at the documented settings only
         // two or three beats fit into a lock.
-        var failures = new int[messages.Count];
+        var failuresInARow = 0;
         var wait = renewalInterval;
         try
         {
@@ -509,95 +638,82 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
                 await Task.Delay(wait, Clock, cancellationToken).ConfigureAwait(false);
                 wait = renewalInterval;
 
-                // Renew from the first unsettled message onward: that covers the message currently in
-                // the handler plus everything still waiting its turn. A message being abandoned is
-                // skipped (re-read per message: the handler loop moves on while the sweep renews one
-                // RPC at a time); one being completed or dead-lettered is renewed until that has
-                // returned. A renewal that comes after the settle RPC merely fails, and is logged
-                // only at Debug — nothing is lost.
-                for (var i = progress.SettledCount; i < messages.Count; i++)
+                // A message being abandoned is left alone; one being completed or dead-lettered is renewed
+                // until that has returned. A renewal that comes after the settle RPC merely fails, and is
+                // logged only at Debug.
+                if (hold.IsRenewalSuppressed)
+                    return;
+
+                try
                 {
-                    // The batch finished or the subscriber is stopping: exit quietly between messages
-                    // instead of spending another attempt on each remaining renew.
-                    if (cancellationToken.IsCancellationRequested)
+                    await RenewLockAsync(message, renewalInterval, cancellationToken).ConfigureAwait(false);
+                    failuresInARow = 0;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // Our token interrupted the in-flight renew; not a renewal failure.
+                    return;
+                }
+                catch (Exception ex) when (hold.IsSettlementSent || hold.IsRenewalSuppressed || cancellationToken.IsCancellationRequested)
+                {
+                    // The renew raced the handler's own settlement. Only a lost lock ends the renewal while
+                    // the settlement is still on its way; anything else is worth another attempt.
+                    SafeLog.Try(
+                        (Logger, ex, MessageId: message.LogId, queue),
+                        static state => state.Logger.LogDebug(
+                            state.ex,
+                            "Renewing the lock of Azure Service Bus message {MessageId} on {Queue} failed after its settlement had begun; the outcome of the settlement decides whether it redelivers.",
+                            state.MessageId,
+                            state.queue));
+                    if (ex is ServiceBusException { Reason: ServiceBusFailureReason.MessageLockLost })
                         return;
 
-                    if (i < progress.SettledCount || progress.IsRenewalSuppressed(i))
-                        continue;
-
-                    var message = messages[i];
-                    try
-                    {
-                        await RenewLockAsync(message, renewalInterval, cancellationToken).ConfigureAwait(false);
-                        failures[i] = 0;
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        // Our token interrupted the in-flight renew; not a renewal failure.
-                        return;
-                    }
-                    catch (Exception ex) when (IsSettling(progress, i, cancellationToken))
-                    {
-                        // The renew raced the handler's own settlement, or the batch's end. Only a
-                        // lost lock ends the renewal while the settlement is still on its way;
-                        // anything else is worth another attempt.
-                        if (ex is ServiceBusException { Reason: ServiceBusFailureReason.MessageLockLost })
-                            progress.SuppressRenewal(i);
-                        else
-                            wait = SoonerOf(wait, HoldRenewalPace.RetryDelay(++failures[i], renewalInterval, message.LockLeft(Clock)));
-                        SafeLog.Try(
-                            (Logger, ex, message.MessageId, queue),
-                            static state => state.Logger.LogDebug(
-                                state.ex,
-                                "Renewing the lock of Azure Service Bus message {MessageId} on {Queue} failed after its settlement had begun; the outcome of the settlement decides whether it redelivers.",
-                                state.MessageId,
-                                state.queue));
-                    }
-                    catch (ServiceBusException ex) when (ex.Reason is ServiceBusFailureReason.MessageLockLost)
-                    {
-                        // Definitive, not transient: a lost lock token can never be renewed again,
-                        // and the message stays unsettled until its handler returns — hours, for an
-                        // awaited durable-flow step. Say so once and stop asking (SQS ceiling
-                        // parity) instead of spending a failing RPC ahead of the healthy messages,
-                        // plus a warning, on every remaining beat.
-                        progress.SuppressRenewal(i);
-                        SafeLog.Try(
-                            (Logger, ex, message.MessageId, queue),
-                            static state => state.Logger.LogWarning(
-                                state.ex,
-                                "The lock of Azure Service Bus message {MessageId} on {Queue} is lost and can no longer be renewed; Service Bus redelivers it while it is still being processed (at-least-once preserved). Renewal stops for this message.",
-                                state.MessageId,
-                                state.queue));
-                    }
-                    catch (Exception ex)
-                    {
-                        // Only the first failure in a row is a warning: an outage repeats it per attempt.
-                        var retryDelay = HoldRenewalPace.RetryDelay(++failures[i], renewalInterval, message.LockLeft(Clock));
-                        wait = SoonerOf(wait, retryDelay);
-                        SafeLog.Try(
-                            (Logger, Level: failures[i] == 1 ? LogLevel.Warning : LogLevel.Debug, ex, message.MessageId, queue, retryDelay),
-                            static state => state.Logger.Log(
-                                state.Level,
-                                state.ex,
-                                "Failed to renew the lock of Azure Service Bus message {MessageId} on {Queue}; trying again in {RetryDelay}. If the lock lapses first, the message is redelivered while still being processed (at-least-once preserved).",
-                                state.MessageId,
-                                state.queue,
-                                state.retryDelay));
-                    }
+                    wait = HoldRenewalPace.RetryDelay(++failuresInARow, renewalInterval, message.LockLeft(Clock));
+                }
+                catch (ServiceBusException ex) when (ex.Reason is ServiceBusFailureReason.MessageLockLost)
+                {
+                    // Definitive, not transient: a lost lock token can never be renewed again, and the
+                    // message stays unsettled until its handler returns, which can take hours for a flow
+                    // that waits.
+                    hold.MarkLost();
+                    SafeLog.Try(
+                        (Logger, ex, MessageId: message.LogId, queue),
+                        static state => state.Logger.LogWarning(
+                            state.ex,
+                            "The lock of Azure Service Bus message {MessageId} on {Queue} is lost and can no longer be renewed; Service Bus redelivers it while it is still being processed (at-least-once preserved). Renewal stops for this message.",
+                            state.MessageId,
+                            state.queue));
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    // Not every failure is a warning: an outage repeats it per attempt, and per message that
+                    // waits.
+                    var warn = _renewalFailures.IsToBeWarnedAbout(Clock);
+                    wait = HoldRenewalPace.RetryDelay(++failuresInARow, renewalInterval, message.LockLeft(Clock));
+                    SafeLog.Try(
+                        (Logger, Level: warn ? LogLevel.Warning : LogLevel.Debug, ex, MessageId: message.LogId, queue, retryDelay: wait),
+                        static state => state.Logger.Log(
+                            state.Level,
+                            state.ex,
+                            "Failed to renew the lock of Azure Service Bus message {MessageId} on {Queue}; trying again in {RetryDelay}. If the lock lapses first, the message is redelivered while still being processed (at-least-once preserved).",
+                            state.MessageId,
+                            state.queue,
+                            state.retryDelay));
                 }
             }
         }
         catch (OperationCanceledException)
         {
-            // The batch finished or the subscriber is stopping.
+            // The message has ended.
         }
     }
 
     /// <summary>
     /// One attempt to renew a lock, given up after one interval, or sooner when little is left of the
     /// lock: the SDK looks at a token only between its own tries of 60 s each, so a renew the namespace
-    /// never answers would last as long as the lock it was to extend. The end of the batch reaches the
-    /// call through its token as well, but does not end the wait for it; the join after the batch does.
+    /// never answers would last as long as the lock it was to extend. The end of the message reaches the
+    /// call through its token as well, but does not end the wait for it; the join after the message does.
     /// </summary>
     private async Task RenewLockAsync(AzureServiceBusTransportDelivery message, TimeSpan renewalInterval, CancellationToken cancellationToken)
         => await BoundedCall.RunAsync(
@@ -611,44 +727,33 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
             CancellationToken.None,
             Clock).ConfigureAwait(false);
 
-    private static TimeSpan SoonerOf(TimeSpan first, TimeSpan second) => first < second ? first : second;
+    /// <summary>A receiver, and the failed messages that wait for their retry under the locks it took.</summary>
+    private sealed record OpenReceiver(IAzureServiceBusReceiver Receiver, AzureServiceBusRetryHold Retries);
 
-    /// <summary>
-    /// Whether a failed renew of the message at <paramref name="index"/> merely raced its end: the
-    /// handler has begun settling it (or already has), or the batch is over. Read at failure time —
-    /// the sweep's own lock-lost mark is set only after this check.
-    /// </summary>
-    private static bool IsSettling(BatchProgress progress, int index, CancellationToken cancellationToken)
-        => index < progress.SettledCount
-            || progress.IsSettlementSent(index)
-            || progress.IsRenewalSuppressed(index)
-            || cancellationToken.IsCancellationRequested;
-
-    private sealed class BatchProgress(int batchSize)
+    /// <summary>What the renewal of one message and its settlement have to know of each other.</summary>
+    private sealed class LockHold
     {
-        private readonly bool[] _renewalSuppressed = new bool[batchSize];
-        private readonly bool[] _settlementSent = new bool[batchSize];
-        private int _settledCount;
+        private volatile bool _renewalSuppressed;
+        private volatile bool _settlementSent;
+        private volatile bool _lost;
 
-        public int SettledCount => Volatile.Read(ref _settledCount);
+        /// <summary>The message is being abandoned: its lock is not to be renewed any more.</summary>
+        public void SuppressRenewal() => _renewalSuppressed = true;
 
-        public void MarkSettled() => Interlocked.Increment(ref _settledCount);
-
-        /// <summary>
-        /// Marks the message at <paramref name="index"/> as beyond renewal — its lock lost, or its
-        /// job being abandoned; the sweep leaves it alone.
-        /// </summary>
-        public void SuppressRenewal(int index) => Volatile.Write(ref _renewalSuppressed[index], true);
-
-        public bool IsRenewalSuppressed(int index) => Volatile.Read(ref _renewalSuppressed[index]);
+        public bool IsRenewalSuppressed => _renewalSuppressed;
 
         /// <summary>
-        /// Marks that the Complete or DeadLetter of the message at <paramref name="index"/> is on its
-        /// way. Read only to judge a renewal that failed; it does not stop the renewing.
+        /// The Complete or DeadLetter is on its way. Read only to judge a renewal that failed; it does not
+        /// stop the renewing.
         /// </summary>
-        public void MarkSettlementSent(int index) => Volatile.Write(ref _settlementSent[index], true);
+        public void MarkSettlementSent() => _settlementSent = true;
 
-        public bool IsSettlementSent(int index) => Volatile.Read(ref _settlementSent[index]);
+        public bool IsSettlementSent => _settlementSent;
+
+        /// <summary>Service Bus has said that the lock is lost.</summary>
+        public void MarkLost() => _lost = true;
+
+        public bool IsLost => _lost;
     }
 }
 
@@ -724,12 +829,13 @@ internal sealed class AzureServiceBusResponseIngressSubscriber : AzureServiceBus
     protected override AzureServiceBusSubscriberOptions SubscriberOptions => Options.ResponseSubscriber;
     protected override AzureServiceBusSubscriberRole SubscriberRole => AzureServiceBusSubscriberRole.ResponseIngress;
 
+    /// <inheritdoc/>
+    protected override string? ResponseIdOf(AzureServiceBusTransportDelivery delivery)
+        => _ingress.IsOverInboundBudget(delivery.Body)
+            ? null
+            : AzureServiceBusCorrelationIdExtractor.Extract(delivery, delivery.Body, Options);
+
     /// <summary>Handles the delivered message.</summary>
     protected override Task HandleMessageAsync(AzureServiceBusTransportDelivery delivery, CancellationToken cancellationToken)
-    {
-        var correlationId = !_ingress.IsOverInboundBudget(delivery.Body)
-            ? AzureServiceBusCorrelationIdExtractor.Extract(delivery, delivery.Body, Options)
-            : null;
-        return _ingress.HandleResponseMessageAsync(delivery.Body, correlationId);
-    }
+        => _ingress.HandleResponseMessageAsync(delivery.Body, delivery.ResponseId ?? ResponseIdOf(delivery));
 }

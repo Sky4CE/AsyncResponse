@@ -105,17 +105,15 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         var hasCustomPredicate = completionPredicate is not null;
         completionPredicate ??= static _ => new ValueTask<bool>(true);
         timeout ??= _options.DefaultTimeout ?? _options.RecoveryStateExpiry;
-        // BEFORE any side effect: an unsupported resolved timeout (non-positive, or past the
-        // ~49.7-day BCL timer ceiling) used to throw only at timer arming — after the
-        // subscription and recovery state existed, leaking both — and zero used to slip through
-        // on some channels entirely, insta-timing-out a fully registered waiter.
+        // BEFORE any side effect. Past the ~49.7-day BCL timer ceiling the timer would throw when
+        // it is armed, after the subscription and recovery state exist, and leak both; a timeout of
+        // zero would end a fully registered waiter at once.
         AsyncResponseChannelOptions.EnsureWaiterTimeoutSupported(timeout.Value);
 
-        // The registration is saved ONCE and never refreshed. Saved with RecoveryStateExpiry alone
-        // (30 minutes by default here), a longer wait outlived its own registration: a response
-        // landing in the tail of the wait after the waiter was lost found nothing to route against
-        // and was dropped. It lasts as long as the wait instead, as on Redis and the database
-        // channels.
+        // The registration is saved ONCE and never refreshed, so it lasts as long as the wait, as
+        // on Redis and the database channels. With RecoveryStateExpiry alone (30 minutes by default
+        // here), a longer wait would outlive its own registration: a response landing in the tail
+        // of the wait after the waiter was lost would find nothing to route against and be dropped.
         var registrationExpiry = timeout.Value > _options.RecoveryStateExpiry ? timeout.Value : _options.RecoveryStateExpiry;
 
         var activity = AsyncResponseDiagnostics.StartActivity("asyncresponse.wait", correlationId: correlationId);
@@ -179,7 +177,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             }
 
             // Guarded: the wait is fully registered (subscription, recovery state, timer) by now,
-            // and a throwing Debug provider here tore all of it down and failed the create.
+            // and a Debug provider that throws would tear all of it down and fail the create.
             SafeLog.Try((Logger: _logger, CorrelationId: correlationId, Timeout: timeout.Value), static state =>
             {
                 if (state.Logger.IsEnabled(LogLevel.Debug))
@@ -213,19 +211,19 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         }
         catch (Exception ex)
         {
-            // Clean up first, report second: the log call is the part that can throw, and logging
-            // first left a zombie subscription behind a throwing logger — no timer armed, read as
+            // Clean up first, report second: the log call is the part that can throw. Logged first,
+            // a throwing logger would leave a zombie subscription behind — no timer armed, read as
             // a live waiter by the probe forever, silently consuming the next response for the id.
             AsyncResponseDiagnostics.SetError(activity, ex);
             await subscription.DisposeCleanupAsync(keepRecovery: false).ConfigureAwait(false);
 
-            // The filter above ran BEFORE this drain: a delivery still inside the Until predicate
-            // (holding the dispatch gate) when the save failed had not settled the wait yet, and
-            // the drain is exactly what let it finish. Rethrowing then discarded a response the
-            // publisher had already counted as delivered — nothing could recover it. Same answer
-            // as the filter: the response in hand wins. Excluded: the drain's OWN lapse, which
-            // faults the wait as indeterminate — no delivery settled it, and returning that waiter
-            // would let the trigger fire with nothing registered.
+            // The filter above ran BEFORE this drain: a delivery that was still inside the Until
+            // predicate (holding the dispatch gate) when the save failed had not settled the wait
+            // yet, and the drain is exactly what let it finish. A rethrow now would discard a
+            // response the publisher has already counted as delivered, and nothing could recover
+            // it. Same answer as the filter: the response in hand wins. Excluded: the drain's OWN
+            // lapse, which faults the wait as indeterminate — no delivery settled it, and returning
+            // that waiter would let the trigger fire with nothing registered.
             if (SettledByDelivery(subscription.ResponseTask))
             {
                 SafeLog.Try((Logger: _logger, Error: ex, CorrelationId: correlationId), static state => state.Logger.LogWarning(
@@ -268,9 +266,9 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
     Task IRawAsyncResponsePublisher.SetRawResponseJson(string responseJson, string correlationId, CancellationToken cancellationToken)
         => SetRawResponseJsonCore(new RawJsonResponse(responseJson), correlationId, cancellationToken);
 
-    // Intentionally duplicated with SetRawResponseJsonCore: this is a microbenchmarked publish
-    // hot path. Earlier generic/delegate/helper refactors made the code prettier but measurably
-    // regressed latency and throughput, so keep the typed path inline unless benchmarks prove out.
+    // Intentionally duplicated with SetRawResponseJsonCore: this is a microbenchmarked publish hot
+    // path. Sharing it through a generic, a delegate or a helper is prettier but costs measurable
+    // latency and throughput, so keep the typed path inline unless a benchmark proves otherwise.
     private async Task SetResponseCore<T>(T response, string correlationId, CancellationToken cancellationToken)
     {
         var activity = AsyncResponseDiagnostics.StartActivity("asyncresponse.set_response", ActivityKind.Producer);
@@ -285,24 +283,33 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         try
         {
             // One serialization per publish, shared by every waiter's materialization. Wire parity
-            // is deliberate for SAME-type waiters too: handing the publisher's live instance
-            // through shared one mutable reference across the fan-out and leaked [JsonIgnore]
-            // state no broker-backed channel can deliver — each waiter gets its own declared-T
-            // materialization, byte-equivalent to what Redis/NATS/DB waiters receive. The wire
-            // form is UTF-8 bytes end to end (the earlier string round-trip paid a UTF-16
-            // transcode both ways). Serialized BEFORE anything is routed, as every broker channel
-            // serializes its envelope before publishing: a payload with no wire form (a cycle,
-            // missing AOT metadata) throws at the publisher with the registrations intact, rather
-            // than reaching the lost-subscriber route as an unclassifiable instance and failing
-            // the flow — a divergence no durable channel can produce.
+            // is deliberate for SAME-type waiters too: the publisher's live instance would share
+            // one mutable reference across the fan-out and leak [JsonIgnore] state no broker-backed
+            // channel can deliver — each waiter gets its own declared-T materialization,
+            // byte-equivalent to what Redis/NATS/DB waiters receive. The wire form is UTF-8 bytes
+            // end to end: a string in between would pay a UTF-16 transcode both ways. Serialized
+            // BEFORE anything is routed, as every broker channel serializes its envelope before
+            // publishing: a payload with no wire form (a cycle, missing AOT metadata) throws at the
+            // publisher with the registrations intact, rather than reaching the lost-subscriber
+            // route as an unclassifiable instance and failing the flow — a divergence no durable
+            // channel can produce.
             var wireBytes = response is null
                 ? null
                 : DeclaredWireSerializer<T>.Instance(response);
 
             var subscribers = SnapshotSubscribers(correlationId);
             activity?.SetTag("asyncresponse.subscribers", subscribers.Count);
-            for (var attempt = 0; subscribers.Count == 0; attempt++)
+            HashSet<SubscriptionBase>? reached = null;
+            for (var attempt = 0; subscribers.Count == 0 || !await DispatchResponsesAsync(subscribers, response, wireBytes, cancellationToken).ConfigureAwait(false); attempt++)
             {
+                if (subscribers.Count > 0)
+                {
+                    // One of them had been given up by then, with its registration kept for this very signal.
+                    if (!TryGoRoundAgain(correlationId, ref subscribers, ref reached))
+                        break;
+                    continue;
+                }
+
                 var result = await _lostSubscriberDispatcher
                     .DispatchLostResponses(
                         _recoveryStateStore,
@@ -336,8 +343,9 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                     // non-delivery to the caller, whose retry machinery re-attempts (Redis/NATS
                     // parity). Returning here instead would silently drop the payload while the
                     // caller reports success.
-                    // Guarded: a throwing provider replaced the exception below — the one that tells
-                    // the caller the payload was not delivered and to retry — with its own.
+                    // Guarded: a provider that throws would replace the exception below — the one
+                    // that tells the caller the payload was not delivered and to retry — with its
+                    // own.
                     SafeLog.Try((Logger: _logger, CorrelationId: correlationId), static state => state.Logger.LogWarning(
                         "Response for correlationId {CorrelationId} kept racing subscriber churn; recovery registrations are left intact.",
                         state.CorrelationId));
@@ -349,11 +357,9 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                 }
             }
 
-            await DispatchResponsesAsync(subscribers, response, wireBytes, cancellationToken).ConfigureAwait(false);
-
-            // Guarded (Redis/NATS parity): the response is delivered by now, and a throwing Debug
-            // provider reported it to the publisher as a failed SetResponse — a worker handler
-            // publishing its reply was then retried, re-running its side effects.
+            // Guarded (Redis/NATS parity): the response is delivered by now, and a Debug provider
+            // that throws would report it to the publisher as a failed SetResponse — a worker
+            // handler publishing its reply would then be retried, re-running its side effects.
             SafeLog.Try((Logger: _logger, CorrelationId: correlationId, PayloadType: typeof(T), subscribers.Count), static state =>
             {
                 if (state.Logger.IsEnabled(LogLevel.Debug))
@@ -390,8 +396,17 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         {
             var subscribers = SnapshotSubscribers(correlationId);
             activity?.SetTag("asyncresponse.subscribers", subscribers.Count);
-            for (var attempt = 0; subscribers.Count == 0; attempt++)
+            HashSet<SubscriptionBase>? reached = null;
+            for (var attempt = 0; subscribers.Count == 0 || !await DispatchRawJsonResponsesAsync(subscribers, response, cancellationToken).ConfigureAwait(false); attempt++)
             {
+                if (subscribers.Count > 0)
+                {
+                    // One of them had been given up by then, with its registration kept for this very signal.
+                    if (!TryGoRoundAgain(correlationId, ref subscribers, ref reached))
+                        break;
+                    continue;
+                }
+
                 var result = await _lostSubscriberDispatcher
                     .DispatchLostResponses(
                         _recoveryStateStore,
@@ -425,8 +440,9 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                     // non-delivery to the caller, whose retry machinery re-attempts (Redis/NATS
                     // parity). Returning here instead would silently drop the payload while the
                     // caller reports success.
-                    // Guarded: a throwing provider replaced the exception below — the one that tells
-                    // the caller the payload was not delivered and to retry — with its own.
+                    // Guarded: a provider that throws would replace the exception below — the one
+                    // that tells the caller the payload was not delivered and to retry — with its
+                    // own.
                     SafeLog.Try((Logger: _logger, CorrelationId: correlationId), static state => state.Logger.LogWarning(
                         "Response for correlationId {CorrelationId} kept racing subscriber churn; recovery registrations are left intact.",
                         state.CorrelationId));
@@ -437,8 +453,6 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                         "the waiter's subscription is stable.");
                 }
             }
-
-            await DispatchRawJsonResponsesAsync(subscribers, response, cancellationToken).ConfigureAwait(false);
 
             // Guarded: delivered by now (see SetResponseCore).
             SafeLog.Try((Logger: _logger, CorrelationId: correlationId, subscribers.Count), static state =>
@@ -479,8 +493,17 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         {
             var subscribers = SnapshotSubscribers(correlationId);
             activity?.SetTag("asyncresponse.subscribers", subscribers.Count);
-            for (var attempt = 0; subscribers.Count == 0; attempt++)
+            HashSet<SubscriptionBase>? reached = null;
+            for (var attempt = 0; subscribers.Count == 0 || !await DispatchExceptionsAsync(subscribers, exception, cancellationToken).ConfigureAwait(false); attempt++)
             {
+                if (subscribers.Count > 0)
+                {
+                    // One of them had been given up by then, with its registration kept for this very signal.
+                    if (!TryGoRoundAgain(correlationId, ref subscribers, ref reached))
+                        break;
+                    continue;
+                }
+
                 var result = await _lostSubscriberDispatcher
                     .DispatchLostExceptions(
                         _recoveryStateStore,
@@ -513,8 +536,9 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                     // non-delivery to the caller, whose retry machinery re-attempts (Redis/NATS
                     // parity). Returning here instead would silently drop the payload while the
                     // caller reports success.
-                    // Guarded: a throwing provider replaced the exception below — the one that tells
-                    // the caller the payload was not delivered and to retry — with its own.
+                    // Guarded: a provider that throws would replace the exception below — the one
+                    // that tells the caller the payload was not delivered and to retry — with its
+                    // own.
                     SafeLog.Try((Logger: _logger, CorrelationId: correlationId), static state => state.Logger.LogWarning(
                         "Response for correlationId {CorrelationId} kept racing subscriber churn; recovery registrations are left intact.",
                         state.CorrelationId));
@@ -525,8 +549,6 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                         "the waiter's subscription is stable.");
                 }
             }
-
-            await DispatchExceptionsAsync(subscribers, exception, cancellationToken).ConfigureAwait(false);
 
             // Guarded: delivered by now (see SetResponseCore).
             SafeLog.Try((Logger: _logger, CorrelationId: correlationId, subscribers.Count), static state =>
@@ -577,13 +599,41 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             ? subscribers.Snapshot()
             : default;
 
-    // The publish token reaches every waiter's dispatch gate: a publisher queued behind a slow
-    // (or wedged) Until predicate — or awaiting the predicate its own delivery is running — stops
+    /// <summary>
+    /// After a signal that a wait of <paramref name="subscribers"/> has left to its recovery registration: finds
+    /// who is to get it next. That is whoever waits by now and has not got it yet (the next execution of a flow
+    /// may have attached to the id), or nobody, and then recovery's turn has come. <c>false</c> when everybody
+    /// who still waits has it.
+    /// </summary>
+    private bool TryGoRoundAgain(string correlationId, ref SubscriptionSnapshot subscribers, ref HashSet<SubscriptionBase>? reached)
+    {
+        reached ??= [];
+        subscribers.AddTo(reached);
+        var waiting = SnapshotSubscribers(correlationId);
+        var others = waiting.Except(reached);
+        if (others.Count == 0 && waiting.Count > 0)
+            return false;
+
+        subscribers = others;
+        return true;
+    }
+
+    /// <summary>A signal has reached its wait, or came after the wait had taken its last one.</summary>
+    private static readonly Task<bool> Taken = Task.FromResult(true);
+
+    /// <summary>A signal came to a wait that had been given up, with its registration kept for it.</summary>
+    private static readonly Task<bool> LeftToRecovery = Task.FromResult(false);
+
+    // Each dispatch below completes with whether the signal has been taken: false when it is left to a
+    // recovery registration, which somebody has to look for then.
+    //
+    // The publish token reaches every waiter's dispatch gate: a publisher queued behind a slow (or
+    // wedged) Until predicate — or awaiting the predicate its own delivery is running — stops
     // waiting when its token fires, as IAsyncResponsePublisher promises ("propagates cancellation
-    // of the publish"). Pre-fix nothing was bounded: a predicate that publishes to its own
-    // correlation id parked the nested publish on the gate it held, and both publishers hung.
+    // of the publish"). A predicate that publishes to its own correlation id parks the nested
+    // publish on the gate it holds: without a bound, both publishers would hang.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Task DispatchResponsesAsync(SubscriptionSnapshot subscribers, object? response, byte[]? wireBytes, CancellationToken cancellationToken)
+    private static Task<bool> DispatchResponsesAsync(SubscriptionSnapshot subscribers, object? response, byte[]? wireBytes, CancellationToken cancellationToken)
     {
         if (subscribers.Single is { } single)
             return single.DispatchResponseAsync(response, wireBytes, cancellationToken);
@@ -595,7 +645,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Task DispatchRawJsonResponsesAsync(SubscriptionSnapshot subscribers, RawJsonResponse response, CancellationToken cancellationToken)
+    private static Task<bool> DispatchRawJsonResponsesAsync(SubscriptionSnapshot subscribers, RawJsonResponse response, CancellationToken cancellationToken)
     {
         if (subscribers.Single is { } single)
             return single.DispatchRawJsonResponseAsync(response, cancellationToken);
@@ -607,7 +657,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Task DispatchExceptionsAsync(SubscriptionSnapshot subscribers, Exception exception, CancellationToken cancellationToken)
+    private static Task<bool> DispatchExceptionsAsync(SubscriptionSnapshot subscribers, Exception exception, CancellationToken cancellationToken)
     {
         if (subscribers.Single is { } single)
             return single.DispatchExceptionAsync(exception, cancellationToken);
@@ -618,21 +668,25 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             (Exception: exception, CancellationToken: cancellationToken));
     }
 
-    private static Task DispatchManyAsync<TState>(
+    private static Task<bool> DispatchManyAsync<TState>(
         SubscriptionBase[]? subscribers,
-        Func<SubscriptionBase, TState, Task> dispatch,
+        Func<SubscriptionBase, TState, Task<bool>> dispatch,
         TState state)
     {
         if (subscribers is null || subscribers.Length == 0)
-            return Task.CompletedTask;
+            return Taken;
 
-        Task? firstPending = null;
-        List<Task>? pending = null;
+        var taken = true;
+        Task<bool>? firstPending = null;
+        List<Task<bool>>? pending = null;
         for (var i = 0; i < subscribers.Length; i++)
         {
             var task = dispatch(subscribers[i], state);
             if (task.IsCompletedSuccessfully)
+            {
+                taken &= task.Result;
                 continue;
+            }
 
             if (firstPending is null)
             {
@@ -643,9 +697,13 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             (pending ??= [firstPending]).Add(task);
         }
 
-        return pending is not null
-            ? Task.WhenAll(pending)
-            : firstPending ?? Task.CompletedTask;
+        if (firstPending is null)
+            return taken ? Taken : LeftToRecovery;
+
+        return taken && pending is null ? firstPending : AwaitAllAsync(pending ?? [firstPending], taken);
+
+        static async Task<bool> AwaitAllAsync(List<Task<bool>> pending, bool taken)
+            => (await Task.WhenAll(pending).ConfigureAwait(false)).All(static one => one) && taken;
     }
 
     /// <summary>
@@ -654,11 +712,11 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
     /// routes through the lost-subscriber dispatcher.
     /// <para>
     /// Needed because this channel arms its waiter timeouts on the injected TimeProvider, and a
-    /// test harness shares that clock across incarnations. With no abandon hook, the dead
-    /// incarnation's timers stayed armed on the shared clock: advancing time fired them, timed out
-    /// waits a restart is documented to cancel, and — worse — ran the cleanup that DELETES the
-    /// registration from the shared recovery store, so the late response the restart test exists
-    /// to assert found nothing and was dropped.
+    /// test harness shares that clock across incarnations. Without it the dead incarnation's timers
+    /// would stay armed on the shared clock: advancing time would fire them, time out waits a
+    /// restart is documented to cancel, and — worse — run the cleanup that DELETES the registration
+    /// from the shared recovery store. The late response a restart test asserts on would find
+    /// nothing and be dropped.
     /// </para>
     /// <para>The DB channels model the same rule as DrainThenCleanupAsync(deleteRecoveryState: false).</para>
     /// </summary>
@@ -832,6 +890,24 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             get => Single is not null ? 1 : Many?.Length ?? 0;
         }
 
+        /// <summary>Adds the subscriptions of this snapshot to <paramref name="reached"/>.</summary>
+        public void AddTo(HashSet<SubscriptionBase> reached)
+        {
+            if (Single is not null)
+                reached.Add(Single);
+            else if (Many is not null)
+                reached.UnionWith(Many);
+        }
+
+        /// <summary>This snapshot without the subscriptions in <paramref name="reached"/>.</summary>
+        public SubscriptionSnapshot Except(HashSet<SubscriptionBase> reached)
+        {
+            if (Many is not null)
+                return ForMany(Array.FindAll(Many, subscription => !reached.Contains(subscription)));
+
+            return Single is null || reached.Contains(Single) ? default : this;
+        }
+
         /// <summary>Creates a snapshot containing one subscription.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static SubscriptionSnapshot ForSingle(SubscriptionBase single) => new(single, null);
@@ -862,6 +938,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         private int _gate;
         private int _terminal;
         private int _cleanupStarted;
+        private bool _keepsRecovery;
 
         /// <summary>Creates the common state for an in-memory waiter subscription.</summary>
         protected SubscriptionBase(InMemoryAsyncResponseChannel owner, string correlationId, TimeSpan timeout, Activity? activity)
@@ -882,6 +959,13 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get => Volatile.Read(ref _cleanupStarted) != 0;
         }
+
+        /// <summary>
+        /// The answer to a signal that comes once the cleanup has started. After a response, a failure or the
+        /// timeout it is a late one, and nobody's. A wait that was given up without any has left its
+        /// registration for it.
+        /// </summary>
+        private Task<bool> TooLate => _keepsRecovery && !SettledByDelivery(Completion) ? LeftToRecovery : Taken;
 
         /// <summary>
         /// Arms the subscription timeout after registration has succeeded. The timer comes from the
@@ -921,13 +1005,13 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         /// <paramref name="cancellationToken"/> is the publisher's: it bounds only the publisher's
         /// wait (see <see cref="DispatchSerialAsync"/>).
         /// </summary>
-        public abstract Task DispatchResponseAsync(object? response, byte[]? wireBytes, CancellationToken cancellationToken);
+        public abstract Task<bool> DispatchResponseAsync(object? response, byte[]? wireBytes, CancellationToken cancellationToken);
 
         /// <summary>Dispatches a raw JSON response to this subscription.</summary>
-        public abstract Task DispatchRawJsonResponseAsync(RawJsonResponse response, CancellationToken cancellationToken);
+        public abstract Task<bool> DispatchRawJsonResponseAsync(RawJsonResponse response, CancellationToken cancellationToken);
 
         /// <summary>Faults this subscription with a published exception.</summary>
-        public Task DispatchExceptionAsync(Exception exception, CancellationToken cancellationToken)
+        public Task<bool> DispatchExceptionAsync(Exception exception, CancellationToken cancellationToken)
             => DispatchSerialAsync(
                 exception,
                 static (subscription, state) => subscription.DispatchExceptionCoreAsync(state),
@@ -935,22 +1019,19 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
 
         private Task DispatchExceptionCoreAsync(Exception exception)
         {
-            if (CleanupStarted)
-                return Task.CompletedTask;
-
             // Wire parity: every durable channel transmits only the message (plus, optionally, the
             // capped stack trace in Data["RemoteStackTrace"]) and faults the waiter with a plain
-            // Exception — the concrete type never crosses the wire. Handing the publisher's live
-            // instance through let a typed `catch` pass against this channel that can never match
-            // in production, the same divergence DeclaredWireSerializer exists to prevent for
+            // Exception — the concrete type never crosses the wire. The publisher's live instance
+            // would let a typed `catch` pass against this channel that can never match in
+            // production, the same divergence DeclaredWireSerializer exists to prevent for
             // payloads. The wait activity gets the wire channels' tag too: error.type is
             // "remote_failure", never the publisher's concrete exception type.
             //
-            // Both getters are virtual and read BEFORE the terminal latch, and neither may throw:
-            // a throwing Message override escaped after TryBeginTerminal, so the waiter was latched
-            // terminal but never settled — its timeout then no-opped behind the latch and the wait
-            // hung forever. The type name stands in for a message that cannot be read, as it does
-            // in every span status.
+            // Both getters are virtual and read BEFORE the terminal latch, and neither may throw. A
+            // Message override that throws after TryBeginTerminal would leave the waiter latched
+            // terminal but never settled: its timeout would no-op behind the latch and the wait
+            // would hang forever. The type name stands in for a message that cannot be read, as it
+            // does in every span status.
             var remoteFailure = new Exception(AsyncResponseDiagnostics.SafeDescription(exception, exception.GetType().Name));
             var remoteStackTrace = RemoteStackTrace.ForWire(
                 AsyncResponseDiagnostics.SafeStackTrace(exception),
@@ -976,19 +1057,20 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         /// <para>
         /// The gate goes from its holder straight to the first in line and is never free in between.
         /// Freed first, it could be taken by a dispose or a timeout that arrived after a response
-        /// already in line: that response was dropped, although its publish reported success.
+        /// already in line, and that response would be dropped although its publish reports success.
         /// </para>
         /// <para>
         /// The CALLER waits until its signal is through, until the wait is over, or until
         /// <paramref name="cancellationToken"/> fires; the gate knows none of these limits. A signal
         /// still in line is given up then, and one that is running keeps the gate until it is done.
         /// The end of the wait has to count because the signal runs the application's completion
-        /// predicate: one that never returned held its publisher for good, and with it whatever that
-        /// serves — the subscriber that reads every response, or the only worker of the in-memory
-        /// transport.
+        /// predicate: one that never returns would hold its publisher for good, and with it whatever
+        /// that serves — the subscriber that reads every response, or the only worker of the
+        /// in-memory transport.
         /// </para>
         /// </summary>
-        protected Task DispatchSerialAsync<TState>(
+        /// <returns><c>false</c> when the wait has left the signal to its recovery registration.</returns>
+        protected Task<bool> DispatchSerialAsync<TState>(
             TState state,
             Func<SubscriptionBase, TState, Task> dispatch,
             CancellationToken cancellationToken = default)
@@ -999,11 +1081,17 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         // Runs the dispatch under the already-acquired gate and leaves the gate when the dispatch
         // finishes, whoever is still awaiting it.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private Task DispatchHoldingGate<TState>(
+        private Task<bool> DispatchHoldingGate<TState>(
             TState state,
             Func<SubscriptionBase, TState, Task> dispatch,
             CancellationToken cancellationToken)
         {
+            if (CleanupStarted)
+            {
+                LeaveGate();
+                return TooLate;
+            }
+
             Task task;
             try
             {
@@ -1018,13 +1106,13 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             if (task.IsCompletedSuccessfully)
             {
                 LeaveGate();
-                return task;
+                return Taken;
             }
 
             return AwaitDispatchAsync(LeaveGateAfterAsync(this, task), Ended, cancellationToken);
         }
 
-        private static async Task WaitAndDispatchAsync<TState>(
+        private static async Task<bool> WaitAndDispatchAsync<TState>(
             SubscriptionBase subscription,
             TState state,
             Func<SubscriptionBase, TState, Task> dispatch,
@@ -1057,17 +1145,18 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
 
                 // Still in line: the wait is over, and nobody is left to dispatch to.
                 if (subscription.LeaveLine(place))
-                    return;
+                    return await subscription.TooLate.ConfigureAwait(false);
             }
 
-            await subscription.DispatchHoldingGate(state, dispatch, cancellationToken).ConfigureAwait(false);
+            return await subscription.DispatchHoldingGate(state, dispatch, cancellationToken).ConfigureAwait(false);
         }
 
-        private static async Task AwaitDispatchAsync(Task dispatched, Task ended, CancellationToken cancellationToken)
+        private static async Task<bool> AwaitDispatchAsync(Task dispatched, Task ended, CancellationToken cancellationToken)
         {
             var first = await Task.WhenAny(dispatched, ended).WaitAsync(cancellationToken).ConfigureAwait(false);
             if (ReferenceEquals(first, dispatched))
                 await dispatched.ConfigureAwait(false);
+            return true;
         }
 
         private static async Task LeaveGateAfterAsync(SubscriptionBase subscription, Task task)
@@ -1285,6 +1374,8 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             Task cleanupTask;
             lock (_cleanupSync)
             {
+                if (_cleanupTask is null)
+                    _keepsRecovery = keepRecovery; // before the cleanup starts: see TooLate
                 cleanupTask = _cleanupTask ??= StartCleanupAsync(keepRecovery);
             }
 
@@ -1295,10 +1386,11 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
 
         /// <summary>
         /// Dispose-path cleanup: DRAINS any in-flight dispatch before settling. A delivery may be
-        /// mid <c>Until</c>-predicate holding a claimed terminal message; queueing a no-op through
-        /// the per-waiter dispatch gate completes only after that delivery settled the task (or
-        /// released the gate), so the cleanup's cancel afterwards is a genuine settlement — never
-        /// a cancellation stealing an already-consumed response. Must NOT be called from dispatch
+        /// mid <c>Until</c>-predicate holding a claimed terminal message; queued through the per-waiter
+        /// dispatch gate, the cleanup runs only after that delivery settled the task (or released the
+        /// gate), so its cancel is a genuine settlement — never a cancellation stealing an
+        /// already-consumed response. And it holds the gate itself, so that no signal starts between the
+        /// drain and the cancel: a later one finds the wait over. Must NOT be called from dispatch
         /// code (which holds the gate): dispatch-triggered cleanup uses
         /// <see cref="CleanupOnceAsync"/> directly, with its task already settled.
         /// <para>
@@ -1306,7 +1398,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         /// to the cleanup's cancel — the wedged delivery holds a message the channel already
         /// claimed, and "canceled" would tell a re-attaching caller nothing was delivered — so it
         /// faults the task with the explicit indeterminate contract instead, routing durable flows
-        /// to a fresh idempotent restart. The abandoned no-op marker runs harmlessly whenever the
+        /// to a fresh idempotent restart. The cleanup left in line finds itself done whenever the
         /// wedged dispatch finally releases the gate.
         /// </para>
         /// <para>
@@ -1328,14 +1420,14 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                 var drainTimeout = _owner._options.DisposalDrainTimeout;
                 try
                 {
-                    await DispatchSerialAsync(0, static (_, _) => Task.CompletedTask)
+                    await DispatchSerialAsync(keepRecovery, static (subscription, keep) => subscription.CleanupOnceAsTask(keep))
                         .WaitAsync(drainTimeout, _owner._timeProvider).ConfigureAwait(false);
                 }
                 catch (TimeoutException)
                 {
                     // Settle first, report second, exactly as TimeoutAsync does: the log call is
-                    // the part that can throw, and logging first left ResponseTask pending behind
-                    // the wedged delivery with the cleanup skipped. A TrySetResult from the
+                    // the part that can throw, and would then leave ResponseTask pending behind the
+                    // wedged delivery with the cleanup skipped. A TrySetResult from the
                     // late-finishing dispatch loses against this and is dropped; its cleanup call
                     // is a no-op behind the latch. Tagged and logged only when the fault WON — a
                     // delivery that settled the task first (and holds the gate through its own
@@ -1344,8 +1436,8 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                     {
                         AsyncResponseDiagnostics.SetError(_activity, "indeterminate_delivery", "Disposal drain timed out with a delivery in flight.");
 
-                        // Guarded: a throwing provider here escaped the caller's `await using`
-                        // disposal and replaced the indeterminate fault the wait had just settled with.
+                        // Guarded: a provider that throws would escape the caller's `await using`
+                        // disposal and replace the indeterminate fault the wait has just settled with.
                         SafeLog.Try((Logger: _owner._logger, CorrelationId, DrainTimeout: drainTimeout), static state => state.Logger.LogWarning(
                             "Disposal drain for correlationId {CorrelationId} did not finish within {DrainTimeout}; faulting the waiter as indeterminate.",
                             state.CorrelationId,
@@ -1388,15 +1480,13 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             catch (Exception ex)
             {
                 // Best-effort, exactly as every other channel treats this delete (and as this
-                // channel already treats its own post-save compensation delete): the state expires
-                // on its own and the watchdog backs it. Letting it escape faulted the one-shot
-                // cleanup task AFTER the waiter had already been completed, so the fault surfaced
-                // to the publisher — whose retry then found no subscriber but an intact
-                // registration and fired the recovery callback for a response the waiter already
-                // held. On the timeout path it was not observed at all.
-                // Logged through SafeLog: a throwing logger provider must not fault this one-shot
-                // cleanup task either, or it reproduces the exact publisher-facing outcome this
-                // catch exists to prevent.
+                // channel treats its own post-save compensation delete): the state expires on its
+                // own and the watchdog backs it. An exception let out here would fault the one-shot
+                // cleanup task AFTER the waiter has been completed, and surface to the publisher —
+                // whose retry would find no subscriber but an intact registration, and fire the
+                // recovery callback for a response the waiter already holds. On the timeout path
+                // nobody would observe it at all. Logged through SafeLog: a logger provider that
+                // throws must not fault this one-shot cleanup task either, for the same reason.
                 SafeLog.Try((Logger: _owner._logger, Error: ex, CorrelationId: CorrelationId), static state => state.Logger.LogError(
                     state.Error,
                     "Failed to delete recovery state for correlationId {CorrelationId}; it will expire on its own.",
@@ -1430,12 +1520,14 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         /// </summary>
         public async ValueTask AbandonAsync()
         {
-            // Latch the cleanup as already done: the flag alone only skipped the drain, and the
-            // zombie's own later disposal (a flow's waiter.DisposeAsync after the cancelled wait,
-            // or a caller's `await using`) still ran StartCleanupAsync — which deleted the very
+            // Latch the cleanup as already done. The flag alone only skips the drain: the zombie's
+            // own later disposal (a flow's waiter.DisposeAsync after the cancelled wait, or a
+            // caller's `await using`) would still run StartCleanupAsync and delete the very
             // recovery registration this method exists to leave behind.
             lock (_cleanupSync)
             {
+                if (_cleanupTask is null)
+                    _keepsRecovery = true;
                 _cleanupTask ??= Task.CompletedTask;
 
                 // Together with the latch: a dispose that finds it set returns at once, and its
@@ -1468,9 +1560,9 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
 
         /// <summary>Returns cleanup as a task for dispatch paths that already operate on <see cref="Task"/>.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        protected Task CleanupOnceAsTask()
+        protected Task CleanupOnceAsTask(bool keepRecovery = false)
         {
-            var cleanup = CleanupOnceAsync();
+            var cleanup = CleanupOnceCoreAsync(keepRecovery);
             return cleanup.IsCompletedSuccessfully ? Task.CompletedTask : cleanup.AsTask();
         }
 
@@ -1481,13 +1573,13 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         /// thread — a process exit, with the waiter never settled. The durable channels wrap the
         /// same body for the same reason.
         /// <para>
-        /// The timeout queues behind the per-waiter dispatch gate so it cannot beat a delivery
-        /// that already claimed a message — and, like the dispose path's identical wait
+        /// The timeout queues behind the per-waiter dispatch gate so it cannot beat a delivery that
+        /// already claimed a message — and, like the dispose path's identical wait
         /// (<see cref="DisposeCleanupAsync"/>), that wait is bounded by
-        /// <c>DisposalDrainTimeout</c>. Unbounded, a wedged <c>Until</c> predicate held the gate
-        /// forever and the timeout — the one mechanism that exists to end a wait nothing else
-        /// ends — never ran: the waiter hung where every durable channel faults it. A lapsed
-        /// budget faults the task as indeterminate rather than timed out, because the wedged
+        /// <c>DisposalDrainTimeout</c>. Unbounded, a wedged <c>Until</c> predicate would hold the
+        /// gate forever and the timeout — the one mechanism that exists to end a wait nothing else
+        /// ends — would never run: the waiter would hang where every durable channel faults it. A
+        /// lapsed budget faults the task as indeterminate rather than timed out, because the wedged
         /// delivery holds a response that WAS received.
         /// </para>
         /// </summary>
@@ -1548,15 +1640,16 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             if (!TryBeginTerminal())
                 return;
 
-            // The task is completed BEFORE anything that can throw: a logger or a metrics
-            // listener failing here used to leave the waiter terminal (no later signal can
-            // complete it) and unsettled — pending forever, with its timer already spent.
+            // The task is completed BEFORE anything that can throw: a logger or a metrics listener
+            // failing first would leave the waiter terminal (no later signal can complete it) and
+            // unsettled — pending forever, with its timer already spent.
             var exception = new TimeoutException($"Timed out waiting for response for correlationId {CorrelationId}.");
             SetTimeoutException(exception);
             try
             {
-                // Metric and span first, the log line last and guarded: a throwing provider ahead
-                // of them skipped the asyncresponse.waiter.timeouts count and the span's error.
+                // Metric and span first, the log line last and guarded: a provider that throws
+                // ahead of them would skip the asyncresponse.waiter.timeouts count and the span's
+                // error.
                 AsyncResponseDiagnostics.RecordWaiterTimeout("inmemory");
                 AsyncResponseDiagnostics.SetError(_activity, "timeout", exception.Message);
                 SafeLog.Try((Logger: _owner._logger, CorrelationId), static state => state.Logger.LogWarning(
@@ -1596,7 +1689,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         protected override Task Completion => _tcs.Task;
 
         /// <inheritdoc />
-        public override Task DispatchResponseAsync(object? response, byte[]? wireBytes, CancellationToken cancellationToken)
+        public override Task<bool> DispatchResponseAsync(object? response, byte[]? wireBytes, CancellationToken cancellationToken)
             => DispatchSerialAsync(
                 (Response: response, WireBytes: wireBytes),
                 static (subscription, state) => ((Subscription<T>)subscription).DispatchResponseUnserializedAsync(state.Response, state.WireBytes),
@@ -1604,9 +1697,6 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
 
         private Task DispatchResponseUnserializedAsync(object? response, byte[]? wireBytes)
         {
-            if (CleanupStarted)
-                return Task.CompletedTask;
-
             // Restore the waiter's subscribe-time ambient context (trace, principal, …) so the
             // completion predicate and any logging run under it, even when the response is delivered
             // on a foreign thread such as a broker ingress callback.
@@ -1628,7 +1718,7 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         }
 
         /// <inheritdoc />
-        public override Task DispatchRawJsonResponseAsync(RawJsonResponse response, CancellationToken cancellationToken)
+        public override Task<bool> DispatchRawJsonResponseAsync(RawJsonResponse response, CancellationToken cancellationToken)
             => DispatchSerialAsync(
                 response,
                 static (subscription, state) => ((Subscription<T>)subscription).DispatchRawJsonResponseUnserializedAsync(state),
@@ -1636,9 +1726,6 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
 
         private Task DispatchRawJsonResponseUnserializedAsync(RawJsonResponse response)
         {
-            if (CleanupStarted)
-                return Task.CompletedTask;
-
             if (_capturedContext is null)
                 return DispatchRawJsonResponseCoreAsync(response);
 
@@ -1698,12 +1785,10 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
             }
         }
 
-        // The ONE copy of the completion semantics — predicate, terminal transition, result,
-        // cleanup — that both the typed and the raw-ingress deliveries run once each has
-        // materialized its payload. The typed path used to carry its own inline copy from when it
-        // handed the publisher's instance straight through; since wire parity it deserializes on
-        // every delivery like the raw path does, so the second copy bought nothing and had to be
-        // kept in lockstep by hand (its catch had already drifted into a re-spelling of FaultAsync).
+        // The ONE copy of the completion semantics — predicate, terminal transition, result, cleanup
+        // — that both the typed and the raw-ingress deliveries run once each has materialized its
+        // payload. The typed path deserializes on every delivery like the raw path does, so an
+        // inline copy of its own would buy nothing and have to be kept in lockstep by hand.
         private Task DispatchPayloadAsync(T payload)
         {
             try
@@ -1727,20 +1812,19 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
 
         // Wire parity for EVERY delivery, same-type included: the payload is re-materialized from
         // the publisher's DECLARED-type wire JSON — the same representation a broker envelope
-        // carries, polymorphic discriminators included, [JsonIgnore] state excluded. Handing the
-        // publisher's live instance through (the old same-type fast path) aliased one mutable
-        // object across all same-type waiters and exposed in-process-only state no broker-backed
-        // channel can deliver. The publish serializes once (UTF-8 bytes); each waiter
-        // deserializes its own instance case-insensitively — the same property matching the
-        // string conversion path and every broker ingress apply. A published null keeps the
-        // conversion path, which faults the waiter below.
+        // carries, polymorphic discriminators included, [JsonIgnore] state excluded. The
+        // publisher's live instance would alias one mutable object across all same-type waiters and
+        // expose in-process-only state no broker-backed channel can deliver. The publish serializes
+        // once (UTF-8 bytes); each waiter deserializes its own instance case-insensitively — the
+        // same property matching the string conversion path and every broker ingress apply. A
+        // published null keeps the conversion path, which faults the waiter below.
         //
         // Through JsonSafety, like every other reader of a body the waiter did not write: a
         // publisher's payload that does not fit the waiter's type (a string-valued dictionary
         // published to an int-valued waiter) fails INSIDE the payload, and the reader's own
-        // JsonException names the offending key ("Path: $.Values['<customer id>']"). That message
-        // reached the waiter's task and, through SetError, the wait activity's status — the
-        // in-process exception to the body-free rule the broker channels enforce.
+        // JsonException names the offending key ("Path: $.Values['<customer id>']"). Let through,
+        // that message would reach the waiter's task and, through SetError, the wait activity's
+        // status, against the body-free rule the broker channels enforce.
         private static T MaterializeAs(object? response, byte[]? wireBytes)
         {
             var payload = wireBytes is null

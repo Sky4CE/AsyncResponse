@@ -83,6 +83,20 @@ public sealed class FlowState
     /// <summary>How many times the flow body has been entered (start, resumes, redeliveries).</summary>
     public int Attempts { get; set; }
 
+    /// <summary>
+    /// How many executions in a row have led nowhere: the flow was entered, and since then no step, timer or child
+    /// flow has completed, and no value was stored under a new key. An execution that takes up a wait again which an
+    /// earlier one began does not count, unless flow code goes on without what it waited for.
+    /// <para>
+    /// While there are few, a wake-up that has to wait may be published anew, so that it waits under a message with a
+    /// delivery count of one: the end of a process that a run only waits in costs it no attempt then. From the fifth on
+    /// the deliveries of the message count, and the limit of the transport ends a run that gets no further.
+    /// </para>
+    /// Additive wire property: absent while there is none, on ledgers written before it existed, and after a write
+    /// by a host that does not know it.
+    /// </summary>
+    public int? AttemptsWithoutProgress { get; set; }
+
     /// <summary>Per-step checkpoints, keyed by the step's stable name.</summary>
     public Dictionary<string, FlowStepState>? Steps { get; set; }
 
@@ -158,7 +172,7 @@ public sealed class FlowStepState
     /// redeliveries, and lease losses, and a deadline found already elapsed faults the step exactly
     /// like a live timeout. Additive wire property: absent on ledgers written before it existed,
     /// and for waits whose effective window is unknown — such re-attaches arm the full window
-    /// again. Stays set after completion as the historical deadline.
+    /// again. Not cleared when the step completes: it then tells which deadline the step had.
     /// </summary>
     public DateTime? AwaitDeadlineUtc { get; set; }
 
@@ -178,7 +192,7 @@ public sealed class FlowStepState
     /// The durable timer's due time when this step is a <c>DelayAsync</c>/<c>DelayUntilAsync</c>
     /// timer. Persisted when the timer is first reached, so replays wait out the <em>remainder</em>
     /// instead of restarting the delay, and a wake-up delivered early re-parks until this instant.
-    /// Cleared semantics: stays set after completion as the historical due time. Additive wire
+    /// Not cleared when the step completes: it then tells when the timer was due. Additive wire
     /// property: absent on ledgers written before timers existed.
     /// </summary>
     public DateTime? WakeAtUtc { get; set; }
@@ -197,8 +211,8 @@ public static class FlowStateSchema
     public const int Current = 1;
 
     /// <summary>
-    /// Returns <c>true</c> only for a schema version explicitly supported by this build. Add older
-    /// versions here deliberately if a future release provides a tested migration path.
+    /// Returns <c>true</c> only for a schema version explicitly supported by this build. An older
+    /// version is added only together with a tested migration path for it.
     /// </summary>
     public static bool IsReadable(int entryVersion) => entryVersion == Current;
 }

@@ -123,21 +123,21 @@ internal sealed class InMemoryRecoveryStateStore : IRecoveryStateStore, IRecover
     }
 
     /// <summary>
-    /// Wire parity for captured callback arguments. A literal the callback expression captured is
-    /// a LIVE object, and every durable store serializes it at save — so on Redis or a database a
+    /// Wire parity for captured callback arguments. A literal the callback expression captured is a
+    /// LIVE object, and every durable store serializes it at save — so on Redis or a database a
     /// registration carries a snapshot, an argument with a cycle or no AOT contract throws at
-    /// waiter creation, and <c>[JsonIgnore]</c> state never reaches the callback. Kept by
-    /// reference here, the same code passed every in-memory test (the Testing harness included)
-    /// and then behaved differently in production. Such an argument is therefore snapshotted
-    /// through the same serializer, as the <see cref="JsonElement"/> a durable store hands back.
+    /// waiter creation, and <c>[JsonIgnore]</c> state never reaches the callback. Kept by reference
+    /// here, the same code would pass every in-memory test (the Testing harness included) and then
+    /// behave differently in production. Such an argument is therefore snapshotted through the same
+    /// serializer, as the <see cref="JsonElement"/> a durable store hands back.
     /// <para>
-    /// Primitives and enums are snapshotted too, although they are immutable: a durable store
-    /// hands them back as a <see cref="JsonElement"/> as well, which the conversion plan reads
-    /// back into a parameter of the value's own type but NOT into an <c>object</c>- or
-    /// interface-typed one — kept live, <c>tag is MyEnum</c> passed in-memory and failed on every
-    /// durable store — and a value with no wire form (<c>double.NaN</c>, <c>IntPtr</c>) must
-    /// throw at save here as it does there. A <see cref="JsonElement"/> is cloned: the caller's
-    /// may belong to a document it disposes after registering, which a durable store never sees.
+    /// Primitives and enums are snapshotted too, although they are immutable. A durable store hands
+    /// them back as a <see cref="JsonElement"/> as well, which the conversion plan reads back into
+    /// a parameter of the value's own type but NOT into an <c>object</c>- or interface-typed one:
+    /// kept live, <c>tag is MyEnum</c> would pass in memory and fail on every durable store. And a
+    /// value with no wire form (<c>double.NaN</c>, <c>IntPtr</c>) must throw at save here as it
+    /// does there. A <see cref="JsonElement"/> is cloned: the caller's may belong to a document it
+    /// disposes after registering, which a durable store never sees.
     /// </para>
     /// <para>
     /// Only strings (and null) are kept as given — immutable, and exempt so placeholder-only and
@@ -346,10 +346,10 @@ internal sealed class InMemoryRecoveryStateStore : IRecoveryStateStore, IRecover
             return new EntryBucket(null, remaining);
         }
 
-        // No schema filter: SaveAsync admits only the current schema version, and entries are
-        // never written from outside it, so every stored state is readable. (A filter here was
-        // reachable only by mutating a saved instance through by-reference aliasing, and its
-        // empty answer for an all-unreadable bucket contradicted RecoveryStateUnreadableException.)
+        // No schema filter: SaveAsync admits only the current schema version, and entries are never
+        // written from outside it, so every stored state is readable. (A filter here could be
+        // reached only by mutating a saved instance through by-reference aliasing, and its empty
+        // answer for an all-unreadable bucket would contradict RecoveryStateUnreadableException.)
         public IReadOnlyList<RecoveryState> States()
         {
             if (_single is not null)

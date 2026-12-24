@@ -15,10 +15,10 @@ internal sealed class RedisTransportKeySchema(RedisAsyncResponseTransportOptions
     /// <summary>
     /// Per-publish dedup marker for the idempotent worker XADD. Hash-tagged with the stream's own
     /// slot key so the marker and the stream share a cluster slot — the script that writes both
-    /// would otherwise fail with CROSSSLOT on Redis Cluster. Wrapping the whole stream name
-    /// in braces nested them when the name already carried a hash tag (the idiomatic
-    /// <c>KeyPrefix = "{app}"</c> co-location), and Redis then read <c>{app</c> as the marker's
-    /// tag — a different slot, and CROSSSLOT on every publish.
+    /// would otherwise fail with CROSSSLOT on Redis Cluster. It is not enough to wrap the whole
+    /// stream name in braces: when the name already carries a hash tag (the idiomatic
+    /// <c>KeyPrefix = "{app}"</c> co-location) they would nest, and Redis would read <c>{app</c>
+    /// as the marker's tag — a different slot, and CROSSSLOT on every publish.
     /// </summary>
     public RedisKey WorkerPublishDedupKey(string publishId)
         => $"{{{HashTagOf(((string?)WorkerStream)!)}}}:publish:{publishId}";

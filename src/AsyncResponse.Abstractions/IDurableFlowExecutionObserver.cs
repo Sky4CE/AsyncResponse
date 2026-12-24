@@ -79,7 +79,10 @@ public interface IDurableFlowExecutionObserver
     /// </summary>
     ValueTask OnStepWaitingAsync(DurableFlowStepEvent step) => default;
 
-    /// <summary>The step's completion checkpoint was persisted.</summary>
+    /// <summary>
+    /// The step's completion checkpoint was persisted. Also where that took a write without the execution lease (a
+    /// response in hand when the lease was lost), or lost-subscriber recovery.
+    /// </summary>
     ValueTask OnStepCompletedAsync(DurableFlowStepEvent step) => default;
 
     /// <summary>

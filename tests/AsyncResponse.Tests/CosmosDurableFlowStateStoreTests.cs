@@ -1370,10 +1370,10 @@ public sealed class CosmosDurableFlowStateStoreTests
             Assert.Contains("its reads run at Eventual consistency", ex.Message, StringComparison.Ordinal);
         }
 
-        // Asked of the account alone: the host start provisions nothing.
+        // A refused account settles it. On one the store runs on, the container is looked at as well.
         harness.Container.Verify(
             item => item.ReadContainerAsync(It.IsAny<ContainerRequestOptions>(), It.IsAny<CancellationToken>()),
-            Times.Never);
+            accommodated ? Times.Once : Times.Never);
     }
 
     [Fact]
@@ -1387,7 +1387,7 @@ public sealed class CosmosDurableFlowStateStoreTests
 
         await probe.VerifyConfigurationAsync(CancellationToken.None);
 
-        Assert.Single(logger.Messages, message => message.Contains("could not read its account while the host started", StringComparison.Ordinal));
+        Assert.Single(logger.Messages, message => message.Contains("could not check its account and its container 'states' while the host started", StringComparison.Ordinal));
         await Assert.ThrowsAsync<CosmosException>(() => harness.Store.LoadAsync("flow"));
 
         // The caller's own cancellation is not a fault to swallow.
@@ -1406,6 +1406,7 @@ public sealed class CosmosDurableFlowStateStoreTests
         harness.Client.Setup(client => client.ReadAccountAsync()).ReturnsAsync(Account(ConsistencyLevel.Eventual));
         harness.Container
             .SetupSequence(item => item.ReadContainerAsync(It.IsAny<ContainerRequestOptions>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(CosmosError(HttpStatusCode.ServiceUnavailable)) // the host start
             .ThrowsAsync(CosmosError(HttpStatusCode.ServiceUnavailable))
             .ThrowsAsync(CosmosError(HttpStatusCode.ServiceUnavailable))
             .ReturnsAsync(ContainerResult(new ContainerProperties("states", "/flowId") { DefaultTimeToLive = -1 }).Object);
@@ -1605,8 +1606,8 @@ public sealed class CosmosDurableFlowStateStoreTests
         // of UTC the live lease below read as expired by the zone offset (a second worker took a
         // live holder's lease); east of UTC the dead one read as live for hours (contention
         // churn). On a UTC host local ticks are UTC ticks, so both halves hold either way there —
-        // skipped visibly rather than passing vacuously (CI's hosted runners are UTC; the
-        // deterministic half above pins the normalization on every host).
+        // skipped visibly rather than passing vacuously. CI runs this suite once in New York's time;
+        // the deterministic half above pins the normalization on every host.
         if (TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow) == TimeSpan.Zero)
             Assert.Skip("The host's local time is UTC, where local and UTC ticks coincide and this check cannot fail.");
 

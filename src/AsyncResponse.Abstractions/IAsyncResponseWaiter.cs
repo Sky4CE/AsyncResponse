@@ -1,12 +1,12 @@
 namespace AsyncResponse;
 
 /// <summary>
-/// Represents a pending asynchronous response arriving via a correlation channel.
-/// Disposal is asynchronous only (<c>await using</c>): it unsubscribes from the channel and clears
-/// the persisted recovery state for this correlation id. The waiter deliberately does not expose a
-/// synchronous <see cref="IDisposable.Dispose"/> — cleanup is genuinely async (broker unsubscribe +
-/// recovery-store delete), and a sync-over-async bridge risked deadlocks under a synchronous
-/// <c>using</c> in a sync context.
+/// Represents a pending asynchronous response arriving via a correlation channel. Disposal is
+/// asynchronous only (<c>await using</c>): it unsubscribes from the channel and clears the
+/// persisted recovery state for this correlation id. The waiter deliberately does not expose a
+/// synchronous <see cref="IDisposable.Dispose"/>: the cleanup is genuinely async (broker
+/// unsubscribe + recovery-store delete), and a synchronous <c>using</c> that blocks on it can
+/// deadlock under a synchronization context.
 /// </summary>
 /// <typeparam name="T">The response payload type.</typeparam>
 public interface IAsyncResponseWaiter<T> : IAsyncDisposable where T : IAsyncResponsePayload

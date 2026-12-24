@@ -8,14 +8,14 @@ namespace AsyncResponse;
 /// line, an exception message, or an activity status without handing its author the line.
 /// <para>
 /// The ids and names quoted here are rejected precisely because they are malformed, and the
-/// malformation is frequently the payload: a CR/LF pair inside the quoted excerpt ends the real
-/// log entry and starts a forged one in every line-oriented sink, and an unpaired surrogate is
-/// replaced with U+FFFD by the sink's UTF-8 encoder, so the persisted line no longer says what
-/// was received. The excerpt therefore carries such code units as visible backslash-u escapes,
-/// never raw — and the backslash itself too, so the encoding is unambiguous: a received six-unit
-/// literal <c>\u000a</c> no longer reads exactly like an escaped line feed. Bidirectional
-/// formatting controls are escaped as well: they forge no line, but a right-to-left override
-/// visually reorders the rest of the line in bidi-aware viewers.
+/// malformation is frequently the payload: a CR/LF pair inside the quoted excerpt ends the real log
+/// entry and starts a forged one in every line-oriented sink, and an unpaired surrogate is replaced
+/// with U+FFFD by the sink's UTF-8 encoder, so the persisted line would not say what was received.
+/// The excerpt therefore carries such code units as visible backslash-u escapes, never raw — and
+/// the backslash itself too, so the encoding is unambiguous: a received six-unit literal
+/// <c>\u000a</c> cannot be taken for an escaped line feed. Bidirectional formatting controls are
+/// escaped as well: they forge no line, but a right-to-left override visually reorders the rest of
+/// the line in bidi-aware viewers.
 /// </para>
 /// </summary>
 internal static class DiagnosticText

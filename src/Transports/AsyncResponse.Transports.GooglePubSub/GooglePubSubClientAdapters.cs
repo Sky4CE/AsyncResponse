@@ -10,17 +10,15 @@ internal interface IGooglePubSubPublisherClient
 
 internal sealed class GooglePubSubPublisherClientAdapter(PublisherClient inner) : IGooglePubSubPublisherClient
 {
-    /// <summary>Publishes the supplied message.</summary>
+    /// <summary>
+    /// Hands the message to the client library. The task ends when the library is done with it, not when a
+    /// caller stops waiting: the library cannot take a message back, and sends it once it gets that far. So
+    /// the token counts only until then, and how long to wait is the caller's own business.
+    /// </summary>
     public Task<string> PublishAsync(PubsubMessage message, CancellationToken cancellationToken)
     {
-        // PublisherClient exposes no cancellation: once handed over, the message sits in the
-        // client's local batch queue and WILL be flushed (DisposeAsync's ShutdownAsync completes
-        // only "when all queued messages have been published"). Checking before the hand-off keeps
-        // a publish cancelled at shutdown from being enqueued-then-delivered while its caller was
-        // told nothing was sent; a token firing mid-flight still only abandons the wait — that
-        // residual at-least-once window is inherent to the SDK.
         cancellationToken.ThrowIfCancellationRequested();
-        return inner.PublishAsync(message).WaitAsync(cancellationToken);
+        return inner.PublishAsync(message);
     }
 
     /// <summary>Runs the ShutdownAsync operation.</summary>

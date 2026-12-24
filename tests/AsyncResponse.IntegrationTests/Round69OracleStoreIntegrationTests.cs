@@ -200,8 +200,12 @@ public sealed class Round69OracleStoreIntegrationTests(OracleCosmosBatchFixture 
         await table.ExecuteAsync($"DROP INDEX {table.Name}_EXPIRES_IDX");
         await using var checkpoint = await table.HoldAsync($"UPDATE {table.Name} SET updated_at_utc = updated_at_utc WHERE flow_id = 'busy'");
         var warnings = new Warnings();
+        var store = table.CreateStore(logger: warnings);
 
-        Assert.NotNull(await table.CreateStore(logger: warnings).LoadAsync("busy"));
+        Assert.NotNull(await store.LoadAsync("busy"));
+        Assert.Empty(warnings.Messages);
+        // It is looked for ahead of a prune, which is what it is for.
+        Assert.True(await store.TryCreateAsync("next", CreateState("next"), Ttl));
 
         Assert.Contains($"{table.Name}_EXPIRES_IDX", Assert.Single(warnings.Messages), StringComparison.OrdinalIgnoreCase);
     }
@@ -284,11 +288,14 @@ public sealed class Round69OracleStoreIntegrationTests(OracleCosmosBatchFixture 
     // ------------------------------------------------------------------------------- helpers
 
     /// <summary>A flow table that belongs to one test.</summary>
-    private sealed class FlowTable(string connectionString, string name) : IAsyncDisposable
+    internal sealed class FlowTable(string connectionString, string name) : IAsyncDisposable
     {
         public string Name { get; } = name;
 
         public string Orders => $"{Name}_O";
+
+        /// <summary>The connection string of the schema's owner.</summary>
+        public string ConnectionString => connectionString;
 
         public static async Task<FlowTable> CreateAsync(string prefix)
         {
@@ -441,7 +448,7 @@ public sealed class Round69OracleStoreIntegrationTests(OracleCosmosBatchFixture 
         }
     }
 
-    private sealed class Warnings : ILogger<OracleFlowStateStore>
+    internal sealed class Warnings : ILogger<OracleFlowStateStore>
     {
         private readonly ConcurrentQueue<string> _messages = new();
 

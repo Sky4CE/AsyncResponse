@@ -13,6 +13,9 @@ public sealed class RabbitMqAsyncResponseOptions
     /// <summary>The default of <see cref="ResponseExchange"/>, <see cref="ResponseQueue"/> and <see cref="ResponseRoutingKey"/>.</summary>
     internal const string DefaultResponseName = "asyncresponse.response";
 
+    /// <summary>The default <see cref="RabbitMqSubscriberOptions.MaxConcurrency"/> of <see cref="ResponseSubscriber"/>.</summary>
+    internal const int DefaultResponseConcurrency = 16;
+
     /// <summary>
     /// AMQP connection string. When set, it wins over the individual host/user/password settings.
     /// Default local RabbitMQ: <c>amqp://guest:guest@localhost:5672/</c>. An <c>amqps://</c> string
@@ -58,7 +61,10 @@ public sealed class RabbitMqAsyncResponseOptions
     /// <summary>Requested AMQP heartbeat interval.</summary>
     public TimeSpan RequestedHeartbeat { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>Declares exchanges, queues, and bindings from this package before publish/consume. Default: <c>true</c>.</summary>
+    /// <summary>
+    /// Declares exchanges, queues, and bindings from this package before publish/consume. A worker job that finds its queue
+    /// deleted is published once more after they have been declared again. Default: <c>true</c>.
+    /// </summary>
     public bool DeclareTopology { get; set; } = true;
 
     /// <summary>
@@ -95,7 +101,7 @@ public sealed class RabbitMqAsyncResponseOptions
     public string ResponseRoutingKey { get; set; } = DefaultResponseName;
 
     /// <summary>Response queue handling options.</summary>
-    public RabbitMqSubscriberOptions ResponseSubscriber { get; } = new();
+    public RabbitMqSubscriberOptions ResponseSubscriber { get; } = new() { MaxConcurrency = DefaultResponseConcurrency };
 
     /// <summary>
     /// Optional dead-letter exchange. When set (and <see cref="DeclareTopology"/> is enabled), the worker and
@@ -205,11 +211,13 @@ public sealed class RabbitMqAsyncResponseOptions
     /// worker handler still running past it — in <see cref="RabbitMqAckMode.AckAfterHandlerCompletes"/>
     /// the delivery stays unacknowledged for the handler's whole run — has its job redelivered to
     /// another consumer mid-run. The broker starts that clock when it sends the delivery, so prefetched
-    /// deliveries age while they wait their turn: the value divided by
-    /// <see cref="RabbitMqSubscriberOptions.PrefetchCount"/> of <see cref="WorkerSubscriber"/> (never less
-    /// than one minute, nor more than the value itself) is advertised through
+    /// deliveries age while they wait their turn: half of the value (all of it with a
+    /// <see cref="RabbitMqSubscriberOptions.PrefetchCount"/> of 1 on <see cref="WorkerSubscriber"/>, less where
+    /// <see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/> makes flows wait one after the other) is advertised through
     /// <see cref="IWorkerTransportInFlightLimit.MaxInFlightDuration"/>, so durable-flow timers that wait
-    /// in process plan their waits inside it; nothing in this package enforces it. From RabbitMQ 4.3 it
+    /// in process plan their waits inside it. The wake-up of a flow that takes longer, in a wait or in one long
+    /// step, is replaced by a copy at the end of the queue after three quarters of the value, before the broker takes it
+    /// back; a plain job that runs is not. From RabbitMQ 4.3 it
     /// also tells why the broker cancelled a consumer: with a delivery held for about this long, the
     /// broker has taken all of them back, and those not started are dropped here; otherwise the queue
     /// was deleted, and everything received still runs here, because no other copy exists. Default:

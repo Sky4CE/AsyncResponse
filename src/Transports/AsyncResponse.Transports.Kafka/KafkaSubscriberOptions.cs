@@ -18,9 +18,9 @@ public enum KafkaAckMode
     /// <see cref="KafkaSubscriberOptions.DetachHandlerAfter"/> is detached: its partition is
     /// paused, the handler (retries included) runs on while the poll thread keeps polling — the
     /// consumer's other partitions, its <c>max.poll.interval.ms</c> liveness, and rebalance
-    /// callbacks all continue — and the offset is stored once the handler settles. A durable flow
-    /// awaiting a remote step or sleeping on a timer for minutes therefore no longer gets the
-    /// consumer evicted from its group.
+    /// callbacks all continue — and the offset is stored once the handler settles. So a durable flow
+    /// may await a remote step or sleep on a timer for minutes without costing the consumer its place in
+    /// the group. The response subscriber handles the responses of different partitions side by side.
     /// </summary>
     AckAfterHandlerCompletes = 0,
 
@@ -83,6 +83,9 @@ public sealed class KafkaBackgroundFailureContext
 /// <summary>Per-topic Kafka subscriber behavior.</summary>
 public sealed class KafkaSubscriberOptions
 {
+    private static readonly TimeSpan DefaultHandlerRetryBaseDelay = TimeSpan.FromSeconds(2.5);
+    private TimeSpan? _handlerRetryBaseDelay;
+
     /// <summary>
     /// Controls when a Kafka message's offset is committed. Defaults to
     /// <see cref="KafkaAckMode.AckAfterHandlerCompletes"/>.
@@ -101,23 +104,30 @@ public sealed class KafkaSubscriberOptions
     /// re-checks while consumption is paused because the <see cref="KafkaAckMode.AckAfterEnqueue"/>
     /// background queue is full, and completion checks while
     /// <see cref="KafkaAckMode.AckAfterHandlerCompletes"/> handlers run detached (a finished
-    /// handler's offset is stored and its partition resumed within one slice). Default: <c>50ms</c>.
+    /// handler's offset is stored and its partition resumed within one slice). A response that waits
+    /// behind another one of its partition does not wait for a slice to end. Default: <c>50ms</c>.
     /// </summary>
     public TimeSpan BackpressurePollDelay { get; set; } = TimeSpan.FromMilliseconds(50);
 
     /// <summary>
-    /// In <see cref="KafkaAckMode.AckAfterHandlerCompletes"/> mode, how long the poll thread waits
-    /// for a message's handler inline before detaching it. Within the budget a fast handler settles
-    /// exactly as before — offset stored, next message consumed, no pause. Past it the message's
-    /// partition is paused (its order holds, nothing is buffered in-process), the handler and its
-    /// in-process retries continue on the thread pool, and the poll thread goes back to polling:
-    /// the consumer's other partitions keep flowing, <see cref="MaxPollInterval"/> is honored, and
-    /// rebalance callbacks fire. The poll thread stores the offset and resumes the partition once
-    /// the handler settles (checked every <see cref="BackpressurePollDelay"/>). Detached handlers
-    /// for different partitions run concurrently; a stop waits for them so their offsets are
-    /// committed. <see cref="TimeSpan.Zero"/> detaches every handler immediately. Plus
-    /// <see cref="PollTimeout"/> this is the poll thread's longest gap, and startup validation
-    /// requires it to fit within half of <see cref="MaxPollInterval"/>.
+    /// In <see cref="KafkaAckMode.AckAfterHandlerCompletes"/> mode, how long the poll thread waits for a
+    /// message's handler inline before detaching it. A handler that ends within the budget is settled on
+    /// the spot: its offset is stored and the next message consumed, without a pause. Past it the
+    /// message's partition is paused (its order holds, nothing is buffered in-process), the handler and
+    /// its in-process retries continue on the thread pool, and the poll thread goes back to polling: the
+    /// consumer's other partitions keep flowing, <see cref="MaxPollInterval"/> is honored, and rebalance
+    /// callbacks fire. The poll thread stores the offset and resumes the partition once the handler
+    /// settles (checked every <see cref="BackpressurePollDelay"/>). Detached handlers for different
+    /// partitions run concurrently; a stop waits for them so their offsets are committed.
+    /// <see cref="TimeSpan.Zero"/> detaches every handler immediately, and a message that waits half a
+    /// second or longer for its next attempt is detached at once whatever this value is. Plus
+    /// <see cref="PollTimeout"/> this is the poll thread's longest gap, and startup validation requires it
+    /// to fit within half of <see cref="MaxPollInterval"/>.
+    /// <para>
+    /// The response subscriber detaches at once, because a response waits for its waiter's confirmation, which may
+    /// come from another process. There this value only says when the partition is paused: until then up to 1,000
+    /// more responses of it, or a million characters of them, wait in this process.
+    /// </para>
     /// <para>
     /// This also decides how much of a replica's work runs at once. There is one poll thread, so jobs that
     /// finish within the wait run one after another, however many partitions the replica has, and longer
@@ -162,39 +172,55 @@ public sealed class KafkaSubscriberOptions
     /// <see cref="KafkaAckMode.AckAfterHandlerCompletes"/> path; under
     /// <see cref="KafkaAckMode.AckAfterEnqueue"/> the offset is already committed, so <c>0</c>
     /// means a single attempt before the message is dead-lettered and surfaced via
-    /// <see cref="OnBackgroundFailure"/> (retrying a committed message forever wedged the
+    /// <see cref="OnBackgroundFailure"/> (retried for ever, a committed message would hold a
     /// background worker with no record). Attempts are counted per process delivery: a consumer
     /// restart before the offset commit resets the count. A durable flow's wake-up that finds the
     /// flow still running on another replica, as after a rebalance, is tried again without counting. So
-    /// is, for up to four minutes, a response whose channel cannot tell yet whether its waiter is still
-    /// there, as for a while after an outage. After about ten seconds that response is written to the
-    /// end of its partition once more, so that the ones behind it do not wait. An application without
-    /// the right to write to its response topic keeps it where it is instead. Default: <c>5</c>.
+    /// is, for up to four minutes, a response whose channel is out of reach, or cannot tell yet whether its
+    /// waiter is still there, as for a while after an outage. After about ten seconds that response is
+    /// written to the end of its partition once more, so that the ones behind it do not wait. An
+    /// application without the right to write to its response topic keeps it where it is instead. Default:
+    /// <c>5</c>. How long an outage a message survives depends on <see cref="HandlerRetryBaseDelay"/> as well.
     /// </summary>
     public int MaxDeliveryAttempts { get; set; } = 5;
 
-    /// <summary>Initial delay between in-process handler retry attempts. Default: <c>100ms</c>.</summary>
-    public TimeSpan HandlerRetryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(100);
+    /// <summary>
+    /// Initial delay between in-process handler retry attempts; it doubles up to
+    /// <see cref="HandlerRetryMaxDelay"/>, and each delay is cut by a random part of up to a half. At the
+    /// defaults the five attempts are spread over 9 to 18 seconds, so a message survives an outage of
+    /// its handler's dependency of about 10 seconds. A message that always fails holds its partition for as
+    /// long, or a background worker under <see cref="KafkaAckMode.AckAfterEnqueue"/>. Default: <c>2.5s</c>, or
+    /// <see cref="HandlerRetryMaxDelay"/> where that is shorter.
+    /// </summary>
+    public TimeSpan HandlerRetryBaseDelay
+    {
+        get => _handlerRetryBaseDelay
+            ?? (HandlerRetryMaxDelay > TimeSpan.Zero && HandlerRetryMaxDelay < DefaultHandlerRetryBaseDelay
+                ? HandlerRetryMaxDelay
+                : DefaultHandlerRetryBaseDelay);
+        set => _handlerRetryBaseDelay = value;
+    }
 
     /// <summary>
     /// Maximum delay between in-process handler retry attempts. The retry ladder runs inside the
     /// message's handler task. Past <see cref="DetachHandlerAfter"/> it is detached from the poll thread
     /// and stalls only that message's partition; until then the replica's other partitions wait too.
-    /// It never costs the consumer its group membership. Default: <c>5s</c>.
+    /// It never costs the consumer its group membership. When the host begins to stop, a worker's message that
+    /// waits for its next attempt goes back to the group. Default: <c>5s</c>.
     /// </summary>
     public TimeSpan HandlerRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Maximum gap between consumer polls before the broker evicts this consumer from its group
-    /// and rebalances its partitions (the librdkafka <c>max.poll.interval.ms</c>). The poll thread's
+    /// Maximum gap between consumer polls before the broker evicts this consumer from its group and
+    /// rebalances its partitions (the librdkafka <c>max.poll.interval.ms</c>). The poll thread's
     /// longest gap is one inline handler wait (<see cref="DetachHandlerAfter"/>) plus one poll
-    /// (<see cref="PollTimeout"/>), and validation requires that sum to fit within half the
-    /// interval the consumer runs with — this value, unless
+    /// (<see cref="PollTimeout"/>), and validation requires that sum to fit within half the interval
+    /// the consumer runs with — this value, unless
     /// <see cref="KafkaAsyncResponseTransportOptions.ConfigureConsumer"/> sets
     /// <c>max.poll.interval.ms</c> itself, which then also bounds every dead-letter produce (to a
-    /// quarter of it); handler execution time itself is unbounded and no longer counts, because a
-    /// handler that outlives the inline budget is detached while polling continues. Default:
-    /// <c>5 minutes</c> (the librdkafka default).
+    /// quarter of it). How long a handler runs is unbounded and does not count, because one that
+    /// outlives the inline budget is detached while polling continues. Default: <c>5 minutes</c>
+    /// (the librdkafka default).
     /// </summary>
     public TimeSpan MaxPollInterval { get; set; } = TimeSpan.FromMinutes(5);
 

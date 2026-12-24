@@ -98,13 +98,19 @@ AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.BackgroundQueueCapac
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.BackgroundQueueCapacity.set -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.BackgroundWorkerCount.get -> int
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.BackgroundWorkerCount.set -> void
+AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.MaxConcurrency.get -> int
+AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.MaxConcurrency.set -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.MaxDeliveryAttempts.get -> int
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.MaxDeliveryAttempts.set -> void
+AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.MaxWaitingJobs.get -> int
+AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.MaxWaitingJobs.set -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.OnBackgroundFailure.get -> System.Func<AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext!, System.Threading.Tasks.ValueTask>?
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.OnBackgroundFailure.set -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.PrefetchCount.get -> ushort
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.PrefetchCount.set -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.RabbitMqSubscriberOptions() -> void
+AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.RedeliveryDelay.get -> System.TimeSpan
+AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.RedeliveryDelay.set -> void
 AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions.UseAckAfterEnqueue(int backgroundWorkerCount, int backgroundQueueCapacity, System.TimeSpan? backgroundDrainTimeout = null) -> AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions!
 AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerTransport
 AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerTransport.DisposeAsync() -> System.Threading.Tasks.ValueTask

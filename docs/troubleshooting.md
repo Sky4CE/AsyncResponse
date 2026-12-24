@@ -75,6 +75,33 @@ owns the full story — this page is the map, not the territory.
 - **Fix:** take these subjects out of the stream, or give the channel a `SubjectPrefix` that no stream
   captures (it is a deployment-wide contract: change it in every publisher and subscriber together).
 
+### NATS: the host does not start: `NatsOpts.Echo is false …`
+
+- **Symptom:** the host start fails with an `InvalidOperationException` that names `NatsOpts.Echo`.
+- **Cause:** with `Echo = false` the server keeps a connection's own messages from it. A process then never
+  hears the responses it publishes itself: NATS reports that nobody listens, and the recovery callback runs
+  beside the live waiter.
+- **Fix:** leave `Echo` at `true`, its default, on the connection the channel uses. Give code that needs
+  `false` a connection of its own.
+
+### NATS: `NATS.Net has given up this process's NATS connection for good`
+
+- **Symptom:** an Error, once each from the channel and from the two subscribers; every NATS call of the
+  process fails from then on, and it takes no jobs and no responses.
+- **Cause:** the server refused the same login twice in a row. NATS.Net then stops reconnecting. A server
+  whose authentication is back a few seconds later than the server itself is enough. (Or the connection has
+  reached `NatsOpts.MaxReconnectRetry`, which is unlimited by default.)
+- **Fix:** restart the process, and set `NatsOpts.IgnoreAuthErrorAbort = true` so that a refused login is
+  tried again like any other lost connection.
+
+### NATS: `The NATS user may not publish to …` / `may not subscribe to …`
+
+- **Symptom:** publishing a response, creating a wait, or writing a dead-letter copy fails with this text. Or
+  an Error, at most once a minute, says that the server has ended the subscription of a wait: that wait goes
+  on, and its response is recovered through its callbacks.
+- **Cause:** nats-server refused it for the user this process logs in with.
+- **Fix:** grant the permission; [NATS permissions](configuration.md#channel-options) lists them all.
+
 ### NATS: `Nobody acknowledged the response for correlationId …`
 
 - **Symptom:** a warning, once per correlation id, when a response is published.
@@ -110,21 +137,23 @@ owns the full story — this page is the map, not the territory.
 
 ### PostgreSQL, SQL Server or MongoDB: publishing a response fails with `RecoveryStateUnconfirmedException`
 
-- **Symptom:** the inner exception says that the channel's store `was away until moments ago`, that
-  it `takes no writes at the moment`, or that the response `is no longer in` it; the transport
-  redelivers the response.
-- **Cause:** the first: no live waiter is registered, but the database was unreachable for so long
-  that a live one may have lost its row, and it needs a moment to renew it. The recovery callback is
-  not run for up to `SubscriberHeartbeatTimeout` less `SubscriberHeartbeatInterval` (20 s on
-  defaults) after the database has answered this process again. The second: the database answers but
-  refuses writes (its disk is full, or it is read-only; its own error is inside), so no waiter can
-  renew its row, and no callback is run until a write works again. The third: the stored response
-  disappeared before a waiter took it, as a failover to a replica without the latest commits can do.
+- **Symptom:** the inner exception says that the channel's store `was away until moments ago`, or
+  `was away while the response` waited for its waiter, that it `takes no writes at the moment`, or that
+  the response `is no longer in` it; the transport redelivers the response.
+- **Cause:** the first two: the database was unreachable, and a live waiter may need a moment more to
+  renew its row or to take the response. The publish normally waits for that by itself (up to 20 s after
+  a long outage, up to three times `DeliveryConfirmationTimeout` when the database goes away during the
+  confirmation), so this is thrown only when the host stops meanwhile, the database has not come back,
+  or it refuses the heartbeats of this process (`subscriber heartbeat failed` in the log says why). The
+  third: the database answers but refuses writes (its disk is full, or it is read-only; its own error is
+  inside), so no waiter can renew its row, and no callback is run until a write works
+  again. The last: the stored response disappeared before a waiter took it, as a failover to a replica
+  without the latest commits can do.
 - **Fix:** nothing, if it stops by itself: the redelivered response reaches its waiter or its callback.
   If responses end up dead-lettered, give the response transport a redelivery budget that outlasts the
-  outage and those 20 seconds (see [After an outage](postgresql.md#operational-notes)). If it keeps
-  happening, find out why the database goes away or takes no writes; the channel logs its failed
-  heartbeats, sweeps and listeners. MongoDB throws the same exception for a set without a majority (see
+  outage (see [After an outage](postgresql.md#operational-notes)). If it keeps happening, find out why
+  the database goes away or takes no writes; the channel logs its failed heartbeats, sweeps and
+  listeners. MongoDB throws the same exception for a set without a majority (see
   [above](#mongodb-lost-responses-fail-with-recoverystateunconfirmedexception)).
 
 ### PostgreSQL, SQL Server or MongoDB: a recovery callback runs although its waiter is alive
@@ -186,6 +215,14 @@ owns the full story — this page is the map, not the territory.
   In ack-after-handler mode the worker subscriber receives one message at a time, so batch size does
   not add to the budget. See [transport options](configuration.md#transport-options).
 
+### Azure Service Bus: `… has a body that cannot be read`
+
+- **Symptom:** that Warning, and a message in the dead-letter queue with the reason
+  `AsyncResponseUnsupportedBody`. If it was a response, its waiter times out.
+- **Cause:** the sender put the body into an AMQP Value or Sequence section. A JMS `TextMessage` does.
+  The transport reads Data sections, which the Azure SDKs send.
+- **Fix:** send the UTF-8 JSON as binary data (a JMS `BytesMessage`).
+
 ### SQS: duplicate executions, or FIFO settings that don't apply
 
 - **Symptom:** already-processed messages run again; or `MessageGroupId` ordering never engages.
@@ -196,8 +233,9 @@ owns the full story — this page is the map, not the territory.
 - **Fix:** keep handler latency under the visibility timeout (raise
   `WorkerSubscriber.VisibilityTimeout`, or set `WorkerSubscriber.VisibilityRenewalInterval` for
   long handlers — up to the 12-hour SQS in-flight maximum), and name the queue `*.fifo` to opt into FIFO publishing. When
-  durable flows run on SQS, set `VisibilityTimeout` explicitly (the startup warning says so) and
-  prefer a standard worker queue: on FIFO every uncorrelated job shares one serial message group.
+  durable flows run on SQS, set `VisibilityTimeout` explicitly (the startup warning says so), turn
+  renewal on if they wait for answers, and prefer a standard worker queue: on FIFO every uncorrelated
+  job shares one serial message group.
   See [transport options](configuration.md#transport-options).
 
 ### Google Pub/Sub: `The Pub/Sub client for … ended while N handler(s) are still running`
@@ -210,6 +248,29 @@ owns the full story — this page is the map, not the territory.
 - **Fix:** repair what the later Warning names. The subscriber keeps rebuilding its client on its own
   backoff, so no restart is needed. See
   [Google Pub/Sub](transport-semantics.md#google-pubsub).
+
+### Google Pub/Sub: `no streaming pull has worked on …`
+
+- **Symptom:** that Warning, and messages that pile up in the subscription.
+- **Cause:** for a minute every attempt to open a streaming pull has failed, or none has got an answer:
+  Pub/Sub cannot be reached (DNS, a proxy or a firewall that cuts long-lived gRPC streams, an emulator
+  that has stopped), or it answers with an error the SDK takes for a passing one. The Warning has the
+  last one.
+- **Fix:** repair what it names. The SDK goes on trying by itself, and a line `a streaming pull works
+  again` says that it got through. The messages wait in the subscription meanwhile, for as long as its
+  retention lasts.
+
+### Google Pub/Sub: publishing fails with a `TimeoutException`
+
+- **Symptom:** an enqueue fails after `PublishTimeout` (30 s by default) with a `TimeoutException` that
+  names it. `StartAsync` publishes up to four times and then throws a
+  `DurableFlowNotDispatchedException` with that exception inside.
+- **Cause:** Pub/Sub did not answer in that time, or the client could not be built, for example because
+  the credentials' metadata server hangs. In an outage the later publishes also wait behind the first
+  ones, which the SDK goes on sending.
+- **Fix:** restore the connection. The exception says whether the job was not sent, or may have been
+  accepted. In the second case publishing it again can run it twice, so repeat it only if the job is
+  idempotent; a flow start is, with the exception's `FlowId`.
 
 ### Kafka: rebalances or duplicate runs while long handlers execute
 
@@ -230,6 +291,18 @@ owns the full story — this page is the map, not the territory.
   idempotent — redelivery on rebalance is the at-least-once contract. See
   [transport options](configuration.md#transport-options) and
   [transport semantics](transport-semantics.md#kafka).
+
+### Kafka: the subscriber has started and receives nothing
+
+- **Symptom:** `Kafka subscriber started. Topic: …`, then nothing is handled while jobs or responses pile up.
+  A Warning `Kafka consumer … reported …` comes back once a minute, with a code such as
+  `Local_AllBrokersDown`, `Local_Transport`, `Local_Resolve` or `Local_Authentication`.
+- **Cause:** the client cannot reach its brokers or log in to them, and goes on trying by itself; it does not
+  fail a poll for that. An address in the message that is not the one you configured is a broker's advertised
+  listener: the first connection works, the ones after it do not.
+- **Fix:** correct what the code names: the credentials, the certificate, the listener. No restart is needed
+  for a broker that was away. A single `Local_Transport` that does not come back is a broker that restarted or
+  closed an idle connection, and needs nothing.
 
 ### Kafka: `Abandoning detached Kafka handler …`, then the same message is handled again
 
@@ -312,8 +385,11 @@ owns the full story — this page is the map, not the territory.
 - **Symptom:** a startup warning about delivery attempts, or a failing message that redelivers
   endlessly instead of dead-lettering.
 - **Cause:** `MaxDeliveryAttempts` defaults to `0` (unlimited): a persistently failing message
-  requeues forever rather than being silently dropped — deliberate for a durability-focused
-  default, but it means poison protection is opt-in. Additionally, a **classic** queue does not
+  requeues forever, once per `RedeliveryDelay` (5 s), rather than being silently dropped — deliberate for a
+  durability-focused default, but it means poison protection is opt-in. On a **quorum queue of RabbitMQ
+  4.0-4.2** it is not even true: there the broker drops the message after 20 returns, without a word, unless a
+  dead-letter exchange is set. That is what the warning at startup says when the cap is `0` and no
+  `DeadLetterExchange` is set. Additionally, a **classic** queue does not
   count requeues, so there `MaxDeliveryAttempts` values above 2 need a TTL-retry dead-letter cycle to
   make attempts countable. Without one the cap is *clamped to 2* — the message is rejected on its
   second delivery rather than requeued forever, which is what the startup warning is telling you (it
@@ -322,9 +398,11 @@ owns the full story — this page is the map, not the territory.
   message has been dead-lettered from its queue (`x-death`), every further retry below the cap rejects
   **without** requeue so the cycle is what counts it — a plain requeue never advances `x-death`.
 - **A job that kills its process** (out of memory, a crash in native code) throws nothing: the broker
-  only sees the connection close and requeues it. A quorum queue counts such returns, and after ten of
-  them, or as many as a higher cap says, the job is dead-lettered without executing instead of
-  crash-looping every replica. (Not at a lower cap: a deploy returns healthy jobs in the same way.) On a
+  only sees the connection close and requeues it. At the default cap of `0` it crash-loops one replica after
+  the other, until the `delivery-limit` of a RabbitMQ 4 quorum queue (20) ends it. **With a cap set**, a quorum
+  queue's count ends it: after two returns more than `PrefetchCount` (18 by default, never fewer than 10 or
+  more than 20), or as many as a higher cap says, the job is dead-lettered without executing. (Not at a lower
+  cap: healthy jobs come back in the same way, with a deploy or behind a long job.) On a
   classic queue the job always comes back as "delivered before", after its first crash as after its
   tenth, so it is started again every time unless the cap is 1.
 - **Fix:** for production, make the worker queue a **quorum queue**, set a `MaxDeliveryAttempts` of 5
@@ -333,8 +411,10 @@ owns the full story — this page is the map, not the territory.
   cap a job that fails once after a deploy may get no retry. `DeclareTopology` declares the queues without a type:
   set the virtual host's default queue type to `quorum`, or declare the queues yourself. An existing
   queue keeps its type, and a declaration with another one is refused: move to a new queue name, or
-  drain and delete the old queue first. The attempts follow each other at once; to space them out, add
-  the retry cycle described next and set `ParkQueue`.
+  drain and delete the old queue first. (Flows that wait keep their wake-ups unacknowledged, so with them
+  the old queue never drains: move to a new name.) The attempts are `RedeliveryDelay` apart, 5 s by default:
+  with a cap of 5 a job survives an outage of about 20 s. For longer pauses raise it, or add the retry cycle
+  described next and set `ParkQueue`.
 - **Fix on a classic queue:** `DeclareTopology` declares the dead-letter *wiring*
   (`x-dead-letter-exchange` on the worker and response queues), not a retry cycle. To make a cap above
   2 reachable, declare a dead-letter queue with `x-message-ttl` that dead-letters back to the source
@@ -357,26 +437,52 @@ owns the full story — this page is the map, not the territory.
 - **Quorum queues (RabbitMQ 4.x; the vhost's default queue type may make the worker queue one):**
   on RabbitMQ 4.0-4.2 the broker's own `delivery-limit` — 20 by default — also bounds these
   requeues, whatever `MaxDeliveryAttempts` says: past it the broker dead-letters the message, or
-  **drops** it when no dead-letter exchange is set. From 4.3 a `basic.nack` requeue no longer counts
+  **drops** it when no dead-letter exchange is set. Failures 5 s apart get there in 100 s, so a longer outage
+  of a dependency costs the jobs it touches. From 4.3 a `basic.nack` requeue no longer counts
   toward that limit, so `MaxDeliveryAttempts = 0` really is unlimited there: set a positive cap.
 - **Replaying a parked or dead-lettered message:** the copy keeps the original headers, `x-death`
   included, so a message republished into the worker queue as-is resolves its attempt from that
   count. The check before the handler is strict (`attempt > cap`): a copy whose count puts it
   exactly at the cap runs its handler **once more** and, if it fails, is parked; one past the cap
   (with `MaxDeliveryAttempts = 1`, every copy carrying `x-death`) is parked again without its
-  handler running. Strip `x-death` (and the `AR-DeadLetter-*` headers)
-  when replaying so the replay starts from attempt 1, or, for a durable flow, call
-  `ResumeAsync(flowId)` instead of replaying its wake-up.
-- **Dead-lettered with `before its handler ran` in the log:** the message came back ten times (or as often as
-  a higher cap says) without being settled, or it did on its last attempt in a retry cycle. Its process was
+  handler running, and so is a flow's wake-up that was given up after its runs. Strip `x-death` and
+  every header that begins with `AR-` when replaying, so that the replay starts from attempt 1, or, for a
+  durable flow, call `ResumeAsync(flowId)` instead of replaying its wake-up.
+- **Dead-lettered with `before its handler ran` in the log:** the message came back 18 times (two more than
+  `PrefetchCount`, at least 10 and at most 20, or as often as a higher cap says) without being settled, or it did on its last attempt in a
+  retry cycle. With a cap of 1 on a classic queue it takes no more than a crash of the broker, which marks its
+  whole backlog as delivered before. Its process was
   killed, `consumer_timeout` passed, or connections were lost and hosts stopped that often while it waited
   its turn behind another job. Look for a job that takes the process down first. If there is none, jobs
-  wait too long: lower `PrefetchCount`. The line names the message id and the correlation id.
+  wait too long: lower `PrefetchCount`. The line names the message id and the correlation id. If it speaks of
+  attempts that took long, it is the wake-up of a durable flow that has failed after a long wait as many times:
+  look at the failures logged for that flow, and wake it up with `ResumeAsync(flowId)` when their cause is gone.
 - **`MaxDeliveryAttempts = 1` in `AckAfterHandlerCompletes`:** a startup warning (durable-flow jobs
   ride the worker queue). Every delivery the broker requeues on its own — a flow handed back at host
   stop, a delivery prefetched but not yet started when host stop began, a channel closed under a
   running handler — comes back `redelivered`, resolves to attempt 2 and is rejected before its
   handler runs, so a flow's wake-up can be lost on a routine deploy. Use 5 or more (or 0).
+
+### RabbitMQ: a subscriber warns that it receives nothing more
+
+- **Symptom:** "receives nothing more for now: all 16 deliveries it may hold at once are waiting", or "starts
+  nothing more for now", and jobs stay in the queue although no handler runs.
+- **Cause:** durable flows that wait in process, and failed jobs that wait for `RedeliveryDelay`, keep their
+  messages unacknowledged, and the broker hands a subscriber no more than `PrefetchCount` of them. The second
+  warning comes when more flows wait than `MaxWaitingJobs` allows. The jobs received by then go to the end of the
+  queue before `consumer_timeout` is over, where another replica can take them.
+- **Fix:** raise the option that the warning names, or add replicas. `WorkerSubscriber.PrefetchCount` belongs
+  above the number of flows that wait at the same time on one replica
+  ([how to size it](transport-semantics.md#rabbitmq)). If most of the deliveries have failed, look at the errors
+  logged before: a dependency is away, or jobs fail every time and need a `MaxDeliveryAttempts`.
+
+### RabbitMQ: jobs are lost, or run once on every replica, and none is ever retried
+
+- **Symptom:** an Error says that the queue "is a stream".
+- **Cause:** `DeclareTopology` declares the queues without a type, and the virtual host's default queue type is
+  `stream`; or somebody has declared the queue as one.
+- **Fix:** set the virtual host's default queue type to `quorum`, and move to new queue names: a queue keeps its
+  type.
 
 ### RabbitMQ: every job runs twice, once in each of two deployments
 
@@ -395,7 +501,8 @@ owns the full story — this page is the map, not the territory.
 - **Symptom:** an enqueue fails after `PublishTimeout` (30 s by default) with a `TimeoutException` that
   names it. `StartAsync` publishes up to four times and then throws a
   `DurableFlowNotDispatchedException` with that exception inside.
-- **Cause:** the broker could not be reached, it has a memory or disk alarm, or it did not confirm the
+- **Cause:** the broker could not be reached, it did not answer while the channel was being opened (then the
+  exception comes after 20 s), it has a memory or disk alarm, or it did not confirm the
   message. During an alarm the broker stops reading from connections that publish, and the transport holds
   its publishes back until that ends. Look for its warning that the broker has blocked the connection.
 - **Fix:** free memory or disk space on the broker (`rabbitmq-diagnostics alarms`). The exception says
@@ -426,10 +533,10 @@ owns the full story — this page is the map, not the territory.
   transport's delivery attempts), or the owning process died and its execution lease has not
   expired yet. A run with `Attempts == 0` was never picked up: its wake-up is queued behind a busy
   worker, or was lost in transit (an early-ACK worker subscriber, a broker that dropped it).
-- **Fix:** check the transport's dead-letter queue first — the DLQ entry is the alarm. Replay it
-  (on RabbitMQ strip its `x-death` header first — see
-  [above](#rabbitmq-startup-warns-about-maxdeliveryattempts-or-a-poison-message-loops-forever))
-  or call `ResumeAsync(flowId)` to re-enqueue the run. After a crash, expect up to the crashed
+- **Fix:** check the transport's dead-letter queue first — the DLQ entry is the alarm. Call
+  `ResumeAsync(flowId)` to re-enqueue the run, or replay the entry (on RabbitMQ without the headers that
+  count its attempts — see
+  [above](#rabbitmq-startup-warns-about-maxdeliveryattempts-or-a-poison-message-loops-forever)). After a crash, expect up to the crashed
   owner's `ExecutionLeaseDuration` — the value it was *running with*, which a later deployment may
   have changed — before another replica may take the run over; the redelivered wake-up waits for
   that persisted expiry on its own. See
@@ -456,9 +563,17 @@ owns the full story — this page is the map, not the territory.
   ahead of this host; or *"held by a live execution of this same worker job"* — the broker
   redelivered a job whose handler is still running because an in-flight ceiling lapsed under it
   (Pub/Sub `MaxTotalAckExtension`, RabbitMQ `consumer_timeout`, the SQS 12-hour visibility cap, a
-  Kafka rebalance), and the transport cannot re-publish it delayed past the holder's lease. The Kafka
-  transport does not count this last case as a failed attempt, so it never dead-letters it; the
-  exception says which case it is (`IsHeldByOwnJob`).
+  Kafka rebalance), and the transport cannot re-publish it delayed past the holder's lease. The Kafka and
+  RabbitMQ transports do not count this last case as a failed attempt, so they never dead-letter it. Google
+  Pub/Sub (with a `DeadLetterPolicy`) and SQS count every delivery themselves. There the message is kept back,
+  for five minutes at a time on Pub/Sub and two on an SQS FIFO queue, and its next delivery puts a fresh one in
+  its place. The
+  exception says which case it is (`IsHeldByOwnJob`). *"The last 5 executions of the run or more have led nowhere"*
+  is the same case for a run that gets no further, on a transport that can delay: it gets no fresh message any
+  more, so that it reaches the delivery limit
+  ([why](durable-flow-state-stores.md#lease-contention-and-deployments-that-change-the-lease-duration)). Look at
+  what its last attempts ended with. On RabbitMQ it is also what the copy of a wake-up meets
+  that has replaced one whose flow waits for longer than `consumer_timeout` allows.
 - **Fix:** implement `ObserveLeaseAsync` in the custom store (and forward it from any decorator
   around a built-in one); fix time synchronization; raise `MaxLeaseContentionWait` when leases
   longer than it are intended; for the same-job case, keep a single in-process wait shorter than
@@ -466,6 +581,20 @@ owns the full story — this page is the map, not the territory.
   ceiling. The redelivered job completes the run once
   the lease is free — a dead-lettered one needs a replay or `ResumeAsync(flowId)`. See
   [lease contention](durable-flow-state-stores.md#lease-contention-and-deployments-that-change-the-lease-duration).
+
+### A durable flow cannot go on: `no place among the running jobs of this subscriber has become free`
+
+- **Symptom:** a warning names a flow whose wait is over, for the answer to a step or for the lease of its run,
+  and that has waited five minutes for its turn since. It goes on under a fresh delivery. The run itself is
+  fine: nothing is lost, and it uses up no delivery attempt.
+- **Cause:** a worker runs one job at a time (`WorkerSubscriber.MaxConcurrency`, or `WorkerCount` on the
+  in-memory transport). A flow whose wait is over goes on in its turn, and a job here has not ended in all
+  that time. It is meant to run for that long, or it hangs: on a call without a time limit, or on a lock that a
+  waiting flow holds across an awaited step (see [the rules](durable-flows.md#the-rules-there-are-only-three)).
+- **Fix:** an idle replica goes on with the run at once; without one the wake-up waits in the queue until a
+  job here has ended. Where jobs run for that long, add replicas or raise `MaxConcurrency`. Otherwise find the
+  job that hangs, and give its outside calls a time limit. See
+  [transport semantics](transport-semantics.md#identical-everywhere).
 
 ### A flow logs a `LedgerSizeWarningBytes` warning
 
@@ -500,6 +629,69 @@ owns the full story — this page is the map, not the territory.
   from consuming the registration the terminal response still needs). See
   [recovery.md](recovery.md).
 
+### Every attempt of a flow fails: a call `cannot run inside the predicate of step '…'`
+
+- **Symptom:** the job of a flow fails with an `InvalidOperationException` that says *"cannot run inside the
+  predicate of step"*, *"cannot run inside the trigger of step"* or *"cannot suspend the run"*, and so does
+  every redelivery.
+- **Cause:** the flow waits where it cannot: an `AwaitStepAsync`, a timer or a child flow that has not ended,
+  inside the `until` predicate or the trigger of an awaited step. (In a trigger a timer of up to
+  `TimerInProcessThreshold` may run.) See [the rules](durable-flows.md#the-rules-there-are-only-three).
+- **Fix:** make that call a step of its own, before or after the awaited one, and deploy. The run goes on with
+  its next delivery. When it has used up its attempts, replay the dead-letter entry or call
+  `ResumeAsync(flowId)`. In a predicate the refusal has cost the message in hand: if that was the answer, have
+  it sent again under the same correlation id. Otherwise the step waits until its deadline.
+
+### A flow warns that `nothing has been sent this time`
+
+- **Symptom:** an awaited step times out again and again, and before each new wait the log says that a step
+  *"inside its trigger was not run again, because it has completed for an earlier request"*.
+- **Cause:** a trigger runs again for each new request, but a `StepAsync` inside it runs once per run. When that
+  step is what sends the request, the new correlation id is never sent anywhere.
+- **Fix:** send the request in the trigger itself. When the inner step does something else, such as an audit
+  entry that must be written once, nothing is wrong; move it into a step of its own before the awaited one to
+  be rid of the warning.
+
+### A flow `could not publish a fresh wake-up before it goes on waiting`
+
+- **Symptom:** after a crash or a restart, a warning with this text for a flow that waits for an answer or a
+  timer. The run is fine, and goes on waiting under the message it has.
+- **Cause:** the broker has delivered this wake-up before, and counts that (NATS, SQS, Azure Service Bus). To
+  keep the attempts for real failures, the flow trades it in for a fresh one, and the broker has refused that.
+- **Fix:** see the exception in the log line for what the broker objects to. Should more processes end before
+  the wait is over, the message can come to the dead-letter queue. Replay it from there, or call
+  `ResumeAsync(flowId)`.
+
+### A flow `has ended while its step '…' was still waiting`
+
+- **Symptom:** a run has ended, and a warning says that the wait of one of its steps *"is given up, and an
+  answer that comes later is ignored"*.
+- **Cause:** the flow has returned, or has failed the run, without waiting for this step or timer any longer:
+  on purpose, with `Task.WhenAny` for example, or because an `await` is missing.
+- **Fix:** add the missing `await`. A flow that limits its wait on purpose can use the step's own `timeout`
+  instead, which survives a restart. When a second warning says that the *trigger* of the step *"has not
+  returned"*, the attempt fails a minute after the flow has ended, and the next one waits for the answer: give
+  the call that the trigger makes a time limit.
+
+### `Durable flow '…' has ended, and its context takes no more calls`
+
+- **Symptom:** a `DurableFlowLeaseLostException` with this text, often as an unobserved task exception. The run
+  itself has ended as it should.
+- **Cause:** work that the flow had started and not awaited, or a progress callback that came late, has called
+  the flow's context after the flow had returned or thrown.
+- **Fix:** await that work before the flow returns. The late call has done nothing: it wrote nothing to the
+  ledger and ran no step body.
+
+### A flow job fails: `Durable flow '…' abandons this execution`
+
+- **Symptom:** a delivery ends with a `DurableFlowLeaseLostException` that gives a reason, such as *"someone
+  else set the run to Suspended while it waited for its turn after step"*.
+- **Cause:** while this execution was waiting, somebody else changed the run: an operator who set it aside, a
+  failure that was reported for it, or another replica that has taken it over. The execution stops before the
+  flow's next step does anything.
+- **Fix:** none is needed. The delivery is handed back and reads the run again: it is acknowledged when the run
+  is over or set aside, and goes on with it otherwise.
+
 ### The Cosmos DB store throws `cannot run on this account configuration`
 
 - **Symptom:** the host fails to start with an `InvalidOperationException` starting
@@ -527,7 +719,9 @@ owns the full story — this page is the map, not the territory.
   table (or the EF Core context), a column and a fix.
 - **Cause:** the table the store found is not one it can use: created by hand or by an earlier build, or
   taken by another component. Until it is fixed, every flow start would return an id for a job that ends
-  in the dead-letter queue, so the host refuses to start instead.
+  in the dead-letter queue, so the host refuses to start instead. MongoDB, Cosmos DB and DynamoDB do the
+  same with a collection, container or table they cannot use, for example one without TTL or with another
+  partition key; their message names it and what to change.
 - **Fix:** run the statement the message names, or compare the table with the DDL of your database in
   [durable-flow state stores](durable-flow-state-stores.md#provider-examples). A warning that the store
   `could not check its table while the host started` means only that the database was down or took longer

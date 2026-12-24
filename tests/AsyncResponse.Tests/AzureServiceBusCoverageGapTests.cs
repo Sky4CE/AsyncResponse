@@ -134,12 +134,12 @@ public sealed class AzureServiceBusCoverageGapTests
     }
 
     [Fact]
-    public async Task HandBack_AnAbandonThatThrows_IsLogged_AndTheSweepExitsBetweenMessagesOnceTheBatchEnds()
+    public async Task HandBack_AnAbandonThatThrows_IsLogged_AndNeitherItNorAParkedRenewHoldsTheStop()
     {
-        // m1's renew is in flight when the stop ends the batch: it returns only once the renewal is
-        // cancelled, and the sweep must then leave without renewing m2 (whose handler never ran).
-        // m2's hand-back fails — logged, never escaping the stop. The clock moves to the first beat and
-        // then stands still, so the parked renew is not given up.
+        // m1's renew is in flight when its handler returns: it ends only once it is cancelled. m2 waits
+        // for its turn behind m1, with a heartbeat of its own, and never starts: its hand-back at the stop
+        // fails — logged, never escaping the stop. The clock moves to the first beat and then stands
+        // still, so the parked renew is not given up.
         var clock = new VirtualTimeProvider();
         var firstRenewStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -170,15 +170,26 @@ public sealed class AzureServiceBusCoverageGapTests
         await subscriber.StartAsync(CancellationToken.None);
         await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMilliseconds(20), "no renewal is planned");
         await firstRenewStarted.Task.WaitAsync(Wait);
+        await WaitUntilAsync(() =>
+        {
+            // m2's heartbeat may have been planned a moment after the clock moved.
+            if (Volatile.Read(ref secondHooks.RenewCalls) > 0)
+                return true;
+
+            clock.Advance(TimeSpan.FromMilliseconds(20));
+            return false;
+        });
 
         var stopping = subscriber.StopAsync(CancellationToken.None);
         releaseFirst.TrySetResult();
         await stopping.WaitAsync(Wait);
+        var renewedBeforeTheStop = Volatile.Read(ref secondHooks.RenewCalls);
+        clock.Advance(TimeSpan.FromMilliseconds(100));
 
         ingress.Verify(i => i.HandleWorkerMessageAsync("second"), Times.Never);
         Assert.Equal(1, Volatile.Read(ref firstHooks.CompleteCalls));
         Assert.Equal(1, Volatile.Read(ref firstHooks.RenewCalls));
-        Assert.Equal(0, Volatile.Read(ref secondHooks.RenewCalls));
+        Assert.Equal(renewedBeforeTheStop, Volatile.Read(ref secondHooks.RenewCalls));
         Assert.Equal(1, Volatile.Read(ref secondHooks.AbandonCalls));
         Assert.Contains(
             logger.Entries,
@@ -267,12 +278,11 @@ public sealed class AzureServiceBusCoverageGapTests
     }
 
     [Fact]
-    public async Task QueuedDispatcher_DrainLapse_SlowCallbackCutsSurfacingShort_ThenAFreedWorkerSurfacesTheRest()
+    public async Task QueuedDispatcher_DrainLapse_AReportThatDoesNotEndKeepsNoOtherFromBeingMade_AndAFreedWorkerRunsNothing()
     {
         // m1 runs (ignoring the token) past the drain budget with m2 and m3 still queued. The dispose
-        // surfaces m2, but its OnBackgroundFailure callback outlives the reserve, so surfacing stops
-        // and m3 is counted as lost. Once m1 finally returns, the freed worker must NOT run m3 — the
-        // budget has lapsed — and surfaces it instead.
+        // reports both, although m2's OnBackgroundFailure callback outlives the reserve. Once m1 finally
+        // returns, the freed worker must run neither: the budget has lapsed.
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thirdSurfaced = new TaskCompletionSource<AzureServiceBusBackgroundFailureContext>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -309,13 +319,13 @@ public sealed class AzureServiceBusCoverageGapTests
             await dispatcher.HandleAsync(Delivery("m3", "third", new Hooks(), sequenceNumber: 33), CancellationToken.None);
 
             await dispatcher.DisposeAsync().AsTask().WaitAsync(Wait);
+            var third = await thirdSurfaced.Task.WaitAsync(Wait);
 
-            Assert.Equal(["m2"], surfaced.ToArray());
-            Assert.Contains(logger.Messages, message => message.Contains("Surfaced 1 via OnBackgroundFailure", StringComparison.Ordinal)
-                && message.Contains("1 could not be surfaced", StringComparison.Ordinal));
+            Assert.Equal(["m2", "m3"], surfaced.ToArray());
+            Assert.Contains(logger.Messages, message => message.Contains("lapsed with 2 already-completed message(s) never handled", StringComparison.Ordinal));
 
             releaseFirst.TrySetResult();
-            var third = await thirdSurfaced.Task.WaitAsync(Wait);
+            await WaitUntilAsync(() => dispatcher.RunningCount == 0);
 
             Assert.Equal(33, third.SequenceNumber);
             Assert.Equal(AzureServiceBusSubscriberRole.Worker.ToString(), third.SubscriberRole);

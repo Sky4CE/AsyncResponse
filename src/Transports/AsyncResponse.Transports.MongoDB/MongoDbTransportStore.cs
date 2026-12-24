@@ -5,6 +5,7 @@ using MongoDB.Bson.Serialization;
 using MongoDB.Bson.Serialization.Attributes;
 using MongoDB.Bson.Serialization.Serializers;
 using MongoDB.Driver;
+using MongoDB.Driver.Core.Servers;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -23,7 +24,7 @@ internal enum MongoDbSubscriberRole
 /// <c>RenewAsync</c> extends the claim's lease (<c>locked_until</c>) by the original lock timeout,
 /// fenced on the claim's <c>lock_id</c>, abandoning the attempt when its token fires (the heartbeat
 /// bounds every attempt so a hung one is retried inside the lease); it returns <c>false</c> when the fence no longer matches
-/// (the lease lapsed and another subscriber re-claimed the document).
+/// (the lease lapsed and another subscriber re-claimed the document). It and <c>NakAsync</c> write what <see cref="Count"/> says.
 /// </remarks>
 internal sealed record MongoDbTransportDelivery(
     Guid Id,
@@ -34,7 +35,17 @@ internal sealed record MongoDbTransportDelivery(
     Func<ValueTask> AckAsync,
     Func<TimeSpan, ValueTask> NakAsync,
     Func<Exception, bool, CancellationToken, ValueTask<bool>> DeadLetterAsync,
-    Func<CancellationToken, ValueTask<bool>> RenewAsync);
+    Func<CancellationToken, ValueTask<bool>> RenewAsync)
+{
+    /// <summary>How old the lease was when the claim was handed out (see <see cref="DbLateClaim"/>).</summary>
+    public TimeSpan LeaseAge { get; init; }
+
+    /// <summary>What the document is to say of how often the job was attempted.</summary>
+    public DbAttemptCount Count { get; init; } = new(Attempt);
+
+    /// <summary>A response's correlation id, once somebody has asked for it.</summary>
+    public DbCorrelationId? CorrelationId { get; set; }
+}
 
 /// <summary>Small document adapter for the MongoDB transport queue collection.</summary>
 internal sealed class MongoDbTransportStore : IDisposable
@@ -55,7 +66,7 @@ internal sealed class MongoDbTransportStore : IDisposable
     // goes on when that one leaves (see FirstUseAsync).
     private Task? _indexWork;
 
-    // How many claims in a row the server has cut short (see TryClaimAsync).
+    // How many claims in a row the server has cut short (see ClaimAsync).
     private int _claimsCutShort;
     private long _lastDeadLetterPruneStamp;
     private readonly IMongoDatabase _database;
@@ -84,30 +95,31 @@ internal sealed class MongoDbTransportStore : IDisposable
         MongoNamespaceRegistry.ValidateEffectiveNamespace(database, _options.MessageCollection, nameof(_options.MessageCollection));
 
         _database = database;
-        // Pinned to the primary (channel / flow-store parity): a secondaryPreferred client would
-        // route the change-stream wake to a lagging secondary, so worker jobs woke at replication
-        // lag and delivery quietly degraded to EmptyPollDelay polling.
+        // Pinned to the primary: a secondaryPreferred client would route the change-stream wake to
+        // a lagging secondary, so worker jobs would wake at replication lag and delivery would
+        // quietly degrade to EmptyPollDelay polling.
         //
-        // Two write concerns on the one namespace. The INSERTS — the publish upsert and the
-        // dead-letter insert — pin a bounded majority (flow-store / channel parity, see
-        // MongoWriteConcerns): under an inherited w=1 the primary acknowledged a job — or a
-        // durable flow's wake-up — that a failover then rolled back, so a publish the caller saw
-        // succeed was simply gone. Everything else — the LEASE writes (claim, renew, NAK) and the
-        // DELETES (ack, burial, prune) — pins w=1, keeping the inherited journal: rolling one of
-        // them back only returns a document to claimable, exactly as a lapsed lease does (a
-        // rolled-back ack reruns the job under the at-least-once contract, a rolled-back burial
-        // re-buries onto the same deterministic dead-letter id, whose insert — majority, and
-        // written first — cannot be rolled back without the delete after it), so majority buys
-        // them nothing, and it cost three things. A claim whose wtimeout lapsed had still
-        // stamped attempts+1 on the primary but threw before any delivery existed, so a
-        // replication stall of a few LockTimeouts dead-lettered (or, with the DLQ off, deleted)
-        // a job that never ran; a claim acknowledged only after the replication wait could return
-        // after its own server-stamped lease had expired, with a peer already running the same
-        // document; and every settlement held the claim loop for the whole wtimeout, then
-        // reported a delete the primary had applied as failed. Pinned, not inherited: the
-        // inherited concern is itself majority on most deployments (an Atlas-style w=majority
-        // string, or no w at all against a 5.0+ primary-secondary-secondary set), which kept
-        // those hazards there.
+        // Two write concerns on the one namespace. The INSERTS (the publish upsert and the
+        // dead-letter insert) pin a bounded majority (see MongoWriteConcerns): under an inherited
+        // w=1 the primary would acknowledge a job, or a durable flow's wake-up, that a failover
+        // then rolls back, and a publish the caller saw succeed would simply be gone.
+        //
+        // Everything else, the LEASE writes (claim, renew, NAK) and the DELETES (ack, burial,
+        // prune), pins w=1 and keeps the inherited journal. Majority buys them nothing: one that is
+        // rolled back only makes a document claimable again, as a lapsed lease does. (A burial that
+        // comes back buries onto the same deterministic dead-letter id. That insert is majority and
+        // comes first, so it cannot be rolled back without the delete after it.) While replication
+        // stalls, majority would do harm:
+        // - A claim whose wtimeout lapses has stamped attempts+1 on the primary, but throws before
+        //   any delivery exists. A stall of a few LockTimeouts would dead-letter (or, with the DLQ
+        //   off, delete) a job that never ran.
+        // - A claim could return after its own server-stamped lease has expired, with a peer
+        //   already running the same document.
+        // - Every settlement would hold up its subscriber for the whole wtimeout, and then report a
+        //   delete the primary has applied as failed.
+        // Pinned, not inherited: the inherited concern is itself majority on most deployments (an
+        // Atlas-style w=majority string, or no w at all against a 5.0+ primary-secondary-secondary
+        // set).
         var primaryMessages = database.GetCollection<MongoTransportMessageDocument>(_options.MessageCollection)
             .WithReadPreference(ReadPreference.Primary);
         var majority = MongoWriteConcerns.BoundedMajority(database);
@@ -118,7 +130,7 @@ internal sealed class MongoDbTransportStore : IDisposable
         _writeTimeLimit = CommandTimeLimit + majority.WTimeout.GetValueOrDefault();
         // The same namespace, untyped, for the claim and the unreadable-document delete only: the
         // claim reads the stamped document as raw BSON and maps it inside a try (see
-        // TryClaimAsync), so a document no class map can read is buried instead of throwing from
+        // ClaimAsync), so a document no class map can read is buried instead of throwing from
         // inside findOneAndUpdate.
         _rawLeaseMessages = database.GetCollection<BsonDocument>(_options.MessageCollection)
             .WithReadPreference(ReadPreference.Primary)
@@ -144,6 +156,12 @@ internal sealed class MongoDbTransportStore : IDisposable
     private static readonly TimeSpan CommandTimeLimit = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// How long the copy of an early-ACKed job is repeated: as long as a lease lasts, but at least for three tries
+    /// that each wait until the driver gives up looking for a primary.
+    /// </summary>
+    private TimeSpan CopyPatience => _options.LockTimeout > 3 * CommandTimeLimit ? _options.LockTimeout : 3 * CommandTimeLimit;
+
+    /// <summary>
     /// The limit of one batch of the change stream. The server answers a quiet stream about once a second,
     /// with an empty batch, so a stream that says nothing for this long is not quiet but gone.
     /// </summary>
@@ -160,7 +178,7 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// <summary>
     /// The server's limit for a claim: the lease it asks for. At least 5 s, since a lease of a second or two
     /// says nothing about how long a busy server may need, and at most 5 minutes. For each claim in a row that
-    /// the server has cut short it is doubled, up to an hour (see <see cref="TryClaimAsync"/>). A claim whose
+    /// the server has cut short it is doubled, up to an hour (see <see cref="ClaimAsync"/>). A claim whose
     /// answer is lost may still have been taken: the document then comes back when its lease ends, one
     /// delivery attempt poorer.
     /// </summary>
@@ -218,9 +236,9 @@ internal sealed class MongoDbTransportStore : IDisposable
 
         if (!_options.AutoCreateIndexes)
         {
-            // Channel / flow-store parity: verify (read-only, warn-only) instead of skipping
-            // silently. A missing claim index turned every claim into a full collection scan
-            // per poll tick, per subscriber, with no error and no log line.
+            // Verified (read-only, warn-only), not skipped silently: without a claim index every
+            // claim is a full collection scan, per poll tick and per subscriber, and nothing else
+            // would say so.
             await WarnIfClaimIndexMissingAsync(cancellationToken).ConfigureAwait(false);
             _created = true;
             return;
@@ -388,9 +406,9 @@ internal sealed class MongoDbTransportStore : IDisposable
         await InsertAsync(id, queue, payload, headers, deadLetterReason: null, cancellationToken, delay, session).ConfigureAwait(false);
 
         // The document is committed: nothing after this line may fail the publish. A prune that
-        // threw (a connection error, the caller's token firing mid-delete) reported a FAILED
-        // publish for a job that is already claimable, and the caller's retry ran it twice. The
-        // prune swallows its own failures (see DbDeadLetterPrune).
+        // throws (a connection error, the caller's token firing mid-delete) would report a FAILED
+        // publish for a job that is already claimable, and the caller's retry would run it twice.
+        // So the prune swallows its own failures (see DbDeadLetterPrune).
         await DbDeadLetterPrune.RunIfDueAsync(
             ref _lastDeadLetterPruneStamp,
             _options.DeadLetterRetention,
@@ -413,31 +431,54 @@ internal sealed class MongoDbTransportStore : IDisposable
     internal IClientSessionHandle? StartSession()
         => _database.Client?.StartSession(new ClientSessionOptions { CausalConsistency = false });
 
+    /// <summary>Claims the next document, or answers <c>null</c> when none is due.</summary>
+    /// <param name="queue">The queue to claim from.</param>
+    /// <param name="lockTimeout">The lease.</param>
+    /// <param name="cancellationToken">The claim loop's stop. What a claim takes after that goes back (see <see cref="DbLateClaim"/>).</param>
+    /// <param name="exceptFor">
+    /// Names the documents to leave alone (see <see cref="DbMessageDispatcherBase.RowsInDoubt"/>). It is asked at the last
+    /// moment, once the claim has a server that takes writes: in an outage that can take so long that leases end meanwhile.
+    /// </param>
+    public async Task<MongoDbTransportDelivery?> TryClaimAsync(
+        string queue,
+        TimeSpan lockTimeout,
+        CancellationToken cancellationToken,
+        Func<IReadOnlyCollection<Guid>?>? exceptFor = null)
+    {
+        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        return await DbLateClaim.HandOutAsync(
+            () => ClaimAsync(queue, lockTimeout, exceptFor, cancellationToken), lockTimeout, "MongoDB", Clock, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <remarks>
     /// Without an index that serves it a claim reads the whole collection, and once that takes longer than the
     /// limit the server ends every claim before it has found a document: the queue would stand still. So the next
     /// one gets twice the time, until one gets through, and the log says what is missing.
     /// </remarks>
-    public async Task<MongoDbTransportDelivery?> TryClaimAsync(string queue, TimeSpan lockTimeout, CancellationToken cancellationToken)
+    private async Task<MongoDbTransportDelivery?> ClaimAsync(
+        string queue,
+        TimeSpan lockTimeout,
+        Func<IReadOnlyCollection<Guid>?>? exceptFor,
+        CancellationToken stopping)
     {
-        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-
-        MongoTransportMessageDocument claimed;
-        Guid lockId;
         while (true)
         {
-            lockId = Guid.NewGuid();
+            await WaitForAWritableServerAsync(ClaimTimeLimit(lockTimeout, cutShort: 0) + AnswerGrace).ConfigureAwait(false);
+            if (stopping.IsCancellationRequested)
+                return null;
+
+            var lockId = Guid.NewGuid();
 
             // findOneAndUpdate is atomic per document: of all competing consumers, exactly one
             // observes the document unlocked and stamps its lock_id/locked_until in the same
-            // server-side step. Binary (simple) collation pinned on the claim (SQL Server BIN2 /
-            // PostgreSQL deterministic-collation parity): the three logical queues share this
-            // collection and are told apart by nothing but the queue field, and an operator-created
-            // collection with a case- or accent-folding default collation made the worker
-            // subscriber claim response documents — which the ingress then dropped and ACKed with
-            // no dead-letter record. An explicit simple collation cannot use an index built with a
-            // folding one, so correctness costs a scan there; the default (bare) collection is
-            // unaffected.
+            // server-side step. Binary (simple) collation pinned on the claim, because the three
+            // logical queues share this collection and are told apart by nothing but the queue
+            // field: under the case- or accent-folding default collation of an operator-created
+            // collection, the worker subscriber would also claim the response documents of a queue
+            // whose name differs only in case or accent, and the ingress would drop and ACK them
+            // with no dead-letter record. An explicit simple collation cannot use an index built
+            // with a folding one, so correctness costs a scan there; the default (bare) collection
+            // is unaffected.
             //
             // The server is told the time limit too: one that is slow rather than gone would go on taking the
             // claims given up here, each at the cost of a delivery attempt, until it buried jobs that never ran.
@@ -449,7 +490,7 @@ internal sealed class MongoDbTransportStore : IDisposable
             {
                 raw = await CallAsync(
                     token => _rawLeaseMessages.FindOneAndUpdateAsync(
-                        BuildClaimFilter(queue),
+                        BuildClaimFilter(queue, exceptFor?.Invoke()),
                         BuildClaimUpdate(lockId, lockTimeout),
                         new FindOneAndUpdateOptions<BsonDocument>
                         {
@@ -461,7 +502,7 @@ internal sealed class MongoDbTransportStore : IDisposable
                         token),
                     timeLimit + AnswerGrace,
                     "The MongoDB transport's claim",
-                    cancellationToken).ConfigureAwait(false);
+                    CancellationToken.None).ConfigureAwait(false);
             }
             catch (MongoExecutionTimeoutException ex) when (Clock.GetElapsedTime(started) >= timeLimit / 2)
             {
@@ -488,15 +529,16 @@ internal sealed class MongoDbTransportStore : IDisposable
                 return null;
 
             // Mapped HERE, inside a try, not by the driver inside findOneAndUpdate. Queue documents
-            // can be written by foreign producers (the documented reply-target contract), and a
-            // field the class map cannot read — a driver-generated ObjectId _id (every Mongo
-            // driver's default), a payload written as an embedded document, any future mistyped
-            // field — threw FormatException AFTER the server had stamped attempts+1/lock_id and
-            // before any delivery existed: the document could never reach the failure handler or
-            // the dead-letter queue, so it was re-claimed every LockTimeout forever, faulting the
+            // can be written by foreign producers (the documented reply-target contract), and the
+            // class map cannot read every field one may hold: a driver-generated ObjectId _id
+            // (every Mongo driver's default), a payload written as an embedded document. The driver
+            // would throw FormatException AFTER the server has stamped attempts+1/lock_id and
+            // before any delivery exists: the document could never reach the failure handler or the
+            // dead-letter queue, and would be re-claimed every LockTimeout for ever, faulting the
             // subscriber each time. It cannot succeed on any attempt, so it is buried on sight —
             // fenced by the lock_id this claim just stamped, which needs no typed _id — and the
             // claim moves on to the next document.
+            MongoTransportMessageDocument claimed;
             try
             {
                 claimed = BsonSerializer.Deserialize<MongoTransportMessageDocument>(raw);
@@ -507,20 +549,30 @@ internal sealed class MongoDbTransportStore : IDisposable
                 continue;
             }
 
-            // The lease began when the server started to search, not when it answered. After a third of it the
-            // heartbeat would renew it, so a claim that took longer is renewed before its job starts, which also
-            // shows whether a peer has taken the document over: then it is that one's, and the next is claimed.
-            if (took < lockTimeout / 3
-                || await CallAsync(
-                    token => RenewLeaseAsync(claimed.Id, lockId, lockTimeout, token).AsTask(),
-                    CommandTimeLimit,
-                    "The MongoDB transport's confirmation of a claim",
-                    cancellationToken).ConfigureAwait(false))
-            {
-                break;
-            }
+            return ToDelivery(claimed, queue, lockId, lockTimeout, took);
         }
+    }
 
+    /// <summary>
+    /// Waits, when the driver knows of no server that takes writes, until it has found one. A claim would wait for that
+    /// inside the driver, but with its filter made, so that it could not leave out what has come into doubt meanwhile.
+    /// </summary>
+    private async Task WaitForAWritableServerAsync(TimeSpan limit)
+    {
+        if (_database.Client?.Cluster?.Description is not { DirectConnection: false } known || known.Servers.Any(static server => server.Type.IsWritable()))
+            return;
+
+        await CallAsync(
+            token => _database.RunCommandAsync(Ping, ReadPreference.Primary, token),
+            limit,
+            "The MongoDB transport's wait for a server that takes writes",
+            CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static readonly Command<BsonDocument> Ping = new BsonDocument("ping", 1);
+
+    private MongoDbTransportDelivery ToDelivery(MongoTransportMessageDocument claimed, string queue, Guid lockId, TimeSpan lockTimeout, TimeSpan leaseAge)
+    {
         // Indexer, not the copying constructor: documents can be written by foreign producers, and
         // BSON legally carries field names differing only in case — the constructor's internal Add
         // would throw AFTER the claim already stamped attempts+1/lock_id, before any delivery
@@ -541,6 +593,7 @@ internal sealed class MongoDbTransportStore : IDisposable
         }
 
         var limits = new DbSettlementLimits(lockTimeout);
+        var count = new DbAttemptCount(claimed.Attempts);
         return new MongoDbTransportDelivery(
             claimed.Id,
             claimed.Queue,
@@ -548,20 +601,24 @@ internal sealed class MongoDbTransportStore : IDisposable
             headers,
             claimed.Attempts,
             () => AckAsync(claimed.Id, lockId, limits),
-            delay => NakAsync(claimed.Id, lockId, limits, delay),
+            delay => NakAsync(claimed.Id, lockId, limits, delay, count.OnceReleased),
             (exception, deleteOriginal, token) => DeadLetterAsync(claimed.Id, lockId, limits, queue, claimed.Payload, headers, exception, deleteOriginal, token),
-            token => RenewLeaseAsync(claimed.Id, lockId, lockTimeout, token));
+            token => RenewLeaseAsync(claimed.Id, lockId, lockTimeout, count.WhileHeld, count.OnlyWaits, token))
+        {
+            LeaseAge = leaseAge,
+            Count = count
+        };
     }
 
     /// <summary>
     /// Claim order: due time first, then arrival — the claim index's own key order
     /// (<c>queue, available_at, created_at</c>), so the index walks the queue's due documents in
-    /// order and the first unlocked one ends the scan (PostgreSQL / SQL Server parity). The
-    /// former <c>created_at</c> sort sat behind a range on <c>available_at</c>, which breaks the
-    /// index order: every claim sorted all of the queue's due documents in memory to take one —
-    /// draining a backlog was quadratic — and a NAKed or delayed document jumped ahead of
-    /// everything published while it waited. Documents written by earlier builds carry an epoch
-    /// <c>available_at</c> and simply sort first.
+    /// order and the first unlocked one ends the scan. A sort on <c>created_at</c> alone sits
+    /// behind the range on <c>available_at</c>, which breaks the index order: every claim would
+    /// sort all of the queue's due documents in memory to take one (draining a backlog would be
+    /// quadratic), and a NAKed or delayed document would jump ahead of everything published while
+    /// it waited. Documents that older versions wrote have an epoch <c>available_at</c> and simply
+    /// sort first.
     /// </summary>
     internal static readonly SortDefinition<BsonDocument> ClaimSort =
         Builders<BsonDocument>.Sort.Ascending("available_at").Ascending("created_at");
@@ -571,8 +628,11 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// (<c>$$NOW</c>) so publisher/consumer clock skew never fences messages in or out.
     /// A missing <c>locked_until</c> compares as null and therefore as expired.
     /// </summary>
-    internal static FilterDefinition<BsonDocument> BuildClaimFilter(string queue)
+    internal static FilterDefinition<BsonDocument> BuildClaimFilter(string queue, IReadOnlyCollection<Guid>? exceptFor = null)
         => Builders<BsonDocument>.Filter.Eq("queue", queue)
+           & (exceptFor is null
+               ? FilterDefinition<BsonDocument>.Empty
+               : Builders<BsonDocument>.Filter.Nin("_id", exceptFor.Select(static id => new BsonBinaryData(id, GuidRepresentation.Standard))))
            & new BsonDocumentFilterDefinition<BsonDocument>(new BsonDocument(
                "$expr",
                new BsonDocument("$and", new BsonArray
@@ -586,10 +646,11 @@ internal sealed class MongoDbTransportStore : IDisposable
                })));
 
     /// <remarks>
-    /// <c>attempts</c> goes through <c>$convert</c> (onError/onNull 0), not a bare <c>$add</c>: a
-    /// foreign producer's non-numeric <c>attempts</c> made the server-side update itself fail, so
-    /// the document was never locked, stayed at the head of the claim order, and every claim of
-    /// the whole queue failed behind it.
+    /// <c>attempts</c> goes through <c>$convert</c> (onError/onNull 0), not a bare <c>$add</c>: with a
+    /// foreign producer's non-numeric <c>attempts</c> the server-side update itself would fail, the
+    /// document would stay at the head of the claim order, and every claim of the whole queue would fail
+    /// on it. A negative count is taken for none, or it would never reach its cap; one past the largest
+    /// int makes the document unreadable, and it is buried for that.
     /// </remarks>
     internal static UpdateDefinition<BsonDocument> BuildClaimUpdate(Guid lockId, TimeSpan lockTimeout)
         => Builders<BsonDocument>.Update.Pipeline(new[]
@@ -598,12 +659,16 @@ internal sealed class MongoDbTransportStore : IDisposable
             {
                 ["attempts"] = new BsonDocument("$add", new BsonArray
                 {
-                    new BsonDocument("$convert", new BsonDocument
+                    new BsonDocument("$max", new BsonArray
                     {
-                        ["input"] = "$attempts",
-                        ["to"] = "int",
-                        ["onError"] = 0,
-                        ["onNull"] = 0
+                        0,
+                        new BsonDocument("$convert", new BsonDocument
+                        {
+                            ["input"] = "$attempts",
+                            ["to"] = "int",
+                            ["onError"] = 0,
+                            ["onNull"] = 0
+                        })
                     }),
                     1
                 }),
@@ -613,7 +678,7 @@ internal sealed class MongoDbTransportStore : IDisposable
         });
 
     /// <summary>
-    /// Buries a claimed document the class map cannot read (see <see cref="TryClaimAsync"/>) and
+    /// Buries a claimed document the class map cannot read (see <see cref="ClaimAsync"/>) and
     /// removes it under the <c>lock_id</c> this claim stamped. The dead-letter copy keeps what can
     /// be kept — the payload (as-is when it is a string, as JSON otherwise), the headers (read
     /// leniently), the reason, and the raw <c>_id</c> — under an id derived from the raw
@@ -629,14 +694,15 @@ internal sealed class MongoDbTransportStore : IDisposable
     private async Task BuryUnreadableAsync(BsonDocument raw, Guid lockId, TimeSpan lockTimeout, string queue, Exception error)
     {
         var rawId = raw.GetValue("_id", BsonNull.Value);
+        var loggedId = LoggedId(rawId);
         try
         {
-            await BuryUnreadableCoreAsync(raw, rawId, lockId, lockTimeout, queue, error).ConfigureAwait(false);
+            await BuryUnreadableCoreAsync(raw, rawId, loggedId, lockId, lockTimeout, queue, error).ConfigureAwait(false);
         }
         catch (Exception buryFailure)
         {
             SafeLog.Try(
-                (Logger: _logger, ReadError: DbDeadLetterReason.For(error), Failure: buryFailure, DocumentId: rawId.ToString(), Queue: queue),
+                (Logger: _logger, ReadError: DiagnosticText.EscapedExcerpt(DbDeadLetterReason.For(error), LoggedTextLength), Failure: buryFailure, DocumentId: loggedId, Queue: queue),
                 static state => state.Logger?.LogError(
                     state.Failure,
                     "MongoDB transport document {DocumentId} on queue {Queue} could not be read as a transport message ({ReadError}), and burying it failed; it stays claimed until its lease lapses and the next claim buries it again.",
@@ -647,7 +713,15 @@ internal sealed class MongoDbTransportStore : IDisposable
         }
     }
 
-    private async Task BuryUnreadableCoreAsync(BsonDocument raw, BsonValue rawId, Guid lockId, TimeSpan lockTimeout, string queue, Exception error)
+    private const int LoggedTextLength = 256;
+
+    /// <summary>
+    /// The <c>_id</c> of a document that could not be read, as it may stand in a log line. Its writer chose it, so it
+    /// is escaped and cut: it can hold line breaks and be as long as a document. The dead-letter copy has all of it.
+    /// </summary>
+    private static string LoggedId(BsonValue rawId) => DiagnosticText.EscapedExcerpt(rawId.ToString() ?? "", LoggedTextLength);
+
+    private async Task BuryUnreadableCoreAsync(BsonDocument raw, BsonValue rawId, string loggedId, Guid lockId, TimeSpan lockTimeout, string queue, Exception error)
     {
         var reason = $"The document could not be read as a transport message: {DbDeadLetterReason.For(error)}";
 
@@ -660,7 +734,7 @@ internal sealed class MongoDbTransportStore : IDisposable
                 var other => other.ToJson()
             };
 
-            // Indexer copy: case-variant duplicate keys are legal BSON (see TryClaimAsync).
+            // Indexer copy: case-variant duplicate keys are legal BSON (see ClaimAsync).
             var deadHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (LenientTransportHeaderSerializer.Materialize(raw.GetValue("headers", BsonNull.Value)) is { } headers)
             {
@@ -696,7 +770,7 @@ internal sealed class MongoDbTransportStore : IDisposable
                 _logger?.LogError(
                     error,
                     "MongoDB transport document {DocumentId} on queue {Queue} could not be read as a transport message; dead-lettered it without executing it.",
-                    rawId.ToString(),
+                    loggedId,
                     queue);
             }
             else
@@ -704,7 +778,7 @@ internal sealed class MongoDbTransportStore : IDisposable
                 _logger?.LogError(
                     error,
                     "MongoDB transport document {DocumentId} on queue {Queue} could not be read as a transport message; removed it without executing it (DeadLetterEnabled is false, so no dead-letter copy was written).",
-                    rawId.ToString(),
+                    loggedId,
                     queue);
             }
         });
@@ -728,11 +802,12 @@ internal sealed class MongoDbTransportStore : IDisposable
         string queue,
         int batchSize,
         TimeSpan lockTimeout,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        Func<IReadOnlyCollection<Guid>?>? exceptFor = null)
     {
         for (var i = 0; i < batchSize; i++)
         {
-            var delivery = await TryClaimAsync(queue, lockTimeout, cancellationToken).ConfigureAwait(false);
+            var delivery = await TryClaimAsync(queue, lockTimeout, cancellationToken, exceptFor).ConfigureAwait(false);
             if (delivery is null)
                 yield break;
             yield return delivery;
@@ -780,15 +855,15 @@ internal sealed class MongoDbTransportStore : IDisposable
         }
         catch (Exception ex) when (MongoWriteConcerns.IsReplicationTimeout(ex) || IsReplicationWaitCutShort(ex))
         {
-            // The upsert applied on the primary — subscribers claim from there, so the job will
-            // run — and only its majority acknowledgement timed out. Reporting it failed made the
-            // caller re-publish under a new id (the flow engine re-parks the same way): the job ran
-            // twice, and a burial logged "no dead-letter copy" for a copy that exists. A same-id
-            // retry is no safer: a subscriber can claim, run and ack (delete) the document inside
-            // the retry window, and the upsert's $ifNull defaults then re-create it. So it counts
-            // as written; what it gives up is the majority guarantee, which the warning says. (Static
-            // state form: a capturing lambda would allocate its closure on every publish — the
-            // parameters it captures are in scope from method entry.)
+            // The upsert applied on the primary — subscribers claim from there, so the job will run —
+            // and only its majority acknowledgement timed out. Reported as failed, it would make the
+            // caller re-publish under a new id (the flow engine re-parks the same way): the job would
+            // run twice, and a burial would log "no dead-letter copy" for a copy that exists. A
+            // same-id retry is no safer: a subscriber can claim, run and ack (delete) the document
+            // inside the retry window, and the upsert's $ifNull defaults then re-create it. So it
+            // counts as written; what it gives up is the majority guarantee, which the warning says.
+            // (Static state form: a capturing lambda would allocate its closure on every publish —
+            // the parameters it captures are in scope from method entry.)
             SafeLog.Try((Logger: _logger, Error: ex, Id: id, Queue: queue), static state => state.Logger?.LogWarning(
                 state.Error,
                 "MongoDB transport document {MessageId} on queue {Queue} was written on the primary, but its majority acknowledgement " +
@@ -825,13 +900,13 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// <remarks>
     /// "Available immediately on arrival" stamps <c>$$NOW</c>, the SQL stores'
     /// <c>available_at DEFAULT now()</c>: the claim filter's <c>$lte</c> against its own
-    /// <c>$$NOW</c> admits it at once, and it takes its arrival place in the claim order. (It
-    /// stamped epoch before, which under an <c>available_at</c>-first order would starve every
-    /// due NAKed or delayed document behind a steady stream of immediate ones.) A DELAYED
-    /// publish computes its due time server-relative (<c>$$NOW + delay</c>), mirroring the NAK
-    /// update, so client clock skew cannot shift it. User-supplied strings ride inside
-    /// <c>$literal</c>: in a pipeline expression a plain string beginning with <c>$</c> would
-    /// otherwise be read as a field path or variable.
+    /// <c>$$NOW</c> admits it at once, and it takes its arrival place in the claim order. Not an
+    /// epoch date: under an <c>available_at</c>-first order a steady stream of immediate documents
+    /// would then starve every due NAKed or delayed one behind it. A DELAYED publish computes its
+    /// due time server-relative (<c>$$NOW + delay</c>), mirroring the NAK update, so client clock
+    /// skew cannot shift it. User-supplied strings ride inside <c>$literal</c>: in a pipeline
+    /// expression a plain string beginning with <c>$</c> would otherwise be read as a field path or
+    /// variable.
     /// </remarks>
     internal static UpdateDefinition<MongoTransportMessageDocument> BuildInsertPipeline(
         string queue,
@@ -879,9 +954,9 @@ internal sealed class MongoDbTransportStore : IDisposable
             "The MongoDB transport's ACK",
             CancellationToken.None).ConfigureAwait(false);
 
-    private async ValueTask NakAsync(Guid id, Guid lockId, DbSettlementLimits limits, TimeSpan delay)
+    private async ValueTask NakAsync(Guid id, Guid lockId, DbSettlementLimits limits, TimeSpan delay, int attempts)
         => await CallAsync(
-            token => _leaseMessages.UpdateOneAsync(ClaimedBy(id, lockId), BuildNakUpdate(delay), options: null, token),
+            token => _leaseMessages.UpdateOneAsync(ClaimedBy(id, lockId), BuildNakUpdate(delay, attempts), options: null, token),
             limits.Next(),
             "The MongoDB transport's release of a claim",
             CancellationToken.None).ConfigureAwait(false);
@@ -892,13 +967,13 @@ internal sealed class MongoDbTransportStore : IDisposable
            & Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.LockId, lockId);
 
     // The token is the heartbeat's per-attempt bound: the driver's socket timeout is infinite by
-    // default, so a renew hung on a dead connection or a failover never came back and the lease
-    // lapsed before the short-backoff retry ever ran.
-    private async ValueTask<bool> RenewLeaseAsync(Guid id, Guid lockId, TimeSpan lockTimeout, CancellationToken cancellationToken)
+    // default, so a renew hung on a dead connection or a failover would never come back, and the
+    // lease would lapse before the short-backoff retry ever runs.
+    private async ValueTask<bool> RenewLeaseAsync(Guid id, Guid lockId, TimeSpan lockTimeout, int attempts, bool onlyWaits, CancellationToken cancellationToken)
     {
         var result = await _leaseMessages.UpdateOneAsync(
             ClaimedBy(id, lockId),
-            BuildRenewUpdate(lockTimeout),
+            BuildRenewUpdate(lockTimeout, attempts, onlyWaits),
             options: null,
             cancellationToken).ConfigureAwait(false);
         return result.MatchedCount > 0;
@@ -906,25 +981,27 @@ internal sealed class MongoDbTransportStore : IDisposable
 
     /// <summary>
     /// Fenced lease renewal: extends <c>locked_until</c> from the server clock (<c>$$NOW</c>) only
-    /// while the claim's <c>lock_id</c> fence still matches, mirroring the claim update.
+    /// while the claim's <c>lock_id</c> fence still matches, mirroring the claim update. Only the document of a
+    /// flow that waits gets a new place in the claim's index: the fields that every renewal writes are in none.
     /// </summary>
-    internal static UpdateDefinition<MongoTransportMessageDocument> BuildRenewUpdate(TimeSpan lockTimeout)
-        => Builders<MongoTransportMessageDocument>.Update.Pipeline(new[]
-        {
-            new BsonDocument("$set", new BsonDocument
-            {
-                ["locked_until"] = new BsonDocument("$add", new BsonArray { "$$NOW", lockTimeout.TotalMilliseconds })
-            })
-        });
+    internal static UpdateDefinition<MongoTransportMessageDocument> BuildRenewUpdate(TimeSpan lockTimeout, int attempts, bool onlyWaits)
+    {
+        var leaseEnd = new BsonDocument("$add", new BsonArray { "$$NOW", lockTimeout.TotalMilliseconds });
+        var set = new BsonDocument { ["locked_until"] = leaseEnd, ["attempts"] = attempts };
+        if (onlyWaits)
+            set["available_at"] = leaseEnd;
+        return Builders<MongoTransportMessageDocument>.Update.Pipeline(new[] { new BsonDocument("$set", set) });
+    }
 
-    internal static UpdateDefinition<MongoTransportMessageDocument> BuildNakUpdate(TimeSpan delay)
+    internal static UpdateDefinition<MongoTransportMessageDocument> BuildNakUpdate(TimeSpan delay, int attempts)
         => Builders<MongoTransportMessageDocument>.Update.Pipeline(new[]
         {
             new BsonDocument("$set", new BsonDocument
             {
                 ["available_at"] = new BsonDocument("$add", new BsonArray { "$$NOW", delay.TotalMilliseconds }),
                 ["locked_until"] = BsonNull.Value,
-                ["lock_id"] = BsonNull.Value
+                ["lock_id"] = BsonNull.Value,
+                ["attempts"] = attempts
             })
         });
 
@@ -957,21 +1034,19 @@ internal sealed class MongoDbTransportStore : IDisposable
         {
             if (!deleteOriginal)
             {
-                // The early ACK already deleted the document, so this copy is the job's only record
-                // and nothing comes back to write it later: a transient fault is retried like a
-                // publish. One id for every attempt, so a retry after a lost reply cannot write a
-                // second copy.
                 var copyId = Guid.NewGuid();
-                return await MongoDbTransportRetry.ExecuteAsync(
-                    async token =>
-                    {
-                        await InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, token).ConfigureAwait(false);
-                        return true;
-                    },
-                    _options.PublishMaxAttempts,
-                    _options.PublishRetryBaseDelay,
-                    _options.PublishRetryMaxDelay,
-                    cancellationToken).ConfigureAwait(false);
+                await DbDeadLetterCopy.WriteAsync(
+                    () => InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, CancellationToken.None),
+                    MongoTransientFaults.IsTransient,
+                    CopyPatience,
+                    _options,
+                    sourceQueue,
+                    id,
+                    "MongoDB",
+                    _logger,
+                    Clock,
+                    stopping: cancellationToken).ConfigureAwait(false);
+                return true;
             }
 
             // MongoDB has no cross-document transaction we can rely on here (the transport must also
@@ -986,13 +1061,13 @@ internal sealed class MongoDbTransportStore : IDisposable
             // ...but the burial only counts if the fenced delete matched. A stale claim (the lease
             // lapsed and a peer re-claimed the document) must no-op here exactly as the fenced ack
             // and NAK do. The DLQ copy written a moment ago is deliberately NOT compensated away:
-            // the deterministic id means a peer that also reached the cap buried into the SAME
-            // document, so deleting it here erased the peer's just-logged burial and the message
-            // vanished from both the live queue and the DLQ. The worst a kept copy can be is a
-            // spurious DLQ entry for a message whose new owner later succeeds — visible, prunable
-            // by dead-letter retention, and strictly better than losing the only record. (The SQL
-            // siblings avoid the dilemma by making delete+insert one atomic statement; standalone
-            // MongoDB has no equivalent.)
+            // the id is deterministic, so a peer that also reached the cap buries into the SAME
+            // document, and deleting it here would erase the peer's burial and leave the message in
+            // neither the live queue nor the DLQ. The worst a kept copy can be is a spurious DLQ
+            // entry for a message whose new owner later succeeds — visible, prunable by dead-letter
+            // retention, and strictly better than losing the only record. (The SQL siblings avoid
+            // the dilemma by making delete+insert one atomic statement; standalone MongoDB has no
+            // equivalent.)
             var removed = await CallAsync(
                 token => _leaseMessages.DeleteOneAsync(ClaimedBy(id, lockId), token),
                 limits.Next(),
@@ -1058,14 +1133,14 @@ internal sealed class MongoDbTransportStore : IDisposable
 
     /// <summary>
     /// Whether an insert event's document was claimable when it was written — whether waking the
-    /// queue's subscribers for it can find anything. A DELAYED publish (a durable-flow timer, a
-    /// redelay hop, a user's delayed enqueue) woke every subscriber of the queue on every process
-    /// for a document none of them could claim yet; the claim poll picks it up once it is due
-    /// (as it picks up a NAKed document, whose update is no insert and never woke anyone). The event's
-    /// <c>clusterTime</c> is the server's write time at second resolution, hence the slack: an
-    /// immediate publish stamps <c>available_at</c> with its own <c>$$NOW</c>, within that second.
-    /// Read from the raw event, never through the typed full document: a foreign producer's
-    /// document the class map cannot read must not tear the watch down. Anything missing or
+    /// queue's subscribers for it can find anything. Not after a DELAYED publish (a durable-flow
+    /// timer, a redelay hop, a user's delayed enqueue): a wake would send every subscriber of the
+    /// queue on every process after a document none of them can claim yet. The claim poll picks it up
+    /// once it is due (as it picks up a NAKed document, whose update is no insert and raises no event
+    /// here). The event's <c>clusterTime</c> is the server's write time at second resolution, hence
+    /// the slack: an immediate publish stamps <c>available_at</c> with its own <c>$$NOW</c>, within
+    /// that second. Read from the raw event, never through the typed full document: a foreign
+    /// producer's document the class map cannot read must not tear the watch down. Anything missing or
     /// mistyped reads as claimable — an extra wake costs one empty claim, a skipped one a poll.
     /// </summary>
     internal static bool IsClaimableOnArrival(BsonDocument? change)
@@ -1086,10 +1161,9 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// then a <c>$project</c> down to what <see cref="IsClaimableOnArrival"/> reads — the event's
     /// <c>clusterTime</c> and the document's <c>available_at</c> (plus its operation type and the
     /// <c>_id</c> resume token, which an inclusion projection keeps implicitly). Every subscriber
-    /// process of the queue holds a watch, and without the projection each insert event carried
+    /// process of the queue holds a watch, and without the projection each insert event would carry
     /// the whole job — payload and headers — to every one of them just to read one date: payload ×
-    /// processes of egress on every publish (the channel's own wake stream projects for the same
-    /// reason).
+    /// processes of egress on every publish.
     /// </summary>
     internal static PipelineDefinition<ChangeStreamDocument<MongoTransportMessageDocument>, ChangeStreamDocument<MongoTransportMessageDocument>> BuildQueueWatchPipeline(string queue)
         => new EmptyPipelineDefinition<ChangeStreamDocument<MongoTransportMessageDocument>>()
@@ -1115,18 +1189,16 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// <summary>
     /// One batch of the dead-letter retention prune (<see cref="DbDeadLetterPrune"/> throttles,
     /// budgets and guards the drain): the ids of at most <see cref="OpportunisticPrune.BatchSize"/>
-    /// eligible documents, then one <c>deleteMany</c> of those ids — the PostgreSQL
-    /// (<c>ctid … LIMIT</c>) and SQL Server (<c>DELETE TOP</c>) shape. A single unbounded
-    /// <c>deleteMany</c> was the whole drain in one statement: the first publish after
-    /// <c>DeadLetterRetention</c> was enabled over a large retained backlog waited for all of it
-    /// (with no socket timeout by default), and the drain's budget, checked between batches,
-    /// never applied.
+    /// eligible documents, then one <c>deleteMany</c> of those ids. A single unbounded
+    /// <c>deleteMany</c> would be the whole drain in one statement: the first publish after
+    /// <c>DeadLetterRetention</c> is enabled over a large retained backlog would wait for it until
+    /// the call's time limit, and the drain's budget, checked between batches, would never apply.
     /// </summary>
     private async Task<int> PruneDeadLetterBatchAsync(TimeSpan retention, CancellationToken cancellationToken)
     {
         // Same binary collation as the claim, on the lookup and the delete alike: under a folding
-        // collection collation this prune matched live-queue documents whose name differed only
-        // by case. The delete re-applies the eligibility filter to the ids it was handed.
+        // collection collation this prune would match live-queue documents whose queue name differs
+        // only by case. The delete re-applies the eligibility filter to the ids it was handed.
         var eligible = BuildDeadLetterPruneFilter(_options.DeadLetterQueue, retention);
         var ids = await CallAsync(
             token => _leaseMessages.Find(eligible, new FindOptions { Collation = Collation.Simple })
@@ -1200,18 +1272,16 @@ internal sealed class MongoDbTransportStore : IDisposable
 
 /// <remarks>
 /// [BsonIgnoreExtraElements] is load-bearing, not tidiness. Queue documents can be written by
-/// foreign producers (the documented reply-target consumer) and by newer builds mid-rolling-deploy,
-/// and the driver's default is to THROW FormatException for any element outside this class map.
-/// That throw lands after findOneAndUpdate has already stamped attempts+1/lock_id and before any
-/// delivery object exists, so the document could never reach HandleFailureAsync or the dead-letter
-/// queue: it tore the subscriber down on every re-claim, forever, with attempts climbing unbounded.
+/// foreign producers (the documented reply-target contract) and by newer builds mid-rolling-deploy,
+/// and the driver's default is to THROW FormatException for any element outside this class map. The
+/// claim would take such a document for unreadable and bury it, unexecuted.
 /// <para>
 /// The instants are pinned to BSON dates (<see cref="UtcBsonDateSerializer"/>), whatever
 /// <see cref="DateTime"/> serializer the host registered globally: the server stamps them with
-/// <c>$$NOW</c>, and under a host's own string serializer every claimed document failed to map —
-/// so the claim buried every job as unreadable, unexecuted. The ids are pinned to standard binary
-/// the same way (<see cref="StandardBsonGuidSerializer"/>): with the driver's own attribute for it,
-/// a <see cref="Guid"/> serializer registered by the host makes the class map, and with it every
+/// <c>$$NOW</c>, and under a host's own string serializer no claimed document would map, so the
+/// claim would bury every job as unreadable, unexecuted. The ids are pinned to standard binary the
+/// same way (<see cref="StandardBsonGuidSerializer"/>): with the driver's own attribute for it, a
+/// <see cref="Guid"/> serializer registered by the host makes the class map, and with it every
 /// operation, fail.
 /// </para>
 /// </remarks>
@@ -1260,17 +1330,15 @@ internal sealed class MongoTransportMessageDocument
 }
 
 /// <summary>
-/// Serializes headers in the driver's array-of-documents shape (<c>[{ "k": …, "v": … }, …]</c>)
-/// and deserializes them without rejecting ANY BSON a foreign producer can legally store there.
-/// The default dictionary serializer throws on a wrong-typed value ("Cannot deserialize a
-/// 'String' from BsonType 'Int32'") — and header materialization runs inside the claim's
-/// <c>findOneAndUpdate</c>, AFTER the server already stamped <c>attempts+1</c>/<c>lock_id</c> and
-/// before any delivery object exists, so that throw could never reach the failure handler or
-/// dead-letter: an unkillable poison document that tears down the subscriber on every re-claim.
-/// Instead, string values are taken as-is, other scalars keep their canonical (culture-free)
-/// string form, document/array values keep their JSON text so correlation extraction still sees a
-/// usable string, nulls are skipped, and unusable shapes degrade to no headers — a genuinely
-/// poison message then fails in the handler and flows through the NORMAL dead-letter path.
+/// Serializes headers in the driver's array-of-documents shape (<c>[{ "k": …, "v": … }, …]</c>) and
+/// deserializes them without rejecting ANY BSON a foreign producer can legally store there. The
+/// default dictionary serializer throws on a wrong-typed value ("Cannot deserialize a 'String' from
+/// BsonType 'Int32'"), and one such header would make the whole document unreadable: the claim
+/// would bury it without executing it. Instead, string values are taken as-is, other scalars keep
+/// their canonical (culture-free) string form, document/array values keep their JSON text so
+/// correlation extraction still sees a usable string, nulls are skipped, and unusable shapes
+/// degrade to no headers — a genuinely poison message then fails in the handler and flows through
+/// the NORMAL dead-letter path.
 /// </summary>
 internal sealed class LenientTransportHeaderSerializer : SerializerBase<Dictionary<string, string>?>
 {

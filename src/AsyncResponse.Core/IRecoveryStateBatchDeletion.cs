@@ -4,16 +4,16 @@ namespace AsyncResponse;
 /// A recovery-state store that removes several registrations of one correlation id in a single
 /// operation. The lost-subscriber dispatcher consumes every registration whose callback succeeded,
 /// and in a store that keeps a correlation id's registrations together in one value (Redis, NATS)
-/// each single <see cref="IRecoveryStateStore.TryDeleteAsync"/> read, deserialized, filtered and
-/// rewrote everything that remained: a fan-out over N registrations processed
-/// N + (N−1) + … + 1 entries — quadratic CPU, allocation and network — while the delivery stayed
-/// open, and every concurrent registration change cost the whole remainder again as a CAS retry.
+/// each single <see cref="IRecoveryStateStore.TryDeleteAsync"/> reads, deserializes, filters and
+/// rewrites everything that remains. One by one, a fan-out over N registrations would process N +
+/// (N−1) + … + 1 entries — quadratic CPU, allocation and network — while the delivery stays open, and
+/// every concurrent registration change would cost the whole remainder again as a CAS retry.
 /// <para>
-/// A store that implements this has the registrations consumed by one fan-out removed together,
-/// in one conditional rewrite, after every registration has been dispatched and before the
-/// dispatch settles — so a redelivery for a sibling that failed still reaches that sibling alone.
-/// A store that does not keeps the per-registration <see cref="IRecoveryStateStore.TryDeleteAsync"/>,
-/// called as each callback succeeds; an application-owned store needs nothing new.
+/// A store that implements this has the registrations consumed by one fan-out removed together, in
+/// one conditional rewrite, after every registration has been dispatched and before the dispatch
+/// settles — so a redelivery for a sibling that failed still reaches that sibling alone. A store that
+/// does not keeps the per-registration <see cref="IRecoveryStateStore.TryDeleteAsync"/>, called as
+/// each callback succeeds; an application-owned store has nothing to add.
 /// </para>
 /// <para>
 /// The contract is <see cref="IRecoveryStateStore.TryDeleteAsync"/>'s, for a set: remove exactly the

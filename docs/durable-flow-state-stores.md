@@ -177,6 +177,12 @@ The required invariants are:
    record; a store that cannot deliver the guarantee on some backend configuration should refuse
    that configuration at provisioning, as the Cosmos DB store does.
 
+**Every member has to end by itself**, with an exception where the backend does not answer. The engine
+puts a time limit on the renewal and the release of the lease only. A load or a checkpoint that never
+returns keeps its execution open for as long as the process lives, and the renewals that go on beside it
+keep every other replica from taking the run over. The built-in stores rely on their driver's command
+timeout, or bring a limit of their own; do not set `Command Timeout=0` in their connection strings.
+
 Decorators around a store must forward `LoadCurrentAsync` and `ObserveLeaseAsync` — the interface
 defaults silently downgrade the inner store. There is no weaker compatibility path and no
 process-local fallback for an incomplete custom store, so single-node tests and multi-replica
@@ -212,9 +218,11 @@ case drops the run's only wake-up, so the engine acknowledges a contended wake-u
   When that holder is driven by a *different* job, its own unacknowledged job covers the run, and
   the wake-up is acknowledged, typically within one renewal interval. When the lease records
   **this delivery's own job** (a broker in-flight ceiling lapsed under the running handler), the
-  delivery is the last copy of the wake-up: it is re-published delayed past the holder's lease on
-  a transport with delayed delivery, and otherwise keeps waiting and ends in
-  `DurableFlowLeaseContendedException` — see
+  delivery is the last copy of the wake-up. A transport with delayed delivery does not wait for that proof:
+  the job is published again at the first look, to come back one renewal interval past the lease, whether its
+  holder lives or not. Where nothing can take the message back for the holder (an SQS FIFO queue, Google Pub/Sub
+  with a `DeadLetterPolicy`), the job is published anew from its second delivery on. Elsewhere it is handed back at once with
+  `DurableFlowLeaseContendedException` (`IsHeldByOwnJob`), for the transport to look at again later — see
   [what happens when things die](durable-flows.md#what-happens-when-things-die). A lease or job
   that carries no job identity cannot be told apart and is acknowledged as a duplicate;
 - an observation that **never changes** is a dead holder's lease. The wake-up waits for the
@@ -224,7 +232,7 @@ case drops the run's only wake-up, so the engine acknowledges a contended wake-u
   `DurableFlowLeaseContendedException` and the worker transport redelivers it;
 - the persisted expiry can extend the wait at most `DurableFlowOptions.MaxLeaseContentionWait`
   (default 1 hour) past the moment the wake-up started waiting, so a store clock far ahead of this
-  host (or a shifted expiry column) cannot park the delivery and its worker slot indefinitely.
+  host (or a shifted expiry column) cannot keep the delivery waiting indefinitely.
   Past the budget the wake-up fails the same way and is redelivered. This host's own lease window
   (`ExecutionLeaseDuration + ExecutionLeaseRenewInterval`) is always waited, whatever the budget.
 
@@ -234,6 +242,22 @@ successor configured with a 30-second lease that meets a crashed owner's 10-minu
 the 10 minutes. A deployment that issues leases longer than `MaxLeaseContentionWait` should raise
 that budget in step; otherwise a wake-up behind such a lease is handed back at the budget and
 spends delivery attempts until the lease lapses.
+
+On a broker that counts every delivery and lets nobody set the count back (NATS, SQS, Azure Service
+Bus, Google Pub/Sub with a `DeadLetterPolicy`), a wake-up that has been delivered before does not wait like
+this for a dead holder's lease, one that has not been renewed for longer than `ExecutionLeaseRenewInterval`.
+It is published anew and acknowledged, and the fresh message waits in its place: otherwise a job that kills
+one process after the other would use up the delivery attempts of every flow that waits meanwhile.
+
+**A run that gets no further keeps its message.** Every fresh message begins with a delivery count of one,
+and with one after the other a flow whose own code ends the process would never reach the limit of its
+transport. So the ledger has the number of executions in a row that have led nowhere
+(`FlowState.AttemptsWithoutProgress`). A step, timer or child flow that completes, or a value stored under a
+new key, takes it back to none. An execution that takes up a wait again which an earlier one began does not
+count, unless flow code goes on without what it waited for. From the fifth on nothing is published anew: the
+deliveries count, and the limit ends the run, after about nine executions where five deliveries are allowed.
+Until such a run gets further, the crashes of others count for it as well. A host that does not know the
+number (an older version during a rolling deploy) drops it when it writes the ledger, and counting starts over.
 
 Two operational consequences:
 
@@ -297,18 +321,38 @@ SQL Server store sets the level inside its own statements; the EF Core store nee
 per operation for it.
 
 **Point the store at the writer.** A load that finds no ledger means "no such flow", and the engine
-acknowledges the run's wake-up on that answer. A store that reads from a replica which has not applied
-the ledger yet therefore strands the run. Give it a connection that reads and writes on one primary:
+acknowledges the run's wake-up on that answer. A replica that has not applied the ledger yet would strand
+the run with it. Give the store a connection that reads and writes on one primary:
 
 - **PostgreSQL:** with several hosts in the connection string, or a registered
   `NpgsqlMultiHostDataSource`, the store opens the primary by itself. A single host name must not stand
   for a load balancer over standbys.
-- **MySQL and MariaDB:** MySqlConnector takes the hosts of a list (`Server=a,b`) in turn; name one
-  host, or set `Load Balance=FailOver`. On a Galera cluster the other nodes apply a write a moment
-  later: use one node for the store, or run the cluster with `wsrep_sync_wait = 7`. Do not put the store
-  behind a proxy that sends reads elsewhere.
+- **MySQL and MariaDB:** name one host: the writer, or an address that moves with it (a cluster's writer
+  endpoint, a proxy, a DNS name). A list (`Server=a,b`) is **refused when the host starts**, whatever
+  `Load Balance` says: MySqlConnector does not tell a writer from a replica, goes on to the next host when
+  one is away for a moment, and stays there. Several routers or proxies in front of one writer need one
+  name as well; a DNS name with all their addresses will do, since MySqlConnector tries each. On a Galera
+  cluster the other nodes apply a write a moment later: use one node for the store, or run the cluster with
+  `wsrep_sync_wait = 7`. Do not put the store behind a proxy that sends reads elsewhere.
 - **SQL Server:** no `ApplicationIntent=ReadOnly`. **Oracle:** the primary's service, not a standby's.
 - **EF Core:** a context that no interceptor or configuration routes to a read replica.
+
+**A server that takes no writes cannot say "no such flow".** After a failover behind one address, pooled
+connections may still lead to the former primary, which is a standby now: it refuses every write and
+answers every read. The stores therefore believe "there is none", and what they see of a run's lease, only
+from a server that takes writes. From any other the operation fails with an error that says so, the
+delivery is retried, and the pool is emptied (at most every 10 seconds), so that the next connection goes
+where the address leads by then. A write that is refused as read-only empties the pool as well. Every
+relational store does this but SQLite, which has no second server. Two things to know:
+
+- MySQL and MariaDB: a server with `read_only = ON` counts as a replica, even for an account that may
+  write there. Turn the setting off on the primary. PostgreSQL: so does a role that is read-only by its own
+  setting (`default_transaction_read_only = on`), also on the primary. A page that only shows runs needs
+  another way to be safe, such as a role with `SELECT` alone.
+- EF Core: SQL Server, PostgreSQL, MySQL and Oracle are recognised by their provider's name. A context that
+  takes its PostgreSQL connections from an `NpgsqlDataSource` has a pool the store cannot reach: after a
+  failover call that data source's `Clear()`, or set a short `Connection Lifetime`. The wrong "no" is
+  refused there too.
 
 ## Provider examples
 
@@ -347,8 +391,11 @@ builder.Services.AddAsyncResponse()
 ```
 
 The connection string must name an existing database. Automatic provisioning creates the schema,
-table, and expiry index, not the database itself. With `AutoCreateSchema = false` this is the table to
-create:
+table, and expiry index, not the database itself. (What happens when a table is there without the index is
+[below](#schema-ownership-and-fail-fast-behavior).) The ledger column (`state_json`) can be encrypted with
+Always Encrypted, if you create the table yourself and set `Column Encryption Setting=Enabled` in the
+connection string. The store then cannot read the ledger as a stream, and one of 16 MB takes about ten
+seconds to load. With `AutoCreateSchema = false` this is the table to create:
 
 ```sql
 CREATE TABLE dbo.asyncresponse_flow_state (
@@ -368,9 +415,9 @@ of `datetime2`. Wider `nvarchar` columns are fine. Once the table exists, the lo
 rights on it, with `AutoCreateSchema = true` too (see
 [Rights of the runtime login](sqlserver.md#rights-of-the-runtime-login)).
 
-Every statement whose row count the store decides on (create, checkpoint, lease acquire and
-renewal, delete, prune) sets `SET NOCOUNT OFF` for itself, so a server whose sessions start with
-NOCOUNT on (`sp_configure 'user options', 512`) works unchanged.
+The store asks the server itself (`@@ROWCOUNT`) how many rows a statement changed. So a trigger of yours on
+the table does not disturb it, nor do sessions that start with NOCOUNT on (`sp_configure 'user options',
+512`).
 
 ### PostgreSQL
 
@@ -419,8 +466,8 @@ what the EF Core mapping creates, so a table can move from that store to this on
 `text`, not `jsonb` ([why](#schema-ownership-and-fail-fast-behavior)).
 
 The role needs `USAGE` on the schema and `SELECT`, `INSERT`, `UPDATE`, `DELETE` on the table. That is
-enough with `AutoCreateSchema = true` too once the table and its index exist: the store looks first and
-runs DDL only for what is missing.
+enough with `AutoCreateSchema = true` too once the table exists: the store looks first and runs DDL only
+for what is missing.
 
 ### MySQL or MariaDB
 
@@ -475,7 +522,8 @@ The connection string must not set `UseAffectedRows=true`: it turns MySqlConnect
 from rows *matched* into rows *changed*, and an UPDATE that rewrites identical values (a lease
 renewal landing in the same microsecond) would read as a lost lease. The store refuses it from the
 string alone, **when the host starts** — not on the first operation, by which time `StartAsync` has
-already published and returned an id for a run that can never execute.
+already published and returned an id for a run that can never execute. A list of hosts is refused the same
+way ([why](#transactions-and-replicas)).
 
 A table that a build from before mid-August 2026 created on a server whose default character set is
 not `utf8mb4` still has `state_json` in that character set. With `AutoCreateSchema = true` the store
@@ -505,6 +553,12 @@ payloads out of flow state.
 
 SQLite is a useful one-node durable option: the ledger survives restarts without a separate server,
 but the file remains local to one host.
+
+The store opens a connection for every operation, so the connection string has to name a database that
+two connections share. `Data Source=:memory:` is refused when the host starts: every connection would get
+an empty database of its own. For a test in memory use
+`Data Source=a-name;Mode=Memory;Cache=Shared`, and keep one connection to it open for as long as the runs
+are needed: SQLite drops the database with the last one.
 
 ```csharp
 builder.Services.AddAsyncResponse()
@@ -584,10 +638,12 @@ CREATE INDEX ASYNCRESPONSE_FLOW_STATE_EXPIRES_IDX ON ASYNCRESPONSE_FLOW_STATE (e
 
 The national character types are required (`VARCHAR2` and `CLOB` cannot hold every character on every
 database), and so is an enabled unique key on `flow_id` alone. Wider and more precise columns are fine.
-`TableName` may also be a synonym for a table in another schema. The store looks first and runs DDL only
-for what is missing, so a user with `SELECT`, `INSERT`, `UPDATE` and `DELETE` alone can use a finished
-table with `AutoCreateSchema = true` too. (`READ` in place of `SELECT` is not enough: the store locks a
-row before it changes it.)
+`TableName` may also be a synonym, private or public, for a table in another schema; the store then
+creates no table of its own. The store looks first and runs DDL only for what is missing, so a user with
+`SELECT`, `INSERT`, `UPDATE` and `DELETE` alone can use a finished table with `AutoCreateSchema = true`
+too. (`READ` in place of `SELECT` is not enough: the store locks a row before it changes it.) The store
+writes the name without quotes, so it has to begin with a letter and may not be a reserved word of
+Oracle's SQL (`SESSION`, `ORDER`, …). The host start refuses any other.
 
 Oracle waits for a locked row without a limit, and ODP.NET can only ask it to stop, with a signal that
 port forwarders, proxies and firewalls may drop and that a server which is gone does not answer. The
@@ -599,11 +655,13 @@ connection, does not hold a worker for good:
 | The wait for a run's locked row | 25 seconds | The checkpoint, lease change or delete fails with `ORA-30006`; nothing of it is applied later, and the delivery is retried. (The prune does not wait: it leaves a locked row for the next time) |
 | A command | 30 seconds | The driver asks the server to stop (`ORA-01013`) |
 | An operation, its connection included | 55 seconds | The store stops waiting for the driver and throws a `TimeoutException`; the connection goes back to the pool when the driver is done with it |
+| One attempt to renew a run's lease, its connection included | A third of the lease | The same, and the engine tries again on another connection while the lease still runs |
 
 To use others set `OracleConfiguration.CommandTimeout` before the first connection; it applies to every
-ODP.NET command of the process. The first limit is 5 seconds less than that. The last one is the
-connection string's `Connection Timeout` (15 by default), the command timeout and 10 seconds more. The
-checks and the index build at first use have longer.
+ODP.NET command of the process. The first limit is 5 seconds less than that. The third one is the
+connection string's `Connection Timeout` (15 by default), the command timeout and 10 seconds more. In an
+attempt to renew a lease the others are shortened to fit. The check at first use and an index build have
+longer.
 
 The store is tested with Oracle Database Free 23 only. Oracle 12.1 and earlier have a 30-character identifier limit; if the generated expiry-index name
 would exceed it, shorten `TableName`. Startup also rejects a `TableName` that collides with its own
@@ -665,9 +723,26 @@ another AsyncResponse component misconfigured onto the same collection is refuse
 - Linearizable reads are bounded by `maxTimeMS` (10 s): on a degraded set they fail rather than
   block, and the delivery is retried (`IDurableFlows.ResumeAsync` surfaces the failure to its
   caller; a re-attach check falls through to the normal wait). A standalone server, or a
-  Mongo-compatible service that refuses the `linearizable` level itself (Amazon DocumentDB), gets
-  the plain read from the first refusal on; a timeout, step-down, or recovering node is never
-  mistaken for such a refusal.
+  Mongo-compatible service that refuses the `linearizable` level itself, gets the plain read from
+  the first refusal on; a timeout, step-down, or recovering node is never mistaken for such a
+  refusal.
+
+**Every call has a time limit of its own.** The MongoDB driver waits for a reply without one unless you
+configure it (`socketTimeoutMS`). On a connection that a firewall dropped without a reset, a call would last
+until the operating system gives up, about 15 minutes on Linux. So the store gives a read up after 30 seconds,
+and a write after 30 seconds plus its `wtimeout`, with a `TimeoutException`, and the driver drops the connection
+with it. What becomes of a write that was given up is unknown; its revision and lease keep a late one from
+harming the run. A checkpoint that is given up ends the execution like any other failed one: the delivery is
+repeated and goes on from the ledger as it is then, and a step whose result was not stored runs again. The first
+use waits 30 seconds for the TTL index too. A build that takes longer goes on in the background, and so do the
+flows; expired ledgers stay until it is done.
+
+**Amazon DocumentDB is not supported.** The store compares every expiry and lease with the server's clock inside
+the query (`$expr` with `$$NOW`), and its checkpoints and lease writes are pipeline updates with a `$set` stage.
+[AWS's list of supported operators](https://docs.aws.amazon.com/documentdb/latest/developerguide/mongo-apis.html)
+names `$$NOW` for no engine version, and the `$set` stage from 8.0 on only, not for elastic clusters. A host would
+start there, but every load, create and checkpoint would fail. On AWS use the [DynamoDB](#dynamodb) store or a
+relational one.
 
 The MongoDB channel and transport apply their own bounded write concerns — see
 [transport semantics](transport-semantics.md).
@@ -703,7 +778,11 @@ replaces the text.
 
 With `AutoCreateIndexes = false` the store verifies that the provisioned collection carries a TTL
 index on `expires_at_utc` (`createIndex({ expires_at_utc: 1 }, { expireAfterSeconds: 0 })`) and fails
-with an actionable error when it is missing — that index is the store's only cleanup mechanism.
+with an actionable error when it is missing — that index is the store's only cleanup mechanism. One with
+a `partialFilterExpression` does not count, because it leaves the ledgers that do not match. With either
+setting the store refuses a collection without that TTL index but with **another ascending index on
+`expires_at_utc` alone**: beside a plain one MongoDB does not take the TTL index, and before 5.0 not beside
+one with other options either. Drop that index, which the store does not use.
 
 The collation, the TTL index and the collection's owner are checked **when the host starts**, where a
 refusal fails the start, and again at the store's first operation. The host start only reads: the TTL
@@ -731,7 +810,18 @@ builder.Services.AddAsyncResponse()
 ```
 
 An application-registered `CosmosClient` is reused automatically; omit `ConnectionString` in that
-case. Existing containers must already use the configured partition key and have TTL enabled.
+case. An existing container must already use the configured partition key, and no other beside it, and have
+TTL enabled (`DefaultTimeToLive = -1`; a container created without it has none).
+
+**The account, the container and the client are checked when the host starts**, where a refusal fails the
+start, and again at the store's first operation. That is where a deploy sees it, because
+`IDurableFlows.StartAsync` tolerates store faults after its publish: in a process that never runs the hosted
+services, a start on a refused setup returns the id with a warning, and the job fails in the workers until it
+is dead-lettered. Refused are an account that does not meet the requirements below, a container with another
+partition key or without TTL, with `AutoCreateContainer = false` a missing container, and a `CosmosClient`
+whose serializer does not write the ledger's property names. The host start only reads: a missing database or
+container is created at the first operation. An account or container that cannot be read within ten seconds is
+logged at Warning and left to the first operation, so an unreachable Cosmos DB does not block host startup.
 
 #### Account requirements
 
@@ -745,13 +835,7 @@ until the configuration is fixed — unless both hold:
 | The account has **one write region** | An ETag-fenced write that succeeds in one region does not exclude the same write succeeding in another. Two workers can each acquire the same execution lease and run the same flow; the account resolves the conflict last-writer-wins after both have run. | Use an account with a single write region (read regions are fine). |
 
 An account that cannot be read establishes neither requirement: the operation fails with the
-account read's own exception and the next operation asks again. The same check runs **when the
-host starts**, and a refusal there fails the start — which is where a deploy sees it, because
-`IDurableFlows.StartAsync` tolerates store faults after its publish (in a process that never runs
-the hosted services, a start on a refused account returns the id with a warning and the job fails
-in the workers until it is dead-lettered). An account that cannot be read within ten seconds at
-startup is logged at Warning and left to the first operation, so an unreachable Cosmos DB does not
-block host startup.
+account read's own exception and the next operation asks again.
 
 `CosmosDurableFlowOptions.AllowUnsafeAccountConfiguration` (default `false`) turns the refusal into
 a warning. It exists for the **Cosmos DB emulator**, whose account default is Eventual and cannot be
@@ -767,6 +851,18 @@ not set it for a production account.
     options.AllowUnsafeAccountConfiguration = builder.Environment.IsDevelopment();
 });
 ```
+
+#### Rights
+
+With the account's keys, as in a connection string, there is nothing to grant. An identity of Microsoft Entra ID
+needs the built-in role *Cosmos DB Built-in Data Contributor*, or a role with the data actions
+`Microsoft.DocumentDB/databaseAccounts/readMetadata` and, below
+`Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers`, `items/*`, `executeQuery` and `readChangeFeed` (the
+SDK needs the last one for queries). `readMetadata` is not optional: each process reads the account and the
+container before its first ledger operation, and without the right every operation fails with `403`.
+
+No data role can create a database or a container. With one, provision both yourself and set
+`AutoCreateContainer = false`.
 
 #### Document size
 
@@ -834,11 +930,24 @@ write path — which is why provisioning refuses both (see
   (same revision, same JSON, same lease) and counts the checkpoint as written instead of as a race
   lost to another worker.
 - While a partition moves its primary (a failover, an upgrade), the SDK fails a request that needs
-  the primary with `503`, sub-status `21015`, within moments and before sending anything. The store
-  repeats a checkpoint, a create, a lease acquire or the write-path probe described above for about
-  15 seconds, with growing pauses, and a write reads the revision, expiry, lease and ETag again each
-  time. Past that, and for every other error, the exception surfaces and the transport redelivers
-  the wake-up. A lease renewal is retried by the engine until the lease deadline.
+  the primary with `503`, sub-status `21015`, within moments and before sending anything. A container over
+  its throughput answers `429` without carrying the request out, and the SDK repeats it nine times, for at
+  most 30 seconds, before it passes that on. After either the store repeats a load, a look at a lease, a
+  create, a checkpoint, a lease acquire or the write-path probe described above until about 15 seconds have
+  passed since the first try, with growing pauses and never before the time the service names. A write
+  reads the revision, expiry, lease and ETag again each time. Past that, and for every other error, the
+  exception surfaces and the transport redelivers the wake-up. A lease renewal is retried by the engine
+  until the lease deadline.
+
+#### Throttling
+
+Every checkpoint and every lease write is charged for the whole document, so a few flows with large ledgers
+are enough to throttle a small container, and with `Throughput` unset a container that the store creates has
+the service's default. A short spell only slows the flows down (see above). A longer one costs more than time:
+a checkpoint that is still refused in the end fails its delivery, and the redelivery runs the finished step
+again, on a container that is busy already. So watch the container's `429` rate, and give it more throughput or
+autoscale before that happens. On your own `CosmosClient`, `MaxRetryAttemptsOnRateLimitedRequests` and
+`MaxRetryWaitTimeOnRateLimitedRequests` set how long the SDK itself keeps trying.
 
 ### DynamoDB
 
@@ -872,6 +981,25 @@ created and TTL enabled at first use, which waits up to 30 seconds for a new tab
 and active. A table that cannot be read within ten seconds is logged at Warning and verified by the
 first operation, so an unreachable DynamoDB does not block host startup.
 
+A table that is being changed (status `UPDATING`: auto scaling, another capacity mode, a new index or
+replica) stays available, and the store uses it as it is. Only where the store has to enable TTL itself does
+it wait for the change to end, again for up to 30 seconds.
+
+#### Rights
+
+The role needs these actions on the table:
+
+| Actions | For |
+|---|---|
+| `dynamodb:DescribeTable`, `dynamodb:DescribeTimeToLive` | The check of the table, at host start and before the first ledger operation of each process |
+| `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem` | The ledgers |
+| `dynamodb:DeleteItem` | `IFlowStateStore.TryDeleteAsync`, which the engine itself never calls |
+| `dynamodb:CreateTable`, `dynamodb:UpdateTimeToLive` | `AutoCreateTable = true` only: a missing table, and TTL on one that has none |
+
+The first row is not optional. With rights on the items alone every operation fails with
+`AccessDeniedException`; at host start that shows as a warning that the table could not be read.
+`DescribeTimeToLive` is left out only with `AutoCreateTable = true` and `EnableTimeToLive = false`.
+
 #### Retries
 
 A ledger write that fails abandons the execution, and the redelivery runs the finished step again,
@@ -881,12 +1009,19 @@ times within 0.2 seconds, where earlier versions retried ten times over about a 
 
 - **The client the package creates** retries at least ten times: about 13 seconds of backoff on
   average and 26 at most, longer for throttling. `AWS_MAX_ATTEMPTS`, or `max_attempts` in the shared
-  AWS configuration, can raise the count but not lower it.
-- **A client you register** is used exactly as you configured it, so set the count yourself:
+  AWS configuration, can raise the count but not lower it. Each try waits at most 10 seconds for its
+  answer, and 5 of them for a connection. The SDK's own limit is 100 seconds, so a single lost answer
+  would hold a checkpoint for longer than the default execution lease.
+- **A client you register** is used exactly as you configured it, so set the count and the limits yourself:
 
 ```csharp
 builder.Services.AddSingleton<IAmazonDynamoDB>(_ =>
-    new AmazonDynamoDBClient(new AmazonDynamoDBConfig { MaxErrorRetry = 10 }));
+    new AmazonDynamoDBClient(new AmazonDynamoDBConfig
+    {
+        MaxErrorRetry = 10,
+        Timeout = TimeSpan.FromSeconds(10),
+        ConnectTimeout = TimeSpan.FromSeconds(5)
+    }));
 ```
 
 The SDK's retry quota applies on top. All DynamoDB clients of one endpoint in a process share it; it
@@ -970,7 +1105,20 @@ refused by name before it is written.
 
 A context with `EnableRetryOnFailure()` is fine. Its strategy sends a statement again when the answer was
 lost, whether or not the server had applied it; a checkpoint whose second copy matches no row counts as
-written when the ledger is exactly the one it sent (same revision, same JSON, same lease).
+written when the ledger is exactly the one it sent (same revision, same JSON, same lease). Without it the
+store itself repeats, a few times, a statement that the server says it has rolled back (a serialization
+failure or a deadlock). On PostgreSQL that is how a checkpoint ends that meets the run's own lease renewal,
+where `default_transaction_isolation` is raised above READ COMMITTED.
+
+On SQL Server prefer the [SQL Server package](#sql-server) in two cases, because EF Core writes the
+statements here:
+
+- **You have a trigger on the ledger's table.** The row count that EF Core reports includes the rows the
+  trigger changed elsewhere, so a lease or a checkpoint that was refused can read as granted, and two
+  workers run one flow. Such a trigger must begin with `SET NOCOUNT ON`.
+- **Your ledgers are large.** SqlClient reads a long text value from the start again with every packet when it
+  is asked for the value at once, as EF Core does. The time grows with the square of the size: about half a
+  second at 4 MB, ten seconds at 16 MB.
 
 On Oracle prefer the [Oracle package](#oracle): the limits described there are its own. A context has only
 the driver's command timeout, if one is set at all, and that does not end a wait where the driver's signal
@@ -1055,15 +1203,24 @@ rejects a `jsonb` column with that instruction.
 
 The PostgreSQL store's first look at its table waits 5 s for a lock that somebody holds on it. Then that
 operation fails, and the next one looks again. Its startup DDL shares the channel's and transport's
-bounds (see [PostgreSQL › Schema creation](postgresql.md#schema-creation)): the expiry index is built only when
-the catalog shows it absent; lock waits, the schema's advisory lock included, are bounded by a 5 s
-`lock_timeout`; the conversion and the index build run in their own transaction under the table's
-advisory lock with an hour-long command timeout; and a failed attempt is retried after a jittered
+bounds (see [PostgreSQL › Schema creation](postgresql.md#schema-creation)): lock waits, the schema's advisory
+lock included, are bounded by a 5 s `lock_timeout`; the conversion runs in its own transaction under the
+table's advisory lock with an hour-long command timeout; and a failed attempt is retried after a jittered
 30–60 s window, during which that host's flow operations fail at once, naming the cause.
 
-**Creating or migrating the table from the application.** A store that refuses its table fails the host
-start at once, before a subscriber has taken a job. So the table has to be right by then. Do the work in
-one of these places:
+**The expiry index serves the prune alone, so no flow fails over it.** A table that a store creates has it
+from the start. For a table that is there without one, the SQL Server, PostgreSQL and Oracle stores with
+`AutoCreateSchema = true` look for it ahead of a prune: any index whose first column is `expires_at_utc`
+will do, whatever its name. If there is none they build it, on one host at a time, with up to an hour for the
+build. SQL Server and PostgreSQL wait at most 5 s for the table's lock; Oracle does not wait. An attempt that
+fails (the login may only read and write rows, somebody has rows of the table open, the disk is full) is a
+warning in the log. A later prune tries again, 30–60 s later at the earliest; until then every prune reads
+the whole table. While the index is being built the table's writes wait for it, so create it yourself ahead
+of the rollout when the table is large.
+
+**Creating or migrating the table from the application.** A store that refuses its table (on the document
+stores its collection, container or DynamoDB table) fails the host start at once, before a subscriber has
+taken a job. So it has to be right by then. Do the work in one of these places:
 
 - before the host runs;
 - in `IHostedLifecycleService.StartingAsync` of a hosted service: the host calls it on every service
@@ -1087,15 +1244,20 @@ The library does not silently upgrade an incomplete concurrency schema:
   String widths are minimums: a `flow_id nvarchar(450)`, a `lease_id nvarchar(100)` or, on PostgreSQL,
   a `flow_id character varying(400)` passes, a narrower column does not; the binary `flow_id` collation
   and full-precision timestamps are required, a `revision` default is not. The expiry index is
-  performance-only, and a missing one never fails startup: PostgreSQL logs a warning when no index is named
-  `{table}_expires_idx` (harmless if your migration indexed `expires_at_utc` under another name) or
-  when it exists but is not valid and ready (a running or failed `CREATE INDEX CONCURRENTLY` — drop
-  and recreate a failed one); the other packages do not check theirs.
+  performance-only, and a missing one never fails startup. With `AutoCreateSchema = false` PostgreSQL logs
+  a warning when no index is named `{table}_expires_idx` (harmless if your migration indexed
+  `expires_at_utc` under another name), and in either mode when it exists but is not valid and ready (a
+  running or failed `CREATE INDEX CONCURRENTLY` — drop and recreate a failed one); the other packages do not
+  check theirs then.
+- A connection string that the SQL packages' client cannot parse (a misspelt keyword, a number that is
+  none) fails the host start as well, naming the option and what the client objects to, never the string.
 - MongoDB creates the TTL index when missing and, with `AutoCreateIndexes = false`, verifies when the
   host starts that an equivalent one exists. It never drops or rewrites an application-owned index; an
-  equivalent TTL index under another name (such as `expires_at_utc_1`) is accepted.
+  equivalent TTL index under another name (such as `expires_at_utc_1`) is accepted, and another index that
+  can keep the TTL index out fails the host start.
 - Cosmos auto-create uses the configured partition key and enables per-item TTL on a new container.
-  An existing container must already use that partition key and have TTL enabled, or first use fails.
+  An existing container must already use that partition key and have TTL enabled, or the host start fails;
+  so does a missing one with `AutoCreateContainer = false`.
 - DynamoDB validates, when the host starts, that TTL is enabled (or being enabled) on the configured
   attribute; a table with TTL on another attribute fails clearly. With `AutoCreateTable = false` the
   check runs regardless of `EnableTimeToLive`, which only governs whether auto-creation enables TTL —
@@ -1118,7 +1280,7 @@ filter expired state; physical cleanup is separate:
 
 | Store | Cleanup |
 |---|---|
-| PostgreSQL, SQL Server, MySQL, SQLite, Oracle, EF Core | Opportunistic expired-row prune on flow creation, throttled by `PruneInterval` (default 5 minutes), draining 1000-row batches while they come back full for up to `PruneBudget` (default 2 seconds; zero = one batch). A failed prune (a deadlock victim, a lock timeout) is skipped until the next interval and never fails the `StartAsync` it rides on. Deleted rows are counted on the `AsyncResponse` meter; failures, and a lapsed budget with rows remaining, are counted and logged at Warning. The prune re-checks expiry on every row it deletes, so a ledger a concurrent create just replaced in place is never removed |
+| PostgreSQL, SQL Server, MySQL, SQLite, Oracle, EF Core | Opportunistic expired-row prune on flow creation, throttled by `PruneInterval` (default 5 minutes), draining 1000-row batches while they come back full for up to `PruneBudget` (default 2 seconds; zero = one batch). It leaves out rows that another session has locked, so it does not wait for them; on servers that cannot do that (MySQL before 8.0.1, MariaDB before 10.6) it waits for a second. A failed prune (a deadlock victim, a lock timeout) is skipped until the next interval and never fails the `StartAsync` it rides on. Deleted rows are counted on the `AsyncResponse` meter; failures, and a lapsed budget with rows remaining, are counted and logged at Warning. The prune re-checks expiry on every row it deletes, so a ledger a concurrent create just replaced in place is never removed |
 | MongoDB | TTL index on `expires_at_utc`; reads still filter because Mongo's TTL monitor is periodic |
 | Cosmos DB | Container TTL plus a per-item `ttl` value |
 | DynamoDB | Native TTL on `TimeToLiveAttributeName`; expiry is rounded up to avoid shortening the requested lifetime |
@@ -1166,6 +1328,8 @@ Before using a custom store in production, test all of these against the real ba
   brought along, and gets the checkpoints under the one the run was started with, so both must lead to the
   same database: start and resume a run under its tenant, and do not change the tenant in flow code;
 - cancellation reaches network/database operations;
+- every member ends by itself when the backend accepts a request and never answers (drop the packets of an
+  open connection to test it): some drivers wait for as long as the operating system does unless told otherwise;
 - transient failures do not fall back to unconditional writes.
 
 Execution leases use absolute UTC expiry. Keep hosts time-synchronized and set

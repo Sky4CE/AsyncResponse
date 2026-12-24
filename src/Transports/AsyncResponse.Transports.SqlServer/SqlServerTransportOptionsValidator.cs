@@ -2,6 +2,9 @@ namespace AsyncResponse.Transports.SqlServer;
 
 internal static class SqlServerTransportOptionsValidator
 {
+    /// <summary>The longest wait for the last settlement of a stopping subscriber (this transport has no option for it).</summary>
+    internal static readonly TimeSpan SettlementStopTimeout = TimeSpan.FromSeconds(5);
+
     public static void ValidateCommon(SqlServerAsyncResponseTransportOptions options)
     {
         Required(options.ConnectionString, nameof(options.ConnectionString));
@@ -62,21 +65,23 @@ internal static class SqlServerTransportOptionsValidator
         if (subscriber.AckMode is not SqlServerAckMode.AckAfterEnqueue)
             return;
 
-        // SQL Server subscribers spend only the background drain at shutdown; the polling loop
-        // stops with the host token and holds no connection that needs a bounded close.
+        // A SQL Server subscriber spends the last settlement and then the background drain at shutdown;
+        // the polling loop stops with the host token and holds no connection that needs a bounded close.
+        var settlement = DbSettlementLimits.AtStop(transportOptions.LockTimeout, SettlementStopTimeout);
         ShutdownBudgetValidator.Validate(
             "SQL Server",
             $"{nameof(SqlServerAsyncResponseTransportOptions)}.{nameof(transportOptions.HostShutdownTimeout)}",
             transportOptions.HostShutdownTimeout,
-            ($"{nameof(SqlServerSubscriberOptions)}.{nameof(subscriber.BackgroundDrainTimeout)} ({role})", subscriber.BackgroundDrainTimeout));
+            ($"{nameof(SqlServerSubscriberOptions)}.{nameof(subscriber.BackgroundDrainTimeout)} ({role})", subscriber.BackgroundDrainTimeout),
+            ($"the last ACK or release ({role}; 5s, or a third of {nameof(transportOptions.LockTimeout)} if that is shorter)", settlement));
 
         // Both roles early-ACK: the host stops its hosted services ONE AFTER ANOTHER (the .NET
         // default HostOptions.ServicesStopConcurrently = false, in reverse registration order), so
         // the response subscriber's whole stop spend runs to completion before the worker's stop
         // even begins — the worker keeps claiming and early-ACKing meanwhile — and the two spends
-        // ADD UP. Checked per role, each passed alone (20 <= 30 per role with stock defaults) while the
-        // worker's drain got only what the response side left, and the already-ACKed rows the host
-        // abandoned mid-drain (deleted from the table) vanished with no dead-letter record.
+        // ADD UP. Each of them alone passes with stock defaults (20 + 5 <= 30). But the worker's
+        // drain gets only what the response side leaves, and rows that the host abandons in it are
+        // deleted from the table already and get no dead-letter record.
         if (transportOptions.WorkerSubscriber.AckMode is SqlServerAckMode.AckAfterEnqueue
             && transportOptions.ResponseSubscriber.AckMode is SqlServerAckMode.AckAfterEnqueue)
         {
@@ -85,7 +90,9 @@ internal static class SqlServerTransportOptionsValidator
                 $"{nameof(SqlServerAsyncResponseTransportOptions)}.{nameof(transportOptions.HostShutdownTimeout)}",
                 transportOptions.HostShutdownTimeout,
                 ($"{nameof(SqlServerSubscriberOptions)}.{nameof(subscriber.BackgroundDrainTimeout)} (Worker)", transportOptions.WorkerSubscriber.BackgroundDrainTimeout),
-                ($"{nameof(SqlServerSubscriberOptions)}.{nameof(subscriber.BackgroundDrainTimeout)} (ResponseIngress)", transportOptions.ResponseSubscriber.BackgroundDrainTimeout));
+                ("the last ACK or release (Worker)", settlement),
+                ($"{nameof(SqlServerSubscriberOptions)}.{nameof(subscriber.BackgroundDrainTimeout)} (ResponseIngress)", transportOptions.ResponseSubscriber.BackgroundDrainTimeout),
+                ("the last ACK or release (ResponseIngress)", settlement));
         }
     }
 
@@ -93,6 +100,10 @@ internal static class SqlServerTransportOptionsValidator
     {
         if (subscriber.BatchSize <= 0)
             throw new InvalidOperationException($"{nameof(SqlServerSubscriberOptions)}.{nameof(subscriber.BatchSize)} ({role}) must be positive.");
+        if (subscriber.MaxConcurrency < 1)
+            throw new InvalidOperationException($"{nameof(SqlServerSubscriberOptions)}.{nameof(subscriber.MaxConcurrency)} ({role}) must be at least 1.");
+        if (subscriber.MaxWaitingJobs < 0)
+            throw new InvalidOperationException($"{nameof(SqlServerSubscriberOptions)}.{nameof(subscriber.MaxWaitingJobs)} ({role}) cannot be negative.");
         if (subscriber.MaxDeliveryAttempts < 0)
             throw new InvalidOperationException($"{nameof(SqlServerSubscriberOptions)}.{nameof(subscriber.MaxDeliveryAttempts)} ({role}) cannot be negative.");
 

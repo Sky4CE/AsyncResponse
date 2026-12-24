@@ -18,10 +18,10 @@ internal static class StopTimeReports
     /// <see cref="StartGrace"/> for the ones not started yet).
     /// <para>
     /// The callbacks are the application's code. Called on the stop path itself, one that works
-    /// synchronously could not be bounded — three hundred reports of 50 ms each held a five-second
-    /// reserve for fifteen — and one that blocks its thread never let the stop return. All of them run
-    /// on one thread-pool thread, so however many there are, a blocking callback holds one thread, not
-    /// the pool the rest of the host needs for its own stop.
+    /// synchronously could not be bounded (three hundred reports of 50 ms each would hold a
+    /// five-second reserve for fifteen), and one that blocks its thread would never let the stop
+    /// return. All of them run on one thread-pool thread, so however many there are, a blocking
+    /// callback holds one thread, not the pool the rest of the host needs for its own stop.
     /// </para>
     /// </summary>
     public static async Task RunAsync(Func<Task> reportAll, CancellationToken reserve)

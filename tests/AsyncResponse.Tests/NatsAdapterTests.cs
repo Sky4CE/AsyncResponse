@@ -170,7 +170,7 @@ public class NatsResponseChannelClientTests
             .ReturnsAsync(sub.Object);
         connection
             .Setup(c => c.PublishAsync<string>(
-                "reply",
+                "_INBOX.reply",
                 string.Empty,
                 It.IsAny<NatsHeaders?>(),
                 It.IsAny<string?>(),
@@ -184,12 +184,12 @@ public class NatsResponseChannelClientTests
         var requester = new NatsRawRequester(connection.Object);
 
         var subscribed = await requester.SubscribeAsync("subject", cts.Token);
-        await requester.PublishReplyAsync("reply", cts.Token);
+        await requester.PublishReplyAsync("_INBOX.reply", cts.Token);
         await requester.FlushAsync(cts.Token);
 
         Assert.Same(sub.Object, subscribed);
         connection.Verify(c => c.SubscribeCoreAsync<string>("subject", null, It.IsAny<INatsDeserialize<string>?>(), null, cts.Token), Times.Once);
-        connection.Verify(c => c.PublishAsync<string>("reply", string.Empty, null, null, It.IsAny<INatsSerialize<string>?>(), null, cts.Token), Times.Once);
+        connection.Verify(c => c.PublishAsync<string>("_INBOX.reply", string.Empty, null, null, It.IsAny<INatsSerialize<string>?>(), null, cts.Token), Times.Once);
         connection.Verify(c => c.PingAsync(cts.Token), Times.Once);
     }
 

@@ -10,9 +10,9 @@ namespace AsyncResponse;
 /// type name persisted before a restart resolves in the process that comes after it.
 /// <para>
 /// .NET loads an assembly when code that uses it first runs. Registering a callback service does
-/// not do that for the payload type its methods take, so a process that had just started — exactly
-/// when lost-subscriber recovery does its work — did not know the payload type of the waits it had
-/// to recover, and a successful response took the failure route.
+/// not do that for the payload type its methods take, so a process that has just started — exactly
+/// when lost-subscriber recovery does its work — would not know the payload type of the waits it
+/// has to recover, and a successful response would take the failure route.
 /// </para>
 /// <para>
 /// A persisted name never chooses what is loaded. The assemblies come from the reference tables of

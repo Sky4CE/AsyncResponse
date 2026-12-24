@@ -236,6 +236,8 @@ public class RabbitMqTransportTests
             new BasicProperties { Headers = new Dictionary<string, object?> { ["cid"] = "corr-response" } },
             deliveryTag: 9));
 
+        // Responses are handled side by side, so the delivery itself does not wait for the handler.
+        await KafkaTestData.WaitUntilAsync(() => channel.Events.Contains("ack:9"), TimeSpan.FromSeconds(30));
         ingress.Verify(i => i.HandleResponseMessageAsync("response-json", "corr-response"), Times.Once);
         Assert.Contains(9UL, channel.Acks);
     }
@@ -1352,18 +1354,17 @@ public class RabbitMqTransportTests
     }
 
     [Theory]
-    [InlineData(16, 112_500)]   // the default prefetch: 30 min / 16
+    [InlineData(16, 112_500)]   // 30 min / 16
     [InlineData(1, 1_800_000)]  // prefetch 1 keeps the whole timeout
     [InlineData(4, 450_000)]
     public void WorkerTransport_AdvertisesTheConsumerTimeoutShared_ByThePrefetchedDeliveries(ushort prefetch, int expectedMilliseconds)
     {
-        // Regression (r1 S7#7): the broker starts consumer_timeout when it SENDS a delivery, and the
-        // subscriber runs its prefetched deliveries one at a time, so buffered deliveries age while
-        // they wait their turn. Advertising the whole timeout as a per-handler ceiling let the flow
-        // engine park each of them for timeout/2 — the third buffered parking flow was already past
-        // the timeout when it started. The ceiling is now timeout / PrefetchCount.
+        // The broker starts consumer_timeout when it SENDS a delivery, so buffered deliveries age while
+        // they wait their turn. With MaxWaitingJobs = 0 a flow that sleeps holds up the next, and all of
+        // them can be such flows: only timeout / PrefetchCount for each keeps the last one inside it.
         var options = new RabbitMqAsyncResponseOptions { BrokerConsumerTimeout = TimeSpan.FromMinutes(30) };
         options.WorkerSubscriber.PrefetchCount = prefetch;
+        options.WorkerSubscriber.MaxWaitingJobs = 0;
 
         var transport = new RabbitMqWorkerTransport(Options.Create(options), new FakeConnectionFactory());
 
@@ -1429,6 +1430,7 @@ public class RabbitMqTransportTests
         // Math.Max(prefetch, 1) to the whole timeout, the least safe value of all.
         var options = new RabbitMqAsyncResponseOptions { BrokerConsumerTimeout = TimeSpan.FromSeconds(consumerTimeoutSeconds) };
         options.WorkerSubscriber.PrefetchCount = prefetch;
+        options.WorkerSubscriber.MaxWaitingJobs = 0; // every sleeping flow holds up the next
 
         var transport = new RabbitMqWorkerTransport(Options.Create(options), new FakeConnectionFactory());
 
@@ -1442,6 +1444,7 @@ public class RabbitMqTransportTests
         // the price of the guarantee the division bought — so say so when it applies.
         var options = new RabbitMqAsyncResponseOptions();
         options.WorkerSubscriber.PrefetchCount = 100;
+        options.WorkerSubscriber.MaxWaitingJobs = 0;
 
         // Unconditional (fixpoint r2 GS5#1): the old "durable flows are registered" gate read
         // IEnumerable<DurableFlowOptions>, which every host registers — so it was true in every real
@@ -1449,11 +1452,12 @@ public class RabbitMqTransportTests
         var entries = await StartAndStopWorkerSubscriberAsync(options);
 
         var warning = Assert.Single(entries, entry => entry.Level == LogLevel.Warning && entry.Message.Contains("prefetches 100", StringComparison.Ordinal));
-        Assert.Contains("to 30 or less", warning.Message, StringComparison.Ordinal);
+        Assert.Contains("Raise WorkerSubscriber.MaxWaitingJobs", warning.Message, StringComparison.Ordinal);
 
-        // Not at the default prefetch (30 min / 16 ≈ 112 s is above the floor).
+        // Not where the flows wait beside each other, however many are prefetched.
+        options.WorkerSubscriber.MaxWaitingJobs = 256;
         Assert.DoesNotContain(
-            await StartAndStopWorkerSubscriberAsync(new RabbitMqAsyncResponseOptions()),
+            await StartAndStopWorkerSubscriberAsync(options),
             entry => entry.Message.Contains("prefetches", StringComparison.Ordinal));
     }
 

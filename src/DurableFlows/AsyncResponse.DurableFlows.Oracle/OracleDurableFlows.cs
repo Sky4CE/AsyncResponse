@@ -36,29 +36,35 @@ public sealed class OracleDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     /// <summary>Oracle connection string. Required.</summary>
     public string? ConnectionString { get; set; }
 
-    /// <summary>Table storing one durable-flow ledger row per flow id.</summary>
+    /// <summary>
+    /// Table storing one durable-flow ledger row per flow id. The store writes the name without quotes, so it has to
+    /// begin with a letter and may not be one of Oracle's reserved words.
+    /// </summary>
     public string TableName { get; set; } = "ASYNCRESPONSE_FLOW_STATE";
 
-    /// <summary>Creates the table and expiry index on first use.</summary>
+    /// <summary>
+    /// Creates the table on first use, unless something holds its name, a public synonym included. A missing expiry
+    /// index is created ahead of a prune; that it cannot be is a warning.
+    /// </summary>
     public bool AutoCreateSchema { get; set; } = true;
 
     /// <summary>
     /// How often <see cref="OracleFlowStateStore.TryCreateAsync"/> opportunistically runs a
     /// budgeted prune of expired rows: batches of 1000 until one comes back short or
     /// <see cref="PruneBudget"/> lapses (loads already treat expired state as absent; pruning
-    /// bounds table growth). Zero or negative prunes on every save. Default: 5 minutes.
+    /// bounds table growth). Zero or negative prunes on every create. Default: 5 minutes.
     /// </summary>
     public TimeSpan PruneInterval { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// Wall-clock budget one opportunistic prune may spend draining expired rows in batches of
-    /// 1000 after its first batch (the first always runs). A single batch per interval capped
-    /// cleanup at ~3 rows/second, which any busier instance outgrew forever; the prune now drains
-    /// batches until one comes back short or this budget lapses, and reports the outcome on the
-    /// <c>AsyncResponse</c> meter (<c>asyncresponse.flow_state.pruned_rows</c>,
-    /// <c>prune_failures</c>, <c>prune_budget_exhausted</c>) and the store's logger. The create
-    /// that triggers the prune waits for it, so this bounds that create's added latency. Zero
-    /// keeps the historical single batch. Default: 2 seconds.
+    /// Wall-clock budget of one opportunistic prune. The prune deletes expired rows in batches of
+    /// 1000 until one comes back short or this budget lapses; the first batch always runs, and
+    /// zero means that batch alone. One batch per default interval is about 3 rows per second,
+    /// and the table of an instance that creates flows faster than that grows without end. The
+    /// create that triggers the prune waits for it, so the budget also bounds that create's added
+    /// latency. The outcome is reported on the <c>AsyncResponse</c> meter
+    /// (<c>asyncresponse.flow_state.pruned_rows</c>, <c>prune_failures</c>,
+    /// <c>prune_budget_exhausted</c>) and the store's logger. Default: 2 seconds.
     /// </summary>
     public TimeSpan PruneBudget { get; set; } = DurableFlowStoreShared.DefaultPruneBudget;
 
@@ -73,7 +79,13 @@ public sealed class OracleDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     public void Validate()
     {
         DurableFlowStoreShared.ValidateConnectionString(ConnectionString, nameof(OracleDurableFlowOptions));
+        _ = DurableFlowStoreShared.ParseConnectionString(
+            ConnectionString!, nameof(OracleDurableFlowOptions), "ODP.NET", static text => new OracleConnectionStringBuilder(text));
         DurableFlowStoreShared.ValidateIdentifier(TableName, $"{nameof(OracleDurableFlowOptions)}.{nameof(TableName)}", "Oracle", identifierCap: 128);
+        if (!char.IsAsciiLetter(TableName[0]) || ReservedWords.Contains(TableName))
+            throw new InvalidOperationException(
+                $"{nameof(OracleDurableFlowOptions)}.{nameof(TableName)} '{TableName}' is not a name Oracle takes without quotes, which is how the store writes it: " +
+                "it has to begin with a letter and may not be a reserved word of Oracle's SQL.");
 
         // Indexes share Oracle's schema-object namespace with tables: a table whose name ends
         // exactly where the reserved "_EXPIRES_IDX" stem truncates derives its own name, and the
@@ -87,6 +99,19 @@ public sealed class OracleDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
         DurableFlowStoreShared.ValidateLedgerWarningBelowCap(this, MaxStateBytes, nameof(OracleDurableFlowOptions));
         DurableFlowStoreShared.ValidatePruneBudget(PruneBudget, nameof(OracleDurableFlowOptions));
     }
+
+    /// <summary>The words that Oracle's SQL Language Reference lists as reserved: none of them names an object without quotes (ORA-00903).</summary>
+    private static readonly HashSet<string> ReservedWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ACCESS", "ADD", "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "AUDIT", "BETWEEN", "BY", "CHAR", "CHECK", "CLUSTER", "COLUMN", "COMMENT",
+        "COMPRESS", "CONNECT", "CREATE", "CURRENT", "DATE", "DECIMAL", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "EXCLUSIVE",
+        "EXISTS", "FILE", "FLOAT", "FOR", "FROM", "GRANT", "GROUP", "HAVING", "IDENTIFIED", "IMMEDIATE", "IN", "INCREMENT", "INDEX", "INITIAL",
+        "INSERT", "INTEGER", "INTERSECT", "INTO", "IS", "LEVEL", "LIKE", "LOCK", "LONG", "MAXEXTENTS", "MINUS", "MLSLABEL", "MODE", "MODIFY",
+        "NOAUDIT", "NOCOMPRESS", "NOT", "NOWAIT", "NULL", "NUMBER", "OF", "OFFLINE", "ON", "ONLINE", "OPTION", "OR", "ORDER", "PCTFREE", "PRIOR",
+        "PUBLIC", "RAW", "RENAME", "RESOURCE", "REVOKE", "ROW", "ROWID", "ROWNUM", "ROWS", "SELECT", "SESSION", "SET", "SHARE", "SIZE",
+        "SMALLINT", "START", "SUCCESSFUL", "SYNONYM", "SYSDATE", "TABLE", "THEN", "TO", "TRIGGER", "UID", "UNION", "UNIQUE", "UPDATE", "USER",
+        "VALIDATE", "VALUES", "VARCHAR", "VARCHAR2", "VIEW", "WHENEVER", "WHERE", "WITH"
+    };
 }
 
 /// <summary>Oracle implementation of <see cref="IFlowStateStore"/>.</summary>
@@ -95,7 +120,6 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     private const int ObjectAlreadyExists = 955;
     private const int ColumnListAlreadyIndexed = 1408;
     private const int UniqueConstraintViolated = 1;
-    private const int ResourceBusy = 54;
 
     /// <summary>The limit of a command, in seconds, unless the application has set one (see <see cref="LimitCommands"/>).</summary>
     private const int DefaultCommandTimeoutSeconds = 30;
@@ -132,8 +156,8 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// </summary>
     private const int CatalogTimeoutSeconds = 300;
 
-    /// <summary>The limit of the expiry index's build, in seconds: it reads the whole table, and one that is cut off starts again.</summary>
-    private const int IndexBuildTimeoutSeconds = 3600;
+    /// <summary>The shortest limit of a renewal, in seconds: below that a host that is only busy would be cut off (see <see cref="RenewalLimitOf"/>).</summary>
+    private const int ShortestRenewalSeconds = 3;
 
     private readonly ILogger<OracleFlowStateStore>? _logger;
 
@@ -149,9 +173,12 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     private const string UtcNowSql = "SYS_EXTRACT_UTC(SYSTIMESTAMP)";
 
     private readonly OracleDurableFlowOptions _options;
+    private readonly OracleFormerPrimary _formerPrimary;
+    private readonly ExpiryIndexUpkeep _expiryIndex;
     private readonly FirstUseGate _ensureGate = new();
     private long _lastPruneTicks;
     private int _connectionTimeoutSeconds = -1; // not read yet
+    private (string Owner, string Name) _baseTable; // what the name leads to; written before _created is set
     private volatile bool _created;
 
     public OracleFlowStateStore(IOptions<OracleDurableFlowOptions> options, ILogger<OracleFlowStateStore>? logger = null)
@@ -159,26 +186,74 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         _logger = logger;
         _options = options.Value;
         _options.Validate();
+        _formerPrimary = new OracleFormerPrimary(_options.ConnectionString!);
+        _expiryIndex = new ExpiryIndexUpkeep("Oracle", Table, IndexName, logger);
     }
 
-    public async Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
+    /// <summary>The clock of the pause between two attempts at a missing expiry index (test seam).</summary>
+    internal TimeProvider Clock
+    {
+        get => _expiryIndex.Clock;
+        set => _expiryIndex.Clock = value;
+    }
+
+    public Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
+        => LoadRunAsync(flowId, mustBeCurrent: false, cancellationToken);
+
+    /// <summary>
+    /// <see cref="LoadAsync"/>, but a run that is there counts only from the primary, too: a
+    /// standby may have an older copy of it.
+    /// </summary>
+    Task<FlowState?> IFlowStateStore.LoadCurrentAsync(string flowId, CancellationToken cancellationToken)
+        => LoadRunAsync(flowId, mustBeCurrent: true, cancellationToken);
+
+    private async Task<FlowState?> LoadRunAsync(string flowId, bool mustBeCurrent, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
         return await RunAsync<FlowState?>("load", CommandTimeoutSeconds, async (connection, token) =>
         {
-            await using var command = connection.CreateCommand();
+            var state = await ReadRunAsync<FlowState>(
+                connection,
+                "state_json, revision",
+                $"flow_id = :flow_id AND expires_at_utc > {UtcNowSql}",
+                flowId,
+                reader => DurableFlowStoreShared.ReadState(flowId, reader.GetString(0), reader.GetInt64(1)),
+                token).ConfigureAwait(false);
+            return state.IsStandby && (mustBeCurrent || state.Value is null)
+                ? throw _formerPrimary.Refuse($"The state of durable flow {DurableFlowStoreShared.Quoted(flowId)}")
+                : state.Value;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Reads two columns of a run's row, if there is one, and whether the server is a standby. A row brings that
+    /// along; only where there is none is it a question of its own.
+    /// </summary>
+    private async Task<(T? Value, bool IsStandby)> ReadRunAsync<T>(
+        OracleConnection connection,
+        string columns,
+        string where,
+        string flowId,
+        Func<OracleDataReader, T?> read,
+        CancellationToken cancellationToken)
+        where T : class
+    {
+        await using (var command = connection.CreateCommand())
+        {
             command.BindByName = true;
-            command.CommandText = $"SELECT state_json, revision FROM {Table} WHERE flow_id = :flow_id AND expires_at_utc > {UtcNowSql}";
+            command.CommandText = $"SELECT {columns}, {OracleFormerPrimary.RoleSql} FROM {Table} WHERE {where}";
             command.Parameters.Add(NationalId("flow_id", flowId));
 
-            await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
-            if (!await reader.ReadAsync(token).ConfigureAwait(false))
-                return null;
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                return (read(reader), OracleFormerPrimary.IsStandby(reader.IsDBNull(2) ? null : reader.GetString(2)));
+        }
 
-            return DurableFlowStoreShared.ReadState(flowId, reader.GetString(0), reader.GetInt64(1));
-        }, cancellationToken).ConfigureAwait(false);
+        await using var ask = connection.CreateCommand();
+        ask.CommandText = $"SELECT {OracleFormerPrimary.RoleSql} FROM dual";
+        return (null, OracleFormerPrimary.IsStandby(await ask.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string));
     }
 
     /// <inheritdoc />
@@ -195,7 +270,11 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "Oracle");
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         if (DurableFlowStoreShared.ShouldPrune(ref _lastPruneTicks, _options.PruneInterval))
+        {
+            if (_options.AutoCreateSchema)
+                await _expiryIndex.EnsureAsync(EnsureExpiryIndexAsync, cancellationToken).ConfigureAwait(false);
             await DurableFlowStoreShared.PruneQuietlyAsync(() => PruneExpiredAsync(cancellationToken), _options.PruneBudget, "Oracle", _logger, cancellationToken).ConfigureAwait(false);
+        }
 
         var revision = state.Revision;
         return await RunAsync("create", CommandTimeoutSeconds, async (connection, token) =>
@@ -375,21 +454,23 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         // over must keep reading as the same lease, because the engine's proof of a live holder is
         // that two observations DIFFER. Whether it has lapsed stays UpdateLeaseAsync's call, on the
         // database clock. TIMESTAMP(6) carries no zone and reads back Unspecified; the value is
-        // SYS_EXTRACT_UTC arithmetic, and the shared shaper stamps it UTC.
+        // SYS_EXTRACT_UTC arithmetic, and the shared shaper stamps it UTC. For the same reason only
+        // the primary may answer: an older answer from a standby, followed by one from the primary,
+        // differs without any holder.
         return await RunAsync("look at a lease", CommandTimeoutSeconds, async (connection, token) =>
         {
-            await using var command = connection.CreateCommand();
-            command.BindByName = true;
-            command.CommandText = $"SELECT lease_id, lease_expires_at_utc FROM {Table} WHERE flow_id = :flow_id";
-            command.Parameters.Add(NationalId("flow_id", flowId));
-
-            await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
-            if (!await reader.ReadAsync(token).ConfigureAwait(false))
-                return FlowLeaseObservation.Unheld;
-
-            return DurableFlowStoreShared.LeaseObservation(
-                reader.IsDBNull(0) ? null : reader.GetString(0),
-                reader.IsDBNull(1) ? null : reader.GetDateTime(1));
+            var observed = await ReadRunAsync(
+                connection,
+                "lease_id, lease_expires_at_utc",
+                "flow_id = :flow_id",
+                flowId,
+                static reader => DurableFlowStoreShared.LeaseObservation(
+                    reader.IsDBNull(0) ? null : reader.GetString(0),
+                    reader.IsDBNull(1) ? null : reader.GetDateTime(1)),
+                token).ConfigureAwait(false);
+            return observed.IsStandby
+                ? throw _formerPrimary.Refuse($"The lease of durable flow {DurableFlowStoreShared.Quoted(flowId)}")
+                : observed.Value ?? FlowLeaseObservation.Unheld;
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -409,17 +490,18 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// the PruneBudget while batches come back full (policy shared by all relational stores): an
     /// unbatched DELETE over a large expired backlog holds row locks and bloats one
     /// transaction for the unlucky create that triggered the prune. Loads already filter on
-    /// expiry, so any backlog beyond the batch just waits for the next interval.
+    /// expiry, so any backlog beyond the budget just waits for the next interval.
     /// <para>
     /// A row somebody has locked waits for the next interval too. The prune runs every few minutes on every
     /// host, and behind that lock it would hold up the create it rides on, and might leave one more
     /// connection waiting there each time (see <see cref="RowChangeSql"/>) until the pool had none left.
     /// </para>
     /// <para>
-    /// The batch counts the rows the cursor could lock. <c>ROWNUM</c> counts before the lock: one locked row
-    /// took a place in every batch, and a batch that is not full is read as the last. But <c>ROWNUM</c> also
-    /// told the optimizer that a batch is all it wants. So the hint names the expiry index: left to itself
-    /// Oracle may read the whole table to find that nothing has expired.
+    /// The FETCH limits the batch, because it counts the rows the cursor could lock. <c>ROWNUM</c> counts
+    /// before the lock: one locked row would take a place in every batch, and a batch that is not full is
+    /// read as the last. But only <c>ROWNUM</c> would tell the optimizer that a batch is all it wants, so
+    /// the hint names the expiry index: left to itself Oracle may read the whole table to find that nothing
+    /// has expired.
     /// </para>
     /// <para>
     /// The DELETE looks at the expiry again, under the lock: a run that was created again under an expired
@@ -462,38 +544,21 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     private async Task CheckExistingTableAsync(CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(CommandTimeoutSeconds, cancellationToken).ConfigureAwait(false);
-        if (await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false) is { } table
-            && (!_options.AutoCreateSchema || await ExpiryIndexExistsAsync(connection, table.Owner, table.Name, cancellationToken).ConfigureAwait(false)))
-        {
-            _created = true;
-        }
+        await VerifyAndLatchAsync(connection, cancellationToken).ConfigureAwait(false);
     }
 
     private Task EnsureCreatedAsync(CancellationToken cancellationToken)
         => _created ? Task.CompletedTask : _ensureGate.RunAsync(() => _created, EnsureCreatedCoreAsync, cancellationToken);
 
-    private async Task EnsureCreatedCoreAsync(CancellationToken cancellationToken)
-    {
-        // Only a VERIFIED table is latched: when there is none yet (AutoCreateSchema = false, migration
-        // not run), verification re-runs on the next operation instead of being silently skipped for the
-        // process lifetime.
-        if (await RunAsync("first look at its table", Math.Max(CommandTimeoutSeconds, CatalogTimeoutSeconds), ProvisionTableAsync, cancellationToken).ConfigureAwait(false) is not { } needsIndex)
-            return;
-
-        if (needsIndex)
-            await RunAsync("build of its expiry index", Math.Max(CommandTimeoutSeconds, IndexBuildTimeoutSeconds), CreateExpiryIndexAsync, cancellationToken).ConfigureAwait(false);
-        _created = true;
-    }
+    private Task EnsureCreatedCoreAsync(CancellationToken cancellationToken)
+        => RunAsync("first look at its table", Math.Max(CommandTimeoutSeconds, CatalogTimeoutSeconds), ProvisionTableAsync, cancellationToken);
 
     /// <summary>
     /// Creates the table where the store may and nothing holds its name, and verifies whatever the name
     /// reaches. Looks first, and creates only what is missing: a CREATE needs the right to create whether or
-    /// not there is anything to create, so a user with data rights only could not use a finished table; and
-    /// CREATE INDEX asks for the table's lock before it finds the name taken, without waiting for it: a host
-    /// that started beside an open checkpoint failed its operations with ORA-00054.
+    /// not there is anything to create, so a user with data rights only could not use a finished table.
     /// </summary>
-    /// <returns>Whether the verified table still needs its expiry index; <c>null</c> while there is no table.</returns>
-    private async Task<bool?> ProvisionTableAsync(OracleConnection connection, CancellationToken cancellationToken)
+    private async Task<bool> ProvisionTableAsync(OracleConnection connection, CancellationToken cancellationToken)
     {
         if (_options.AutoCreateSchema && !await TableNameIsTakenAsync(connection, cancellationToken).ConfigureAwait(false))
         {
@@ -517,24 +582,42 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         // Oracle DDL commits implicitly, so everything above is already committed and the
         // checks below run outside any transaction: they read the catalog for OTHER sessions'
         // committed objects and must never sit on DDL locks of their own.
-        if (await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false) is not { } table)
-            return null;
-
-        return _options.AutoCreateSchema
-            && !await ExpiryIndexExistsAsync(connection, table.Owner, table.Name, cancellationToken).ConfigureAwait(false);
+        return await VerifyAndLatchAsync(connection, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Whether <c>CREATE TABLE</c> would find its name taken (ORA-00955), by whatever kind of object.</summary>
+    /// <summary>
+    /// Verifies the table and remembers it. Only a VERIFIED table is latched: when there is none yet (AutoCreateSchema =
+    /// false, migration not run), verification re-runs on the next operation instead of being silently skipped for the
+    /// process lifetime.
+    /// </summary>
+    private async Task<bool> VerifyAndLatchAsync(OracleConnection connection, CancellationToken cancellationToken)
+    {
+        if (await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false) is not { } table)
+            return false;
+
+        _baseTable = table;
+        return _created = true;
+    }
+
+    /// <summary>
+    /// Whether the name is taken: by an object that <c>CREATE TABLE</c> would trip over (ORA-00955), or by a public
+    /// synonym, which it would not. A table created beside that one takes the name over for this user, and the runs in
+    /// the table it stands for are gone.
+    /// </summary>
+    internal const string NameIsTakenSql =
+        """
+        SELECT COUNT(*) FROM ALL_OBJECTS
+        WHERE OBJECT_NAME = :object_name
+          AND ((OWNER = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'SYNONYM', 'SEQUENCE'))
+               OR (OWNER = 'PUBLIC' AND OBJECT_TYPE = 'SYNONYM'))
+        """;
+
+    /// <summary>See <see cref="NameIsTakenSql"/>.</summary>
     private async Task<bool> TableNameIsTakenAsync(OracleConnection connection, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
         command.BindByName = true;
-        command.CommandText =
-            """
-            SELECT COUNT(*) FROM ALL_OBJECTS
-            WHERE OWNER = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND OBJECT_NAME = :object_name
-              AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'SYNONYM', 'SEQUENCE')
-            """;
+        command.CommandText = NameIsTakenSql;
         command.Parameters.Add(new OracleParameter("object_name", CatalogName));
         return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture) > 0;
     }
@@ -559,31 +642,29 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture) > 0;
     }
 
-    private async Task<bool> CreateExpiryIndexAsync(OracleConnection connection, CancellationToken cancellationToken)
-    {
-        try
-        {
-            await ExecuteIgnoringExistsAsync(
-                connection,
-                $"CREATE INDEX {IndexName} ON {Table} (expires_at_utc)",
-                Math.Max(connection.CommandTimeout, IndexBuildTimeoutSeconds),
-                cancellationToken).ConfigureAwait(false);
-        }
-        catch (OracleException ex) when (ex.Number == ResourceBusy)
-        {
-            // The table is verified and in use, and the index serves the prune alone: no reason to fail
-            // the operation that happened to come first.
-            SafeLog.Try((Logger: _logger, Error: ex, Index: IndexName, Table), static state => state.Logger?.LogWarning(
-                state.Error,
-                "Oracle durable-flow index {Index} is missing and could not be built, because a transaction has rows of {Table} open. " +
-                "Flows run, but each prune batch scans for expired rows — performance only; the next start of a process tries again, " +
-                "or create the index as described in docs/durable-flow-state-stores.md.",
-                state.Index,
-                state.Table));
-        }
+    /// <summary>
+    /// Builds the expiry index where there is none yet (see <see cref="ExpiryIndexUpkeep"/>). Looks first: CREATE INDEX
+    /// asks for the table's lock before it finds the name taken, and does not wait for it, so beside one open
+    /// checkpoint it fails (ORA-00054) whether or not there is anything to build.
+    /// </summary>
+    private Task EnsureExpiryIndexAsync()
+        => RunAsync(
+            "build of its expiry index",
+            Math.Max(CommandTimeoutSeconds, ExpiryIndexUpkeep.BuildTimeoutSeconds),
+            async (connection, token) =>
+            {
+                if (!await ExpiryIndexExistsAsync(connection, _baseTable.Owner, _baseTable.Name, token).ConfigureAwait(false))
+                {
+                    await ExecuteIgnoringExistsAsync(
+                        connection,
+                        $"CREATE INDEX {IndexName} ON {Table} (expires_at_utc)",
+                        Math.Max(connection.CommandTimeout, ExpiryIndexUpkeep.BuildTimeoutSeconds),
+                        token).ConfigureAwait(false);
+                }
 
-        return true;
-    }
+                return true;
+            },
+            CancellationToken.None);
 
     // NVarchar2, never the inferred Varchar2: ids travel to NVARCHAR2 columns, and a Varchar2
     // bind converts through the DATABASE character set on the wire — on a non-Unicode
@@ -614,11 +695,11 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// <summary>
     /// Checks the objects this store will actually use, independently of who created them.
     /// <see cref="ExecuteIgnoringExistsAsync"/> swallows ORA-00955, so a pre-existing object under
-    /// the table's name — an earlier build's table, a hand-written one, even a VIEW — is left
-    /// exactly as it was, and <c>AutoCreateSchema = false</c> issues no DDL at all: the CREATE
-    /// above only ever protects a table this build created. Three properties of what the name
-    /// resolves to are load-bearing and all fail SILENTLY (or mid-operation) when absent, which is
-    /// why they are checked once per store instance rather than left to the first query:
+    /// the table's name — another build's table, a hand-written one, even a VIEW — is left exactly
+    /// as it is, and <c>AutoCreateSchema = false</c> issues no DDL at all: the CREATE above only
+    /// ever protects a table this build created. Three properties of what the name resolves to are
+    /// load-bearing and all fail SILENTLY (or mid-operation) when absent, which is why they are
+    /// checked once per store instance rather than left to the first query:
     /// <list type="bullet">
     /// <item><description>
     /// Ordinal comparison in this session. NLS_COMP=LINGUISTIC plus a case-insensitive NLS_SORT
@@ -989,7 +1070,7 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             "changed them.";
     }
 
-    /// <summary>One column as <c>USER_TAB_COLS</c> reports it. Internal (with the expected shape
+    /// <summary>One column as <c>ALL_TAB_COLS</c> reports it. Internal (with the expected shape
     /// below) so the accept/reject decision table is unit-testable without an Oracle server — the
     /// integration suite proves the same decisions against a real catalog, but only where the
     /// Oracle container runs.</summary>
@@ -1023,7 +1104,7 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         {
             if (string.Equals(DataType, "TIMESTAMP", StringComparison.Ordinal))
             {
-                // USER_TAB_COLS embeds the fractional precision in the type name ('TIMESTAMP(6)'),
+                // ALL_TAB_COLS embeds the fractional precision in the type name ('TIMESTAMP(6)'),
                 // so the family is a prefix match. The WITH [LOCAL] TIME ZONE variants are
                 // rejected as different types: their values shift with the session time zone, and
                 // expiry/lease math must stay on the plain UTC timestamps this store writes.
@@ -1151,17 +1232,41 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 NationalId("lease_id", leaseId),
                 new OracleParameter("lease_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(leaseDuration))
             ],
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            acquire ? null : RenewalLimitOf(leaseDuration)).ConfigureAwait(false);
     }
 
-    /// <summary>Changes the row that <paramref name="where"/> matches, if there is one (see <see cref="RowChangeSql"/>), and says whether there was.</summary>
-    private Task<bool> ChangeRowAsync(string what, string change, string where, OracleParameter[] parameters, CancellationToken cancellationToken)
-        => RunAsync(
+    /// <summary>
+    /// How long one attempt to renew a lease of <paramref name="leaseDuration"/> may take, in seconds, its connection
+    /// and its wait for the row included: a third of the lease. A renewal starts with two thirds left, and on a
+    /// connection that a firewall has forgotten it gets no answer at all. The limits of an ordinary operation add up to
+    /// more than most leases have left then, so one such connection would cost a healthy run its lease.
+    /// </summary>
+    internal static int RenewalLimitOf(TimeSpan leaseDuration)
+        => (int)Math.Clamp(leaseDuration.TotalSeconds / 3, ShortestRenewalSeconds, LongestTimeoutSeconds);
+
+    /// <summary>
+    /// Changes the row that <paramref name="where"/> matches, if there is one (see <see cref="RowChangeSql"/>), and says
+    /// whether there was. Within <paramref name="limitSeconds"/> altogether, where that is less than an ordinary
+    /// operation may take.
+    /// </summary>
+    private Task<bool> ChangeRowAsync(string what, string change, string where, OracleParameter[] parameters, CancellationToken cancellationToken, int? limitSeconds = null)
+    {
+        var commandTimeout = Math.Min(CommandTimeoutSeconds, limitSeconds ?? int.MaxValue);
+        return RunAsync(
             what,
-            CommandTimeoutSeconds,
+            commandTimeout,
             async (connection, token) =>
-                await ExecuteBlockAsync(connection, RowChangeSql(Table, change, where, CommandTimeoutSeconds), parameters, token).ConfigureAwait(false) > 0,
-            cancellationToken);
+            {
+                var changed = await ExecuteBlockAsync(connection, RowChangeSql(Table, change, where, commandTimeout), parameters, token).ConfigureAwait(false);
+                return changed == NoneOnAStandby ? throw _formerPrimary.Refuse($"The {what} of a durable flow") : changed > 0;
+            },
+            cancellationToken,
+            limitSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : null);
+    }
+
+    /// <summary>What <see cref="RowChangeSql"/> reports where a standby had no matching row: that is no "no" (see <see cref="OracleFormerPrimary"/>).</summary>
+    private const int NoneOnAStandby = -1;
 
     /// <summary>Runs a PL/SQL block that reports in <c>:changed</c> how many rows it changed.</summary>
     private static async Task<int> ExecuteBlockAsync(OracleConnection connection, string block, OracleParameter[] parameters, CancellationToken cancellationToken)
@@ -1210,6 +1315,7 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 COMMIT WRITE IMMEDIATE WAIT;
             EXCEPTION
                 WHEN NO_DATA_FOUND THEN ROLLBACK;
+                    IF {OracleFormerPrimary.IsStandbySql} THEN :changed := -1; END IF;
                 WHEN OTHERS THEN ROLLBACK; RAISE;
             END;
             """;
@@ -1221,21 +1327,36 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// The driver's own limit is not enough. When a command's time is up ODP.NET asks the server to stop,
     /// with TCP's out-of-band signal, and then goes on waiting for the server's word. A port forwarder, a
     /// proxy or a firewall on the way may drop that signal, and a server that is gone does not answer it:
-    /// the command, and the worker behind it, then waited for as long as the connection lived.
+    /// the command, and the worker behind it, would then wait for as long as the connection lives.
     /// </para>
     /// </summary>
     /// <param name="what">The operation, as the end of the sentence "The Oracle durable-flow store's …".</param>
     /// <param name="commandTimeout">The limit of its commands together, in seconds. Each of them has it too, unless the application has set one.</param>
     /// <param name="operation">The work. It may still be running when this method has given up, so it must own what it uses.</param>
     /// <param name="cancellationToken">The caller's token.</param>
-    private Task<T> RunAsync<T>(string what, int commandTimeout, Func<OracleConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
-        => RunOnOwnConnectionAsync(
-            token => OpenConnectionAsync(commandTimeout, token),
-            operation,
-            OperationLimit ?? LimitOf(commandTimeout),
-            CancellationGrace,
-            $"The Oracle durable-flow store's {what}",
-            cancellationToken);
+    /// <param name="limit">The limit of the whole operation, where <see cref="LimitOf"/> is more than its caller can wait.</param>
+    private async Task<T> RunAsync<T>(
+        string what,
+        int commandTimeout,
+        Func<OracleConnection, CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken,
+        TimeSpan? limit = null)
+    {
+        try
+        {
+            return await RunOnOwnConnectionAsync(
+                token => OpenConnectionAsync(commandTimeout, token),
+                operation,
+                OperationLimit ?? limit ?? LimitOf(commandTimeout),
+                CancellationGrace,
+                $"The Oracle durable-flow store's {what}",
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
+        {
+            throw;
+        }
+    }
 
     /// <summary>
     /// How long an operation may take whose commands have <paramref name="commandTimeout"/> seconds: that, the
@@ -1338,8 +1459,8 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// <summary>
     /// Gives the connection's commands a time limit, by default the 30 seconds the other database clients
     /// have. ODP.NET's default is none: a checkpoint or a wake-up behind a row lock (an edit somebody left
-    /// uncommitted) held its worker slot until the lock was released, with no error to alert on. A limit
-    /// the application has set, through <c>OracleConfiguration.CommandTimeout</c>, stays as it is.
+    /// uncommitted) would hold its worker slot until the lock is released, with no error to alert on. A
+    /// limit the application has set, through <c>OracleConfiguration.CommandTimeout</c>, stays as it is.
     /// </summary>
     internal static void LimitCommands(OracleConnection connection, int commandTimeout)
     {

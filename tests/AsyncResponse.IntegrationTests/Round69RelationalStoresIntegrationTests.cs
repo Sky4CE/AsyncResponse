@@ -6,6 +6,7 @@ using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MySqlConnector;
 using Npgsql;
@@ -382,7 +383,7 @@ public sealed class Round69RelationalStoresIntegrationTests(DataBatchFixture fix
     }
 
     /// <summary>One server of the batch, and a flow table on it that belongs to one test.</summary>
-    private sealed class FlowDatabase : IAsyncDisposable
+    internal sealed class FlowDatabase : IAsyncDisposable
     {
         private readonly string _provider;
         private readonly string _connectionString;
@@ -427,12 +428,22 @@ public sealed class Round69RelationalStoresIntegrationTests(DataBatchFixture fix
             return database;
         }
 
-        public IFlowStateStore CreateStore(bool autoCreateSchema = true, string? connectionString = null) => _provider switch
+        /// <summary>The connection string the test's own statements use: an administrator's.</summary>
+        public string ConnectionString => _connectionString;
+
+        public IFlowStateStore CreateStore(bool autoCreateSchema = true, string? connectionString = null, TimeSpan? pruneInterval = null, ILoggerFactory? logs = null)
         {
-            "postgresql" => new PostgreSqlFlowStateStore(DataSourceFor(connectionString), Options.Create(Configure(new PostgreSqlDurableFlowOptions(), autoCreateSchema))),
-            "sqlserver" => new SqlServerFlowStateStore(Options.Create(Configure(new SqlServerDurableFlowOptions { ConnectionString = connectionString ?? _connectionString }, autoCreateSchema))),
-            _ => new MySqlFlowStateStore(Options.Create(Configure(new MySqlDurableFlowOptions { ConnectionString = connectionString ?? _connectionString }, autoCreateSchema)))
-        };
+            var interval = pruneInterval ?? TimeSpan.FromMinutes(5);
+            return _provider switch
+            {
+                "postgresql" => new PostgreSqlFlowStateStore(
+                    DataSourceFor(connectionString), Options.Create(Configure(new PostgreSqlDurableFlowOptions { PruneInterval = interval }, autoCreateSchema)), logger: logs?.CreateLogger<PostgreSqlFlowStateStore>()),
+                "sqlserver" => new SqlServerFlowStateStore(
+                    Options.Create(Configure(new SqlServerDurableFlowOptions { ConnectionString = connectionString ?? _connectionString, PruneInterval = interval }, autoCreateSchema)), logs?.CreateLogger<SqlServerFlowStateStore>()),
+                _ => new MySqlFlowStateStore(
+                    Options.Create(Configure(new MySqlDurableFlowOptions { ConnectionString = connectionString ?? _connectionString, PruneInterval = interval }, autoCreateSchema)), logs?.CreateLogger<MySqlFlowStateStore>())
+            };
+        }
 
         private NpgsqlDataSource DataSourceFor(string? connectionString)
         {

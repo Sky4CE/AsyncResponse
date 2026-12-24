@@ -11,7 +11,7 @@ namespace AsyncResponse.Tests;
 /// TLS and run commands, so the SQL Server channel store executes its real statements without a
 /// container. Every SQL batch and every <c>sp_executesql</c> RPC is handed to <see cref="Respond"/>
 /// with its statement text and its decoded parameter values, and answered with scripted result sets
-/// (uniqueidentifier, nvarchar, datetime2, datetimeoffset, bigint, int, bit), a rows-affected count,
+/// (uniqueidentifier, nvarchar, datetime2, datetimeoffset, bigint, int, smallint, tinyint, bit), a rows-affected count,
 /// a server error with a chosen number, or a dropped socket. Attention (cancel) packets are
 /// acknowledged. Connect with <see cref="ConnectionString"/> (no pooling, no encryption).
 /// </summary>
@@ -69,7 +69,9 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
         DateTimeOffset,
         BigInt,
         Int,
-        Bit
+        Bit,
+        SmallInt,
+        TinyInt
     }
 
     public enum ReplyKind
@@ -427,6 +429,8 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
                 Type.BigInt => [0x26, 8],
                 Type.Int => [0x26, 4],
                 Type.Bit => [0x68, 1],
+                Type.SmallInt => [0x26, 2],
+                Type.TinyInt => [0x26, 1],
                 _ => throw new ArgumentOutOfRangeException(nameof(columns))
             });
             metadata.Write(BVarChar(name));
@@ -503,6 +507,14 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
                 return Int32(Convert.ToInt32(value, System.Globalization.CultureInfo.InvariantCulture));
             case Type.Bit:
                 return [(byte)((bool)value ? 1 : 0)];
+            case Type.SmallInt:
+            {
+                var bytes = new byte[2];
+                BinaryPrimitives.WriteInt16LittleEndian(bytes, Convert.ToInt16(value, System.Globalization.CultureInfo.InvariantCulture));
+                return bytes;
+            }
+            case Type.TinyInt:
+                return [Convert.ToByte(value, System.Globalization.CultureInfo.InvariantCulture)];
             case Type.DateTime2:
             {
                 var utc = value switch

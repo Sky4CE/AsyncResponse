@@ -13,13 +13,16 @@ namespace AsyncResponse.Internal;
 /// <para>
 /// Npgsql keeps a connector usable after a cancelled <c>WaitAsync</c>, and with
 /// <c>No Reset On Close=true</c> (which docs/postgresql.md recommends) the pool never runs
-/// <c>DISCARD ALL</c> on it — so a torn-down listener's connection went back still listening,
-/// and every later NOTIFY queued up on an idle pooled backend (or was drained, unseen, by its next
-/// user). Hence the <c>UNLISTEN *</c>. But awaited in full on a half-open socket (still
-/// <c>Open</c> as far as the client knows), it held the teardown — a channel's
-/// <c>DisposeAsync</c>, a transport subscriber's restart — for the command timeout, then Npgsql's
-/// cancel request on a fresh socket, then its cancellation timeout: about 7 s, and up to about
-/// 22 s against a host that black-holes the cancel connect.
+/// <c>DISCARD ALL</c> on it. Handed back as it is, a torn-down listener's connection would go on
+/// listening, and every later NOTIFY would queue up on an idle pooled backend, or be drained,
+/// unseen, by its next user. Hence the <c>UNLISTEN *</c>.
+/// </para>
+/// <para>
+/// Its wait is bounded because the socket may be half-open (still <c>Open</c> as far as the client
+/// knows). Awaited in full there, it would hold the teardown (a channel's <c>DisposeAsync</c>, a
+/// transport subscriber's restart) for the command timeout, then Npgsql's cancel request on a
+/// fresh socket, then its cancellation timeout: about 7 s, and up to about 22 s against a host
+/// that black-holes the cancel connect.
 /// </para>
 /// </summary>
 internal static class PostgreSqlListenConnection
@@ -80,12 +83,12 @@ internal static class PostgreSqlListenConnection
     {
         var (unlistened, unlistenFailure) = await TryUnlistenAsync(connection, commandTimeoutSeconds).ConfigureAwait(false);
 
-        // One retry, with a longer timeout, before the pool is cleared: an overloaded server that
-        // timed out the listener's liveness probe (and honoured its cancel, so the connection is
-        // still open) usually timed out the first UNLISTEN too, and clearing the application's
-        // whole pool on every listen cycle — about every 15 s while the overload lasted — made
-        // every connection of a struggling server reconnect. It already runs in the background
-        // past the teardown's budget, so nothing waits for it.
+        // One retry, with a longer timeout, before the pool is cleared. A server too overloaded
+        // to answer the listener's liveness probe in time (it honoured the cancel, so the
+        // connection is still open) usually lets the first UNLISTEN time out too, and clearing
+        // the application's whole pool on every listen cycle, about every 15 s for as long as the
+        // overload lasts, would make every connection of a struggling server reconnect. The retry
+        // runs in the background past the teardown's budget, so nothing waits for it.
         if (listening && !unlistened && connection.State == ConnectionState.Open)
             (unlistened, unlistenFailure) = await TryUnlistenAsync(connection, retryCommandTimeoutSeconds).ConfigureAwait(false);
 
@@ -94,20 +97,19 @@ internal static class PostgreSqlListenConnection
         {
             // A connection Npgsql broke (the half-open socket: its timed-out UNLISTEN's cancel got
             // no answer) is closed rather than pooled on disposal. One still open but still
-            // listening — the server answered the UNLISTEN with an error, or honoured the cancel
-            // of a timed-out one — must not go back either, and clearing its data source's pool
-            // is the only public way to keep it out: connections opened before the clear are
-            // closed when returned (idle ones at once), so the rest of the pool reconnects too.
-            // (NpgsqlConnection.ClearPool would not do: it clears the global connection-string
-            // pool, which a data source's connections are not in.) Rare: a server that answers
-            // runs UNLISTEN in microseconds, even on a hot standby, and one too overloaded to has
-            // had the retry above to do it.
+            // listening (the server answered the UNLISTEN with an error, or honoured the cancel of
+            // a timed-out one) must not go back either, and clearing its data source's pool is the
+            // only public way to keep it out: connections opened before the clear are closed when
+            // returned, idle ones at once. (NpgsqlConnection.ClearPool would not do: it clears the
+            // global connection-string pool, which a data source's connections are not in.)
             //
-            // But the pool is the application's own (the host registers one shared data source),
-            // so the clear drops every idle connection EF Core and everything else holds, and makes
-            // them all reconnect. Only a connection whose LISTEN was established can still be
-            // listening: when the LISTEN itself failed there is nothing to keep out, and a server
-            // that also rejects the UNLISTEN no longer clears the pool on every retry.
+            // But the pool is the application's own (the host registers one shared data source), so
+            // the clear makes every connection EF Core and everything else holds reconnect. Hence
+            // only for a connection whose LISTEN was established: when the LISTEN itself failed
+            // there is nothing to keep out, and a server that rejects the UNLISTEN as well would
+            // have the pool cleared on every retry. That leaves it rare: a server that answers runs
+            // UNLISTEN in microseconds, even on a hot standby, and one too overloaded for that has
+            // had the retry above.
             if (clear)
                 dataSource.Clear();
             await connection.DisposeAsync().ConfigureAwait(false);

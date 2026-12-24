@@ -81,8 +81,12 @@ AsyncResponse.Transports.Redis.RedisSubscriberOptions.BatchSize.get -> int
 AsyncResponse.Transports.Redis.RedisSubscriberOptions.BatchSize.set -> void
 AsyncResponse.Transports.Redis.RedisSubscriberOptions.EmptyPollDelay.get -> System.TimeSpan
 AsyncResponse.Transports.Redis.RedisSubscriberOptions.EmptyPollDelay.set -> void
+AsyncResponse.Transports.Redis.RedisSubscriberOptions.MaxConcurrency.get -> int
+AsyncResponse.Transports.Redis.RedisSubscriberOptions.MaxConcurrency.set -> void
 AsyncResponse.Transports.Redis.RedisSubscriberOptions.MaxDeliveryAttempts.get -> int
 AsyncResponse.Transports.Redis.RedisSubscriberOptions.MaxDeliveryAttempts.set -> void
+AsyncResponse.Transports.Redis.RedisSubscriberOptions.MaxWaitingJobs.get -> int
+AsyncResponse.Transports.Redis.RedisSubscriberOptions.MaxWaitingJobs.set -> void
 AsyncResponse.Transports.Redis.RedisSubscriberOptions.OnBackgroundFailure.get -> System.Func<AsyncResponse.Transports.Redis.RedisBackgroundFailureContext!, System.Threading.Tasks.ValueTask>?
 AsyncResponse.Transports.Redis.RedisSubscriberOptions.OnBackgroundFailure.set -> void
 AsyncResponse.Transports.Redis.RedisSubscriberOptions.PendingClaimBatchSize.get -> int

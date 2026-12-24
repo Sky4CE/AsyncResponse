@@ -371,14 +371,15 @@ public sealed class Round68DbTransportStoreTests
     }
 
     /// <summary>
-    /// The retry obeys the token it is given, so the stop's reserve bounds it: the token fires while
-    /// the second attempt is being answered, and there is no third. Red before: one attempt.
+    /// The token says that the drain of a stop has lapsed: here while the second attempt is being answered.
+    /// From then on there is what the stop keeps for such records, half a second here, and not the whole
+    /// lease of 30 s, which is also how long this test waits.
     /// </summary>
     [Theory]
     [InlineData(Provider.SqlServer)]
     [InlineData(Provider.PostgreSql)]
     [InlineData(Provider.MongoDb)]
-    public async Task EarlyAckCopy_StopsRetryingWhenItsTokenFires(Provider provider)
+    public async Task EarlyAckCopy_StopsRetryingSoonAfterItsTokenFires(Provider provider)
     {
         using var reserve = new CancellationTokenSource();
         await using var rig = await BurialRig.CreateAsync(provider);
@@ -390,7 +391,7 @@ public sealed class Round68DbTransportStoreTests
         };
 
         Assert.False(await rig.BuryAsync(new InvalidOperationException("handler failed"), cancellationToken: reserve.Token));
-        Assert.Equal(2, rig.Copies.Count);
+        Assert.InRange(rig.Copies.Count, 2, 20);
     }
 
     /// <summary>Provider, what is wrong with the exception's message, and whether the original row is deleted with the copy.</summary>
@@ -648,7 +649,8 @@ public sealed class Round68DbTransportStoreTests
             UseOwnershipLedger = false,
             DeadLetterRetention = deadLetterRetention,
             PublishRetryBaseDelay = TimeSpan.FromMilliseconds(1),
-            PublishRetryMaxDelay = TimeSpan.FromMilliseconds(1)
+            PublishRetryMaxDelay = TimeSpan.FromMilliseconds(1),
+            WorkerSubscriber = { BackgroundDrainTimeout = TimeSpan.FromSeconds(2) }
         };
         var database = new Mock<IMongoDatabase>(MockBehavior.Loose).WithTestNamespace();
         database
@@ -741,8 +743,7 @@ public sealed class Round68DbTransportStoreTests
                     rig._resources.AddRange([dataSource.DisposeAsync, server.DisposeAsync]);
                     var store = new PostgreSqlTransportStore(dataSource, Options.Create(new PostgreSqlAsyncResponseTransportOptions
                     {
-                        PublishRetryBaseDelay = TimeSpan.FromMilliseconds(1),
-                        PublishRetryMaxDelay = TimeSpan.FromMilliseconds(1)
+                        WorkerSubscriber = { BackgroundDrainTimeout = TimeSpan.FromSeconds(2) }
                     }));
                     Prelatch(store);
                     rig._bury = (await store.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None))!.DeadLetterAsync;
@@ -757,8 +758,7 @@ public sealed class Round68DbTransportStoreTests
                     var store = new SqlServerTransportStore(Options.Create(new SqlServerAsyncResponseTransportOptions
                     {
                         ConnectionString = server.ConnectionString(),
-                        PublishRetryBaseDelay = TimeSpan.FromMilliseconds(1),
-                        PublishRetryMaxDelay = TimeSpan.FromMilliseconds(1)
+                        WorkerSubscriber = { BackgroundDrainTimeout = TimeSpan.FromSeconds(2) }
                     }));
                     Prelatch(store);
                     rig._bury = (await store.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None))!.DeadLetterAsync;

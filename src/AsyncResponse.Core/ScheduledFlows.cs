@@ -7,7 +7,11 @@ namespace AsyncResponse;
 /// <summary>Per-schedule options for <c>WithScheduledFlow</c>.</summary>
 public sealed class ScheduledFlowOptions
 {
-    /// <summary>The time zone the cron expression is evaluated in. Default: UTC.</summary>
+    /// <summary>
+    /// The time zone the cron expression is evaluated in. Default: UTC. Any other needs the same time-zone data on
+    /// every replica: each computes the UTC instant of an occurrence from its own, and where two versions of a
+    /// zone's rules disagree, the occurrence is started once for each.
+    /// </summary>
     public TimeZoneInfo TimeZone { get; set; } = TimeZoneInfo.Utc;
 
     /// <summary>
@@ -64,7 +68,8 @@ internal sealed class ScheduledFlowRegistration
 /// with a <b>deterministic occurrence id</b> (<c>sched:{name}:{occurrenceUtc}</c>).
 /// <para>
 /// <b>Exactly-once per occurrence across replicas, with no coordinator:</b> every replica runs the
-/// same loop and computes the same occurrence id; the flow store's atomic create accepts exactly
+/// same loop and computes the same occurrence id, given the same time-zone rules (see
+/// <see cref="ScheduledFlowOptions.TimeZone"/>); the flow store's atomic create accepts exactly
 /// one, and the losers re-enqueue the same run. The execution lease keeps those duplicate wake-ups
 /// from executing it concurrently — it does not deduplicate them: one that finds the run already
 /// parked replays it (completed steps skip) and re-parks it, so a run that parks early can carry
@@ -92,9 +97,9 @@ internal sealed class ScheduledFlowRegistration
 /// <para>
 /// <b>An occurrence is started only while a ledger of it could still exist.</b> The ledger is all that says
 /// that another replica has run it, and it lives <see cref="DurableFlowOptions.StateExpiry"/> once the run has
-/// finished. A replica that gets to an occurrence later than that (a host suspended for weeks, a broker
-/// outage as long) finds none either way, and used to run the whole occurrence again. It counts as missed
-/// instead, with a warning that names it.
+/// finished. A replica that gets to an occurrence later than that (a host suspended for weeks, a broker outage
+/// as long) finds none either way, and could run the whole occurrence again. So it counts as missed, with a
+/// warning that names it.
 /// </para>
 /// </summary>
 internal sealed class ScheduledFlowService(
@@ -123,7 +128,7 @@ internal sealed class ScheduledFlowService(
     /// <summary>
     /// Both clocks at the start of this service, where the schedules begin to count. The base class only
     /// queues <see cref="ExecuteAsync"/> to the thread pool: counted from the first look a loop takes
-    /// there, an occurrence that had fallen due in between was skipped as missed.
+    /// there, an occurrence that falls due in between would be skipped as missed.
     /// </summary>
     private (DateTimeOffset Utc, long Timestamp)? _startedAt;
 
@@ -269,11 +274,11 @@ internal sealed class ScheduledFlowService(
         var next = schedule.GetNextOccurrence(readUtc);
 
         // Every log line of this service is guarded (SafeLog): a logging provider that throws —
-        // Microsoft.Extensions.Logging rethrows a provider's failure — escaped the loop, faulted
-        // the BackgroundService and stopped the host, and the throw at a failed publish's error
-        // line skipped queueing the occurrence for re-drive, so it was lost for good (the publish
-        // is the start's commit point: nothing was persisted for it). Outcomes are decided first,
-        // and the log line is the optional part.
+        // Microsoft.Extensions.Logging rethrows a provider's failure — would escape the loop, fault
+        // the BackgroundService and stop the host. At a failed publish's error line it would also
+        // skip queueing the occurrence for re-drive, which would be lost for good (the publish is
+        // the start's commit point: nothing was persisted for it). Outcomes are decided first, and
+        // the log line is the optional part.
         SafeLog.Try(
             (Logger: _logger, Registration: registration, Next: next),
             static s => s.Logger.LogInformation(
@@ -294,10 +299,10 @@ internal sealed class ScheduledFlowService(
                 if (setBack > ClockSetBackTolerance)
                 {
                     // Set back (a host that booted an hour ahead, corrected by NTP): everything the
-                    // loop waits for was computed on the old clock, and the schedule stayed silent
-                    // until the new one caught up. Continue from the last turn as the new clock tells
-                    // it, so what fell due since then is started below. An occurrence that already
-                    // ran keeps its id, and starting it again does not run it twice.
+                    // loop waits for was computed on the old clock, and the schedule would stay
+                    // silent until the new one has caught up. Continue from the last turn as the new
+                    // clock tells it, so what fell due since then is started below. An occurrence
+                    // that already ran keeps its id, and starting it again does not run it twice.
                     next = schedule.GetNextOccurrence(now - elapsed);
                     var latestRedrive = now + registration.Options.RedriveInterval;
                     foreach (var entry in undispatched)
@@ -318,8 +323,8 @@ internal sealed class ScheduledFlowService(
                     // The loop woke late (a paused VM, a clock jump, a start that blocked on the
                     // store): several occurrences may be due at once. The skip policy keeps the
                     // LATEST of them — an occurrence whose successor is already due is the one
-                    // skipped. Starting `due` itself ran an hours-stale occurrence, with input
-                    // built for it, and then skipped every newer one.
+                    // skipped. Starting `due` itself would run an hours-stale occurrence, with
+                    // input built for it, and then skip every newer one.
                     var latest = RecentOccurrences(schedule, now, now - due, 1);
                     var occurrence = latest.Count > 0 ? latest[^1] : due;
                     if (!CountsAsMissed(registration, occurrence, now)
@@ -330,8 +335,8 @@ internal sealed class ScheduledFlowService(
 
                     // Strictly after the fired occurrence, not after now: one that fell due while the
                     // start ran (a broker outage holds a start for minutes) is due at the next turn,
-                    // which starts the latest of them and skips the rest. Counted from now it was
-                    // skipped itself, although no successor of it was due.
+                    // which starts the latest of them and skips the rest. Counted from now it would
+                    // be skipped itself, although no successor of it is due.
                     next = schedule.GetNextOccurrence(occurrence);
                     continue;
                 }
@@ -443,13 +448,13 @@ internal sealed class ScheduledFlowService(
             // A failed start (store or transport outage) is this occurrence's loss only; the loop
             // lives on for the next one. Another replica may still have started it.
             SafeLog.Try(
-                (Logger: _logger, Error: ex, registration.Name, FlowId: flowId),
+                (Logger: _logger, Error: JsonSafety.ForLog(ex), registration.Name, FlowId: flowId), // the input's getter may have thrown
                 static s => s.Logger.LogError(s.Error, "Scheduled flow '{Schedule}' failed to start occurrence {FlowId}.", s.Name, s.FlowId));
             return true;
         }
 
-        // Logged after the start, outside its try: a throw from this line was caught below as a
-        // failed start, and an occurrence that had started was reported as lost.
+        // Logged after the start, outside its try: a throw from this line would be caught there as
+        // a failed start, and an occurrence that has started would be reported as lost.
         SafeLog.Try(
             (Logger: _logger, registration.Name, FlowId: flowId),
             static s => s.Logger.LogInformation("Scheduled flow '{Schedule}' started occurrence {FlowId}.", s.Name, s.FlowId));
@@ -489,9 +494,9 @@ internal sealed class ScheduledFlowService(
     /// Re-drives the due entries of the undispatched queue — yielding to the schedule itself: the
     /// pass stops as soon as <paramref name="nextOccurrence"/> is due, and the entries it did not
     /// reach keep their due time for the next pass. Each entry costs a state read and a whole start
-    /// retry ladder, so during an outage a queue of a few dozen entries held the loop for minutes;
-    /// every occurrence that fell due meanwhile was then skipped by the loop's missed-occurrence
-    /// rule — silently, and although the loop was alive the whole time.
+    /// retry ladder, so during an outage a queue of a few dozen entries would hold the loop for
+    /// minutes, and every occurrence that falls due meanwhile would be skipped by the loop's
+    /// missed-occurrence rule — silently, and although the loop is alive the whole time.
     /// </summary>
     private async Task RedriveDueAsync(
         ScheduledFlowRegistration registration,
@@ -556,13 +561,12 @@ internal sealed class ScheduledFlowService(
                 return RedriveOutcome.Settled;
             }
 
-            // Publish-first start: the failed publish persisted NOTHING, so "no ledger" is the
-            // expected shape of an occurrence still waiting for its first successful publish — not
-            // evidence that its run expired. Settling here (the pre-fix reading, written for the
-            // old create-then-publish order) permanently lost every occurrence that fell due during
-            // a broker outage: the queue held the id, the ledger it looked for had never existed,
-            // and the startup probe cannot find a run that was never persisted either. Only while a
-            // ledger would still be there, though: later, another replica's run may have come and gone.
+            // Publish-first start: the failed publish persisted NOTHING, so "no ledger" is the expected
+            // shape of an occurrence still waiting for its first successful publish — not evidence that
+            // its run expired. Settled here, every occurrence that falls due during a broker outage
+            // would be lost for good: this entry is all there is of it, and the startup probe cannot
+            // find a run that was never persisted either. Only while a ledger would still be there,
+            // though: later, another replica's run may have come and gone.
             if (CountsAsMissed(registration, entry.Occurrence, (_timeProvider ?? TimeProvider.System).GetUtcNow()))
                 return RedriveOutcome.Settled;
 
@@ -605,13 +609,14 @@ internal sealed class ScheduledFlowService(
         catch (Exception ex)
         {
             SafeLog.Try(
-                (Logger: _logger, Error: ex, Registration: registration, entry.FlowId),
+                (Logger: _logger, Error: JsonSafety.ForLog(ex), Registration: registration, entry.FlowId),
                 static s => s.Logger.LogError(s.Error, "Scheduled flow '{Schedule}' failed to re-drive occurrence {FlowId}; retrying after {RedriveInterval}.", s.Registration.Name, s.FlowId, s.Registration.Options.RedriveInterval));
             return RedriveOutcome.Retry;
         }
 
-        // After the start, outside its try (see StartOccurrenceAsync): a throw here was a re-drive
-        // that published reported as failed, and published again after RedriveInterval.
+        // After the start, outside its try (see StartOccurrenceAsync): caught there, a throw from
+        // this line would report a re-drive that has published as failed, and publish it again
+        // after RedriveInterval.
         SafeLog.Try(
             (Logger: _logger, registration.Name, entry.FlowId),
             static s => s.Logger.LogInformation("Scheduled flow '{Schedule}' re-drove occurrence {FlowId}: its worker job is published.", s.Name, s.FlowId));
@@ -680,15 +685,13 @@ internal sealed class ScheduledFlowService(
 
     /// <summary>
     /// The <paramref name="max"/> most recent occurrences in <c>(now - window, now]</c>, oldest
-    /// first. The schedule only enumerates FORWARD, and the probe used to walk the whole window
-    /// from its far end to find the few occurrences at its near end: <paramref name="max"/>
-    /// bounded the list, not the walk, and <c>StartupRedriveWindow</c> has no ceiling — a
-    /// per-minute schedule with a one-year window cost 525,600 cron evaluations at every startup
-    /// (29 million when the window reached the epoch clamp), all but 64 results discarded, in a
-    /// synchronous stretch ahead of the schedule's first occurrence. The look-back now starts
-    /// small and doubles until it holds <paramref name="max"/> occurrences or covers the window,
-    /// so the walk is proportional to what the probe keeps: a dense schedule stops after the
-    /// first hour or two, and a sparse one reaches the full window in about twenty doublings of
+    /// first. The schedule only enumerates FORWARD, and <paramref name="max"/> bounds the list, not
+    /// the walk. <c>StartupRedriveWindow</c> has no ceiling: walked from its far end, a one-year
+    /// window of a per-minute schedule would cost 525,600 cron evaluations at every startup, in a
+    /// synchronous stretch ahead of the schedule's first occurrence. The look-back therefore starts
+    /// small and doubles until it holds <paramref name="max"/> occurrences or covers the window, so
+    /// the walk is proportional to what the probe keeps: a dense schedule stops after the first
+    /// hour or two, and a sparse one reaches the full window in about twenty doublings of
     /// near-empty walks. The most recent occurrences of a shorter look-back are, by construction,
     /// the most recent occurrences of the whole window.
     /// </summary>

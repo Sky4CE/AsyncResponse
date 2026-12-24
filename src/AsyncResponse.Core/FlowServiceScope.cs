@@ -5,9 +5,9 @@ namespace AsyncResponse;
 
 /// <summary>
 /// A DI scope of the flow engine. What its disposal throws is logged and goes no further: the work in it has
-/// ended by then, and its outcome stands. Otherwise the delivery of a finished run failed and came again, a
-/// start whose job was published cost its caller the id, and work that did fail lost its own exception to
-/// this one.
+/// ended by then, and its outcome stands. Let out, it would fail the delivery of a finished run, which then
+/// comes again; it would cost the caller of a start the id of a run whose job is published; and work that
+/// did fail would lose its own exception to this one.
 /// </summary>
 internal readonly struct FlowServiceScope(IServiceScopeFactory scopes, string flowId, ILogger logger) : IAsyncDisposable
 {

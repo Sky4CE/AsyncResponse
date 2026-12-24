@@ -72,8 +72,9 @@ internal static class PostgreSqlTransportOptionsValidator
         if (subscriber.AckMode is not PostgreSqlAckMode.AckAfterEnqueue)
             return;
 
-        // PostgreSQL spends the background drain plus the LISTEN-task join (ShutdownTimeout)
-        // at shutdown; both must fit inside the host budget or ACKed work is truncated.
+        // PostgreSQL spends the background drain plus ShutdownTimeout at shutdown: the wait for the
+        // LISTEN task, and beside it the last settlement, which gets no more time than that. Both must
+        // fit inside the host budget or ACKed work is truncated.
         ShutdownBudgetValidator.Validate(
             "PostgreSQL",
             $"{nameof(PostgreSqlAsyncResponseTransportOptions)}.{nameof(transportOptions.HostShutdownTimeout)}",
@@ -85,9 +86,9 @@ internal static class PostgreSqlTransportOptionsValidator
         // default HostOptions.ServicesStopConcurrently = false, in reverse registration order), so
         // the response subscriber's whole stop spend runs to completion before the worker's stop
         // even begins — the worker keeps claiming and early-ACKing meanwhile — and the two spends
-        // ADD UP. Checked per role, each passed alone (20 + 5 <= 30 with stock defaults) while the
-        // worker's drain got only what the response side left, and the already-ACKed rows the host
-        // abandoned mid-drain (deleted from the table) vanished with no dead-letter record.
+        // ADD UP. Each of them alone passes with stock defaults (20 + 5 <= 30). But the worker's
+        // drain gets only what the response side leaves, and rows that the host abandons in it are
+        // deleted from the table already and get no dead-letter record.
         if (transportOptions.WorkerSubscriber.AckMode is PostgreSqlAckMode.AckAfterEnqueue
             && transportOptions.ResponseSubscriber.AckMode is PostgreSqlAckMode.AckAfterEnqueue)
         {
@@ -106,6 +107,10 @@ internal static class PostgreSqlTransportOptionsValidator
     {
         if (subscriber.BatchSize <= 0)
             throw new InvalidOperationException($"{nameof(PostgreSqlSubscriberOptions)}.{nameof(subscriber.BatchSize)} ({role}) must be positive.");
+        if (subscriber.MaxConcurrency < 1)
+            throw new InvalidOperationException($"{nameof(PostgreSqlSubscriberOptions)}.{nameof(subscriber.MaxConcurrency)} ({role}) must be at least 1.");
+        if (subscriber.MaxWaitingJobs < 0)
+            throw new InvalidOperationException($"{nameof(PostgreSqlSubscriberOptions)}.{nameof(subscriber.MaxWaitingJobs)} ({role}) cannot be negative.");
         if (subscriber.MaxDeliveryAttempts < 0)
             throw new InvalidOperationException($"{nameof(PostgreSqlSubscriberOptions)}.{nameof(subscriber.MaxDeliveryAttempts)} ({role}) cannot be negative.");
 

@@ -31,7 +31,8 @@ internal sealed record ReflectedFlowContract(Type FlowType, Type InputType, Type
 
     /// <summary>What to do about a flow that cannot be found by its name.</summary>
     internal const string Guidance =
-        "In a trimmed or Native AOT app, register the flow with WithDurableFlow<TFlow, TInput>(): a class that is only " +
+        "If a newer version of the application has the flow, deploy it to every replica that reads this worker queue " +
+        "before anything starts the flow. In a trimmed or Native AOT app, register the flow with WithDurableFlow<TFlow, TInput>(): a class that is only " +
         "named in a ledger may have been trimmed away. For plugin/collectible-assembly scenarios register a resolver via " +
         nameof(AsyncResponseTypeResolution) + "." + nameof(AsyncResponseTypeResolution.RegisterAssembly) + ".";
 

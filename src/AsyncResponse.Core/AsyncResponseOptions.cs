@@ -20,8 +20,9 @@ public sealed class AsyncResponseOptions
     /// <summary>
     /// Largest inbound message the ingress will process, in UTF-16 code units. Larger messages are
     /// acknowledged without dispatch, with an error log and the
-    /// <c>asyncresponse.ingress.oversized_messages</c> counter. Default: 8 Mi characters
-    /// (comfortably above every broker's own payload ceiling); <c>null</c> removes the limit.
+    /// <c>asyncresponse.ingress.oversized_messages</c> counter. Default: 8 Mi characters (far more
+    /// than SQS, Service Bus standard tier, Kafka and NATS accept at their own defaults);
+    /// <c>null</c> removes the limit.
     /// <para>
     /// The backstop exists because the transport adapters materialize whatever the broker or
     /// database handed them as a string and parse it immediately. Without a bound, a handful of

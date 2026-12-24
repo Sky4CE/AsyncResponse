@@ -67,13 +67,13 @@ public sealed class AsyncResponseCallbackAllowList
         if (AllowDurableFlowExecutor && typeof(IDurableFlowExecutor).FullName is { } executorName)
             _allowedTypes.Add(executorName);
 
-        // Compared by type identity (TypeNameIdentity), as resolution matches them: an allowlisted
-        // closed generic persisted by a build whose argument assembly had another version or key
-        // — a recovery row written before the deploy that bumped or re-signed it — used to be
-        // refused. The configured spelling is kept next to its normal form so the common exact
-        // match (a descriptor persisted by this very build) is one lookup, without normalizing
-        // the name on every check; an exact match always implies a normalized one, so the extra
-        // entries admit nothing new.
+        // Compared by type identity (TypeNameIdentity), as resolution matches them. Compared as
+        // text, an allowlisted closed generic would be refused when it was persisted by a build
+        // whose argument assembly had another version or key: a recovery row written before the
+        // deploy that bumped or re-signed it. The configured spelling is kept next to its normal
+        // form so the common exact match (a descriptor persisted by this very build) is one lookup,
+        // without normalizing the name on every check; an exact match always implies a normalized
+        // one, so the extra entries admit nothing new.
         var allowed = new HashSet<string>(StringComparer.Ordinal);
         foreach (var name in _allowedTypes)
         {
@@ -115,9 +115,9 @@ public sealed class AsyncResponseCallbackAllowList
 }
 
 /// <summary>
-/// Opt-in registration for callback authorization (review item 1). By default no authorizer is
-/// registered and any DI-registered service method may be a callback target — calling these methods
-/// is the only thing that turns on the allowlist.
+/// Opt-in registration for callback authorization. By default no authorizer is registered and any
+/// DI-registered service method may be a callback target — calling one of these methods is the only
+/// thing that turns on authorization.
 /// </summary>
 public static class AsyncResponseCallbackAuthorizationExtensions
 {

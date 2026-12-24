@@ -14,8 +14,20 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
     /// <summary>The channel name reported to the startup validator.</summary>
     public const string ChannelName = "PostgreSQL";
 
+    private string _schemaName = "public";
+    private string _defaultNotificationChannel = PostgreSqlChannelSql.DefaultNotificationChannel("public");
+    private string? _notificationChannel;
+
     /// <summary>Database schema that contains the channel tables. Default: <c>public</c>.</summary>
-    public string SchemaName { get; set; } = "public";
+    public string SchemaName
+    {
+        get => _schemaName;
+        set
+        {
+            _schemaName = value;
+            _defaultNotificationChannel = PostgreSqlChannelSql.DefaultNotificationChannel(value);
+        }
+    }
 
     /// <summary>
     /// Table storing durable recovery registrations. Each waiter registration is one row keyed by
@@ -37,9 +49,20 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
 
     /// <summary>
     /// PostgreSQL notification channel used to wake local listener loops. Must be a simple
-    /// PostgreSQL identifier. Default: <c>asyncresponse_channel_notify</c>.
+    /// PostgreSQL identifier. Default: <c>asyncresponse_channel_notify</c> in the schema <c>public</c>, and that
+    /// name with the schema's behind it in any other (<c>asyncresponse_channel_notify_orders</c>).
+    /// <para>
+    /// All hosts of one schema need the same name: those with another one find each other's responses only when
+    /// they next look into the table. Every role that may connect to the database can listen to it, whatever its
+    /// rights on the schema, and a notification carries a correlation id.
+    /// </para>
     /// </summary>
-    public string NotificationChannel { get; set; } = "asyncresponse_channel_notify";
+    public string NotificationChannel
+    {
+        get => _notificationChannel ?? _defaultNotificationChannel;
+        // A configuration binder writes back what it has read. That names no channel, and SchemaName may still change.
+        set => _notificationChannel = ReferenceEquals(value, _defaultNotificationChannel) ? null : value;
+    }
 
     /// <summary>
     /// Creates the schema, tables, and indexes on first use. Disable when migrations provision them
@@ -55,9 +78,10 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
 
     /// <summary>
     /// How long a publisher waits for a live waiter to acknowledge loading a response envelope
-    /// before it hands the response to the wait's recovery callback instead. A wait without such a
-    /// callback keeps its response: it stays stored for the waiter until
-    /// <see cref="MessageRetention"/> ends. Default: 5 seconds.
+    /// before it hands the response to the wait's recovery callback instead. A response that no
+    /// callback of the wait takes is stored for the waiter until <see cref="MessageRetention"/> ends.
+    /// If the database goes away meanwhile, the waiter gets this time again once it is back, so the
+    /// publisher then waits up to three times as long. Default: 5 seconds.
     /// </summary>
     public TimeSpan DeliveryConfirmationTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -82,9 +106,8 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
     /// first one and from a listen-connection failure until the next successful <c>LISTEN</c> the
     /// sweep is the only cross-process wake and runs every
     /// <c>min(FullSweepInterval, DeliveryConfirmationTimeout / 4)</c> (1.25 s on defaults), and
-    /// each (re)established <c>LISTEN</c> triggers one immediate full sweep. Default: 5 seconds
-    /// (an unbounded null swept every waiter on every 250 ms tick — W sequential queries per tick
-    /// of pure idle load). Set null to sweep on every poll tick.
+    /// each (re)established <c>LISTEN</c> triggers one immediate full sweep. Default: 5 seconds. Set
+    /// null to sweep on every poll tick, which costs W queries per tick even when nothing happens.
     /// </summary>
     public TimeSpan? FullSweepInterval { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -112,7 +135,10 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
 
     /// <summary>
     /// How long a subscriber heartbeat remains live without refresh. Keep this above
-    /// <see cref="SubscriberHeartbeatInterval"/>. Default: 30 seconds.
+    /// <see cref="SubscriberHeartbeatInterval"/>. After a database outage, a publish that finds no
+    /// live waiter gives one the time to refresh its heartbeat before it runs a recovery callback:
+    /// two intervals, or 20 seconds if that is longer, and never more than the difference between
+    /// the two options. Default: 30 seconds.
     /// </summary>
     public TimeSpan SubscriberHeartbeatTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -135,9 +161,8 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
     /// <summary>Validates the option values and throws on misconfiguration.</summary>
     public void Validate()
     {
-        // Shared channel knobs (RecoveryStateExpiry, DefaultTimeout, DisposalDrainTimeout) go
-        // through the ONE base guard set — a bespoke duplicate here silently missed every knob
-        // added to the base later (DisposalDrainTimeout was validated nowhere on this provider).
+        // Shared channel knobs (RecoveryStateExpiry, DefaultTimeout, DisposalDrainTimeout) go through
+        // the ONE base guard set: a copy of it here would silently miss every knob the base gets later.
         ValidateShared(nameof(PostgreSqlAsyncResponseChannelOptions));
 
         PostgreSqlChannelSql.ValidateIdentifier(SchemaName, nameof(SchemaName));

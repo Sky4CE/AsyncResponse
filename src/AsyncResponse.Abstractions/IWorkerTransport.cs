@@ -57,7 +57,7 @@ public sealed class WorkerJobEnvelope
     /// by a different clock than the one gating delivery (client-computed schedule vs the broker
     /// clock), a skewed consumer would otherwise re-publish the same remainder forever — and each
     /// hop is a fresh message id, so delivery counters reset and the loop could never dead-letter.
-    /// On a no-progress hop the executor runs the job (early by the skew) instead of re-publishing.
+    /// <see cref="RedelayStallCount"/> says what happens to a job whose hops make no progress.
     /// Additive wire property: absent on jobs written before it existed.
     /// </summary>
     public TimeSpan? LastRedelayRemaining { get; set; }
@@ -82,7 +82,8 @@ public sealed class WorkerJobEnvelope
     /// the execution lease and never acknowledges a contending delivery that carries the lease
     /// holder's own id, because that delivery is the only copy of the wake-up the broker still
     /// has. Opaque; compare ordinally. Additive wire property: absent on jobs written before it
-    /// existed, which keep the previous evidence-based duplicate handling.
+    /// existed. Without it the two cannot be told apart, and a delivery that finds its run executing
+    /// on a live worker is acknowledged as redundant.
     /// </summary>
     public string? JobId { get; set; }
 }

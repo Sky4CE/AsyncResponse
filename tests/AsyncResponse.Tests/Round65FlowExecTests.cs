@@ -347,7 +347,7 @@ public sealed class Round65FlowExecTests
         var store = new LiveHolderStore(inner, () => new FlowLeaseObservation(holderLease, time.GetUtcNow().UtcDateTime + options.ExecutionLeaseDuration));
         var transport = new RecordingDelayedTransport();
         await using var provider = new ServiceCollection().AddSingleton<IFlowStateStore>(store).BuildServiceProvider();
-        var logger = new RecordingThrowingLogger<DurableFlowExecutor> { ThrowOnMessageContaining = "past the live holder's lease); acknowledging this delivery" };
+        var logger = new RecordingThrowingLogger<DurableFlowExecutor> { ThrowOnMessageContaining = "past the holder's lease); acknowledging this delivery" };
         var executor = Executor(provider, EnqueueRecordingBuilder().Object, logger, workerTransport: transport, timeProvider: time, options: options);
 
         Task delivery;

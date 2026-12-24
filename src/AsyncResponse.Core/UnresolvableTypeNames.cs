@@ -45,10 +45,10 @@ internal static class UnresolvableTypeNames
         if (Volatile.Read(ref _assemblyLoadHooked))
             return;
 
-        // Attach-then-publish under a gate: publishing the flag before the handler was attached
-        // let a concurrent thread proceed past the fast path, cache a miss, and race an assembly
-        // load into the unhooked window — a false negative that nothing would ever invalidate.
-        // The lock is cold-path only; the steady state is the single volatile read above.
+        // Attach-then-publish under a gate. With the flag published before the handler is attached,
+        // a concurrent thread could proceed past the fast path, cache a miss, and race an assembly
+        // load into the unhooked window — a false negative that nothing would ever invalidate. The
+        // lock is cold-path only; the steady state is the single volatile read above.
         lock (_assemblyLoadGate)
         {
             if (_assemblyLoadHooked)

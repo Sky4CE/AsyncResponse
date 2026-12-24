@@ -57,9 +57,10 @@ public sealed class SqlServerAsyncResponseChannelOptions : DurableAsyncResponseC
 
     /// <summary>
     /// How long a publisher waits for a live waiter to acknowledge loading a response envelope
-    /// before it hands the response to the wait's recovery callback instead. A wait without such a
-    /// callback keeps its response: it stays stored for the waiter until
-    /// <see cref="MessageRetention"/> ends. Default: 5 seconds.
+    /// before it hands the response to the wait's recovery callback instead. A response that no
+    /// callback of the wait takes is stored for the waiter until <see cref="MessageRetention"/> ends.
+    /// If the database goes away meanwhile, the waiter gets this time again once it is back, so the
+    /// publisher then waits up to three times as long. Default: 5 seconds.
     /// </summary>
     public TimeSpan DeliveryConfirmationTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -119,7 +120,10 @@ public sealed class SqlServerAsyncResponseChannelOptions : DurableAsyncResponseC
 
     /// <summary>
     /// How long a subscriber heartbeat remains live without refresh. Keep this above
-    /// <see cref="SubscriberHeartbeatInterval"/>. Default: 30 seconds.
+    /// <see cref="SubscriberHeartbeatInterval"/>. After a database outage, a publish that finds no
+    /// live waiter gives one the time to refresh its heartbeat before it runs a recovery callback:
+    /// two intervals, or 20 seconds if that is longer, and never more than the difference between
+    /// the two options. Default: 30 seconds.
     /// </summary>
     public TimeSpan SubscriberHeartbeatTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -142,9 +146,8 @@ public sealed class SqlServerAsyncResponseChannelOptions : DurableAsyncResponseC
     /// <summary>Validates the option values and throws on misconfiguration.</summary>
     public void Validate()
     {
-        // Shared channel knobs (RecoveryStateExpiry, DefaultTimeout, DisposalDrainTimeout) go
-        // through the ONE base guard set — a bespoke duplicate here silently missed every knob
-        // added to the base later (DisposalDrainTimeout was validated nowhere on this provider).
+        // Shared channel knobs (RecoveryStateExpiry, DefaultTimeout, DisposalDrainTimeout) go through
+        // the ONE base guard set: a copy of it here would silently miss every knob the base gets later.
         ValidateShared(nameof(SqlServerAsyncResponseChannelOptions));
 
         if (string.IsNullOrWhiteSpace(ConnectionString))

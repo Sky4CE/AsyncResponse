@@ -14,8 +14,8 @@ namespace AsyncResponse.Transports.MongoDB;
 /// Applies acknowledgement, redelivery, and dead-letter policy to MongoDB transport deliveries.
 /// All machinery lives in <see cref="DbMessageDispatcherBase"/> (shared source, compiled into this
 /// assembly); the global using aliases above bind the provider seam types, and this derivation
-/// supplies the display strings rendered into logs and telemetry and the driver's transient-fault
-/// classifier for settlement retries.
+/// supplies the display strings rendered into logs and telemetry, the limit of a settlement at a stop, and
+/// the driver's transient-fault classifier for settlement retries.
 /// </summary>
 internal sealed class MongoDbMessageDispatcher(
     Func<MongoDbTransportDelivery, CancellationToken, Task> handler,
@@ -34,6 +34,7 @@ internal sealed class MongoDbMessageDispatcher(
         providerName: "MongoDB",
         unitNoun: "document",
         telemetryName: "mongodb",
+        settlementStopTimeout: options.ShutdownTimeout,
         timeProvider: timeProvider,
         hostStopping: hostStopping)
 {

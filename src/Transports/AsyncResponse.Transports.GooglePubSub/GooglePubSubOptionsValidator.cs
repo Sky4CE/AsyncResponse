@@ -9,12 +9,11 @@ internal static class GooglePubSubOptionsValidator
             : throw new InvalidOperationException($"{nameof(GooglePubSubAsyncResponseOptions)}.{name} must be configured.");
 
     /// <summary>
-    /// Common validation shared by the publisher and both subscribers: requires the
-    /// correlation-id attribute name and bounds every timer-armed timeout — the subscriber retry
-    /// delays feed <c>Task.Delay</c>, and <c>ShutdownTimeout</c> feeds the publisher's
-    /// <c>ShutdownAsync</c> and the subscriber's stop timeout in every ack mode. The timeouts
-    /// previously had NO validation at all — a negative or over-ceiling value surfaced as a raw
-    /// timer exception inside the retry loop.
+    /// Common validation shared by the publisher and both subscribers: requires the correlation-id
+    /// attribute name and bounds every timer-armed timeout. The subscriber retry delays feed
+    /// <c>Task.Delay</c>, and <c>ShutdownTimeout</c> feeds the publisher's <c>ShutdownAsync</c> and
+    /// the subscriber's stop timeout in every ack mode: unchecked, a negative or over-ceiling value
+    /// would surface only there, as a raw timer exception.
     /// </summary>
     public static void ValidateTimeouts(GooglePubSubAsyncResponseOptions options)
     {
@@ -26,8 +25,9 @@ internal static class GooglePubSubOptionsValidator
         _ = Required(options.CorrelationIdAttribute, nameof(options.CorrelationIdAttribute));
 
         // Every correlated publish writes this attribute key, and Pub/Sub rejects a publish whose
-        // key starts with "goog" or exceeds 256 bytes — so such a name failed every correlated
-        // publish (and every external responder told to use it) after a clean startup.
+        // key starts with "goog" or exceeds 256 bytes. Unchecked, such a name would let the host
+        // start cleanly, and then every correlated publish would fail, as would that of every
+        // external responder told to use it.
         if (!IsValidAttributeKey(options.CorrelationIdAttribute))
         {
             throw new InvalidOperationException(
@@ -40,6 +40,7 @@ internal static class GooglePubSubOptionsValidator
         if (options.SubscriberRetryBaseDelay > options.SubscriberRetryMaxDelay)
             throw new InvalidOperationException(
                 $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(options.SubscriberRetryBaseDelay)} cannot exceed {nameof(options.SubscriberRetryMaxDelay)}.");
+        AsyncResponseChannelOptions.EnsureTimerBacked(options.PublishTimeout, nameof(GooglePubSubAsyncResponseOptions), nameof(options.PublishTimeout));
         AsyncResponseChannelOptions.EnsureTimerBacked(options.ShutdownTimeout, nameof(GooglePubSubAsyncResponseOptions), nameof(options.ShutdownTimeout));
         if (options.HostShutdownTimeout is { } hostShutdownTimeout && hostShutdownTimeout <= TimeSpan.Zero)
             throw new InvalidOperationException($"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(options.HostShutdownTimeout)} must be positive when set.");

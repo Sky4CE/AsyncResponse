@@ -1,5 +1,7 @@
 using Azure.Messaging.ServiceBus;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AsyncResponse.Transports.AzureServiceBus;
 
@@ -22,6 +24,9 @@ internal sealed class AzureServiceBusClientAdapter(
     /// <summary>Clocks the limit of a send; replaced by tests to drive it virtually.</summary>
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
+    /// <summary>For the receivers it creates: a message they give up is reported here.</summary>
+    internal ILogger Logger { get; init; } = NullLogger.Instance;
+
     /// <summary>
     /// Creates a sender for the requested queue. The limit is for the client the library created: an
     /// application that registers its own has chosen that client's retry options.
@@ -39,7 +44,10 @@ internal sealed class AzureServiceBusClientAdapter(
             {
                 ReceiveMode = ServiceBusReceiveMode.PeekLock,
                 PrefetchCount = subscriberOptions.PrefetchCount
-            }));
+            }))
+        {
+            Logger = Logger
+        };
 
     /// <summary>Releases resources held by this instance.</summary>
     public async ValueTask DisposeAsync()
@@ -53,12 +61,13 @@ internal static class AzureServiceBusClientResolver
 {
     public static IAzureServiceBusClient Create(IServiceProvider provider)
     {
+        var logger = provider.GetService<ILoggerFactory>()?.CreateLogger<AzureServiceBusReceiverAdapter>() ?? (ILogger)NullLogger.Instance;
         if (provider.GetService<ServiceBusClient>() is { } registeredClient)
-            return new AzureServiceBusClientAdapter(registeredClient, ownsClient: false);
+            return new AzureServiceBusClientAdapter(registeredClient, ownsClient: false) { Logger = logger };
 
         var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<AzureServiceBusAsyncResponseOptions>>().Value;
         var connectionString = AzureServiceBusOptionsValidator.Required(options.ConnectionString, nameof(options.ConnectionString));
-        return new AzureServiceBusClientAdapter(new ServiceBusClient(connectionString), ownsClient: true);
+        return new AzureServiceBusClientAdapter(new ServiceBusClient(connectionString), ownsClient: true) { Logger = logger };
     }
 }
 
@@ -140,6 +149,8 @@ internal sealed class AzureServiceBusReceiverAdapter(
     /// <summary>Set while a close runs, and left set when it failed or never came back: see <see cref="DisposeAsync"/>.</summary>
     private volatile bool _closeUnfinished;
 
+    internal ILogger Logger { get; init; } = NullLogger.Instance;
+
     /// <summary>Receives and wraps messages from Service Bus.</summary>
     public async Task<IReadOnlyList<AzureServiceBusTransportDelivery>> ReceiveMessagesAsync(
         int maxMessages,
@@ -161,13 +172,10 @@ internal sealed class AzureServiceBusReceiverAdapter(
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // Projecting the message must not be able to abort the RECEIVE. The Body getter
-                // throws for an AMQP Value/Sequence body — what a JMS or raw-AMQP producer sends —
-                // and the throw used to escape the whole batch: nothing was settled, all N locks
-                // lapsed, all N DeliveryCounts advanced, and the poison message crashed the loop
-                // again next cycle while its innocent batch-mates burned attempts toward the
-                // entity's MaxDeliveryCount without ever running. Bury this one and keep the rest.
-                await DeadLetterUnprojectableAsync(message, ex, cancellationToken).ConfigureAwait(false);
+                // One message must not fail the whole receive: nothing of the batch would be settled then, and
+                // its other messages would lose a delivery attempt with it. The Body getter throws for an AMQP
+                // Value or Sequence body, which a JMS or raw AMQP producer sends. Bury this one and keep the rest.
+                await DeadLetterUnprojectableAsync(message, queue, ex, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -175,13 +183,14 @@ internal sealed class AzureServiceBusReceiverAdapter(
     }
 
     /// <summary>
-    /// Buries a message this adapter cannot project (an unsupported AMQP body type). Best-effort:
-    /// if the dead-letter itself fails the lock simply lapses and the broker redelivers, which is
-    /// still strictly better than tearing down the receive loop. A stop leaves the call running
+    /// Buries a message this adapter cannot project (an unsupported AMQP body type), and says so: its sender
+    /// waits for an answer that never comes, and nothing else names the cause. Best-effort: when the
+    /// dead-letter itself fails, the lock lapses and the broker redelivers. A stop leaves the call running
     /// instead of waiting for it.
     /// </summary>
-    private async Task DeadLetterUnprojectableAsync(ServiceBusReceivedMessage message, Exception cause, CancellationToken stopping)
+    private async Task DeadLetterUnprojectableAsync(ServiceBusReceivedMessage message, string queue, Exception cause, CancellationToken stopping)
     {
+        Exception? failure = null;
         try
         {
             await BoundedCall.RunAsync(
@@ -194,11 +203,34 @@ internal sealed class AzureServiceBusReceiverAdapter(
                 "Dead-lettering the message",
                 stopping).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
-            // Swallowed deliberately: the caller is mid-batch and the alternative is losing the
-            // deliveries already projected.
+            // Not rethrown: the caller is mid-batch and would lose the deliveries already projected.
+            failure = ex;
         }
+
+        SafeLog.Try(
+            (Logger, failure, MessageId: AzureServiceBusTransportDelivery.IdForLog(message.MessageId), queue, Cause: cause.GetType().Name),
+            static state =>
+            {
+                if (state.failure is null)
+                {
+                    state.Logger.LogWarning(
+                        "Azure Service Bus message {MessageId} on {Queue} has a body that cannot be read ({Cause}) and was moved to the dead-letter queue. The transport reads Data bodies; JMS and raw AMQP clients may send a Value or Sequence body.",
+                        state.MessageId,
+                        state.queue,
+                        state.Cause);
+                }
+                else
+                {
+                    state.Logger.LogWarning(
+                        state.failure,
+                        "Azure Service Bus message {MessageId} on {Queue} has a body that cannot be read ({Cause}) and could not be moved to the dead-letter queue, or not before the subscriber stopped. If it is still in the queue, it is delivered again when its lock lapses.",
+                        state.MessageId,
+                        state.queue,
+                        state.Cause);
+                }
+            });
     }
 
     private AzureServiceBusTransportDelivery CreateDelivery(
@@ -251,10 +283,10 @@ internal sealed class AzureServiceBusReceiverAdapter(
     /// <summary>
     /// Releases resources held by this instance. The SDK's dispose is a close with no token, and a
     /// close that failed — its token fired while the link was still draining — marks the SDK's
-    /// receiver open again: awaited, the dispose then waited for that same drain a second time, for
-    /// the SDK's whole operation timeout (60 s by default). After a <see cref="CloseAsync"/> that was
-    /// given up it is therefore only started: the namespace still takes the link's credit back, so
-    /// no message is locked for a receiver nobody reads, and the link is detached if it answers.
+    /// receiver open again: awaited, the dispose would then wait for that same drain a second time,
+    /// for the SDK's whole operation timeout (60 s by default). After a <see cref="CloseAsync"/> that
+    /// was given up it is therefore only started: the namespace still takes the link's credit back,
+    /// so no message is locked for a receiver nobody reads, and the link is detached if it answers.
     /// </summary>
     public ValueTask DisposeAsync()
     {
@@ -299,6 +331,22 @@ internal sealed record AzureServiceBusTransportDelivery(
     Func<CancellationToken, ValueTask> RenewLockAsync,
     Func<DateTimeOffset>? LockedUntil = null)
 {
+    /// <summary>
+    /// The correlation id of a response, once the subscriber has read it to keep the response in its order:
+    /// the body it may come from is not parsed a second time.
+    /// </summary>
+    public string? ResponseId { get; init; }
+
+    /// <summary><see cref="MessageId"/> for a log line.</summary>
+    public string LogId => IdForLog(MessageId);
+
+    /// <summary>
+    /// A message id for a log line. Whoever may send to the queue chooses it, up to the 128 characters that
+    /// Service Bus allows and line breaks included, and a raw AMQP client may leave it out.
+    /// </summary>
+    public static string IdForLog(string? messageId)
+        => string.IsNullOrEmpty(messageId) ? "(none)" : DiagnosticText.EscapedExcerpt(messageId, maxLength: 128);
+
     /// <summary>What is left of the lock by this host's clock; <c>null</c> when Service Bus did not say.</summary>
     public TimeSpan? LockLeft(TimeProvider clock)
         => LockedUntil?.Invoke() is { } end && end != default ? end - clock.GetUtcNow() : null;

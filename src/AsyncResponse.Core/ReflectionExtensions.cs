@@ -16,11 +16,11 @@ namespace AsyncResponse;
 /// DI, or a persisted argument no longer converts to its parameter's type. Distinct from a failure
 /// thrown by the callback BODY, which is ordinary application code and may well be transient.
 /// <para>
-/// Derives from <see cref="InvalidOperationException"/> so every existing catch and message
-/// assertion keeps working; it exists purely so retry policies can tell "this call can never
-/// succeed, no matter how many times it runs" from "the dependency behind this call blipped".
-/// Without the distinction, a permanently mis-wired callback burned the full retry ladder on the
-/// publish path for every lost response.
+/// Derives from <see cref="InvalidOperationException"/>, so a handler that catches that type
+/// catches it too. It exists purely so retry policies can tell "this call can never succeed, no
+/// matter how many times it runs" from "the dependency behind this call blipped". Without the
+/// distinction, a permanently mis-wired callback would burn the full retry ladder on the publish
+/// path for every lost response.
 /// </para>
 /// </summary>
 internal sealed class CallbackTargetUnresolvableException : InvalidOperationException
@@ -57,9 +57,10 @@ internal static class ReflectionExtensions
     /// Most names either positive type-resolution cache (this one, and the payload classifier's)
     /// holds. The caches are keyed by the persisted SPELLING, and a store or stream writer chooses
     /// the spelling: every Version/Culture/token/casing variant of a loaded assembly's name
-    /// resolves to the same type, so without a count bound each novel variant was a new permanent
-    /// entry — before the payload or flow gate had even looked at the type. The legitimate key set
-    /// is the application's own payload, service, flow and input type names, far below this.
+    /// resolves to the same type, so without a count bound each novel variant would be a new
+    /// permanent entry, before the payload or flow gate has even looked at the type. The legitimate
+    /// key set is the application's own payload, service, flow and input type names, far below
+    /// this.
     /// </summary>
     internal const int ResolvedTypeCacheCapacity = 1024;
 
@@ -174,7 +175,7 @@ internal static class ReflectionExtensions
             // on its way into an exception the ingress logs at Error.
             if (serviceType == null)
                 throw new CallbackTargetUnresolvableException(
-                    $"Type '{AsyncResponseTypeResolution.DescribeForDiagnostics(dto.ServiceInterfaceFullName)}' not found in loaded assemblies.");
+                    $"Type '{AsyncResponseTypeResolution.DescribeForDiagnostics(dto.ServiceInterfaceFullName)}' not found in loaded assemblies. {NewerVersionGuidance}");
 
             // The type that is about to be called, under its own name (see ThrowIfNotAuthorized).
             ThrowIfTypeNotAuthorized(authorizer, serviceType, dto.ServiceInterfaceFullName, dto.MethodName);
@@ -200,13 +201,20 @@ internal static class ReflectionExtensions
     }
 
     private static CallbackTargetUnresolvableException NotRegistered(string serviceInterfaceFullName)
-        => new($"Service '{AsyncResponseTypeResolution.DescribeForDiagnostics(serviceInterfaceFullName)}' is not registered.");
+        => new($"Service '{AsyncResponseTypeResolution.DescribeForDiagnostics(serviceInterfaceFullName)}' is not registered. {NewerVersionGuidance}");
+
+    /// <summary>
+    /// What to do when this build does not have what a message names. In the middle of a deploy the likely reason is
+    /// that whoever sent it is newer.
+    /// </summary>
+    private const string NewerVersionGuidance =
+        "If a newer version of the application has it, deploy that version to every replica that runs worker jobs or recovery callbacks before anything calls it.";
 
     /// <summary>
     /// Disposes the DI scope a worker job or recovery callback ran in. What that throws is logged and
-    /// goes no further: the call has ended by then, and its outcome stands. A job that had run was
-    /// otherwise reported as failed and run again on every delivery, and a call that did fail lost its
-    /// own exception to this one.
+    /// goes no further: the call has ended by then, and its outcome stands. Otherwise a job that has
+    /// run would be reported as failed and run again on every delivery, and a call that did fail would
+    /// lose its own exception to this one.
     /// </summary>
     internal static async ValueTask DisposeAfterCallAsync(this AsyncServiceScope scope, ReflectionInvocationDto call, ILogger logger)
     {
@@ -239,8 +247,8 @@ internal static class ReflectionExtensions
     /// descriptor is still just untrusted strings, before anything the descriptor's own message
     /// carries has been given effect. The worker envelope and the recovery row both ship a
     /// propagated-context carrier that gets pushed onto ambient state (principal, tenant, logging
-    /// scope) for the dispatch; authorizing after that restore let a message choose the very
-    /// context an authorizer would consult to judge it. The name itself is judged as a string, which
+    /// scope) for the dispatch; authorized after that restore, a message could choose the very
+    /// context an authorizer consults to judge it. The name itself is judged as a string, which
     /// costs nothing and keeps an unauthorized one away from the assembly scan.
     /// </para>
     /// </summary>
@@ -379,13 +387,13 @@ internal static class ReflectionExtensions
     private static Type? FindServiceType(string serviceInterfaceFullName, bool referencesLoaded = false)
     {
         // Before ANY cache is consulted or filled, and before the parser: a name past the limits
-        // can take the process down inside Type.GetType (see IsWithinResolutionLimits), and it
-        // must not become a cache key either — the caches are name-keyed and sit in front of
-        // callback authorization for the payload and flow paths, so without this an unauthorized
-        // writer chose how many megabytes each of their entries held. Answered as any other
-        // unresolvable name, so every caller keeps the drop/dead-letter route it already has. A
-        // null name (a malformed descriptor that reached here past the shape gates) is answered
-        // the same way instead of as a NullReferenceException.
+        // can take the process down inside Type.GetType (see IsWithinResolutionLimits), and it must
+        // not become a cache key either — the caches are name-keyed and sit in front of callback
+        // authorization for the payload and flow paths, so an unauthorized writer could choose how
+        // many megabytes each of their entries holds. Answered as any other unresolvable name, so
+        // every caller takes its drop/dead-letter route for those. A null name (a malformed
+        // descriptor that reached here past the shape gates) is answered the same way instead of as
+        // a NullReferenceException.
         if (serviceInterfaceFullName is null || !AsyncResponseTypeResolution.IsWithinResolutionLimits(serviceInterfaceFullName))
             return null;
 
@@ -464,9 +472,9 @@ internal static class ReflectionExtensions
         //
         // Interfaces do NOT inherit members in reflection: Type.GetMethods on an interface returns
         // only that interface's own declarations, and FlattenHierarchy does not change it. Searching
-        // the service type alone therefore failed every callback and worker job whose method is
-        // declared on a BASE interface — code that compiles cleanly, registers cleanly, and then
-        // threw "no method" on every dispatch attempt forever. The base interfaces are searched too,
+        // the service type alone would fail every callback and worker job whose method is declared
+        // on a BASE interface — code that compiles cleanly, registers cleanly, and then throws "no
+        // method" on every dispatch attempt forever. So the base interfaces are searched too,
         // deduped so a `new` re-declaration in a derived interface (which hides the base member)
         // does not read as an ambiguous overload: a method is dropped when a same-signature method
         // is declared on an interface that derives from its declaring interface.
@@ -485,7 +493,7 @@ internal static class ReflectionExtensions
 
         if (candidates.Length == 0)
             throw new CallbackTargetUnresolvableException(
-                $"No method '{DiagnosticText.EscapedExcerpt(key.MethodName, 256)}' with {key.ParameterCount} parameter(s) on '{key.ServiceType.Name}'.");
+                $"No method '{DiagnosticText.EscapedExcerpt(key.MethodName, 256)}' with {key.ParameterCount} parameter(s) on '{key.ServiceType.Name}'. {NewerVersionGuidance}");
 
         if (candidates.Length > 1)
             throw new CallbackTargetUnresolvableException(
@@ -593,8 +601,8 @@ internal static class ReflectionExtensions
     /// invoked. The C# compiler marks every <c>async</c> method with
     /// <see cref="AsyncStateMachineAttribute"/>; a <c>void</c> return with that marker is the one
     /// shape a caller can neither await nor observe faults from. A method written with <c>yield</c>
-    /// carries <see cref="IteratorStateMachineAttribute"/>. Failing open when the interface map is
-    /// unavailable (a runtime without it) keeps the historical behavior there.
+    /// carries <see cref="IteratorStateMachineAttribute"/>. Where the interface map is unavailable
+    /// (a runtime without it), the check fails open and the implementation is called unverified.
     /// </summary>
     [UnconditionalSuppressMessage("Trimming", "IL2072",
         Justification = "GetInterfaceMap is asked for the callback method's own declaring interface, which the registration " +
@@ -717,18 +725,19 @@ internal static class ReflectionExtensions
     /// <summary>
     /// Callback targets are ordinary methods. Property and event accessors and operators are
     /// <see cref="MethodBase.IsSpecialName"/>, and <see cref="object"/>'s members are never a
-    /// callback — without this filter a type-level <c>Allow&lt;T&gt;()</c> on the callback
-    /// allowlist also authorized every property SETTER (and <c>GetHashCode</c>/<c>ToString</c>),
-    /// so a worker-transport writer could aim <c>set_ApiKey</c> at a DI singleton and change
-    /// process-wide state. The plan accepts <c>void</c> returns, so nothing downstream caught it.
+    /// callback. Without this filter a type-level <c>Allow&lt;T&gt;()</c> on the callback allowlist
+    /// would also authorize every property SETTER (and <c>GetHashCode</c>/<c>ToString</c>): a
+    /// worker-transport writer could aim <c>set_ApiKey</c> at a DI singleton and change
+    /// process-wide state. The plan accepts <c>void</c> returns, so nothing downstream would catch
+    /// it.
     /// <para>
     /// Disposal is excluded on the same grounds: the members of <see cref="IDisposable"/> and
     /// <see cref="IAsyncDisposable"/>, and any parameterless <c>Dispose</c>/<c>DisposeAsync</c>
     /// (the dispose pattern's names, which a class or a derived interface re-declares). A
-    /// type-level allowance of an interface deriving from <see cref="IDisposable"/> authorized
-    /// <c>Dispose</c> through the base-interface search, so a job or recovery row naming it
-    /// disposed the DI singleton behind it, failing every later caller until a restart. Kept to
-    /// the dispose contract rather than every framework-declared member: a user interface may
+    /// type-level allowance of an interface deriving from <see cref="IDisposable"/> would authorize
+    /// <c>Dispose</c> through the base-interface search, and a job or recovery row naming it would
+    /// dispose the DI singleton behind it, failing every later caller until a restart. Kept to the
+    /// dispose contract rather than every framework-declared member: a user interface may
     /// legitimately derive its callback from a framework one (<c>IProgress&lt;T&gt;.Report</c>,
     /// <c>IObserver&lt;T&gt;.OnNext</c>), and a type allowance is still the type's whole public
     /// surface otherwise — allow narrow interfaces.
@@ -813,11 +822,11 @@ internal static class ReflectionExtensions
     /// (payload, exception, correlation id, or literal values).
     /// </summary>
     /// <exception cref="CallbackTargetUnresolvableException">
-    /// The persisted descriptor is malformed (see <see cref="ReflectionCallDtoGuard"/>). Its members
-    /// are <c>required</c>, which enforces presence on the wire, not non-null: a registration-time
-    /// DTO, a foreign producer or a store writer can persist <c>"Params": null</c>, a null entry, or
-    /// a null name, and the plain <see cref="ArgumentNullException"/> / <see cref="NullReferenceException"/>
-    /// those hit read as TRANSIENT to the dispatcher — so the response was redelivered forever.
+    /// The persisted descriptor is malformed (see <see cref="ReflectionCallDtoGuard"/>). Its members are
+    /// <c>required</c>, which enforces presence on the wire, not non-null: a registration-time DTO, a
+    /// foreign producer or a store writer can persist <c>"Params": null</c>, a null entry, or a null name.
+    /// The plain <see cref="ArgumentNullException"/> / <see cref="NullReferenceException"/> those would end
+    /// in reads as TRANSIENT to the dispatcher, and the response would be redelivered forever.
     /// </exception>
     public static ReflectionInvocationDto ResolveCallback(
         ReflectionCallDto template,
@@ -854,9 +863,9 @@ internal static class ReflectionExtensions
         /// Converts each argument to its parameter's type. A conversion failure is a WIRING fault,
         /// raised as <see cref="CallbackTargetUnresolvableException"/> with the original as its
         /// inner exception: the same persisted argument (or the same unmaterializable payload)
-        /// fails identically on every attempt, so classifying it as transient ran the retry
-        /// ladder and then redelivered the message forever — e.g. a failure callback taking the
-        /// typed payload, handed a response that could not be materialized as that type. The
+        /// fails identically on every attempt. Classified as transient, it would run the retry
+        /// ladder and then have the message redelivered forever — e.g. a failure callback taking
+        /// the typed payload, handed a response that could not be materialized as that type. The
         /// value is never quoted; the inner exception is body-free by the JSON reader's contract.
         /// </summary>
         public object?[] ConvertArguments(object?[] args)
@@ -925,11 +934,11 @@ internal static class ReflectionExtensions
         public object? Convert(object? value)
         {
             // Handle JSON payloads (contract metadata resolved through the AOT-safe chain; loose
-            // case-insensitive matching as before). Through JsonSafety, not the raw serializer:
-            // this is the reader pass that walks the payload's own property names and dictionary
-            // keys into the parameter type, and a raw JsonException quotes them ("Path:
-            // $.<key>") — the worker ingress logs the exception that escapes here, so the payload
-            // must not be in it (docs/security.md: the library never logs a message body).
+            // case-insensitive matching). Through JsonSafety, not the raw serializer: this is the
+            // reader pass that walks the payload's own property names and dictionary keys into the
+            // parameter type, and a raw JsonException quotes them ("Path: $.<key>") — the worker
+            // ingress logs the exception that escapes here, so the payload must not be in it
+            // (docs/security.md: the library never logs a message body).
             if (value is JsonElement je)
             {
                 return JsonSafety.SafeDeserialize(je, targetType, AsyncResponseJson.CaseInsensitive);

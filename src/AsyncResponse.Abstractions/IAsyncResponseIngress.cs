@@ -12,6 +12,12 @@ namespace AsyncResponse;
 /// Domain-state classification happens only in the lost-subscriber fallback, because "nobody is
 /// listening" is only knowable after publishing.
 /// </para>
+/// <para>
+/// <b>The ingress cannot tell who sent a message, so authenticate whoever calls it.</b> A webhook that feeds
+/// it has to check its caller first (a signature, a token, mutual TLS): a response that names a correlation
+/// id completes, fails or recovers that wait. Never expose <see cref="HandleWorkerMessageAsync"/> to callers
+/// from outside. It runs the service method that the message names.
+/// </para>
 /// </summary>
 public interface IAsyncResponseIngress
 {
@@ -26,21 +32,22 @@ public interface IAsyncResponseIngress
     /// <para>
     /// A throw means "do not acknowledge — redeliver", and it happens in exactly six cases, none
     /// of which is escalated: the escalation itself failed (the response would otherwise be
-    /// acknowledged while existing nowhere); a <c>RecoveryCallbackFailedException</c> — the
-    /// lost-subscriber failure callback already exhausted its own in-process retries, and
-    /// escalating would only invoke it again; an <see cref="OperationCanceledException"/>,
-    /// which is not a handler failure (a durable flow lost its execution lease, or the host is
-    /// stopping); a <see cref="RecoveryStateUnreadableException"/> — the recovery store holds
-    /// registrations this build cannot interpret, so a build that can (the newer one a rolling
-    /// upgrade is bringing up) must receive the response; a
+    /// acknowledged while existing nowhere); a <c>RecoveryCallbackFailedException</c> — a
+    /// lost-subscriber callback failed on all its attempts, and escalating would call the failure
+    /// callback for a response that may be a success, or the one that has just given up once more;
+    /// an <see cref="OperationCanceledException"/> of the publish itself, which is not a handler
+    /// failure (the host is stopping, for one; a callback that ends in a cancellation has failed);
+    /// a <see cref="RecoveryStateUnreadableException"/> — the recovery store holds registrations
+    /// this build cannot interpret, so a build that can (the newer one a rolling upgrade is
+    /// bringing up) must receive the response; a
     /// <see cref="RecoveryStateUnconfirmedException"/> — the store could not confirm its lookup
     /// (for example a replica-set majority barrier failed) or the channel could not tell whether a
     /// waiter is live, and escalating would fail the waiter, or run the failure callback, for a
     /// response that was produced successfully; or the channel's own infrastructure still being out
     /// of reach (a lost connection, a client timeout) — an escalation that got through just as it
-    /// came back would do the same. The last three still pass through the in-process retry ladder
-    /// first, which paces the redelivery. The transport's redelivery/dead-letter policy then retries
-    /// the delivery.
+    /// came back would do the same. The last three, and a resume callback that failed, still pass
+    /// through the in-process retry ladder first, which paces the redelivery. The transport's
+    /// redelivery/dead-letter policy then retries the delivery.
     /// </para>
     /// </summary>
     /// <param name="messageJson">The raw message body.</param>
@@ -55,9 +62,10 @@ public interface IAsyncResponseIngress
     /// <summary>
     /// Handles an inbound worker-job message (a serialized <see cref="WorkerJobEnvelope"/>):
     /// restores the correlation context and executes the described service method via the DI
-    /// container. Execution failures are logged and then propagated — the transport dispatcher
-    /// owns the retry/dead-letter decision, so swallowing here would acknowledge failed jobs
-    /// as successes and disable redelivery.
+    /// container. For your own worker queue only, never for messages from outside. Execution
+    /// failures are logged and then propagated — the transport dispatcher owns the
+    /// retry/dead-letter decision, so swallowing here would acknowledge failed jobs as successes
+    /// and disable redelivery.
     /// <para>
     /// A <see cref="DurableFlowInterruptedException"/> is no failure: the host is stopping, and the job is
     /// a flow's that has to go on elsewhere. Hand the message back unsettled, and do not have it delivered
@@ -73,11 +81,11 @@ public interface IAsyncResponseIngress
     /// work on the body that the budget is meant to bound — above all, extracting a correlation id
     /// from the body, which parses the whole payload into a <c>JsonDocument</c>.
     /// <para>
-    /// Without this the budget arrived too late to mean what it says. A headerless response carries
-    /// its id in the body, so the adapter parses first and the ingress checks the size second: the
-    /// allocation the budget exists to prevent had already happened. An over-budget message is
-    /// still handed to <see cref="HandleResponseMessageAsync"/> (with a <c>null</c> id) so the
-    /// rejection, its log line and its metric all stay in one place.
+    /// The ingress itself checks the size too late for that. A response without an id header
+    /// carries its id in the body, so the adapter parses the body first, and by the time the
+    /// ingress sees the message the allocation that the budget exists to prevent has been made. An
+    /// over-budget message is still handed to <see cref="HandleResponseMessageAsync"/> (with a
+    /// <c>null</c> id), so that the rejection, its log line and its metric all stay in one place.
     /// </para>
     /// <para>
     /// Phrased as "is it over?" rather than "is it within?" so that <c>false</c> — the value any

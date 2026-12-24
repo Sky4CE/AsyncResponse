@@ -49,8 +49,8 @@ public sealed class DynamoDbDurableFlowOptions : DurableFlowOptions, IFlowStateS
 {
     /// <summary>
     /// Creates the options with this store's defaults. <see cref="DurableFlowOptions.LedgerSizeWarningBytes"/>
-    /// defaults to 256 KiB here rather than the general 512 KiB, which sits above
-    /// <see cref="MaxStateBytes"/>: a growing ledger was refused before its first warning.
+    /// defaults to 256 KiB here. The general 512 KiB sits above <see cref="MaxStateBytes"/>, so a growing
+    /// ledger would be refused before its first warning.
     /// </summary>
     public DynamoDbDurableFlowOptions() => SetLedgerSizeWarningBytesDefault(256 * 1024);
 
@@ -148,28 +148,41 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
 
     /// <summary>
     /// The configuration of the client this package creates when the host registered none: the
-    /// SDK's defaults, with at least <see cref="MinErrorRetry"/> retries per request.
+    /// SDK's defaults, with at least <see cref="MinErrorRetry"/> retries per request and a time limit on
+    /// each try.
     /// <para>
     /// The SDK's own default for DynamoDB is three retries within 0.2 s, so a second of 5xx
     /// answers or refused connections fails a checkpoint — which abandons the execution, and the
-    /// redelivery runs the finished step's body again. Ten retries, the count the SDK itself used
-    /// before AWSSDK.Core 4.0.103, back off for 13 s on average and 26 s at most. The SDK's retry
-    /// quota still ends them early when many calls fail at once: it holds about 35 retries for
-    /// all clients of one endpoint in the process, until successful calls refill it.
+    /// redelivery runs the finished step's body again. Ten retries back off for 13 s on average
+    /// and 26 s at most. The SDK's retry quota still ends them early when many calls fail at
+    /// once: it holds about 35 retries for all clients of one endpoint in the process, until
+    /// successful calls refill it.
     /// </para>
     /// <para>
     /// A floor, not a fixed value: the property starts from <c>AWS_MAX_ATTEMPTS</c> or
     /// <c>max_attempts</c> in the shared AWS configuration, so an operator can raise the count.
     /// </para>
+    /// <para>
+    /// The SDK repeats a request that got no answer as well, but without a limit of the client's each try waits
+    /// for one for 100 s, <c>HttpClient</c>'s default. That is longer than the default execution lease, and
+    /// eleven such tries hold a caller for 18 minutes. DynamoDB answers in milliseconds;
+    /// <see cref="TryLimit"/> leaves room for the largest item on a slow line.
+    /// </para>
     /// </summary>
     internal static AmazonDynamoDBConfig CreateClientConfig()
     {
-        var config = new AmazonDynamoDBConfig();
+        var config = new AmazonDynamoDBConfig { Timeout = TryLimit, ConnectTimeout = ConnectLimit };
         config.MaxErrorRetry = Math.Max(config.MaxErrorRetry, MinErrorRetry);
         return config;
     }
 
     private const int MinErrorRetry = 10;
+
+    /// <summary>How long one try of a request waits for its answer, the connection included.</summary>
+    private static readonly TimeSpan TryLimit = TimeSpan.FromSeconds(10);
+
+    /// <summary>How long one try waits for a new connection. Two lost packets are made up for within it.</summary>
+    private static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(5);
 
     public async Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
     {
@@ -189,9 +202,9 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
             return null;
 
         // From here the item EXISTS. A required attribute that is missing or unparseable means this
-        // build cannot interpret a ledger that is still physically there — categorically different
-        // from absence, and reporting it as absence acknowledged a live run's only wake-up. Only a
-        // well-formed, elapsed TTL is real expiry.
+        // build cannot interpret a ledger that is still physically there. That is not absence:
+        // reported as absence, it would acknowledge a live run's only wake-up. Only a well-formed,
+        // elapsed TTL is real expiry.
         if (!response.Item.TryGetValue(_options.TimeToLiveAttributeName, out var expires)
             || !long.TryParse(expires.N, NumberStyles.Integer, CultureInfo.InvariantCulture, out var expiresAt))
             throw new FlowStateUnreadableException(flowId, $"its '{_options.TimeToLiveAttributeName}' attribute is missing or not an epoch-seconds number");
@@ -317,14 +330,14 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
     /// Whether the item a checkpoint's condition failed on is that very checkpoint. The SDK sends a
     /// request again when its answer was lost, without knowing whether the service had applied it, and
     /// the copy of an applied checkpoint fails its own condition: the revision has moved, by its own
-    /// doing. Answered as a lost race it ended the execution, and after the checkpoint that marks a step
-    /// as waiting that meant before the step's request was sent: the next execution waited the whole
-    /// step timeout for an answer nobody had been asked for.
+    /// doing. Answered as a lost race, that would end the execution. After the checkpoint that marks a
+    /// step as waiting, the step's request is not sent yet, and the next execution would wait the whole
+    /// step timeout for an answer nobody was asked for.
     /// <para>
-    /// The JSON carries the revision and the time stamp of its own write, so an equal one is this
-    /// write. The lease has to be this execution's still: once another worker holds it, that worker
-    /// runs the flow on from this checkpoint. A caller that offers the ledger the item already holds
-    /// gets the same answer; the store cannot tell the two apart, and what it was asked for is stored.
+    /// The JSON carries the revision and the time stamp of its own write, so an equal one is this write.
+    /// The lease has to be this execution's still: once another worker holds it, that worker runs the
+    /// flow on from this checkpoint. A caller that offers the ledger the item already holds gets the
+    /// same answer; the store cannot tell the two apart, and what it was asked for is stored.
     /// </para>
     /// </summary>
     private static bool IsThisCheckpoint(Dictionary<string, AttributeValue>? item, string stateJson, long revision, string? leaseId)
@@ -467,11 +480,11 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
                 // Another process won the create race; fall through and wait for ACTIVE.
             }
 
-            table = await WaitForTableActiveAsync(cancellationToken).ConfigureAwait(false);
+            table = await WaitForTableAsync(IsUsable, cancellationToken).ConfigureAwait(false);
         }
-        else if (table.TableStatus != TableStatus.ACTIVE)
+        else if (!IsUsable(table))
         {
-            table = await WaitForTableActiveAsync(cancellationToken).ConfigureAwait(false);
+            table = await WaitForTableAsync(IsUsable, cancellationToken).ConfigureAwait(false);
         }
 
         if (FindKeyDefect(table) is { } keyDefect)
@@ -487,6 +500,10 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
 
             if (!IsEnabledOrEnabling(timeToLive))
             {
+                // To enable TTL is to change the table, and DynamoDB refuses a second change while one is under way.
+                if (!IsActive(table))
+                    await WaitForTableAsync(IsActive, cancellationToken).ConfigureAwait(false);
+
                 try
                 {
                     await _client.UpdateTimeToLiveAsync(new UpdateTimeToLiveRequest
@@ -515,10 +532,10 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
     }
 
     /// <summary>
-    /// The host-start half of <see cref="ProvisionAsync"/>'s refusals. The flow starter publishes
-    /// first and tolerates store faults after the publish, so on a table the store refuses every start
-    /// was accepted, and its job then failed in the workers until it was dead-lettered. Asked here, the
-    /// refusal fails the start, where a deploy sees it.
+    /// The host-start half of <see cref="ProvisionAsync"/>'s refusals. The flow starter publishes first
+    /// and tolerates store faults after the publish, so if only the first operation refused a table,
+    /// every start would be accepted, and its job would fail in the workers until it is dead-lettered.
+    /// Asked here, the refusal fails the start, where a deploy sees it.
     /// <para>
     /// It only reads: whatever first use would create or enable is left to it. And only a refusal
     /// throws; a table that cannot be read within <see cref="StartupProbeBudget"/> is logged and
@@ -593,7 +610,16 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
         return described.TimeToLiveDescription;
     }
 
-    private async Task<TableDescription> WaitForTableActiveAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Whether the table takes ledger operations. A table keeps doing so while it is <c>UPDATING</c>: auto scaling,
+    /// another capacity mode, a new index or replica, which can take many minutes, often just when more hosts start
+    /// because the load has grown.
+    /// </summary>
+    private static bool IsUsable(TableDescription table) => IsActive(table) || table.TableStatus == TableStatus.UPDATING;
+
+    private static bool IsActive(TableDescription table) => table.TableStatus == TableStatus.ACTIVE;
+
+    private async Task<TableDescription> WaitForTableAsync(Func<TableDescription, bool> isReady, CancellationToken cancellationToken)
     {
         var startedAt = Clock.GetTimestamp();
         while (true)
@@ -601,7 +627,7 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
             // "Not found" is "not active yet" here. DescribeTable is eventually consistent, and AWS
             // documents that it may not know a table for the first seconds after its creation.
             var table = await DescribeTableAsync(cancellationToken).ConfigureAwait(false);
-            if (table is not null && table.TableStatus == TableStatus.ACTIVE)
+            if (table is not null && isReady(table))
                 return table;
             if (Clock.GetElapsedTime(startedAt) >= TableActiveBudget)
                 throw new TimeoutException($"DynamoDB table '{_options.TableName}' did not become ACTIVE within {TableActiveBudget.TotalSeconds:0} seconds.");
@@ -630,9 +656,8 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
 
     // Verified for every operator-provisioned table, not only when EnableTimeToLive is set: the flag
     // governs ENABLING (an auto-create concern, as its doc says), but TTL is this store's only
-    // cleanup mechanism (no application-side pruning exists), so an operator who provisioned the
-    // table and turned the flag off was thereby turning off the check that their table actually has
-    // TTL — and it grew without bound with no error and no log line.
+    // cleanup mechanism (no application-side pruning exists). If the flag turned this check off as
+    // well, an operator's table without TTL would grow without bound with no error and no log line.
     private bool VerifiesTimeToLive => _options.EnableTimeToLive || !_options.AutoCreateTable;
 
     private string? FindTimeToLiveDefect(TimeToLiveDescription? timeToLive)

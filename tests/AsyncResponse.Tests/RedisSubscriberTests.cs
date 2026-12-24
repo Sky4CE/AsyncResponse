@@ -484,19 +484,15 @@ public class RedisSubscriberTests
     }
 
     [Fact]
-    public async Task WorkerSubscriber_SlowBatch_RefreshesPendingIdleOfUnprocessedEntries_ThenStops()
+    public async Task WorkerSubscriber_SlowHandler_RefreshesThePendingIdleOfItsEntry_ThenStops()
     {
-        // Red-on-old: XREADGROUP stamps every batch entry as delivered at read time and nothing
-        // refreshed the idle clock while the batch dispatched serially — a handler slower than
-        // PendingMessageMinIdleTime / BatchSize let a sibling's pending-claim scan steal the
-        // batch tail, re-run it concurrently, and bump its PEL delivery count toward the
-        // dead-letter cap on work that never once failed.
+        // XREADGROUP starts an entry's idle clock, and a sibling's pending-claim scan takes what has
+        // been idle for PendingMessageMinIdleTime. Without a refresh a handler slower than that would
+        // run a second time beside itself, its delivery count bumped toward the dead-letter cap on
+        // work that never once failed.
         var database = new RedisTransportTests.FakeRedisStreamDatabase();
-        database.ReadBatches.Enqueue(
-        [
-            RedisTransportTests.Entry("1-0", ("payload", "p1"), ("correlationId", "c1")),
-            RedisTransportTests.Entry("2-0", ("payload", "p2"), ("correlationId", "c2"))
-        ]);
+        database.ReadBatches.Enqueue([RedisTransportTests.Entry("1-0", ("payload", "p1"), ("correlationId", "c1"))]);
+        database.ReadBatches.Enqueue([RedisTransportTests.Entry("2-0", ("payload", "p2"), ("correlationId", "c2"))]);
         var ingress = new GatedIngress();
         var subscriber = WorkerSubscriber(
             database,
@@ -514,9 +510,9 @@ public class RedisSubscriberTests
         {
             await ingress.Started("p1").WaitAsync(TimeSpan.FromSeconds(5)); // 1-0 is wedged in the handler
 
-            // While 1-0 sits in the handler and 2-0 waits its turn, the heartbeat JUSTID-claims
-            // BOTH back to this consumer with minIdle 0 (reset idle, never bump delivery count).
-            await WaitUntilAsync(() => ClaimedIdSets(database).Any(ids => ids.SequenceEqual(["1-0", "2-0"])));
+            // While 1-0 sits in the handler, the heartbeat JUSTID-claims it back to this consumer
+            // with minIdle 0 (reset idle, never bump delivery count).
+            await WaitUntilAsync(() => ClaimedIdSets(database).Any(ids => ids.SequenceEqual(["1-0"])));
             lock (database.ClaimIdsOnlyCalls)
             {
                 var call = database.ClaimIdsOnlyCalls[0];
@@ -527,13 +523,13 @@ public class RedisSubscriberTests
             ingress.Release("p1");
             await ingress.Started("p2").WaitAsync(TimeSpan.FromSeconds(5)); // 2-0 is now in the handler
 
-            // 1-0 settled: the sweep shrinks to exactly the unprocessed suffix.
+            // 1-0 settled: only 2-0 is refreshed now.
             await WaitUntilAsync(() => ClaimedIdSets(database).Any(ids => ids.SequenceEqual(["2-0"])));
 
             ingress.Release("p2");
             await WaitUntilAsync(() => database.Acks.Count(ack => ack.MessageId is "1-0" or "2-0") == 2);
 
-            // The heartbeat dies with the batch: no further claims after everything settled.
+            // The heartbeat dies with its entry: no further claims after everything settled.
             int claimsAfterBatch;
             lock (database.ClaimIdsOnlyCalls)
             {

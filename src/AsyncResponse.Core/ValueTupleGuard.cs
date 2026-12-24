@@ -13,11 +13,11 @@ namespace AsyncResponse;
 /// Refuses a value tuple where a caller hands one over to be stored as JSON: a flow's input, the arguments
 /// of a job or of a recovery callback.
 /// <para>
-/// A value tuple keeps its items in public fields, and JSON leaves fields out. <c>(42, "pro")</c> was stored
-/// as <c>{}</c>, the work ran with <c>(0, null)</c>, and two different inputs of one flow id read as the same
-/// start. Nothing failed and nothing was logged. (A step's result is stored with its fields: see
-/// <see cref="AsyncResponseJson.SerializeFlowData{T}"/>. Inputs and arguments are not, because their JSON is
-/// also written and read by others.)
+/// A value tuple keeps its items in public fields, and JSON leaves fields out. <c>(42, "pro")</c> would be
+/// stored as <c>{}</c>, the work would run with <c>(0, null)</c>, and two different inputs of one flow id
+/// would read as the same start, without a failure and without a log line. (A step's result is stored with
+/// its fields: see <see cref="AsyncResponseJson.SerializeFlowData{T}"/>. Inputs and arguments are not,
+/// because their JSON is also written and read by others.)
 /// </para>
 /// </summary>
 internal static class ValueTupleGuard

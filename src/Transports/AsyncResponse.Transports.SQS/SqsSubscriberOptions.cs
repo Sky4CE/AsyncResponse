@@ -97,11 +97,11 @@ public sealed class SqsSubscriberOptions
     public TimeSpan? RedeliveryDelay { get; set; }
 
     /// <summary>
-    /// Heartbeat cadence for extending the visibility of a received message while its
-    /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/> handler runs (the subscriber receives one
-    /// message at a time in that mode). Each beat resets the unsettled message's invisibility to
-    /// <see cref="VisibilityTimeout"/> via <c>ChangeMessageVisibility</c>, so a slow handler does not
-    /// let it become visible — and be processed twice — mid-run. SQS never keeps a message invisible
+    /// Heartbeat cadence for extending the visibility of a received message in
+    /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/>, from its receive until it is deleted: while its
+    /// handler runs, and while its durable flow waits in process. Each beat resets the message's
+    /// invisibility to <see cref="VisibilityTimeout"/> via <c>ChangeMessageVisibility</c>, so neither a slow
+    /// handler nor a long wait lets it become visible — and be delivered twice. SQS never keeps a message invisible
     /// for more than 12 hours from its receive: the heartbeat clamps its last extension to that
     /// ceiling, logs one warning and stops, and SQS then redelivers the message however alive its
     /// handler is. The heartbeat is not ended by the host stop: it ends when the handler has
@@ -112,10 +112,45 @@ public sealed class SqsSubscriberOptions
     /// simply redelivers, preserving at-least-once semantics.
     /// <c>null</c> (the default) disables renewal: it is off by default because extending visibility
     /// silently changes redrive timing operators tune on the queue, and on FIFO queues an extended
-    /// message keeps its whole message group blocked if the consumer wedges, delaying failover.
+    /// message keeps its whole message group blocked if the consumer wedges, delaying failover. Set it
+    /// where durable flows wait for answers (<see cref="MaxWaitingJobs"/>).
     /// Ignored in <see cref="SqsAckMode.AckAfterEnqueue"/> (messages are already deleted).
     /// </summary>
     public TimeSpan? VisibilityRenewalInterval { get; set; }
+
+    /// <summary>
+    /// How many messages this subscriber works on at once in
+    /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/>. At least <c>1</c>. Default: <c>1</c>, and
+    /// <c>16</c> on <see cref="SqsAsyncResponseOptions.ResponseSubscriber"/>.
+    /// <para>
+    /// On the worker subscriber: raise it only when jobs may run beside each other in one process. A
+    /// durable flow that only waits does not count (<see cref="MaxWaitingJobs"/>). On the response
+    /// subscriber: each response waits until its waiter has confirmed it, so this bounds how many
+    /// responses per second one replica delivers to waiters elsewhere. Within one replica, responses
+    /// with the same correlation id keep their order. Ignored in
+    /// <see cref="SqsAckMode.AckAfterEnqueue"/>, where <see cref="BackgroundWorkerCount"/> decides.
+    /// </para>
+    /// </summary>
+    public int MaxConcurrency { get; set; } = 1;
+
+    /// <summary>
+    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the
+    /// lease of their run) without keeping the worker subscriber from its next job, in
+    /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every wait holds up
+    /// the queue. Default: <c>256</c>. The response subscriber does not use it.
+    /// <para>
+    /// A waiting flow keeps its message, because that is what wakes the run up again when the process
+    /// dies. Set <see cref="VisibilityTimeout"/> and <see cref="VisibilityRenewalInterval"/> with it, so
+    /// that the message stays invisible for as long as the flow waits (at most the 12 hours SQS allows).
+    /// Past the limit the next waiting flow holds up the jobs behind it, and a warning says so.
+    /// </para>
+    /// <para>
+    /// On a FIFO queue a waiting flow blocks its message group, whatever this says, and without
+    /// <see cref="VisibilityRenewalInterval"/> it holds up the jobs of the other groups too: its message
+    /// would come back during the wait, use up its receives and end in the dead-letter queue.
+    /// </para>
+    /// </summary>
+    public int MaxWaitingJobs { get; set; } = 256;
 
     /// <summary>Number of background workers used by <see cref="SqsAckMode.AckAfterEnqueue"/>.</summary>
     public int BackgroundWorkerCount { get; set; }

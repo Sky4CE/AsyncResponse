@@ -44,7 +44,7 @@ public sealed class Round69RedisTests : IAsyncDisposable
         _store.Setup(s => s.SaveAsync(It.IsAny<string>(), It.IsAny<RecoveryState>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         _store.Setup(s => s.GetAllAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => [ArmedRegistration()]);
+            .ReturnsAsync([ArmedRegistration()]);
         _store.Setup(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
     }
@@ -292,15 +292,15 @@ public sealed class Round69RedisTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task APublishThatGoesToAReplica_IsCountedThere()
+    public async Task APublishByAProcessThatIsSubscribedOnAReplica_IsCountedOnThePrimary()
     {
-        // This process is subscribed to the channel itself, on the replica, and the client publishes where
-        // it is subscribed.
-        var primary = new Node("10.0.0.1") { Patterns = 1 };
-        var replica = new Node("10.0.0.2") { IsReplica = true, Subscribers = 1 };
+        // It is sent to the primary, whatever node this process is subscribed to the channel on: a replica
+        // would hand the message to its own clients only.
+        var primary = new Node("10.0.0.1") { Subscribers = 1, Patterns = 1 };
+        var replica = new Node("10.0.0.2") { IsReplica = true };
         var channel = CreateChannel(primary, replica);
         _subscriber.Setup(s => s.SubscribedEndpoint(It.IsAny<RedisChannel>())).Returns(replica.EndPoint);
-        CapturePublishes(reached: 1);
+        CapturePublishes(reached: 2);
 
         await PublishAsync(channel, PublishKind.Response);
 

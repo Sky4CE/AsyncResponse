@@ -1,8 +1,9 @@
-namespace AsyncResponse.Channels.Redis;
+namespace AsyncResponse.Internal;
 
 /// <summary>
 /// Remembers that Redis has refused a command, so that it is not sent, and refused, every time. Only for a
 /// few minutes: an ACL is changed in steps, and what sounds like a refusal may have been a server in trouble.
+/// Source-linked into the Redis channel and transport packages, like <see cref="RedisReplies"/>.
 /// </summary>
 internal sealed class RedisRefusal(TimeProvider _timeProvider)
 {

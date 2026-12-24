@@ -77,7 +77,10 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
     /// NATS no-responders, which returns immediately, is independent of this timeout, and does
     /// route to recovery. Before an unacknowledged publish counts as delivered, the channel takes up
     /// to two more seconds to ping the server and to ask once more whether anybody is subscribed. If
-    /// nobody is, the publish is handled like no-responders. If this process's own connection was
+    /// nobody is, the publish is handled like no-responders. If a waiter answers, it may have subscribed
+    /// only after the message was sent, so the message is published once more. After a message that nobody
+    /// acknowledged the next ones for the same wait get half a second instead of the whole time, until one
+    /// is acknowledged again. If this process's own connection was
     /// replaced meanwhile or does not answer, the message may never have reached the server: the
     /// publish throws <see cref="RecoveryStateUnconfirmedException"/>, to be retried. A publish that
     /// finds the connection down waits up to 25 more seconds for it and then throws a
@@ -119,9 +122,8 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
     /// </summary>
     public void Validate()
     {
-        // Shared channel knobs (RecoveryStateExpiry, DefaultTimeout, DisposalDrainTimeout) go
-        // through the ONE base guard set — a bespoke duplicate here silently missed every knob
-        // added to the base later (DisposalDrainTimeout was validated nowhere on this provider).
+        // Shared channel knobs (RecoveryStateExpiry, DefaultTimeout, DisposalDrainTimeout) go through
+        // the ONE base guard set: a copy of it here would silently miss every knob the base gets later.
         ValidateShared(nameof(NatsAsyncResponseChannelOptions));
 
         Required(SubjectPrefix, nameof(SubjectPrefix));
@@ -156,10 +158,10 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
                     "(allowed characters: letters, digits, '-', '_').");
         }
 
-        // The bucket is backed by the JetStream stream KV_{bucket}, and nats-server caps stream
-        // names at 255 characters. NATS.Net's bucket-name check has no length rule, and the bucket
-        // is created lazily, so a longer name passed startup and then failed every registration's
-        // stream creation instead (the transport validator enforces the same cap on its streams).
+        // The bucket is backed by the JetStream stream KV_{bucket}, and nats-server caps stream names
+        // at 255 characters. NATS.Net's bucket-name check has no length rule, and the bucket is created
+        // lazily, so a longer name would pass startup and then fail every registration's stream
+        // creation (the transport validator enforces the same cap on its streams).
         if (RecoveryBucket.Length > MaxRecoveryBucketLength)
             throw new InvalidOperationException(
                 $"{nameof(NatsAsyncResponseChannelOptions)}.{nameof(RecoveryBucket)} is {RecoveryBucket.Length} characters; its backing JetStream stream " +
@@ -171,12 +173,12 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
             throw new InvalidOperationException(
                 $"{nameof(NatsAsyncResponseChannelOptions)}.{nameof(SubjectPrefix)} '{SubjectPrefix}' must not contain whitespace or the NATS wildcards '*'/'>'.");
 
-        // A dotted prefix is the intended way to namespace ("my.app" -> my.app.response.<id>), but
-        // a leading, trailing or doubled '.' yields an EMPTY token — a subject nats-server rejects
-        // on SUB with a non-fatal -ERR the subscribe never sees (NATS.Net only logs it and raises
-        // the connection's ServerError event). Startup passed, every waiter registered with no
-        // server-side interest, and every SetResponse got NoResponders and took the lost-subscriber
-        // path while the live waiter ran to its timeout.
+        // A dotted prefix is the intended way to namespace ("my.app" -> my.app.response.<id>), but a
+        // leading, trailing or doubled '.' yields an EMPTY token — a subject nats-server rejects on SUB
+        // with a non-fatal -ERR the subscribe never sees (NATS.Net only logs it and raises the
+        // connection's ServerError event). Startup would pass, every waiter would register with no
+        // server-side interest, and every SetResponse would get NoResponders and take the
+        // lost-subscriber path while the live waiter runs to its timeout.
         if (SubjectPrefix.StartsWith('.') || SubjectPrefix.EndsWith('.') || SubjectPrefix.Contains("..", StringComparison.Ordinal))
             throw new InvalidOperationException(
                 $"{nameof(NatsAsyncResponseChannelOptions)}.{nameof(SubjectPrefix)} '{SubjectPrefix}' must not begin or end with '.' or contain '..' (an empty NATS subject token).");

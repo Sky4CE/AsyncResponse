@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 
@@ -17,6 +18,18 @@ internal sealed class AsyncResponseIngress(
     IAsyncResponseCallbackAuthorizer? _authorizer = null,
     Microsoft.Extensions.Options.IOptions<AsyncResponseOptions>? _options = null) : IAsyncResponseIngress
 {
+    /// <summary>The ingress over the services of <paramref name="provider"/>. It names a missing channel itself (see <c>AddAsyncResponse</c>).</summary>
+    public static AsyncResponseIngress Create(IServiceProvider provider) => new(
+        provider.GetService<IRawAsyncResponsePublisher>()
+            ?? throw new InvalidOperationException(AsyncResponseStartupValidator.NoChannelGuidance),
+        provider.GetRequiredService<IAsyncResponsePublisher>(),
+        provider.GetRequiredService<WorkerJobExecutor>(),
+        provider.GetRequiredService<AsyncResponseContextPropagation>(),
+        provider.GetRequiredService<ILogger<AsyncResponseIngress>>(),
+        provider.GetService<TimeProvider>(),
+        provider.GetService<IAsyncResponseCallbackAuthorizer>(),
+        provider.GetService<Microsoft.Extensions.Options.IOptions<AsyncResponseOptions>>());
+
     /// <inheritdoc />
     public bool IsOverInboundBudget(string messageJson)
         => _options?.Value.MaxInboundMessageChars is { } limit
@@ -30,8 +43,8 @@ internal sealed class AsyncResponseIngress(
     /// Only the LENGTH is logged, never a prefix: an oversized body is still a body.
     /// <para>
     /// The drop is decided and recorded before it is logged, and the log line cannot escape (see
-    /// <see cref="SafeLog"/>): a logging provider that throws turned the deliberate acknowledge
-    /// into an exception, and the transport redelivered the message forever — the loop this
+    /// <see cref="SafeLog"/>): a logging provider that throws would turn the deliberate acknowledge
+    /// into an exception, and the transport would redeliver the message forever — the loop this
     /// drop-and-ack exists to prevent. The same holds for every drop path below.
     /// </para>
     /// </summary>
@@ -96,68 +109,37 @@ internal sealed class AsyncResponseIngress(
             // equal payloads are visibly equal across messages and hosts, and a low-entropy payload
             // (a status enum, a small id, a boolean result) can be confirmed outright by hashing
             // the guesses. Trace and correlation ids already tie an entry to its conversation.
-            // Guarded: inside this try a throwing provider was escalated as the RESPONSE's
-            // failure, faulting the waiter with the logger's exception.
+            // Guarded: inside this try, a provider that throws would be escalated as the RESPONSE's
+            // failure and fault the waiter with the logger's exception.
             SafeLog.Try((Logger: _logger, CorrelationId: correlationId, messageJson.Length), static state => state.Logger.LogDebug(
                 "Ingress received an inbound response message for {CorrelationId}. Payload: {PayloadLength} UTF-16 code units.",
                 state.CorrelationId,
                 state.Length));
 
-            // A transient infrastructure fault (channel store briefly unreachable, recovery-state
-            // read hiccup, resume-callback dependency blip) must not finalize the waiter on the
-            // first attempt — that would convert a recoverable response into a permanent business
-            // failure. Retry briefly in-process before escalating. Parse failures are excluded:
-            // an unparseable message never becomes parseable, so it escalates immediately.
-            // Cancellation is excluded from BOTH the retry and the escalation below: it is not a
-            // handler failure (a durable flow losing its execution lease mid-dispatch surfaces
-            // here as an OperationCanceledException), so it propagates for the transport to
-            // NAK/redeliver instead of terminally failing a waiter whose response was never lost.
-            // Recovery resume callbacks may be re-invoked by these retries, which matches their
-            // contract — broker redelivery re-invokes them the same way.
+            // Up to four tries within about two seconds. Repeated is what time can mend: a channel or a
+            // recovery store that is out of reach, a lookup that could not be confirmed, a resume callback
+            // whose dependency is away. The dispatcher calls a resume callback once per publish and says so
+            // (Attempts is 1). The registrations it has served are gone from the store by then, so the next
+            // try reaches only the ones that failed, or a waiter that is back.
             //
-            // RecoveryCallbackFailedException is excluded from both as well: the lost-subscriber
-            // dispatcher already ran its own ladder against the failure callback, and escalating
-            // through SetException would only invoke that same failing callback again. It
-            // propagates so the transport redelivers the still-unacknowledged terminal signal.
+            // The pauses count even where a repetition cannot help, as with registrations that only a newer
+            // build can read: they pace the redelivery. A broker that hands a message back at once spends all
+            // its attempts within milliseconds otherwise, or loops at full speed if it has no limit.
             //
-            // A deterministic callback fault (a resume target that is unauthorized, unresolvable,
-            // malformed, or no longer binds) is excluded from the retry only: every attempt
-            // re-dispatched and failed identically, so it paid the ~1.75 s ladder on the consumer
-            // for nothing before escalating anyway. It escalates at once, like a parse failure.
-            // The lost-subscriber dispatcher no longer surfaces one for a resume — it settles it on
-            // that registration's own failure callback, because this escalation is per correlation
-            // id and failed every sibling registration too, a KeepWaiting one included — so this
-            // remains for a fault from any other source (a hand-written raw publisher).
-            //
-            // RecoveryStateUnreadableException is excluded from the escalation only: the store
-            // holds registrations this build cannot interpret, and the escalation's own dispatch
-            // reads them first and throws the same exception again. It propagates untouched so the
-            // transport redelivers or dead-letters it — its contract — for a build or operator
-            // that can. It still runs the ladder, pointless as a retry as that is: the ladder is
-            // what paces each redelivery, and a broker with no delivery cap (RabbitMQ's default)
-            // otherwise requeued it at broker speed, while capped ones (Service Bus, Pub/Sub) spent
-            // their attempts in milliseconds — dead-lettering it before the newer build a rolling
-            // deploy is bringing up could ever receive it.
-            //
-            // RecoveryStateUnconfirmedException is treated the same way, and for a sharper reason:
-            // the store could not confirm its lookup (the MongoDB channel's majority barrier failed —
-            // a deposed primary, a set with no majority), or the channel could not tell whether a
-            // waiter is live. The ladder is a real retry there (the driver finds the new primary),
-            // but the escalation is not: its own dispatch asks the same question, and where the
-            // answer had just come back it would fail the waiter, or run the FAILURE callback, with
-            // the lookup's error, for a response the worker produced successfully. Propagated, the
-            // transport redelivers the original response instead. So is an error the channel marked as
-            // its own outage (ChannelOutage): the escalation is one more publish into the same channel,
-            // and one that got through just as the channel came back failed the waiter of a response
-            // that had never been delivered.
+            // Not repeated is what ends the same way every time (a body that cannot be parsed, a callback
+            // that can never be wired up), a failure callback that has had its attempts in the dispatcher
+            // already, and a cancellation of the publish itself, which is no failure. A callback that ends in
+            // a cancellation has failed (an HTTP client's timeout is one) and comes as the dispatcher's
+            // exception, like any other.
             await AsyncResponseRetry.ExecuteAsync(
                 async _ =>
                 {
                     await _rawPublisher.SetRawResponseJson(messageJson, correlationId).ConfigureAwait(false);
                     return true;
                 },
-                isTransient: static ex => ex is not (System.Text.Json.JsonException or InvalidDataException or OperationCanceledException or RecoveryCallbackFailedException)
-                                          && !LostSubscriberCallbackDispatcher.IsPermanentCallbackFailure(ex),
+                isTransient: static ex => ex is RecoveryCallbackFailedException { Attempts: 1 }
+                                          || (ex is not (System.Text.Json.JsonException or InvalidDataException or OperationCanceledException or RecoveryCallbackFailedException)
+                                              && !LostSubscriberCallbackDispatcher.IsPermanentCallbackFailure(ex)),
                 maxAttempts: 4,
                 baseDelay: TimeSpan.FromMilliseconds(250),
                 maxDelay: TimeSpan.FromSeconds(2),
@@ -167,8 +149,19 @@ internal sealed class AsyncResponseIngress(
         catch (Exception ex) when (ex is not (OperationCanceledException or RecoveryCallbackFailedException or RecoveryStateUnreadableException or RecoveryStateUnconfirmedException)
                                    && !ChannelOutage.IsMarked(ex))
         {
-            // Guarded: a throwing provider here skipped the escalation, so the waiter was never
-            // told and the delivery was redelivered instead.
+            // The waiter is told that its response has failed. The filter leaves out what must go back to the
+            // transport instead, to be delivered again:
+            // - A recovery callback that failed. This would call the failure callback for a response that may
+            //   be a success, or call the one that has just given up once more.
+            // - Registrations that cannot be read, or not for certain. The dispatch below asks the same
+            //   question, and where the answer has just come back it would fail the waiter, or run the failure
+            //   callback, with a lookup's error for a response that the worker has produced.
+            // - A channel that is out of reach (ChannelOutage). This is one more publish into it, and one that
+            //   gets through just as it comes back would do the same.
+            // A resume callback that can never be wired up does not get here either. The dispatcher settles it
+            // on its own registration, because this answer goes to every registration of the id.
+            //
+            // Guarded: a logging provider that throws must not keep the waiter from being told.
             SafeLog.Try((Logger: _logger, Error: ex), static state => state.Logger.LogError(state.Error, "Ingress failed to process the inbound response message."));
             AsyncResponseDiagnostics.SetError(activity, ex);
             try
@@ -207,8 +200,8 @@ internal sealed class AsyncResponseIngress(
             // The envelope is the WORST thing in the library to log whole: it carries the job's
             // arguments and whatever the context propagators captured (tenant, auth, trace baggage).
             // Size only, so a message that fails to even parse still leaves a trace, then the
-            // routing metadata once it has been read. Guarded: a throwing provider here escaped
-            // the parse filter below and the job was redelivered without ever running.
+            // routing metadata once it has been read. Guarded: a provider that throws would escape
+            // the parse filter below, and the job would be redelivered without ever running.
             SafeLog.Try((Logger: _logger, messageJson.Length), static state => state.Logger.LogDebug(
                 "Ingress received a worker job. Payload: {PayloadLength} UTF-16 code units.", state.Length));
 
@@ -229,12 +222,12 @@ internal sealed class AsyncResponseIngress(
             if (ReflectionCallDtoGuard.FindDefect(job.Call) is { } defect)
                 throw new InvalidDataException($"Worker envelope carries a malformed call description: {defect}.");
 
-            // And beside the call: the reply target's members are `required` strings with the
-            // same presence-only guarantee, and the executor validates them the moment it pushes
-            // the job's context (whitespace-inclusive, exactly this rule) — outside this filter,
-            // so a null or blank member threw on every delivery and was redelivered forever. A
-            // null Properties map carries no data: the reply target's init accessor reads it back
-            // as an empty map, so a handler never sees null there.
+            // And beside the call: the reply target's members are `required` strings with the same
+            // presence-only guarantee, and the executor validates them the moment it pushes the
+            // job's context (whitespace-inclusive, exactly this rule). That is outside this filter:
+            // a null or blank member would throw there on every delivery and be redelivered
+            // forever. A null Properties map carries no data: the reply target's init accessor
+            // reads it back as an empty map, so a handler never sees null there.
             if (job.ReplyTarget is { } replyTarget
                 && (string.IsNullOrWhiteSpace(replyTarget.Name)
                     || string.IsNullOrWhiteSpace(replyTarget.Transport)
@@ -286,12 +279,12 @@ internal sealed class AsyncResponseIngress(
             AsyncResponseDiagnostics.SetReplyTarget(activity, job.ReplyTarget);
             AsyncResponseDiagnostics.SetWorker(activity, job.Call);
 
-            // Stream-written text, logged before anything has validated or authorized it: the
-            // names go through the same bounded, escaped quoting as every other persisted name,
-            // and the correlation id through the escaped excerpt (it is checked against the
-            // portable-id contract only later, by the executor). An ordinary value reads exactly
-            // as before; CR/LF or megabytes of text can no longer forge or flood the log line.
-            // Guarded: a throwing provider here failed the job before it ever ran.
+            // Stream-written text, logged before anything has validated or authorized it: the names
+            // go through the same bounded, escaped quoting as every other persisted name, and the
+            // correlation id through the escaped excerpt (it is checked against the portable-id
+            // contract only later, by the executor). An ordinary value is shown unchanged; CR/LF or
+            // megabytes of text cannot forge or flood the log line. Guarded: a provider that throws
+            // would fail the job before it ever runs.
             SafeLog.Try((Logger: _logger, Job: job), static state =>
             {
                 if (state.Logger.IsEnabled(LogLevel.Debug))
@@ -307,10 +300,10 @@ internal sealed class AsyncResponseIngress(
             // Authorize the target while the envelope is still inert data — BEFORE its propagated
             // context is restored. Both halves of this envelope are attacker-controlled to anyone
             // who can write to the worker transport: Call names the method to run, Context names
-            // the ambient identity to run it under. Restoring Context first handed a custom
-            // authorizer that consults ambient tenant/principal state the message's own answer to
-            // the question it was about to be asked. ReflectionExtensions.InvokeAsync re-checks
-            // downstream; this is the ordering, not the only gate.
+            // the ambient identity to run it under. With Context restored first, a custom
+            // authorizer that consults ambient tenant/principal state would be handed the message's
+            // own answer to the question it is being asked. ReflectionExtensions.InvokeAsync
+            // re-checks downstream; this is the ordering, not the only gate.
             try
             {
                 ReflectionExtensions.ThrowIfNotAuthorized(
@@ -321,11 +314,10 @@ internal sealed class AsyncResponseIngress(
             catch (CallbackTargetUnresolvableException)
             {
                 // Refused without dispatching: counted "rejected", like the executor's
-                // unsupported-schema refusal — and, like it, still thrown rather than
-                // acknowledged. The allowlist is per-deployment configuration another replica (or
-                // the next deploy) may accept, and an acknowledged job has no other copy; the
-                // transport's redelivery/dead-letter policy decides. Pre-fix the refusal recorded
-                // no worker outcome at all.
+                // unsupported-schema refusal — and, like it, still thrown rather than acknowledged.
+                // The allowlist is per-deployment configuration another replica (or the next
+                // deploy) may accept, and an acknowledged job has no other copy; the transport's
+                // redelivery/dead-letter policy decides.
                 AsyncResponseDiagnostics.RecordWorkerOutcome("rejected");
                 throw;
             }
@@ -338,21 +330,31 @@ internal sealed class AsyncResponseIngress(
         catch (DurableFlowInterruptedException)
         {
             // A host-stop hand-back, not a failure: the executor records it as neither failed nor
-            // an error span, and the transport leaves the delivery unsettled for redelivery.
-            // Logging it at Error here raised an alert on every rolling deploy.
+            // an error span, and the transport leaves the delivery unsettled for redelivery. Logged
+            // at Error here, it would raise an alert on every rolling deploy.
+            throw;
+        }
+        catch (DurableFlowLeaseContendedException ex) when (ex.IsHeldByOwnJob)
+        {
+            // Not a failure either: the flow that this job wakes up is still running on it. For a flow that waits long
+            // that is every few minutes, and the transport and the engine say so as well.
+            SafeLog.Try((Logger: _logger, ex.FlowId), static state => state.Logger.LogDebug(
+                "The flow {FlowId} that a worker job wakes up is still running on this very job. The transport keeps the job.",
+                state.FlowId));
             throw;
         }
         catch (Exception ex)
         {
             // Guarded so the job's own exception is what propagates: transports classify it (a
-            // lease hand-back, an oversized re-publish), and a throwing provider replaced it.
+            // lease hand-back, an oversized re-publish), and a provider that throws would replace
+            // it.
             SafeLog.Try((Logger: _logger, Error: ex), static state => state.Logger.LogError(state.Error, "Ingress worker job execution failed."));
             AsyncResponseDiagnostics.SetError(activity, ex);
 
             // Propagate: the transport dispatcher owns the retry/dead-letter decision for worker
-            // jobs (per its AckMode and MaxDeliveryAttempts). Swallowing here acknowledged failed
-            // jobs as successes, which disabled redelivery entirely and left the waiter to burn
-            // its full timeout.
+            // jobs (per its AckMode and MaxDeliveryAttempts). Swallowed here, a failed job would be
+            // acknowledged as a success: nothing would redeliver it, and the waiter would burn its
+            // full timeout.
             throw;
         }
     }
@@ -384,9 +386,10 @@ internal sealed class AsyncResponseIngress(
 
             return version is { } found && !WorkerJobEnvelopeSchema.IsReadable(found) ? found : null;
         }
-        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException)
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or ArgumentException or InvalidOperationException)
         {
-            // Not JSON, or a property name that is no valid text (an unpaired surrogate escape).
+            // Not JSON, or no valid Unicode: half a surrogate pair in the text as it is, or written as an
+            // escape in a property's name.
             return null;
         }
     }

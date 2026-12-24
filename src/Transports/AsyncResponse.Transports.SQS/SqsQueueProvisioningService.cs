@@ -98,11 +98,10 @@ internal sealed class SqsQueueProvisioningService(
             {
                 // The queue exists with different attributes (for example a redrive policy set by an
                 // earlier run against a different DLQ ARN): converge by re-applying the attributes.
-                // FifoQueue is create-only — SetQueueAttributes rejects it with InvalidAttributeName,
-                // and RetryAsync then burned every attempt on that deterministic error before
-                // aborting host startup (the FIFO dead-letter queue first, since it is created
-                // with that attribute alone) — so it is dropped from the update; the queue is
-                // already FIFO by the fact of its name.
+                // Not FifoQueue, which is create-only: SetQueueAttributes rejects it with
+                // InvalidAttributeName, and that would abort the host's startup (at the FIFO
+                // dead-letter queue, which comes first and is created with that attribute alone). The
+                // queue is already FIFO by the fact of its name.
                 var queueUrl = await client.GetQueueUrlAsync(queueName, cancellationToken).ConfigureAwait(false);
                 var updatable = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var attribute in attributes)
@@ -140,15 +139,15 @@ internal sealed class SqsQueueProvisioningService(
 
     /// <summary>
     /// Only what can still succeed is worth another attempt: throttling and 5xx
-    /// (<see cref="SqsWorkerTransport.IsTransient"/>), an endpoint that is not accepting
-    /// connections yet (LocalStack still booting), SQS's eventual consistency right after a
-    /// create or a recent delete, a client-side SDK failure that is no service answer at all
-    /// (credentials or the instance-metadata endpoint not ready yet at pod start), and the SDK's
-    /// own client-side timeout, a <see cref="TimeoutException"/> around the
-    /// <see cref="OperationCanceledException"/> matched here, with the caller's token untouched
-    /// (the caller's filter excludes our own cancellation). A
-    /// deterministic rejection — AccessDenied, InvalidAttributeValue, an invalid queue name — used
-    /// to burn all 40 attempts (minutes of backoff) inside host startup before failing it anyway.
+    /// (<see cref="SqsWorkerTransport.IsTransient"/>), an endpoint that is not accepting connections yet
+    /// (LocalStack still booting), SQS's eventual consistency right after a create or a recent delete, a
+    /// client-side SDK failure that is no service answer at all (credentials or the instance-metadata
+    /// endpoint not ready yet at pod start), and the SDK's own client-side timeouts, for an answer or
+    /// for a connection: a <see cref="TimeoutException"/>, or an
+    /// <see cref="OperationCanceledException"/> with the caller's token untouched (the caller's filter
+    /// excludes our own cancellation). A deterministic rejection (AccessDenied, InvalidAttributeValue,
+    /// an invalid queue name) fails the host's startup at once: all 40 attempts would only put that off
+    /// by minutes of backoff.
     /// </summary>
     internal static bool IsTransientProvisioningFailure(Exception exception)
     {
@@ -157,7 +156,7 @@ internal sealed class SqsQueueProvisioningService(
             if (SqsWorkerTransport.IsTransient(current)
                 || current is QueueDoesNotExistException or QueueDeletedRecentlyException
                 || current is HttpRequestException or System.Net.Sockets.SocketException or IOException
-                || current is OperationCanceledException
+                || current is OperationCanceledException or TimeoutException
                 || current is Amazon.Runtime.AmazonClientException)
             {
                 return true;

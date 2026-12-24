@@ -75,6 +75,10 @@ AsyncResponse.Transports.SQS.SqsSubscriberOptions.BackgroundQueueCapacity.get ->
 AsyncResponse.Transports.SQS.SqsSubscriberOptions.BackgroundQueueCapacity.set -> void
 AsyncResponse.Transports.SQS.SqsSubscriberOptions.BackgroundWorkerCount.get -> int
 AsyncResponse.Transports.SQS.SqsSubscriberOptions.BackgroundWorkerCount.set -> void
+AsyncResponse.Transports.SQS.SqsSubscriberOptions.MaxConcurrency.get -> int
+AsyncResponse.Transports.SQS.SqsSubscriberOptions.MaxConcurrency.set -> void
+AsyncResponse.Transports.SQS.SqsSubscriberOptions.MaxWaitingJobs.get -> int
+AsyncResponse.Transports.SQS.SqsSubscriberOptions.MaxWaitingJobs.set -> void
 AsyncResponse.Transports.SQS.SqsSubscriberOptions.OnBackgroundFailure.get -> System.Func<AsyncResponse.Transports.SQS.SqsBackgroundFailureContext!, System.Threading.Tasks.ValueTask>?
 AsyncResponse.Transports.SQS.SqsSubscriberOptions.OnBackgroundFailure.set -> void
 AsyncResponse.Transports.SQS.SqsSubscriberOptions.RedeliveryDelay.get -> System.TimeSpan?

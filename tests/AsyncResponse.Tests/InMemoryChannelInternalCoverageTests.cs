@@ -57,29 +57,30 @@ public sealed class InMemoryChannelInternalCoverageTests
         var first = CreateSubscription(channel, "dispatch");
         var second = CreateSubscription(channel, "dispatch");
         var baseType = first.GetType().BaseType!;
-        var dispatchType = typeof(Func<,,>).MakeGenericType(baseType, typeof(int), typeof(Task));
         var probe = Delegate.CreateDelegate(
-            dispatchType,
+            typeof(Func<,,>).MakeGenericType(baseType, typeof(int), typeof(Task<bool>)),
             typeof(InMemoryChannelInternalCoverageTests).GetMethod(nameof(ProbeDispatch), BindingFlags.Static | BindingFlags.NonPublic)!);
         var throwing = Delegate.CreateDelegate(
-            dispatchType,
+            typeof(Func<,,>).MakeGenericType(baseType, typeof(int), typeof(Task)),
             typeof(InMemoryChannelInternalCoverageTests).GetMethod(nameof(ThrowingDispatch), BindingFlags.Static | BindingFlags.NonPublic)!);
         var dispatchMany = typeof(InMemoryAsyncResponseChannel)
             .GetMethod("DispatchManyAsync", BindingFlags.Static | BindingFlags.NonPublic)!
             .MakeGenericMethod(typeof(int));
 
-        await (Task)dispatchMany.Invoke(null, [null, probe, 0])!;
-        await (Task)dispatchMany.Invoke(null, [Array.CreateInstance(baseType, 0), probe, 0])!;
+        Assert.True(await (Task<bool>)dispatchMany.Invoke(null, [null, probe, 0])!);
+        Assert.True(await (Task<bool>)dispatchMany.Invoke(null, [Array.CreateInstance(baseType, 0), probe, 0])!);
 
         var one = Array.CreateInstance(baseType, 1);
         one.SetValue(first, 0);
-        await (Task)dispatchMany.Invoke(null, [one, probe, 1])!;
+        Assert.True(await (Task<bool>)dispatchMany.Invoke(null, [one, probe, 1])!);
 
         var two = Array.CreateInstance(baseType, 2);
         two.SetValue(first, 0);
         two.SetValue(second, 1);
-        await (Task)dispatchMany.Invoke(null, [two, probe, 0])!;
-        await (Task)dispatchMany.Invoke(null, [two, probe, 1])!;
+        Assert.True(await (Task<bool>)dispatchMany.Invoke(null, [two, probe, 0])!);
+        Assert.True(await (Task<bool>)dispatchMany.Invoke(null, [two, probe, 1])!);
+        Assert.False(await (Task<bool>)dispatchMany.Invoke(null, [two, probe, 2])!);
+        Assert.False(await (Task<bool>)dispatchMany.Invoke(null, [two, probe, 3])!);
 
         var dispatchSerial = baseType
             .GetMethod("DispatchSerialAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -553,8 +554,13 @@ public sealed class InMemoryChannelInternalCoverageTests
     private static async ValueTask CleanupAsync(object subscription)
         => await (ValueTask)subscription.GetType().GetMethod("CleanupOnceAsync")!.Invoke(subscription, null)!;
 
-    private static Task ProbeDispatch(object _, int state)
-        => state == 0 ? Task.CompletedTask : Task.Delay(1);
+    /// <summary>Odd states take a moment; from 2 on, the signal is left to recovery.</summary>
+    private static async Task<bool> ProbeDispatch(object _, int state)
+    {
+        if (state % 2 == 1)
+            await Task.Delay(1);
+        return state < 2;
+    }
 
     private static Task ThrowingDispatch(object _, int __)
         => throw new InvalidOperationException("synchronous dispatch failure");

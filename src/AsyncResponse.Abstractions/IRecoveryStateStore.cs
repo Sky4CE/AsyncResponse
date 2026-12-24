@@ -22,7 +22,8 @@ public interface IRecoveryStateStore
     /// Loads every live recovery registration for <paramref name="correlationId"/>. The answer is
     /// all of them or none: the lost-subscriber dispatcher consumes what it returns and lets the
     /// response be acknowledged, so a registration left out is a registration whose response is
-    /// gone.
+    /// gone. That includes one which an earlier lookup returned: the dispatcher looks twice, and takes
+    /// a registration that is missing the second time for one whose wait has ended.
     /// </summary>
     /// <exception cref="RecoveryStateUnreadableException">
     /// A live registration for <paramref name="correlationId"/> — even one beside readable

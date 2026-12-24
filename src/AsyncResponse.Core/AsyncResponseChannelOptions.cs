@@ -47,8 +47,8 @@ public abstract class AsyncResponseChannelOptions
     /// <summary>
     /// Upper bound for persisted-TTL knobs (10 years): far beyond any practical retention, small
     /// enough that the "now + TTL" expiry stamp every store computes can never overflow
-    /// <see cref="DateTime"/>/<see cref="DateTimeOffset"/> arithmetic — a
-    /// <see cref="TimeSpan.MaxValue"/> expiry used to pass validation and then throw
+    /// <see cref="DateTime"/>/<see cref="DateTimeOffset"/> arithmetic. Unbounded, a
+    /// <see cref="TimeSpan.MaxValue"/> expiry would pass validation and throw
     /// <see cref="ArgumentOutOfRangeException"/> at the first recovery-state save.
     /// </summary>
     internal static readonly TimeSpan MaxPersistenceTtl = TimeSpan.FromDays(3650);
@@ -74,7 +74,7 @@ public abstract class AsyncResponseChannelOptions
     /// The id is quoted back through <see cref="DiagnosticText.EscapedExcerpt"/>, never raw: the
     /// rejection is logged at Error and copied onto the activity status, and the two rejections that
     /// quote the id are the two whose offending unit — a CR/LF, an unpaired surrogate — may sit
-    /// inside the quoted 40 units. Quoted raw, the inbound id wrote its own log lines.
+    /// inside the quoted 40 units. Quoted raw, an inbound id could write log lines of its own.
     /// </para>
     /// <para>
     /// The rules kept in <see cref="PortableText"/> are the ones this contract genuinely SHARES

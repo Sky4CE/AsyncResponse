@@ -15,10 +15,19 @@
 #
 # Every package but AsyncResponse.Abstractions needs a sibling in EACH of its target-framework groups.
 #
-# Usage: verify-package-dependencies.sh <directory-with-nupkg-files>
+# The packages also have to be complete: one for each project under src, and each of them built for every
+# framework that src/Directory.Build.props names. What gets packed is listed by hand, in AsyncResponse.slnx. A
+# provider that is missing there stays at its old version on the feed, and its exact pin on the old Core then
+# keeps every application that uses it from updating any package.
+#
+# And every package has to name the commit it was built from: before a release is pushed,
+# scripts/check-published-versions.sh compares it with what nuget.org already has.
+#
+# Usage: verify-package-dependencies.sh <directory-with-nupkg-files> [<directory-with-the-projects>]
 set -euo pipefail
 
 directory=${1:-./artifacts}
+source_directory=${2:-$(dirname "${BASH_SOURCE[0]}")/../src}
 
 if [ ! -d "$directory" ]; then
     echo "verify-package-dependencies: '$directory' is not a directory" >&2
@@ -33,8 +42,21 @@ if [ ${#packages[@]} -eq 0 ]; then
     exit 2
 fi
 
+projects=$(cd "$source_directory" && find . -name '*.csproj' -not -path '*/bin/*' -not -path '*/obj/*' -exec basename {} .csproj \; | sort)
+if [ -z "$projects" ]; then
+    echo "verify-package-dependencies: no projects under '$source_directory'" >&2
+    exit 2
+fi
+
+frameworks=$(sed -n 's/.*<TargetFrameworks>\(.*\)<\/TargetFrameworks>.*/\1/p' "$source_directory/Directory.Build.props" | tr ';' ' ')
+if [ -z "$frameworks" ]; then
+    echo "verify-package-dependencies: '$source_directory/Directory.Build.props' names no TargetFrameworks" >&2
+    exit 2
+fi
+
 failures=0
 checked=0
+packed=""
 fail() {
     echo "FAIL $name: $1" >&2
     failures=$((failures + 1))
@@ -64,16 +86,26 @@ for package in "${packages[@]}"; do
         continue
     fi
 
+    packed+="$id"$'\n'
+    if ! grep -qxF "$id" <<< "$projects"; then
+        fail "is no project under src"
+    fi
+
     # One XML element per line. A <group> holds the dependencies of one target framework, and an empty
     # one is written as <group ... />.
     groups=0
+    commit=""
+    built_for=" "
     framework=""
     siblings=0
     while IFS= read -r element; do
         case "$element" in
+            *"<repository "*)
+                commit=$(attribute "$element" commit) ;;
             *"<group "*)
                 groups=$((groups + 1))
                 framework=$(attribute "$element" targetFramework)
+                built_for+="$framework "
                 siblings=0
                 case "$element" in *"/>") end_group ;; esac ;;
             *"</group>"*)
@@ -97,11 +129,24 @@ for package in "${packages[@]}"; do
         esac
     done < <(printf '%s' "$nuspec" | sed 's/>/>\'$'\n''/g')
     [ "$groups" -gt 0 ] || end_group
+    [[ "$commit" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || fail "does not name the commit it was built from (<repository commit=...>), which a release needs"
+    for framework in $frameworks; do
+        [[ "$built_for" == *" $framework "* ]] || fail "is not built for $framework, as src/Directory.Build.props asks of every package"
+    done
 done
 
+while IFS= read -r name; do
+    count=$(grep -cxF "$name" <<< "$packed" || true)
+    if [ "$count" -eq 0 ]; then
+        fail "is a project under src and was not packed; is it listed in AsyncResponse.slnx?"
+    elif [ "$count" -gt 1 ]; then
+        fail "was packed $count times; the directory holds packages of another version as well"
+    fi
+done <<< "$projects"
+
 if [ "$failures" -gt 0 ]; then
-    echo "verify-package-dependencies: $failures problem(s) with sibling dependencies" >&2
+    echo "verify-package-dependencies: $failures problem(s) with the packages" >&2
     exit 1
 fi
 
-echo "verify-package-dependencies: ${#packages[@]} package(s), $checked sibling dependency/dependencies, each pinned to its package's own version"
+echo "verify-package-dependencies: ${#packages[@]} package(s), $checked sibling dependency/dependencies, each pinned to its package's own version; one package for each project under src, each built for $frameworks"

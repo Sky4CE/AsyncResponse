@@ -163,8 +163,8 @@ public sealed class Round68FlowStoreTests
         Assert.Equal(21015, surfaced.SubStatusCode);
         Assert.InRange(
             leaderless.Clock.Elapsed,
-            CosmosFlowStateStore.MissingPrimaryRetryBudget,
-            CosmosFlowStateStore.MissingPrimaryRetryBudget + TimeSpan.FromSeconds(2));
+            CosmosFlowStateStore.RefusalRetryBudget,
+            CosmosFlowStateStore.RefusalRetryBudget + TimeSpan.FromSeconds(2));
 
         using var unavailable = new CosmosHarness { Answer = _ => Unavailable(subStatus: 20003) };
         await Assert.ThrowsAsync<CosmosException>(() => CallAsync(unavailable, CosmosCall.Checkpoint).WaitAsync(HangGuard));

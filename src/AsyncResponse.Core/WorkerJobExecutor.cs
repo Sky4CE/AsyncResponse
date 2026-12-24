@@ -55,9 +55,9 @@ internal sealed class WorkerJobExecutor(
 
         // Every job starts unmarked. The skew marker is an AsyncLocal like WorkerJobScope's, and
         // the in-memory transport runs a job under its ENQUEUER's captured execution context: a
-        // follow-up published by a job the stall guard released early inherited the unconsumed
-        // marker, and a durable timer replayed in that lineage spent the one-shot proof that
-        // belonged to the job that earned it (waiting in process, or failing on the timer ceiling).
+        // follow-up published by a job the stall guard released early would inherit the unconsumed
+        // marker, and a durable timer replayed in that lineage would spend the one-shot proof that
+        // belongs to the job that earned it (waiting in process, or failing on the timer ceiling).
         using var unmarked = WorkerJobSkewScope.EnterUnmarked();
 
         // Armed only on the skew-proven early-execution path below; disposed with the invocation.
@@ -98,7 +98,7 @@ internal sealed class WorkerJobExecutor(
             && AsyncResponseChannelOptions.CorrelationIdNotPortable(job.CorrelationId) is { } rejection)
         {
             // Decided first, logged second, through SafeLog: a logging provider that throws (MEL
-            // rethrows a provider's failure) turned this documented drop into the very poison
+            // rethrows a provider's failure) would turn this documented drop into the very poison
             // message it exists to prevent.
             AsyncResponseDiagnostics.RecordWorkerOutcome("rejected");
             SafeLog.Try((Logger: _logger, Rejection: rejection), static state => state.Logger.LogError(
@@ -182,18 +182,20 @@ internal sealed class WorkerJobExecutor(
                     // The next hop is a COPY carrying the new stall counters; the delivered
                     // envelope is never modified. The transport still owns it and may retry it as
                     // is — the in-memory ladder does when this publish throws (delayed capacity
-                    // exhausted, host draining) — and counters stamped on it made each retry, 100
-                    // ms later, read as a hop that made no progress: two retries "proved" clock
-                    // skew and ran the job early, a durable timer spending the forced-early marker
-                    // on it (and failing terminally when more than the timer ceiling was left).
+                    // exhausted, host draining). Counters stamped on it would make each retry,
+                    // 100 ms later, read as a hop that made no progress: two retries would "prove"
+                    // clock skew and run the job early, and a durable timer would spend the
+                    // forced-early marker on it (and fail terminally when more than the timer
+                    // ceiling is left).
                     var next = DurableFlowExecutor.CopyForRedelay(job, notBeforeUtc);
                     next.LastRedelayRemaining = remaining;
                     next.RedelayStallCount = stallCount;
                     var hop = remaining <= delayedTransport.MaxPublishDelay ? remaining : delayedTransport.MaxPublishDelay;
 
-                    // Recorded once the hop is out, as exactly one outcome per delivery: counted
-                    // before the publish, a hop the transport rejected read as "redelayed" — and
-                    // each retry of the delivery as one more — while no attempt ever read "failed".
+                    // Recorded once the hop is out, as exactly one outcome per delivery. Counted
+                    // before the publish, a hop the transport rejects would read as "redelayed" —
+                    // and each retry of the delivery as one more — while no attempt ever reads
+                    // "failed".
                     try
                     {
                         await delayedTransport.PublishAsync(next, hop).ConfigureAwait(false);
@@ -266,8 +268,8 @@ internal sealed class WorkerJobExecutor(
             }
 
             // Recorded first, logged second, through SafeLog: the job has run, and a logging
-            // provider that threw here (MEL rethrows a provider's failure) landed in the catch
-            // below — a "failed" outcome, and a redelivery that ran the job's side effects again.
+            // provider that throws here (MEL rethrows a provider's failure) would land in the catch
+            // below — a "failed" outcome, and a redelivery that runs the job's side effects again.
             AsyncResponseDiagnostics.RecordWorkerOutcome("executed");
             SafeLog.Try((Logger: _logger, job.Call), static state =>
             {
@@ -275,10 +277,11 @@ internal sealed class WorkerJobExecutor(
                     state.Logger.LogDebug("Executed worker job {Target}.{Method} successfully.", state.Call.ServiceInterfaceFullName, state.Call.MethodName);
             });
         }
-        // A DurableFlowInterruptedException passes through unrecorded: it is the flow engine
-        // handing the delivery back at host stop — a cancellation by contract, never a job
-        // failure — and each transport settles it as "not executed".
-        catch (Exception ex) when (ex is not DurableFlowInterruptedException)
+        // Two exceptions of the flow engine pass through unrecorded, because nothing has failed and the job is not
+        // done either. It hands the delivery back at a host stop, and each transport settles that as "not executed".
+        // Or the job is a wake-up whose flow is still running on this very job; the transport keeps it, and the
+        // engine has counted it (asyncresponse.flow.own_job_redeliveries).
+        catch (Exception ex) when (ex is not (DurableFlowInterruptedException or DurableFlowLeaseContendedException { IsHeldByOwnJob: true }))
         {
             AsyncResponseDiagnostics.SetError(activity, ex);
             AsyncResponseDiagnostics.RecordWorkerOutcome("failed");
@@ -294,9 +297,9 @@ internal sealed class WorkerJobExecutor(
     /// <see cref="WorkerJobEnvelope.NotBeforeUtc"/> as a UTC instant. The value is wire data, and
     /// System.Text.Json reads a timestamp carrying an offset (<c>+00:00</c>, what most non-.NET
     /// producers write) as LOCAL time, while <see cref="DateTime"/> subtraction ignores
-    /// <see cref="DateTime.Kind"/>: compared raw, the due time moved by the host's UTC offset — a
-    /// job re-delayed hours too long east of Greenwich and run early west of it. An unspecified
-    /// kind is taken as UTC, which is what the property promises.
+    /// <see cref="DateTime.Kind"/>. Compared raw, the due time would move by the host's UTC offset:
+    /// a job would be re-delayed hours too long east of Greenwich and run early west of it. An
+    /// unspecified kind is taken as UTC, which is what the property promises.
     /// </summary>
     internal static DateTime AsUtc(DateTime value) => value.Kind switch
     {

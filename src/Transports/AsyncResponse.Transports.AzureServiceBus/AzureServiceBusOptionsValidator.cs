@@ -12,8 +12,8 @@ internal static class AzureServiceBusOptionsValidator
         Required(options.CorrelationIdProperty, nameof(options.CorrelationIdProperty));
         Required(options.DefaultReplyTargetName, nameof(options.DefaultReplyTargetName));
 
-        // Service Bus entity names are case-insensitive: "Jobs" and "jobs" are ONE queue, so an
-        // ordinal comparison let both subscribers read the same entity.
+        // Service Bus entity names are case-insensitive: "Jobs" and "jobs" are ONE queue, and
+        // an ordinal comparison would let both subscribers read the same entity.
         if (StringComparer.OrdinalIgnoreCase.Equals(options.WorkerQueue, options.ResponseQueue))
         {
             throw new InvalidOperationException(
@@ -50,6 +50,10 @@ internal static class AzureServiceBusOptionsValidator
             ? $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.WorkerSubscriber)}"
             : $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.ResponseSubscriber)}";
 
+        if (subscriberOptions.MaxConcurrency < 1)
+            throw new InvalidOperationException($"{optionPath}.{nameof(AzureServiceBusSubscriberOptions.MaxConcurrency)} must be at least 1.");
+        if (subscriberOptions.MaxWaitingJobs < 0)
+            throw new InvalidOperationException($"{optionPath}.{nameof(AzureServiceBusSubscriberOptions.MaxWaitingJobs)} cannot be negative.");
         if (subscriberOptions.MaxDeliveryAttempts < 0)
             throw new InvalidOperationException($"{optionPath}.{nameof(AzureServiceBusSubscriberOptions.MaxDeliveryAttempts)} cannot be negative.");
         if (subscriberOptions.PrefetchCount < 0)
@@ -71,7 +75,7 @@ internal static class AzureServiceBusOptionsValidator
 
             // The first renewal fires one full interval after the receive, and no Service Bus lock
             // lasts longer than LockDuration's 5-minute maximum — so an interval at or above it can
-            // never beat lock expiry on ANY entity, and every slow batch would redeliver.
+            // never beat lock expiry on ANY entity, and every slow job would redeliver.
             if (lockRenewalInterval >= MaxLockDuration)
             {
                 throw new InvalidOperationException(
@@ -83,16 +87,13 @@ internal static class AzureServiceBusOptionsValidator
         switch (subscriberOptions.AckMode)
         {
             case AzureServiceBusAckMode.AckAfterHandlerCompletes:
-                // ShutdownTimeout is spent at shutdown even without a background drain (SQS
-                // parity, and what this option's own XML doc and transport-semantics.md promise
-                // is validated): settling the message in hand and then the lock-renewal join on its
-                // batch (the hand-back of the unstarted messages overlaps it) share one; abandoning
-                // the messages that wait for their retry and then the receiver close share another.
-                // They run SEQUENTIALLY on the stop path, so with renewal on the budget must fit
-                // two; with renewal off all of them share one. Returning here without summing
-                // anything let a raised ShutdownTimeout overrun the host's stop budget,
-                // force-terminating mid-close and redelivering handled-but-uncompleted messages
-                // whose locks then lapsed.
+                // ShutdownTimeout is spent at shutdown even without a background drain: settling
+                // what is in hand, joining the lock renewals and handing back what never started
+                // share one; abandoning the messages that wait for their retry and then the
+                // receiver close share another. They run SEQUENTIALLY on the stop path, so with
+                // renewal on the budget must fit two; with renewal off all of them share one. A stop
+                // that overruns the host's budget is ended in the middle: messages that were handled
+                // and not completed yet are then delivered again.
                 if (subscriberOptions.LockRenewalInterval is not null)
                 {
                     ShutdownBudgetValidator.Validate(
@@ -136,10 +137,11 @@ internal static class AzureServiceBusOptionsValidator
                 // fit the host budget.
                 // The worker and response subscribers are two hosted services that the host stops
                 // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK both stop
-                // paths are summed (Kafka/RabbitMQ parity): each validated alone let the second
-                // subscriber's drain be cut off with already-completed messages still queued, which
-                // Service Bus cannot redeliver. An ack-after-handler sibling is not added: with it,
-                // one early-ACK role at the documented defaults would already fail startup.
+                // paths are summed (Kafka/RabbitMQ parity). Each validated alone, the second
+                // subscriber's drain could be cut off with already-completed messages still queued,
+                // which Service Bus cannot redeliver. An ack-after-handler sibling is not added:
+                // with it, one early-ACK role at the documented defaults would already fail
+                // startup.
                 var shutdownPath = $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.ShutdownTimeout)}";
                 var (other, otherPath) = role is AzureServiceBusSubscriberRole.Worker
                     ? (transportOptions.ResponseSubscriber, $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(AzureServiceBusAsyncResponseOptions.ResponseSubscriber)}")

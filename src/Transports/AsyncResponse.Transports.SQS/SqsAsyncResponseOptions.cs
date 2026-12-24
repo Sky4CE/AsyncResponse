@@ -50,7 +50,7 @@ public sealed class SqsAsyncResponseOptions
     public string ResponseQueue { get; set; } = "asyncresponse-response";
 
     /// <summary>Response queue handling options.</summary>
-    public SqsSubscriberOptions ResponseSubscriber { get; } = new();
+    public SqsSubscriberOptions ResponseSubscriber { get; } = new() { MaxConcurrency = 16 };
 
     /// <summary>The logical reply target name used by <c>WithReplyTarget()</c>. Default: <c>default</c>.</summary>
     public string DefaultReplyTargetName { get; set; } = "default";
@@ -88,16 +88,14 @@ public sealed class SqsAsyncResponseOptions
     /// Maximum messages requested from SQS in one <c>ReceiveMessage</c> call (in
     /// <see cref="SqsAckMode.AckAfterEnqueue"/> still capped by the background queue's free
     /// capacity). SQS allows 1–10; default: <c>10</c>. The worker subscriber in
-    /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/> receives one message at a time: it runs
-    /// handlers serially, and SQS counts every received message toward the redrive policy — and
-    /// starts its visibility clock — whether or not its handler ever starts. The response
-    /// subscriber keeps the batch in both modes, although its handler is not always short: a
-    /// response whose waiter is gone runs that correlation's recovery callbacks inline, retries
-    /// included, so slow or failing callbacks can outlast the visibility of the batch-mates queued
-    /// behind them, which a peer then receives (and counts) as well. Where callbacks can be slow,
-    /// set <see cref="SqsSubscriberOptions.VisibilityTimeout"/> and
+    /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/> receives one message at a time: SQS counts
+    /// every received message toward the redrive policy — and starts its visibility clock — whether or
+    /// not its handler ever starts. The response subscriber asks there for no more than it has free places
+    /// (<see cref="SqsSubscriberOptions.MaxConcurrency"/>). A response whose waiter is gone runs that
+    /// correlation's recovery callbacks, retries included. Where they can be slow, set
+    /// <see cref="SqsSubscriberOptions.VisibilityTimeout"/> and
     /// <see cref="SqsSubscriberOptions.VisibilityRenewalInterval"/> on
-    /// <see cref="ResponseSubscriber"/>.
+    /// <see cref="ResponseSubscriber"/>, or the visibility lapses under one and a peer runs it as well.
     /// </summary>
     public int MaxMessagesPerReceive { get; set; } = 10;
 
@@ -161,14 +159,13 @@ public sealed class SqsAsyncResponseOptions
     public TimeSpan SubscriberRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Bounds the subscriber's settlement steps that can stall against a degraded endpoint: the
-    /// visibility-renewal task join after each batch (including the final batch while a hosted
-    /// subscriber stops); handing a batch's never-started messages back (visibility released to
-    /// zero), which runs alongside that join — and on the renewal-free path too, so it is spent at
-    /// stop with renewal off as well; and a failed message's retry-delay update waiting out a
-    /// renewal still in flight. Once the subscriber is stopping, settling the message in hand (its
-    /// delete, or its retry delay) is bounded as well and shares one <c>ShutdownTimeout</c> with the
-    /// hand-back. Each completes in milliseconds when healthy; a call that does not is left running
+    /// Bounds the subscriber's settlement steps that can stall against a degraded endpoint: joining the
+    /// visibility renewal of a message that has ended; making a message visible again that never
+    /// started, which runs alongside that join, and with renewal off as well; and a failed message's
+    /// retry-delay update waiting out a renewal still in flight. Once the subscriber is stopping,
+    /// settling what was in hand (its deletes, or its retry delays) is bounded as well, and all of it
+    /// shares one <c>ShutdownTimeout</c>, counted from the return of the last handler. Each completes in
+    /// milliseconds when healthy; a call that does not is left running
     /// and no longer waited for, so keep this short — at shutdown one <c>ShutdownTimeout</c> counts
     /// against the host's budget in either ack mode (see <see cref="HostShutdownTimeout"/>).
     /// Default: <c>5s</c>.

@@ -21,16 +21,17 @@ namespace AsyncResponse.Transports;
 // Because the aliases resolve to concrete sealed types at compile time, delivery calls stay
 // direct — no interface dispatch on the per-message path. The derived dispatcher supplies only what
 // differs between providers: three display strings — the provider name rendered into log messages,
-// the queue-item noun ("row"/"document"), and the lowercase telemetry tag — and the driver's
-// transient-fault classifier, which decides whether a failed settlement is retried
-// (IsTransientSettlementFault).
+// the queue-item noun ("row"/"document"), and the lowercase telemetry tag — how long the last
+// settlement may take at a stop, and the driver's transient-fault classifier, which decides whether a
+// failed settlement is retried (IsTransientSettlementFault).
 
 /// <summary>
 /// Applies acknowledgement, redelivery, and dead-letter policy to database transport deliveries:
-/// ack-after-handler with fenced lease renewal, opt-in early ACK behind a bounded in-process
-/// queue with drain-on-dispose, attempt-capped dead-lettering, and the consumer receive span.
-/// Derived dispatchers supply the provider display name, queue-item noun, telemetry tag, and the
-/// driver's transient-fault classifier.
+/// ack-after-handler with fenced lease renewal and as many deliveries at once as the subscriber has
+/// places, opt-in early ACK behind a bounded in-process queue with drain-on-dispose, attempt-capped
+/// dead-lettering, and the consumer receive span. Derived dispatchers supply the provider display name,
+/// queue-item noun, telemetry tag, the stop's limit for a settlement, and the driver's transient-fault
+/// classifier.
 /// </summary>
 internal abstract class DbMessageDispatcherBase : IAsyncDisposable
 {
@@ -47,6 +48,23 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     private readonly string _ackModeTagName;
     private readonly TimeProvider _timeProvider;
     private readonly CancellationToken _hostStopping;
+    private readonly DeliverySlots _slots;
+
+    // What a settlement gets in all, counted from its first try, once the subscriber or the host is stopping.
+    private readonly TimeSpan _settlementStopBudget;
+
+    // Each delivery in hand has a heartbeat of its own, and in an outage they all fail together.
+    private readonly Throttle _renewalWarnings = new(TimeSpan.FromSeconds(10));
+
+    // What this subscriber has in hand, each from its claim to the end of its settlement. Also the lock of their
+    // state, and of the two below.
+    private readonly HashSet<Hold> _holds = [];
+
+    // Those whose run has begun to wait and whose row does not say so yet.
+    private readonly HashSet<Hold> _toTakeOut = [];
+
+    // Whether the last claim had to leave rows out (see RowsInDoubt).
+    private bool _someInDoubt;
 
     private readonly Channel<DbTransportDelivery>? _backgroundQueue;
     private readonly Task[]? _backgroundWorkers;
@@ -67,6 +85,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         string providerName,
         string unitNoun,
         string telemetryName,
+        TimeSpan settlementStopTimeout,
         TimeProvider? timeProvider = null,
         CancellationToken hostStopping = default)
     {
@@ -83,15 +102,27 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         _transportTag = telemetryName;
         _roleTagName = $"asyncresponse.{telemetryName}.role";
         _ackModeTagName = $"asyncresponse.{telemetryName}.ack_mode";
+        _settlementStopBudget = DbSettlementLimits.AtStop(options.LockTimeout, settlementStopTimeout);
 
-        // Clocks the lease-renewal beat and the parked claim's lease age (a test seam; the system
-        // clock when omitted).
+        // Clocks the lease-renewal beat, the age of a waiting claim's lease and the settlements (a test
+        // seam; the system clock when omitted).
         _timeProvider = timeProvider ?? TimeProvider.System;
 
         // A worker subscriber's WorkerIntakeGate.HostStopping: once it fires, a delivery is handed
         // back instead of started or early-ACKed. It never fires for a response subscriber (host
         // stop does not interrupt waiters) or without a registered host lifetime.
         _hostStopping = hostStopping;
+
+        // Under early ACK the background workers run the handlers, and the claim loop hands them one delivery at a
+        // time. Only jobs wait without a place: a response has nothing to give one away for. Nobody is told of a
+        // limit of zero, which would be reached with every wait.
+        _slots = (subscriberOptions.AckMode, role) switch
+        {
+            (DbAckMode.AckAfterEnqueue, _) => new DeliverySlots(places: 1, waitingLimit: 0),
+            (_, DbSubscriberRole.Worker) => new DeliverySlots(
+                subscriberOptions.MaxConcurrency, subscriberOptions.MaxWaitingJobs, subscriberOptions.MaxWaitingJobs > 0 ? LogWaitingLimit : null),
+            _ => new DeliverySlots(subscriberOptions.MaxConcurrency, waitingLimit: 0)
+        };
 
         if (subscriberOptions.AckMode is DbAckMode.AckAfterEnqueue)
         {
@@ -108,16 +139,136 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
     }
 
-    /// <summary>Handles one claimed queue item.</summary>
-    public async Task HandleAsync(DbTransportDelivery delivery, CancellationToken cancellationToken)
+    /// <summary>
+    /// Completes when the next queue item may be claimed, or when <paramref name="stopping"/> trips. Throws what a
+    /// delivery that nobody waited for has ended with (see <see cref="DeliverySlots.WaitForRoomAsync"/>).
+    /// </summary>
+    public Task WaitForRoomAsync(CancellationToken stopping) => _slots.WaitForRoomAsync(stopping);
+
+    /// <summary>
+    /// Works on one claimed queue item, beside the others this subscriber has in hand, and completes when the next
+    /// one may be claimed.
+    /// </summary>
+    /// <param name="delivery">The claimed queue item.</param>
+    /// <param name="keyOf">
+    /// Gives the correlation id of a response, and <c>null</c> for a job. Items with the same one are worked on in
+    /// the order in which they were claimed.
+    /// </param>
+    /// <param name="stopping">The subscriber's stop.</param>
+    public Task DispatchAsync(DbTransportDelivery delivery, Func<DbTransportDelivery, string?> keyOf, CancellationToken stopping)
     {
+        DatabaseAnswers();
+        var hold = Take(delivery);
+        return _slots.RunAsync(() => HandleAsync(hold, stopping), KeyOf(delivery, keyOf), stopping);
+    }
+
+    /// <summary>
+    /// The rows in hand that the next claim has to leave alone, or <c>null</c>, as usual, for none. Their leases may be
+    /// over, because no renewal has got through for half of one, as after an outage. They are still this subscriber's:
+    /// their jobs run or wait here, or have ended and are about to be settled. A row whose renewal has found that a peer
+    /// has had it in between is not among them. It may be claimed like any other.
+    /// </summary>
+    public IReadOnlyCollection<Guid>? RowsInDoubt()
+    {
+        var now = _timeProvider.GetTimestamp();
+        List<Guid>? rows = null;
+        lock (_holds)
+        {
+            foreach (var hold in _holds)
+            {
+                if (!hold.IsLost && _timeProvider.GetElapsedTime(hold.LeaseStart, now) >= _options.LockTimeout / 2)
+                    (rows ??= []).Add(hold.Delivery.Id);
+            }
+
+            _someInDoubt = rows is not null;
+        }
+
+        return rows;
+    }
+
+    /// <summary>
+    /// To be told when a claim has got through. After an outage it is often the first statement that does, while the
+    /// renewals still wait out the pauses between their tries.
+    /// </summary>
+    public void DatabaseAnswers()
+    {
+        lock (_holds)
+        {
+            if (_someInDoubt)
+                RenewWhatFails();
+            _someInDoubt = false;
+        }
+    }
+
+    /// <summary>
+    /// Sends the renewals that wait for their next try, before a peer claims their rows. Once for each: one that fails
+    /// again keeps to its pauses.
+    /// </summary>
+    private void RenewWhatFails()
+    {
+        foreach (var hold in _holds)
+            hold.RenewIfFailing();
+    }
+
+    private string? KeyOf(DbTransportDelivery delivery, Func<DbTransportDelivery, string?> keyOf)
+    {
+        // Under early ACK the background workers run side by side anyway, and read the id when they need it.
+        if (_backgroundQueue is not null)
+            return null;
+
+        try
+        {
+            return keyOf(delivery);
+        }
+        catch (Exception)
+        {
+            // The handler asks again, and the failure is this delivery's. Thrown here it would end the claim loop
+            // and leave the item claimed.
+            return null;
+        }
+    }
+
+    private void LogWaitingLimit(int limit)
+        => SafeLog.Try((Self: this, Limit: limit), static s => s.Self._logger.LogWarning(
+            "{Limit} durable flows wait in this process without holding up the {Provider} worker queue, which is all that WorkerSubscriber.MaxWaitingJobs allows. " +
+            "The next one that waits holds up the jobs behind it until another one goes on. Raise MaxWaitingJobs or add replicas.",
+            s.Limit,
+            s.Self._providerName));
+
+    /// <summary>Handles one claimed queue item.</summary>
+    public Task HandleAsync(DbTransportDelivery delivery, CancellationToken cancellationToken) => HandleAsync(Take(delivery), cancellationToken);
+
+    private Hold Take(DbTransportDelivery delivery)
+    {
+        var hold = new Hold(this, delivery);
+        lock (_holds)
+            _holds.Add(hold);
+        return hold;
+    }
+
+    private async Task HandleAsync(Hold hold, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await HandleHeldAsync(hold, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_holds)
+                _holds.Remove(hold);
+        }
+    }
+
+    private async Task HandleHeldAsync(Hold hold, CancellationToken cancellationToken)
+    {
+        var delivery = hold.Delivery;
+
         // Worker intake stops at host stop (WorkerIntakeGate). The subscriber loop claims nothing
         // once ApplicationStopping has fired, but a claim already in flight at that moment still
         // lands here: hand it straight back — released for immediate redelivery, neither started
         // nor early-ACKed — so a live replica runs it, instead of this host running it up to its
         // first flow wait and handing it back there (a lock held until the lease lapses, or under
-        // early ACK a wake-up already settled and turned into a dead-letter copy). The claim's
-        // attempt is spent either way.
+        // early ACK a wake-up already settled and turned into a dead-letter copy).
         if (_hostStopping.IsCancellationRequested)
         {
             await NakWhileStoppingAsync(delivery, TimeSpan.Zero).ConfigureAwait(false);
@@ -130,9 +281,8 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         // while the DB is unreachable at settlement) never reaches it. The claim already stamped
         // attempts+1, so the row comes back at attempts cap+1, cap+2, ... and would be executed
         // again every time: redelivered forever, killing each replica in turn, and never
-        // dead-lettered — the opposite of what MaxDeliveryAttempts documents. Settlement uses
-        // CancellationToken.None for the usual reason: burying a poison row must not be abandoned
-        // half-done by a shutdown. Mirrors the Redis dispatcher's AlreadyExceededDeliveryAttempts.
+        // dead-lettered — the opposite of what MaxDeliveryAttempts documents. Mirrors the Redis
+        // dispatcher's AlreadyExceededDeliveryAttempts.
         var cap = _subscriberOptions.MaxDeliveryAttempts;
         if (cap > 0 && delivery.Attempt > cap)
         {
@@ -165,14 +315,14 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 }
             });
 
-            var buried = await DeadLetterSwallowingFailureAsync(
+            var buried = await BuryAsync(
                     delivery,
                     new InvalidOperationException(
                         $"Message exceeded {cap} delivery attempts without settling (attempt {delivery.Attempt})."),
-                    deleteOriginal: true)
+                    cancellationToken)
                 .ConfigureAwait(false);
 
-            if (!buried)
+            if (buried is false)
             {
                 SafeLog.Try((Self: this, Delivery: delivery), static s => s.Self._logger.LogWarning(
                     "{Provider} dead-letter publish failed for over-cap message on queue {Queue} ({Role}); releasing for retry.",
@@ -187,36 +337,35 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
 
         if (_subscriberOptions.AckMode is DbAckMode.AckAfterEnqueue)
         {
-            await HandleEarlyAckAsync(delivery, cancellationToken).ConfigureAwait(false);
+            await HandleEarlyAckAsync(hold, cancellationToken).ConfigureAwait(false);
             return;
         }
 
+        // From here on a fenced heartbeat extends the claim's lease every LockTimeout/3: while the delivery waits
+        // for its turn, and while its handler runs. It is armed before any user code, because a handler can use up
+        // the whole lease on this thread before its first await, and only a beat that is armed already, firing on
+        // another thread, renews under it. And it does not end with the subscriber's stop: the handler takes no token
+        // and goes on through the host's stop budget, and a lease that ended under it would give its job to a peer.
+        var turn = DeliverySlot.TakeTurnAsync();
+        if (_role is DbSubscriberRole.Worker && DeliverySlot.Current is { } slot)
+        {
+            slot.BeginsToWait = hold.BeginToWait;
+            slot.BeforeGoingOn = hold.GoOnAsync;
+        }
+
+        var started = false;
         try
         {
-            // While the handler runs, a fenced heartbeat keeps extending the claim's lease at
-            // LockTimeout/3 cadence so a slow handler does not let the lock lapse and a competing
-            // subscriber re-claim (and duplicate-process) the queue item. The heartbeat MUST be
-            // armed before any user code runs: a handler can burn its lease entirely
-            // synchronously (CPU work or blocking I/O before its first await), and only an
-            // already-armed beat — firing on a timer thread — renews under a blocked handler
-            // thread. Teardown is exception-free (SuppressThrowing beat), so the always-armed
-            // loop costs allocations per delivery, not a thrown TaskCanceledException.
-            //
-            // The source is NOT linked to the subscriber's stopping token (SQS/NATS parity): the
-            // handler takes no token and keeps running through the host's stop budget — longer if
-            // the operator raised HostOptions.ShutdownTimeout to let long jobs finish — so a beat
-            // that stopped with the subscriber let locked_until pass under a live handler, a peer
-            // (a new replica in a rolling deploy) claimed the row and ran it concurrently, and the
-            // original's fenced ack silently no-opped. The beat ends only when the handler does.
-            using var renewalCancellation = new CancellationTokenSource();
-            var renewalTask = RenewLeaseLoopAsync(delivery, renewalCancellation.Token);
+            var renewalTask = RenewLeaseLoopAsync(hold);
             try
             {
-                await ExecuteHandlerAsync(delivery, cancellationToken).ConfigureAwait(false);
+                started = await MayStartAsync(turn, hold, cancellationToken).ConfigureAwait(false);
+                if (started)
+                    await ExecuteHandlerAsync(delivery, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
-                renewalCancellation.Cancel();
+                hold.End();
                 ObserveRenewal(renewalTask);
             }
         }
@@ -232,12 +381,12 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             // The flow engine's "host is stopping, hand this delivery back" signal — the same
             // shutdown as above, but it arrives BEFORE this subscriber's own token is cancelled:
             // ApplicationStopping fires ahead of every hosted service's StopAsync, and the worker
-            // subscriber, registered first, is stopped last. Treated as a handler failure it logged
-            // "failed on attempt N", marked the receive span as an error, NAKed — and at the cap
-            // buried the flow's wake-up with a "Host is stopping" reason. Leave the claim unsettled
-            // exactly like the stop path (the heartbeat ends with the handler, so the lease lapses
-            // and the row is redelivered after the restart), and RETURN rather than rethrow: with
-            // a live token, a rethrow reads to the supervisor as a subscriber fault.
+            // subscriber, registered first, is stopped last. It is not a handler failure: treated
+            // as one it would be logged and traced as an error and NAKed, and at the cap the flow's
+            // wake-up would be buried. Leave the claim unsettled exactly like the stop path (the
+            // heartbeat ends with the handler, so the lease lapses and the row is redelivered after
+            // the restart), and RETURN rather than rethrow: with a live token, a rethrow reads to
+            // the supervisor as a subscriber fault.
             SafeLog.Try((Self: this, Delivery: delivery, Error: ex), static s => s.Self._logger.LogDebug(
                 s.Error,
                 "{Provider} message {MessageId} on queue {Queue} ({Role}) was handed back by a stopping host; leaving the claim unsettled for redelivery.",
@@ -249,16 +398,24 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            await HandleFailureAsync(delivery, ex, cancellationToken).ConfigureAwait(false);
+            await HandleFailureAsync(hold, ex, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (!started)
+        {
+            if (hold.IsLost)
+                DropLostLease(delivery);
+            else
+                await NakWhileStoppingAsync(delivery, TimeSpan.Zero).ConfigureAwait(false);
             return;
         }
 
         // The ack runs outside the handler's try/catch: a transient ack failure after a
         // successful handler must not be misread as a handler failure — NAK/dead-letter here
         // would redeliver (or bury) work whose side effects already completed. A transient fault
-        // is retried (SettleAsync): the heartbeat has stopped, so a single lost ack used to let the
-        // lease lapse and a peer run the completed job again. What still fails is swallowed and
-        // logged; the claim's lease lapses on its own and at-least-once redelivery applies.
+        // is retried (SettleAsync). What still fails is swallowed and logged; the claim's lease
+        // lapses on its own and at-least-once redelivery applies.
         try
         {
             await SettleAsync(delivery, nakDelay: null, cancellationToken).ConfigureAwait(false);
@@ -276,78 +433,134 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
     }
 
-    /// <param name="delivery">The claimed delivery whose lease is renewed.</param>
-    /// <param name="cancellationToken">Ends the loop (the handler finished, or the park ended).</param>
-    /// <param name="park">The early-ACK park's view of the lease, when the loop runs for a parked
-    /// claim: dated by every renew that lands, and marked lost when a renew reports the
-    /// <c>lock_id</c> fence gone — positive knowledge that a peer re-claimed (or finished) the row,
-    /// since the renew is fenced on <c>lock_id</c> alone — or when renewals are still failing once
-    /// <c>LockTimeout</c> has passed since the last one that landed.</param>
-    private async Task RenewLeaseLoopAsync(DbTransportDelivery delivery, CancellationToken cancellationToken, ParkedLease? park = null)
+    /// <summary>
+    /// Waits for the turn of a delivery whose lease is being renewed. <c>false</c> when it must not start any more:
+    /// the subscriber or the host is stopping, or the lease is lost and a peer may be running the job.
+    /// </summary>
+    private async ValueTask<bool> MayStartAsync(Task turn, Hold hold, CancellationToken stopping)
     {
+        // The usual case: it has its place, and nobody has begun to wait just now.
+        var rows = turn.IsCompleted ? RowsCatchUpAsync(goesOn: null) : null;
+        if (rows is { IsCompleted: true })
+            return hold.TryStart();
+
+        using var giveUp = CancellationTokenSource.CreateLinkedTokenSource(stopping, _hostStopping, hold.Lost);
+        await turn.WaitAsync(giveUp.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        rows ??= RowsCatchUpAsync(goesOn: null);
+        await rows.WaitAsync(giveUp.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return !stopping.IsCancellationRequested && !_hostStopping.IsCancellationRequested && hold.TryStart();
+    }
+
+    /// <summary>
+    /// Awaited before the code of a job or of a flow runs, which may end the process: by then the rows say which of the
+    /// deliveries in hand are attempts. A run that has begun to wait is none, or a job that kills its process over and
+    /// over would use up the attempts of all that wait beside it. One that goes on (<paramref name="goesOn"/>) is one
+    /// again, or it could do so itself without end.
+    /// <para>
+    /// Most often there is nothing to write. Otherwise each row gets one try, and all of them a few seconds: the
+    /// heartbeat repeats what has failed, and nobody waits for that.
+    /// </para>
+    /// </summary>
+    private Task RowsCatchUpAsync(Hold? goesOn)
+    {
+        List<Task>? writes = null;
+        lock (_holds)
+        {
+            if (goesOn?.CountAgain() is { } own)
+                (writes ??= []).Add(own);
+            foreach (var hold in _toTakeOut)
+                (writes ??= []).Add(hold.RenewNow());
+        }
+
+        return writes is null ? Task.CompletedTask : WaitAWhileAsync(Task.WhenAll(writes));
+
+        async Task WaitAWhileAsync(Task written)
+            => await written.WaitAsync(CatchUpLimit, _timeProvider).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+    }
+
+    private static readonly TimeSpan CatchUpLimit = TimeSpan.FromSeconds(5);
+
+    private bool RunsAnyCode()
+    {
+        foreach (var hold in _holds)
+        {
+            if (hold.RunsCode)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>When the lease of a delivery that was just handed out began, on this clock.</summary>
+    private long LeaseStart(DbTransportDelivery delivery)
+        => _timeProvider.GetTimestamp() - (long)(delivery.LeaseAge.TotalSeconds * _timeProvider.TimestampFrequency);
+
+    /// <summary>
+    /// The heartbeat of a hold: renews its lease, until the hold ends or the lease is lost. A renewal reports that
+    /// when the <c>lock_id</c> fence is gone (a peer has re-claimed or finished the row). And a job that has not started
+    /// loses its lease when renewals still fail once <c>LockTimeout</c> has passed since the last one that landed.
+    /// </summary>
+    private async Task RenewLeaseLoopAsync(Hold hold)
+    {
+        var delivery = hold.Delivery;
+
         // A third of the lease, and a FAILED beat retries on a short backoff instead of waiting out
-        // another full beat. At LockTimeout/2 with the retry one more beat away, the retry landed
-        // at claim + LockTimeout — after locked_until, every time: ONE transient renew failure (a
-        // command timeout, a broken pooled connection, a SQL Server 1205 deadlock victim)
-        // guaranteed the lease lapsed, a peer claimed the row within its EmptyPollDelay, and a
-        // healthy long handler ran twice concurrently. Now a failed beat leaves two thirds of the
-        // lease for retries that start a second (or LockTimeout/10) apart. Both waits are floored
-        // at a millisecond: Task.Delay truncates to whole milliseconds, and a zero wait would spin.
+        // another full beat: that leaves two thirds of the lease for retries that start a second (or
+        // LockTimeout/10) apart.
         //
         // The retries back off from there (RenewRetryDelay): at a fixed second apart, a database
-        // outage had every in-flight delivery renewing once a second for as long as it lasted —
-        // past locked_until too — so the fleet's renewal load rose about twentyfold exactly while
-        // the store was failing.
+        // outage would have every delivery in hand renewing once a second for as long as it lasts, past
+        // locked_until too.
         var interval = TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMillisecond, _options.LockTimeout.Ticks / 3));
         var retryInterval = TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMillisecond, Math.Min(TimeSpan.TicksPerSecond, _options.LockTimeout.Ticks / 10)));
-        var wait = interval;
         var failures = 0;
-
-        // The local start of the last renew that landed: the database stamps locked_until = now +
-        // LockTimeout only once the statement runs, so the lease lasts at least LockTimeout past it.
-        // Until one lands, the loop's (or the park's) start stands in for the claim.
-        var leaseStart = park?.LastRenewStart ?? _timeProvider.GetTimestamp();
+        hold.RenewIn(interval, from: hold.LeaseStart);
         try
         {
             while (true)
             {
-                // Exception-free beat: the loop is cancelled once per delivery when the handler
-                // finishes, and a thrown-and-caught TaskCanceledException per message dominated
-                // the dispatch cost. SuppressThrowing observes the cancelled delay without
+                // Exception-free beat: the pause is cancelled once per delivery when the handler
+                // finishes, and a thrown-and-caught TaskCanceledException per message would
+                // dominate the dispatch cost. SuppressThrowing observes the cancelled delay without
                 // throwing; cancellation still disarms the underlying timer immediately.
-                await Task.Delay(wait, _timeProvider, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                if (cancellationToken.IsCancellationRequested)
-                    return; // The handler finished or the subscriber is stopping.
+                if (hold.Pause(out var woken) is { } pause)
+                {
+                    await Task.Delay(pause, _timeProvider, woken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    continue;
+                }
 
-                // Every attempt is BOUNDED by the beat interval (the stores honor the token: connect,
-                // command, and SqlClient's CommandTimeout backstop). Unbounded, a renew hung on a
-                // black-holed pooled connection, a failover, or a lock wait inherited the provider's
-                // command timeout — 30 s on Npgsql/SqlClient, none on MongoDB — which outlasted the
-                // two thirds of the lease left after the beat, so the lease lapsed before the
-                // short-backoff retry below ever ran and a peer re-ran a healthy handler. A timed-out
-                // attempt is a failed beat: retried, on a fresh connection, inside the lease.
+                if (!hold.TryBeginRenewal(out var ended))
+                    return; // The handler finished, or the wait before it.
+
+                // Every attempt is BOUNDED by the beat interval, whatever the driver does with its token (see
+                // BoundedCall). A renew hung on a black-holed pooled connection, a failover, or a lock wait would
+                // otherwise outlast the two thirds of the lease left after the beat, and the retry below would come too
+                // late. An attempt that is given up is a failed beat: retried, on another connection, inside the lease.
+                //
+                // The database stamps locked_until = now + LockTimeout only once the statement runs, so the lease lasts
+                // at least LockTimeout from the moment in which the last one that stamped it was sent.
                 var attemptStart = _timeProvider.GetTimestamp();
                 bool renewed;
                 try
                 {
-                    using var attemptTimeout = new CancellationTokenSource(interval, _timeProvider);
-                    using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, attemptTimeout.Token);
-                    renewed = await delivery.RenewAsync(attempt.Token).ConfigureAwait(false);
+                    renewed = await BoundedCall.RunAsync(
+                        token => delivery.RenewAsync(token).AsTask(),
+                        interval,
+                        "The renewal of a claim's lease",
+                        ended,
+                        _timeProvider).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
-                    if (cancellationToken.IsCancellationRequested)
+                    if (hold.HasEnded)
                         return;
 
-                    // A parked claim has no handler under it to protect, only a queue slot to wait
-                    // for — and once LockTimeout has passed since the last renew that landed, a
-                    // peer may already hold the row: a renew that keeps FAILING (this host cut off
-                    // from the database while its peers are not) can never report the fence gone,
-                    // so waiting for that answer enqueued a job a peer was already running. Lost:
-                    // the park drops it, and the row itself stays claimable.
-                    if (park is not null && _timeProvider.GetElapsedTime(leaseStart) >= _options.LockTimeout)
+                    // A delivery that has not started has no handler to protect. Once LockTimeout has passed since
+                    // the last renew that landed, a peer may already hold the row, and a renew that keeps FAILING
+                    // (this host cut off from the database while its peers are not) can never report the fence
+                    // gone. Lost: the delivery is dropped, and the row itself stays claimable.
+                    if (hold.IsLostUnlessStarted())
                     {
-                        park.MarkLost();
                         SafeLog.Try((Self: this, Delivery: delivery, Error: ex), static s => s.Self._logger.LogWarning(
                             s.Error,
                             "Lease of parked {Provider} message {MessageId} on queue {Queue} ({Role}) could not be renewed within LockTimeout; treating it as lost — another subscriber may process it (at-least-once preserved).",
@@ -360,11 +573,12 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
 
                     // Keep retrying past locked_until too: the renew is fenced on lock_id alone,
                     // so until a peer actually re-claims the row a late renew still re-establishes
-                    // the lease. Only the first failure of a streak is a warning — a database
-                    // outage would otherwise log one per retry per in-flight delivery.
+                    // the lease. Only the first failure of a streak is a warning, and of all the
+                    // deliveries in hand only one every few seconds: a database outage is one event.
                     failures++;
-                    wait = RenewRetryDelay(failures, retryInterval, interval, leaseStart);
-                    SafeLog.Try((Self: this, Delivery: delivery, Error: ex, Level: failures == 1 ? LogLevel.Warning : LogLevel.Debug, Delay: wait), static s => s.Self._logger.Log(
+                    var wait = RenewRetryDelay(failures, retryInterval, interval, hold.LeaseStart);
+                    hold.EndRenewal(landed: null, wait);
+                    SafeLog.Try((Self: this, Delivery: delivery, Error: ex, Level: failures == 1 && _renewalWarnings.TryPass() ? LogLevel.Warning : LogLevel.Debug, Delay: wait), static s => s.Self._logger.Log(
                         s.Level,
                         s.Error,
                         "Failed to renew the lease of {Provider} message {MessageId} on queue {Queue} ({Role}); retrying in {RetryDelay}, backing off, until it succeeds or the lease is lost.",
@@ -379,15 +593,15 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 // The beat is not joined before settlement (see ObserveRenewal), so a renew that
                 // was in flight when the handler finished can land AFTER the fenced ack/NAK cleared
                 // the row's lock_id. That "no match" is the settlement's own doing, not a lost lease.
-                if (cancellationToken.IsCancellationRequested)
+                if (hold.HasEnded)
                     return;
 
                 if (!renewed)
                 {
                     // The lock_id fence no longer matches: the lease expired and another subscriber
                     // claimed the queue item. Stop renewing; the fenced ack/NAK will no-op for this
-                    // claim. The park hears it before the log line runs.
-                    park?.MarkLost();
+                    // claim. Whoever waits to start it hears of it before the log line runs.
+                    hold.Lose();
                     SafeLog.Try((Self: this, Delivery: delivery), static s => s.Self._logger.LogWarning(
                         "Lease of {Provider} message {MessageId} on queue {Queue} ({Role}) was lost; another subscriber may process it (at-least-once preserved).",
                         s.Self._providerName,
@@ -397,16 +611,13 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     return;
                 }
 
-                leaseStart = attemptStart;
-                park?.Renewed(attemptStart);
+                hold.EndRenewal(attemptStart, interval);
                 failures = 0;
-                wait = interval;
             }
         }
-        catch (OperationCanceledException)
+        finally
         {
-            // A cancellation surfacing through RenewAsync while the token fires; the beat wait
-            // itself never throws.
+            hold.End();
         }
     }
 
@@ -430,39 +641,306 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     }
 
     /// <summary>
-    /// What a claim parked on the full early-ACK queue knows of its lease: <see cref="Lost"/> fires
-    /// once the heartbeat has positive knowledge (the <c>lock_id</c> fence no longer matched, or
-    /// renewals kept failing past <c>LockTimeout</c>), and <see cref="LastRenewStart"/> dates the
-    /// lease — the local start of the last renew that landed, the park's own start before any — so
-    /// the park can judge its age itself when a slot frees before the heartbeat has run again (a GC
-    /// or VM pause resumes the in-memory write and the timer-driven beat in either order).
+    /// A claimed row in this subscriber's hands: how old its lease is, whether it is lost, and what the row says of the
+    /// delivery meanwhile.
+    /// <para>
+    /// While the run of a durable flow only waits, its delivery is no attempt (<see cref="RowsCatchUpAsync"/>), and its
+    /// row moves to the end of its lease in the order of the claims. There it is out of their way, and it is where the
+    /// row belongs if this process dies. The renewals say so, and only the heartbeat sends them, one after the other: one
+    /// that is still on its way never overtakes a later one. Should one arrive after it was given up, the next beat puts
+    /// it right.
+    /// </para>
+    /// <para>
+    /// All of its state is behind the lock on <c>_holds</c>. <see cref="RunsCode"/>, <see cref="CountAgain"/>,
+    /// <see cref="RenewNow"/> and <see cref="RenewIfFailing"/> are used under it.
+    /// </para>
     /// </summary>
-    private sealed class ParkedLease(long parkStart) : IDisposable
+    private sealed class Hold(DbMessageDispatcherBase owner, DbTransportDelivery delivery)
     {
-        private long _lastRenewStart = parkStart;
+        /// <summary>
+        /// How long a run waits before its row says so, as long as no other code runs beside it. A short wait costs no
+        /// statement that way.
+        /// </summary>
+        private static readonly TimeSpan TakeOutAfter = TimeSpan.FromSeconds(1);
 
-        public CancellationTokenSource Lost { get; } = new();
+        private (long From, TimeSpan Wait) _nextBeat;
+        private (long From, TimeSpan Wait)? _takeOut;
+        private CancellationTokenSource _pause = new();
+        private CancellationTokenSource? _gone;
+        private TaskCompletionSource? _underWay;
+        private TaskCompletionSource? _next;
+        private bool? _sending;
+        private bool _asleep;
+        private bool _onlyWaits;
+        private bool _mayBeTakenOut;
+        private bool _fails;
+        private bool _hurried;
+        private bool _started;
+        private bool _ended;
 
-        public long LastRenewStart => Volatile.Read(ref _lastRenewStart);
+        public DbTransportDelivery Delivery => delivery;
 
-        public void Renewed(long attemptStart) => Volatile.Write(ref _lastRenewStart, attemptStart);
+        /// <summary>When the last statement that has renewed the lease was sent, the claim included.</summary>
+        public long LeaseStart { get; private set; } = owner.LeaseStart(delivery);
 
-        /// <summary>True once <paramref name="lockTimeout"/> has passed since <see cref="LastRenewStart"/>.</summary>
-        public bool IsLapsed(TimeProvider clock, TimeSpan lockTimeout) => clock.GetElapsedTime(LastRenewStart) >= lockTimeout;
+        /// <summary>
+        /// The row is not this claim's any more: a peer has had it in between. Or, before the job has started, it may not be,
+        /// because its lease has ended.
+        /// </summary>
+        public bool IsLost { get; private set; }
 
-        public void MarkLost()
+        /// <summary>The handler has finished, or the wait before it: nothing is renewed any more.</summary>
+        public bool HasEnded
         {
-            try
+            get
             {
-                Lost.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-                // The park already ended and disposed its source; nobody is listening.
+                lock (owner._holds)
+                    return _ended;
             }
         }
 
-        public void Dispose() => Lost.Dispose();
+        /// <summary>Whether the run that this delivery executes was waiting when it ended.</summary>
+        public bool OnlyWaited
+        {
+            get
+            {
+                lock (owner._holds)
+                    return _onlyWaits;
+            }
+        }
+
+        /// <summary>For whoever waits to start the job: trips when the lease is lost before that.</summary>
+        public CancellationToken Lost
+        {
+            get
+            {
+                lock (owner._holds)
+                {
+                    _gone ??= new CancellationTokenSource();
+                    if (IsLost)
+                        _gone.Cancel(); // Nobody listens yet.
+                    return _gone.Token;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Whether the lease is lost, or as old as <c>LockTimeout</c>: a wait can end before the heartbeat has run again (a
+        /// GC or VM pause resumes both in either order).
+        /// </summary>
+        public bool HasLapsed
+        {
+            get
+            {
+                var now = owner._timeProvider.GetTimestamp();
+                lock (owner._holds)
+                    return HasLapsedBy(now);
+            }
+        }
+
+        private bool HasLapsedBy(long now) => IsLost || owner._timeProvider.GetElapsedTime(LeaseStart, now) >= owner._options.LockTimeout;
+
+        /// <summary>Lets the job start, unless the lease is lost. From here on the heartbeat protects a running handler.</summary>
+        public bool TryStart()
+        {
+            var now = owner._timeProvider.GetTimestamp();
+            lock (owner._holds)
+            {
+                IsLost = HasLapsedBy(now);
+                return _started = !IsLost;
+            }
+        }
+
+        /// <summary>Whether the code of the job or the flow runs right now.</summary>
+        public bool RunsCode => _started && !_ended && !_onlyWaits;
+
+        /// <summary>The run begins to wait (<see cref="DeliverySlot.BeginsToWait"/>).</summary>
+        public void BeginToWait()
+        {
+            var now = owner._timeProvider.GetTimestamp();
+            lock (owner._holds)
+            {
+                if (_ended)
+                    return;
+                _onlyWaits = true;
+                _takeOut = (now, owner.RunsAnyCode() ? TimeSpan.Zero : TakeOutAfter);
+                owner._toTakeOut.Add(this);
+                Wake();
+            }
+        }
+
+        /// <summary>The run goes on (<see cref="DeliverySlot.BeforeGoingOn"/>).</summary>
+        public Task GoOnAsync() => owner.RowsCatchUpAsync(this);
+
+        /// <summary>
+        /// The delivery is an attempt again. The task is the renewal that says so, and <c>null</c> if the row never said
+        /// otherwise.
+        /// </summary>
+        public Task? CountAgain()
+        {
+            _onlyWaits = false;
+            _takeOut = null;
+            owner._toTakeOut.Remove(this);
+            return _mayBeTakenOut ? RenewNow() : null;
+        }
+
+        /// <summary>
+        /// Has the heartbeat renew at once. The task completes when a renewal has ended, well or not, that says what is the
+        /// case now.
+        /// </summary>
+        public Task RenewNow()
+        {
+            if (_ended)
+                return Task.CompletedTask;
+            return _sending == _onlyWaits
+                ? (_underWay ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task
+                : RenewOnceMore();
+        }
+
+        /// <summary>Not after the pause that follows a failure, but at once, or as soon as a try that is under way has ended.</summary>
+        public void RenewIfFailing()
+        {
+            if (!_fails || _hurried || _ended)
+                return;
+            _hurried = true;
+            _ = RenewOnceMore();
+        }
+
+        private Task RenewOnceMore()
+        {
+            _next ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Wake();
+            return _next.Task;
+        }
+
+        // The callbacks of the pause, and with them the heartbeat, do not run on this thread.
+        private void Wake()
+        {
+            if (!_asleep)
+                return;
+            _asleep = false;
+            _ = _pause.CancelAsync();
+            _pause = new CancellationTokenSource();
+        }
+
+        /// <summary>For the heartbeat: how long to wait, and what ends that early. <c>null</c> when there is something to do.</summary>
+        public TimeSpan? Pause(out CancellationToken woken)
+        {
+            var now = owner._timeProvider.GetTimestamp();
+            lock (owner._holds)
+            {
+                woken = _pause.Token;
+                var left = Left(_nextBeat);
+                if (_takeOut is { } takeOut && Left(takeOut) < left)
+                    left = Left(takeOut);
+
+                // Task.Delay cuts off what is less than a millisecond.
+                _asleep = !_ended && _next is null && left >= TimeSpan.FromMilliseconds(1);
+                return _asleep ? left : null;
+            }
+
+            TimeSpan Left((long From, TimeSpan Wait) due) => due.Wait - owner._timeProvider.GetElapsedTime(due.From, now);
+        }
+
+        /// <param name="ended">Trips when the hold ends.</param>
+        public bool TryBeginRenewal(out CancellationToken ended)
+        {
+            lock (owner._holds)
+            {
+                ended = _pause.Token;
+                if (_ended)
+                    return false;
+
+                (_underWay, _next, _takeOut) = (_next, null, null);
+                _sending = delivery.Count.OnlyWaits = _onlyWaits;
+                _mayBeTakenOut |= _onlyWaits;
+                return true;
+            }
+        }
+
+        public void RenewIn(TimeSpan wait, long from)
+        {
+            lock (owner._holds)
+                _nextBeat = (from, wait);
+        }
+
+        /// <param name="landed">When the renewal was sent, or <c>null</c> for one that has failed.</param>
+        /// <param name="nextIn">The time from now to the next one.</param>
+        public void EndRenewal(long? landed, TimeSpan nextIn)
+        {
+            var now = owner._timeProvider.GetTimestamp();
+            TaskCompletionSource? waitedFor;
+            lock (owner._holds)
+            {
+                if (_sending is true)
+                    owner._toTakeOut.Remove(this);
+
+                var hasFailedBefore = _fails;
+                _fails = landed is null;
+                if (landed is { } sent)
+                {
+                    LeaseStart = sent;
+                    _hurried = false;
+                    _mayBeTakenOut = _sending is true;
+                    if (hasFailedBefore)
+                        owner.RenewWhatFails();
+                }
+
+                _nextBeat = (now, nextIn);
+                (waitedFor, _underWay, _sending) = (_underWay, null, null);
+            }
+
+            waitedFor?.TrySetResult();
+        }
+
+        /// <summary>
+        /// Whether the lease is lost, now that renewals fail: once it is as old as <c>LockTimeout</c>, and only for a job
+        /// that has not started.
+        /// </summary>
+        public bool IsLostUnlessStarted()
+        {
+            var now = owner._timeProvider.GetTimestamp();
+            lock (owner._holds)
+            {
+                if (_started || !HasLapsedBy(now))
+                    return false;
+                IsLost = true;
+            }
+
+            Lose();
+            return true;
+        }
+
+        public void Lose()
+        {
+            CancellationTokenSource? gone;
+            lock (owner._holds)
+            {
+                IsLost = true;
+                gone = _gone;
+            }
+
+            gone?.Cancel();
+        }
+
+        /// <summary>Ends the renewals. One that is under way is not waited for (see <see cref="ObserveRenewal"/>).</summary>
+        public void End()
+        {
+            CancellationTokenSource pause;
+            TaskCompletionSource? underWay, next;
+            lock (owner._holds)
+            {
+                if (_ended)
+                    return;
+                _ended = true;
+                owner._toTakeOut.Remove(this);
+                (pause, underWay, next) = (_pause, _underWay, _next);
+            }
+
+            pause.Cancel();
+            underWay?.TrySetResult();
+            next?.TrySetResult();
+        }
     }
 
     // Single choke point for handler execution so both ACK modes emit the consumer receive span.
@@ -490,8 +968,8 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         catch (Exception ex) when (ex is not DurableFlowInterruptedException)
         {
             // A stopping host's hand-back (DurableFlowInterruptedException) is not a handler error:
-            // HandleAsync leaves the claim unsettled for redelivery, so an error-status span only
-            // put a failure on every trace of a routine shutdown.
+            // HandleAsync leaves the claim unsettled for redelivery, and an error-status span would
+            // only put a failure on every trace of a routine shutdown.
             AsyncResponseDiagnostics.SetError(activity, ex);
             throw;
         }
@@ -500,13 +978,9 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     /// <summary>
     /// The cancelled lease-renewal heartbeat is NOT joined before settlement. Every settlement (ack,
     /// NAK, dead-letter) is fenced by <c>lock_id</c> in all three stores, so a beat still in flight
-    /// is a no-op against it — and a join held the ack behind a slow renew (which then pinned
-    /// <see cref="CancellationToken.None"/> for its connect and command; each attempt is now bounded
-    /// by the beat interval): a handler that had already SUCCEEDED waited on a degraded database until the lease it was trying to extend had
-    /// lapsed, and the row was claimed and run again before its ack went out. (While the subscriber
-    /// is stopping the wait was also up to <c>LockTimeout</c> of the host's stop budget, a term no
-    /// shutdown validator sums.) The loop swallows its own faults; observe defensively and let the
-    /// beat finish on its own.
+    /// is a no-op against it, while a join would hold the ack of a finished job behind a slow renew, on a
+    /// degraded database until the lease has lapsed. The loop swallows its own faults; observe defensively
+    /// and let the beat finish on its own.
     /// </summary>
     private static void ObserveRenewal(Task renewalTask)
         => _ = renewalTask.ContinueWith(
@@ -515,8 +989,9 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
 
-    private async Task HandleEarlyAckAsync(DbTransportDelivery delivery, CancellationToken cancellationToken)
+    private async Task HandleEarlyAckAsync(Hold hold, CancellationToken cancellationToken)
     {
+        var delivery = hold.Delivery;
         if (!_backgroundQueue!.Writer.TryWrite(delivery))
         {
             // Saturated: wait for a worker to free a slot instead of NAKing. The subscriber loop
@@ -536,21 +1011,19 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             //
             // The park also listens for the heartbeat's "lease lost": a renew that no longer matches
             // the lock_id fence means a peer re-claimed the row (the database was unreachable from
-            // here for most of a LockTimeout, a long GC or VM pause). Enqueueing it anyway once
-            // capacity freed ran a job a peer already owned — or had finished — a second time,
-            // with this ack's fence then failing silently. Drop it instead: not ours any more. A
-            // renew that keeps THROWING never answers "fence gone", so the lease's age counts too:
-            // once LockTimeout has passed since the last renew that landed, a peer may hold the
-            // row, and the park drops it the same way (the heartbeat signals it; the park judges
-            // the age itself when a slot frees before the heartbeat has run again).
+            // here for most of a LockTimeout, a long GC or VM pause). The delivery is dropped then.
+            // Enqueued anyway once capacity frees, a job the peer already owns, or has finished,
+            // would run a second time, and this ack's fence would fail silently. A renew that keeps
+            // THROWING never answers "fence gone", so the lease's age counts too: once LockTimeout
+            // has passed since the last renew that landed, a peer may hold the row, and the park
+            // drops it the same way (the heartbeat signals it; the park judges the age itself when a
+            // slot frees before the heartbeat has run again).
             //
             // Host stop ends the park too (WorkerIntakeGate): a delivery never enqueued is released
             // for a live replica at once, rather than enqueued, early-ACKed and run up to its first
             // flow wait on a host that is stopping.
-            using var lease = new ParkedLease(_timeProvider.GetTimestamp());
-            using var renewalCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            using var parkCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.Lost.Token, _hostStopping);
-            var renewalTask = RenewLeaseLoopAsync(delivery, renewalCancellation.Token, lease);
+            using var parkCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hold.Lost, _hostStopping);
+            var renewalTask = RenewLeaseLoopAsync(hold);
             try
             {
                 // WaitToWriteAsync + TryWrite rather than WriteAsync, so the lease is judged again
@@ -562,7 +1035,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     if (!await _backgroundQueue.Writer.WaitToWriteAsync(parkCancellation.Token).ConfigureAwait(false))
                         throw new ChannelClosedException();
 
-                    if (lease.Lost.IsCancellationRequested || lease.IsLapsed(_timeProvider, _options.LockTimeout))
+                    if (hold.HasLapsed)
                     {
                         DropLostLease(delivery);
                         return;
@@ -581,7 +1054,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                         break;
                 }
             }
-            catch (OperationCanceledException) when (lease.Lost.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (hold.IsLost && !cancellationToken.IsCancellationRequested)
             {
                 DropLostLease(delivery);
                 return;
@@ -600,17 +1073,15 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             }
             finally
             {
-                renewalCancellation.Cancel();
+                hold.End();
                 ObserveRenewal(renewalTask);
             }
         }
 
         // Same rule as the post-handler ACK above: the delivery is already owned by a background
-        // worker, so an ACK failure must not escape and tear down the subscriber — that would
-        // drain the workers (running the handler) while the un-ACKed row is re-claimed and run
-        // again. A transient fault is retried first (SettleAsync) — the job is already running on
-        // a background worker and nothing renews this claim any more, so a lost ack let a peer run
-        // the same job CONCURRENTLY once the lease lapsed. Swallow and log what still fails; the
+        // worker, so an ACK failure must not escape. A transient fault is retried first
+        // (SettleAsync): nothing renews this claim any more, and once its lease has lapsed a peer
+        // runs the same job beside the background worker. Swallow and log what still fails; the
         // lease lapses and at-least-once redelivery applies.
         try
         {
@@ -629,15 +1100,17 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
     }
 
-    // No NAK for a parked claim whose lease is lost: the fence is gone (or may be), so it would
+    // No NAK for a claim whose lease is lost: the fence is gone (or may be), so it would
     // no-op against the new owner's claim — and the row stays claimable either way.
     private void DropLostLease(DbTransportDelivery delivery)
         => SafeLog.Try((Self: this, Delivery: delivery), static s => s.Self._logger.LogDebug(
-            "{Provider} message {MessageId} on queue {Queue} ({Role}) lost its lease while parked on a full background queue; dropped without enqueueing it.",
+            "{Provider} message {MessageId} on queue {Queue} ({Role}) lost its lease while {Waiting}; dropped without {Starting} it.",
             s.Self._providerName,
             s.Delivery.Id,
             s.Delivery.Queue,
-            s.Self._role));
+            s.Self._role,
+            s.Self._backgroundQueue is null ? "it waited for its turn" : "parked on a full background queue",
+            s.Self._backgroundQueue is null ? "starting" : "enqueueing"));
 
     /// <summary>
     /// Whether a settlement (ACK/NAK) fault is worth another attempt: the provider's transient-fault
@@ -646,139 +1119,61 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     /// </summary>
     protected virtual bool IsTransientSettlementFault(Exception exception) => exception is TimeoutException;
 
-    private static readonly TimeSpan SettlementRetryBaseDelay = TimeSpan.FromMilliseconds(50);
-    private static readonly TimeSpan SettlementRetryMaxDelay = TimeSpan.FromSeconds(1);
-
-    // How long a settlement may fail before a Warning says so. A blip is over by then.
-    private static readonly TimeSpan SettlementQuietTime = TimeSpan.FromSeconds(5);
-
     /// <summary>
-    /// ACKs (<paramref name="nakDelay"/> null) or NAKs the claim, retrying a transient fault.
+    /// ACKs (<paramref name="nakDelay"/> null) or NAKs the claim, repeating that over a transient fault.
     /// <para>
-    /// The settlement was the one database write on the success path with no retry: the heartbeat
-    /// stops when the handler does, so ONE transient fault on the fenced <c>DELETE</c> — a deadlock
-    /// victim, a command timeout, the first command on a pooled connection a failover broke — left
-    /// a completed job's row leased until <c>locked_until</c>, and then a subscriber (this one or a
-    /// peer) claimed and ran it again. Retrying is safe because both statements are fenced on
-    /// <c>lock_id</c> and idempotent: a retry after a commit whose reply was lost, or after a peer
-    /// re-claimed the row, matches nothing. Each attempt opens a fresh connection (the stores rent
-    /// one per statement).
+    /// Safe, because both statements are fenced on <c>lock_id</c> and idempotent: a repetition after a commit whose
+    /// reply was lost, or after a peer re-claimed the row, matches nothing. Each try opens a connection of its own.
     /// </para>
     /// <para>
-    /// It goes on for one <c>LockTimeout</c>. The lease ends that long after its last renewal, which was
-    /// before the handler ended, so it is over by then. Given up earlier, over a failover of some seconds,
-    /// a finished job runs again, and after an early ACK beside itself. Trying on past the end of the lease
-    /// does no harm: the row keeps this claim's <c>lock_id</c> until somebody else takes it. Nothing is
-    /// claimed meanwhile, but a database that cannot be reached has nothing to give either. Once the
-    /// subscriber or the host is stopping it is a third of that, since the services that stop after this
-    /// one need the rest of the host's stop budget; a try that gets no answer is not waited for any longer
-    /// either (see <see cref="WaitForSettlementAsync"/>).
-    /// </para>
-    /// <para>
-    /// Not used for <see cref="NakWhileStoppingAsync"/>: a release that fails while stopping only
-    /// delays redelivery by the rest of the lease (the job was never started), and retrying it
-    /// would spend the host's stop budget on that.
+    /// It goes on for one <c>LockTimeout</c>. The lease ends that long after its last renewal, which was before the
+    /// handler ended, so it is over by then. Given up earlier, over a failover of some seconds, a finished job runs
+    /// again, and after an early ACK beside itself. Trying on past the end of the lease does no harm: the row keeps
+    /// this claim's <c>lock_id</c> until somebody else takes it. Once the subscriber or the host is stopping there is
+    /// less time (see <see cref="DbSettlementLimits.AtStop"/>), also for a try that gets no answer.
     /// </para>
     /// </summary>
     private async Task SettleAsync(DbTransportDelivery delivery, TimeSpan? nakDelay, CancellationToken stopping)
     {
-        var started = _timeProvider.GetTimestamp();
-        var said = false;
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                await WaitForSettlementAsync(
-                    nakDelay is { } delay ? delivery.NakAsync(delay) : delivery.AckAsync(), started, stopping).ConfigureAwait(false);
-                return;
-            }
-            catch (Exception ex)
-            {
-                // Classified in the body, not the filter (AsyncResponseRetry's rule): a fault
-                // inside an exception filter is swallowed and reads as "not transient".
-                if (!IsTransientSettlementFault(ex))
-                    throw;
-
-                var budget = stopping.IsCancellationRequested || _hostStopping.IsCancellationRequested
-                    ? SettlementStopBudget
-                    : _options.LockTimeout;
-                var wait = AsyncResponseRetry.Backoff(attempt, SettlementRetryBaseDelay, SettlementRetryMaxDelay);
-                var failing = _timeProvider.GetElapsedTime(started);
-                if (failing + wait >= budget)
-                    throw;
-
-                if (!said && failing >= SettlementQuietTime)
-                {
-                    said = true;
-                    SafeLog.Try((Self: this, Delivery: delivery, Error: ex, Failing: failing, Budget: budget, Nak: nakDelay is not null), static s => s.Self._logger.LogWarning(
-                        s.Error,
-                        "{Settlement} of {Provider} message {MessageId} on queue {Queue} ({Role}) has been failing for {Elapsed}. It is repeated for up to {Budget} in all, and this subscriber claims nothing meanwhile.",
-                        s.Nak ? "The release" : "The ACK",
-                        s.Self._providerName,
-                        s.Delivery.Id,
-                        s.Delivery.Queue,
-                        s.Self._role,
-                        s.Failing,
-                        s.Budget));
-                }
-
-                SafeLog.Try((Self: this, Delivery: delivery, Error: ex, Attempt: attempt, Nak: nakDelay is not null), static s => s.Self._logger.LogDebug(
-                    s.Error,
-                    "{Settlement} of {Provider} message {MessageId} on queue {Queue} ({Role}) failed transiently on attempt {Attempt}; retrying.",
-                    s.Nak ? "NAK" : "ACK",
-                    s.Self._providerName,
-                    s.Delivery.Id,
-                    s.Delivery.Queue,
-                    s.Self._role,
-                    s.Attempt));
-                await Task.Delay(wait, _timeProvider).ConfigureAwait(false);
-            }
-        }
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(stopping, _hostStopping);
+        await SettlementRetry.RunAsync(
+            () => (nakDelay is { } delay ? delivery.NakAsync(delay) : delivery.AckAsync()).AsTask(),
+            IsTransientSettlementFault,
+            _options.LockTimeout,
+            _settlementStopBudget,
+            "The settlement by a stopping subscriber",
+            stop.Token,
+            _timeProvider,
+            (error, failing) => SafeLog.Try((Self: this, Delivery: delivery, Error: error, Failing: failing, Nak: nakDelay is not null), static s => s.Self._logger.LogWarning(
+                s.Error,
+                "{Settlement} of {Provider} message {MessageId} on queue {Queue} ({Role}) has been failing for {Elapsed}. It is repeated for up to {Budget} in all, and takes one of this subscriber's places meanwhile.",
+                s.Nak ? "The release" : "The ACK",
+                s.Self._providerName,
+                s.Delivery.Id,
+                s.Delivery.Queue,
+                s.Self._role,
+                s.Failing,
+                s.Self._options.LockTimeout))).ConfigureAwait(false);
     }
-
-    /// <summary>What a settlement gets in all, counted from its first try, once the subscriber or the host is stopping.</summary>
-    private TimeSpan SettlementStopBudget => TimeSpan.FromTicks(_options.LockTimeout.Ticks / 3);
 
     /// <summary>
-    /// Waits for one try of a settlement. The store ends it at a limit of its own, which knows nothing of a
-    /// stop. So from the moment the subscriber or the host is stopping, which may be in the middle of the
-    /// try, it is waited for only until <see cref="SettlementStopBudget"/> is used up. It is left running
-    /// then, and may still get through while the rest of the host stops.
+    /// Releases a delivery this subscriber will not start because it is stopping (its own stop, the
+    /// dispatcher draining, or host stop at the worker intake gate), and does not count the delivery as an
+    /// attempt. One try: a release that fails only delays the job by the rest of the lease, and it was never started.
     /// </summary>
-    private async Task WaitForSettlementAsync(ValueTask settlement, long started, CancellationToken stopping)
-    {
-        if (settlement.IsCompleted)
-        {
-            await settlement.ConfigureAwait(false);
-            return;
-        }
-
-        var pending = settlement.AsTask();
-        using (var stop = CancellationTokenSource.CreateLinkedTokenSource(stopping, _hostStopping))
-            await pending.WaitAsync(stop.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        if (pending.IsCompleted)
-        {
-            await pending.ConfigureAwait(false);
-            return;
-        }
-
-        var left = SettlementStopBudget - _timeProvider.GetElapsedTime(started);
-        await BoundedCall.RunAsync(
-            _ => pending,
-            left > TimeSpan.Zero ? left : TimeSpan.Zero,
-            "The settlement by a stopping subscriber",
-            CancellationToken.None,
-            _timeProvider).ConfigureAwait(false);
-    }
-
-    // Releases a delivery this subscriber will not start because it is stopping (its own stop, the
-    // dispatcher draining, or host stop at the worker intake gate). A NAK that fails is logged and
-    // swallowed: the lease lapses to the same effect (and is not retried — see SettleAsync).
     private async Task NakWhileStoppingAsync(DbTransportDelivery delivery, TimeSpan delay)
     {
+        delivery.Count.WasNoAttempt = true;
         try
         {
-            await delivery.NakAsync(delay).ConfigureAwait(false);
+            await SettlementRetry.RunAsync(
+                () => delivery.NakAsync(delay).AsTask(),
+                static _ => false,
+                TimeSpan.Zero,
+                _settlementStopBudget,
+                "The release by a stopping subscriber",
+                StopHasBegun,
+                _timeProvider).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -793,6 +1188,9 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
     }
 
+    /// <summary>For what is only done at a stop.</summary>
+    private static readonly CancellationToken StopHasBegun = new(canceled: true);
+
     private async Task BackgroundWorkerLoopAsync(CancellationToken cancellationToken)
     {
         // Token-less ReadAllAsync: on shutdown the queue is completed and fully drained, so every
@@ -804,26 +1202,28 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             Interlocked.Increment(ref _inHand);
             Interlocked.Increment(ref _withoutRecord);
 
-            // Once the drain budget has lapsed, STOP executing (Redis/Pub-Sub parity). The token
-            // below cannot stop the real handler — it is `_ingress.HandleWorkerMessageAsync(payload)`,
-            // whose target takes no CancellationToken — so past the budget the loop kept starting
-            // fresh work beyond the HostShutdownTimeout the options size, and every entry still
-            // queued at process exit vanished with no record (its queue row was deleted by the
-            // early ACK, so nothing redelivers it). Route the rest through the same
-            // dead-letter/OnBackgroundFailure path instead of losing them silently. DisposeAsync
-            // routes too, for when no worker comes free in time; each entry is read exactly once.
+            // Once the drain budget has lapsed, STOP executing. The token below cannot stop the real
+            // handler: it is `_ingress.HandleWorkerMessageAsync(payload)`, whose target takes no
+            // CancellationToken. Past the budget the loop would go on starting jobs that the end of
+            // the process cuts off, and every entry still queued by then would vanish with no record
+            // (its queue row was deleted by the early ACK, so nothing redelivers it). Route the rest
+            // through the same dead-letter/OnBackgroundFailure path instead of losing them silently.
+            // DisposeAsync routes too, for when no worker comes free in time; each entry is read
+            // exactly once.
             if (cancellationToken.IsCancellationRequested)
             {
-                await RouteUnstartedAsync(delivery, DrainLapsed(), DrainLapsedReason).ConfigureAwait(false);
+                await RouteUnstartedAsync(delivery, DrainLapsed(), DrainLapsedReason, cancellationToken).ConfigureAwait(false);
                 Interlocked.Decrement(ref _inHand);
                 continue;
             }
 
             // Every arm below settles FIRST — the dead-letter copy, then the OnBackgroundFailure
             // report — and logs through SafeLog: Microsoft.Extensions.Logging rethrows a provider's
-            // failure, and a log line thrown ahead of the burial cost the already-ACKed job both
-            // its dead-letter copy and its report, and ended this worker (the queue then filled
-            // with ACKed rows no worker would ever run).
+            // failure, and a log line thrown ahead of the burial would cost the already-ACKed job
+            // both, and end this worker. A copy that does not get through is repeated for as long as
+            // a lease lasts, and holds this worker: what fails the job (the database it shares with the
+            // queue) would fail the next one too. The token ends that once the drain has lapsed, in
+            // time for the report.
             try
             {
                 await ExecuteHandlerAsync(delivery, cancellationToken).ConfigureAwait(false);
@@ -840,7 +1240,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 // writing anything, so the flag decides) or the burial failed — since the wake-up
                 // is then lost unless OnBackgroundFailure records it.
                 var handedBack = new DurableFlowInterruptedException($"{HandedBackAfterCommitReason}: {ex.Message}", ex);
-                var buried = await DeadLetterSwallowingFailureAsync(delivery, handedBack, deleteOriginal: false).ConfigureAwait(false);
+                var buried = await DeadLetterSwallowingFailureAsync(delivery, handedBack, deleteOriginal: false, cancellationToken).ConfigureAwait(false);
                 SafeLog.Try((Self: this, Delivery: delivery, Error: ex, Buried: buried), static s =>
                 {
                     if (s.Buried && s.Self._options.DeadLetterEnabled)
@@ -872,7 +1272,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                var buried = await DeadLetterSwallowingFailureAsync(delivery, ex, deleteOriginal: false).ConfigureAwait(false);
+                var buried = await DeadLetterSwallowingFailureAsync(delivery, ex, deleteOriginal: false, cancellationToken).ConfigureAwait(false);
                 SafeLog.Try((Self: this, Delivery: delivery, Error: ex, Buried: buried), static s =>
                 {
                     s.Self._logger.LogError(s.Error, "{Provider} background handler failed for {Role} on queue {Queue} after early ACK.", s.Self._providerName, s.Self._role, s.Delivery.Queue);
@@ -910,9 +1310,9 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     /// dead-letter copy is written FIRST, then the outcome logged (through SafeLog), then the entry
     /// surfaced through OnBackgroundFailure: a throwing logging provider must not cost the record.
     /// </summary>
-    private async Task RouteUnstartedAsync(DbTransportDelivery delivery, OperationCanceledException notStarted, string why)
+    private async Task RouteUnstartedAsync(DbTransportDelivery delivery, OperationCanceledException notStarted, string why, CancellationToken stopping)
     {
-        await BuryUnstartedAsync(delivery, notStarted, why, CancellationToken.None).ConfigureAwait(false);
+        await BuryUnstartedAsync(delivery, notStarted, why, stopping).ConfigureAwait(false);
         Interlocked.Decrement(ref _withoutRecord);
         await InvokeBackgroundFailureAsync(delivery, notStarted).ConfigureAwait(false);
     }
@@ -930,14 +1330,13 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     private const string NoWorkerLeftReason = "no background worker was left to start it";
 
     /// <summary>
-    /// The burial half of <see cref="RouteUnstartedAsync"/>: writes the dead-letter copy, bounded by
-    /// <paramref name="cancellationToken"/>, and logs which record exists. Returns whether a copy was
-    /// written — <c>false</c> with <c>DeadLetterEnabled = false</c>, where the store reports success
-    /// without writing one. Never throws.
+    /// The burial half of <see cref="RouteUnstartedAsync"/>: writes the dead-letter copy and logs which
+    /// record exists. Returns whether a copy was written — <c>false</c> with <c>DeadLetterEnabled =
+    /// false</c>, where the store reports success without writing one. Never throws.
     /// </summary>
-    private async Task<bool> BuryUnstartedAsync(DbTransportDelivery delivery, OperationCanceledException notStarted, string why, CancellationToken cancellationToken)
+    private async Task<bool> BuryUnstartedAsync(DbTransportDelivery delivery, OperationCanceledException notStarted, string why, CancellationToken stopping)
     {
-        var buried = await DeadLetterSwallowingFailureAsync(delivery, notStarted, deleteOriginal: false, cancellationToken).ConfigureAwait(false);
+        var buried = await DeadLetterSwallowingFailureAsync(delivery, notStarted, deleteOriginal: false, stopping).ConfigureAwait(false);
         SafeLog.Try((Self: this, Delivery: delivery, Buried: buried, Why: why), static s =>
         {
             if (!s.Self._options.DeadLetterEnabled)
@@ -975,8 +1374,27 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         return buried && _options.DeadLetterEnabled;
     }
 
-    private async Task HandleFailureAsync(DbTransportDelivery delivery, Exception exception, CancellationToken stopping)
+    private async Task HandleFailureAsync(Hold hold, Exception exception, CancellationToken stopping)
     {
+        var delivery = hold.Delivery;
+
+        // What a run ends with while it waits counts like any other failure, but for two things that it can do nothing
+        // about: its own lease was lost meanwhile, as in an outage of the flow store, and it is alive under this very
+        // job, in another process or as an earlier delivery.
+        if ((exception is DurableFlowLeaseLostException && hold.OnlyWaited) || exception is DurableFlowLeaseContendedException { IsHeldByOwnJob: true })
+        {
+            delivery.Count.WasNoAttempt = true;
+            SafeLog.Try((Self: this, Delivery: delivery, Error: exception), static s => s.Self._logger.LogInformation(
+                "{Provider} message {MessageId} on queue {Queue} ({Role}) is released for redelivery, and this delivery does not count as an attempt: {Reason}",
+                s.Self._providerName,
+                s.Delivery.Id,
+                s.Delivery.Queue,
+                s.Self._role,
+                s.Error.Message));
+            await NakSwallowingFailureAsync(delivery, stopping).ConfigureAwait(false);
+            return;
+        }
+
         var maxAttempts = _subscriberOptions.MaxDeliveryAttempts;
         if (maxAttempts > 0 && delivery.Attempt >= maxAttempts)
         {
@@ -1007,13 +1425,8 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 }
             });
 
-            // CancellationToken.None like every other settlement in this file: burying a poison
-            // row must not be abandoned half-done by a shutdown — with the stopping token, a
-            // handler failing on its LAST attempt during a stop had the burial aborted (the
-            // store's connection/transaction calls throw on the cancelled token) and the row was
-            // NAKed back instead of dead-lettered.
-            var deadLettered = await DeadLetterSwallowingFailureAsync(delivery, exception, deleteOriginal: true).ConfigureAwait(false);
-            if (!deadLettered)
+            var deadLettered = await BuryAsync(delivery, exception, stopping).ConfigureAwait(false);
+            if (deadLettered is false)
             {
                 SafeLog.Try((Self: this, Delivery: delivery, Error: exception), static s => s.Self._logger.LogWarning(
                     s.Error,
@@ -1040,22 +1453,64 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     /// <summary>The dead-letter reason prefix of an early-ACK job the flow engine handed back at host stop.</summary>
     internal const string HandedBackAfterCommitReason = "handed_back_after_commit";
 
-    // Burial with the same containment rule as NakSwallowingFailureAsync below: the delivery
-    // contract says DeadLetterAsync returns false rather than throwing, but the stores'
-    // DeadLetterEnabled = false branch runs its ack OUTSIDE their guarded region, so a transient
-    // DB failure there escaped as a throw — out of HandleAsync, tearing the subscriber down (and,
-    // from the drain loop, killing the background worker). A burial that throws is a burial that
-    // failed: report false and let the caller's NAK / lease-lapse path apply. Only the stop-time
-    // reserve passes a token (see DisposeAsync); every other burial runs to its end.
+    /// <summary>
+    /// Buries a claimed delivery: its row leaves the queue as its dead-letter copy is written. <c>false</c> when that
+    /// failed and the claim is to be released.
+    /// <para>
+    /// A stop does not cancel it, which would leave the job to another attempt, but there is no more time for it than
+    /// for any other settlement, and none for a second one. <c>null</c> says so: it is not known whether the burial
+    /// took place, or it failed at the stop. The claim is left alone then. If its row is still there, it comes back
+    /// when the lease ends.
+    /// </para>
+    /// </summary>
+    private async Task<bool?> BuryAsync(DbTransportDelivery delivery, Exception exception, CancellationToken stopping)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(stopping, _hostStopping);
+        var burial = DeadLetterSwallowingFailureAsync(delivery, exception, deleteOriginal: true);
+        try
+        {
+            await SettlementRetry.RunAsync(
+                () => burial,
+                static _ => false,
+                TimeSpan.Zero,
+                _settlementStopBudget,
+                "The dead-letter write by a stopping subscriber",
+                stop.Token,
+                _timeProvider).ConfigureAwait(false);
+        }
+        catch (TimeoutException ex)
+        {
+            SafeLog.Try((Self: this, Delivery: delivery, Error: ex), static s => s.Self._logger.LogWarning(
+                s.Error,
+                "The host is stopping and did not wait any longer for the dead-letter write of {Provider} message {MessageId} from queue {Queue} ({Role}). If it does not take effect, the {Unit} comes back when its lease ends.",
+                s.Self._providerName,
+                s.Delivery.Id,
+                s.Delivery.Queue,
+                s.Self._role,
+                s.Self._unitNoun));
+            return null;
+        }
+
+        if (await burial.ConfigureAwait(false))
+            return true;
+
+        return stop.IsCancellationRequested ? null : false;
+    }
+
+    // Burial with the same containment rule as NakSwallowingFailureAsync below: the delivery contract
+    // says DeadLetterAsync returns false rather than throwing, but the stores' DeadLetterEnabled = false
+    // branch runs its ack OUTSIDE their guarded region. A burial that throws is a burial that failed:
+    // report false and let the caller's NAK / lease-lapse path apply. The token matters to the copy of an
+    // already-ACKed job only (see DbDeadLetterCopy).
     private async Task<bool> DeadLetterSwallowingFailureAsync(
         DbTransportDelivery delivery,
         Exception exception,
         bool deleteOriginal,
-        CancellationToken cancellationToken = default)
+        CancellationToken stopping = default)
     {
         try
         {
-            return await delivery.DeadLetterAsync(exception, deleteOriginal, cancellationToken).ConfigureAwait(false);
+            return await delivery.DeadLetterAsync(exception, deleteOriginal, stopping).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1071,10 +1526,9 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     }
 
     // Same rule as the post-handler ACK above: the handler's outcome is already decided, so a
-    // transient NAK failure must not escape HandleAsync and tear down the subscriber — that would
-    // dispose the dispatcher mid-flight and dead-letter unrelated already-ACKed background work on
-    // the way down. Swallow and log; the claim's lease lapses on its own and at-least-once
-    // redelivery applies either way.
+    // transient NAK failure must not escape HandleAsync. It would end the subscriber's claim loop,
+    // which starts again only after a backoff, over a row that comes back by itself. Swallow and
+    // log; the claim's lease lapses on its own and at-least-once redelivery applies either way.
     private async Task NakSwallowingFailureAsync(DbTransportDelivery delivery, CancellationToken stopping)
     {
         try
@@ -1106,7 +1560,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         try
         {
             delivery.Headers.TryGetValue(_options.CorrelationIdHeader, out var correlationId);
-            var context = new DbBackgroundFailureContext(delivery.Queue, _role.ToString(), delivery.Attempt, correlationId, exception);
+            var context = new DbBackgroundFailureContext(delivery.Queue, _role.ToString(), delivery.Attempt, correlationId, delivery.Payload, delivery.Headers, exception);
             await _subscriberOptions.OnBackgroundFailure(context).ConfigureAwait(false);
             return true;
         }
@@ -1120,16 +1574,20 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        // First, so that a delivery parked on the full queue ends as well.
+        _backgroundQueue?.Writer.TryComplete();
+
+        // The claim loop has ended, but the deliveries it has handed over have not: a flow that waits hands its
+        // wait over, a handler that runs is waited for, and the last ACK gets its time.
+        await _slots.WhenAllEndedAsync().ConfigureAwait(false);
         if (_backgroundQueue is null)
             return;
-
-        _backgroundQueue.Writer.TryComplete();
 
         // BackgroundDrainTimeout is the whole spend the shutdown-budget validator sums for this
         // dispatcher, so it is split rather than exceeded: most of it lets queued and running
         // handlers finish, and the rest is RESERVED for routing (dead-letter + OnBackgroundFailure)
         // whatever is still queued once it lapses.
-        var routingReserve = TimeSpan.FromTicks(_subscriberOptions.BackgroundDrainTimeout.Ticks / 4);
+        var routingReserve = RoutingReserve(_subscriberOptions);
         var drainBudget = _subscriberOptions.BackgroundDrainTimeout - routingReserve;
         var workers = Task.WhenAll(_backgroundWorkers!);
         try
@@ -1221,11 +1679,25 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             TaskScheduler.Default);
     }
 
+    /// <summary>The part of the drain budget that is kept for the records of the entries the handlers did not get to.</summary>
+    private static TimeSpan RoutingReserve(DbSubscriberOptions subscriber) => subscriber.BackgroundDrainTimeout / 4;
+
+    /// <summary>
+    /// How much of that reserve may go by with copies that get nowhere: half of it, because a report to
+    /// <c>OnBackgroundFailure</c> holds the job as well and needs its time, and all of it where nobody wants reports.
+    /// </summary>
+    internal static TimeSpan CopyReserve(DbSubscriberOptions subscriber)
+        => subscriber.OnBackgroundFailure is null ? RoutingReserve(subscriber) : RoutingReserve(subscriber) / 2;
+
     /// <summary>
     /// Routes the entries still queued once the drain budget has lapsed, within
     /// <paramref name="reserve"/>: every dead-letter copy first, then every OnBackgroundFailure
     /// report. Returns how many of them end with no record at all — no copy, and no report that
-    /// completed. An entry the reserve left unread stays queued, for a worker that still comes free.
+    /// completed.
+    /// <para>
+    /// On a database that is away the copies get nowhere, and they may not use up all of the reserve with that (see
+    /// <see cref="CopyReserve"/>): an entry with neither a copy nor a report is gone without a trace.
+    /// </para>
     /// </summary>
     private async Task<int> RouteQueuedAsync(CancellationToken reserve)
     {
@@ -1236,13 +1708,40 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             : (DrainLapsed(), DrainLapsedReason);
 
         var routed = new List<(DbTransportDelivery Delivery, bool HasCopy)>();
-        while (!reserve.IsCancellationRequested && _backgroundQueue!.Reader.TryRead(out var delivery))
+        var patience = CopyReserve(_subscriberOptions);
+        var notTried = 0;
+        while (_backgroundQueue!.Reader.TryRead(out var delivery))
         {
-            var hasCopy = await WithinReserveAsync(BuryUnstartedAsync(delivery, notStarted, why, reserve), reserve).ConfigureAwait(false);
+            var hasCopy = false;
+            if (patience > TimeSpan.Zero && !reserve.IsCancellationRequested)
+            {
+                var began = System.Diagnostics.Stopwatch.GetTimestamp();
+                hasCopy = await WithinReserveAsync(BuryUnstartedAsync(delivery, notStarted, why, StopHasBegun), reserve, patience).ConfigureAwait(false);
+                if (!hasCopy)
+                    patience -= System.Diagnostics.Stopwatch.GetElapsedTime(began);
+            }
+            else
+            {
+                notTried++;
+            }
+
             routed.Add((delivery, hasCopy));
         }
 
+        LogNotTried(notTried);
         return await ReportInTurnAsync(routed, notStarted, reserve).ConfigureAwait(false);
+    }
+
+    private void LogNotTried(int count)
+    {
+        if (count == 0)
+            return;
+
+        SafeLog.Try((Self: this, Count: count), static s => s.Self._logger.LogError(
+            "{Provider} dispatcher for {Role} had no time left to dead-letter {Count} more undrained already-ACKed message(s), after others could not be written; each is only reported to OnBackgroundFailure.",
+            s.Self._providerName,
+            s.Self._role,
+            s.Count));
     }
 
     /// <summary>
@@ -1280,21 +1779,14 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
 
     /// <summary>
     /// Waits for <paramref name="work"/> — a burial or a report, neither of which ever faults — only
-    /// until <paramref name="reserve"/> runs out, then answers <c>false</c> and lets it run on. The
-    /// token alone is not a bound: a callback takes none, and a driver may hold a cancelled command
-    /// until the server answers the cancel. It bounds the task only, not what runs before there is
+    /// until <paramref name="reserve"/> runs out, or <paramref name="limit"/> if that is earlier, then
+    /// answers <c>false</c> and lets it run on. It bounds the task only, not what runs before there is
     /// one: user code that may block belongs in <see cref="ReportInTurnAsync"/>.
     /// </summary>
-    private static async Task<bool> WithinReserveAsync(Task<bool> work, CancellationToken reserve)
+    private static async Task<bool> WithinReserveAsync(Task<bool> work, CancellationToken reserve, TimeSpan? limit = null)
     {
-        try
-        {
-            return await work.WaitAsync(reserve).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (reserve.IsCancellationRequested)
-        {
-            return false;
-        }
+        await ((Task)work).WaitAsync(limit ?? Timeout.InfiniteTimeSpan, reserve).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return work.IsCompletedSuccessfully && await work.ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1395,15 +1887,31 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         LogUnrecorded(await reports.ConfigureAwait(false), budget);
     }
 
+    // Copies that get nowhere leave time for the reports, as in RouteQueuedAsync.
     private async Task<List<(DbTransportDelivery Delivery, bool HasCopy)>> BuryStrandedAsync(OperationCanceledException notStarted)
     {
         var stranded = new List<(DbTransportDelivery Delivery, bool HasCopy)>();
+        var patience = CopyReserve(_subscriberOptions);
+        var notTried = 0;
         while (_backgroundQueue!.Reader.TryRead(out var delivery))
         {
-            var hasCopy = await BuryUnstartedAsync(delivery, notStarted, NoWorkerLeftReason, CancellationToken.None).ConfigureAwait(false);
+            var hasCopy = false;
+            if (patience > TimeSpan.Zero)
+            {
+                var began = System.Diagnostics.Stopwatch.GetTimestamp();
+                hasCopy = await BuryUnstartedAsync(delivery, notStarted, NoWorkerLeftReason, StopHasBegun).ConfigureAwait(false);
+                if (!hasCopy)
+                    patience -= System.Diagnostics.Stopwatch.GetElapsedTime(began);
+            }
+            else
+            {
+                notTried++;
+            }
+
             stranded.Add((delivery, hasCopy));
         }
 
+        LogNotTried(notTried);
         return stranded;
     }
 
@@ -1442,7 +1950,7 @@ internal static class DbCorrelationIdExtractor
 /// half, for a server that answers, but slowly. At least 5 s, since a short lease says nothing about how
 /// long a busy server needs, and at most the 30 s of the SQL drivers' command timeout. The dispatcher
 /// repeats a call that is given up (see <c>DbMessageDispatcherBase.SettleAsync</c>), and <c>lock_id</c>
-/// makes the repetition harmless.
+/// makes the repetition harmless. At a stop it sets the end of all tries together (<see cref="AtStop"/>).
 /// </summary>
 internal sealed class DbSettlementLimits(TimeSpan lockTimeout)
 {
@@ -1454,16 +1962,208 @@ internal sealed class DbSettlementLimits(TimeSpan lockTimeout)
             lockTimeout.Ticks / (Interlocked.Increment(ref _calls) == 1 ? 4 : 2),
             5 * TimeSpan.TicksPerSecond,
             30 * TimeSpan.TicksPerSecond));
+
+    /// <summary>
+    /// The command timeout of a renewal, in the whole seconds a SQL driver counts in and never 0, which would mean
+    /// none: a third of the lease, as long as the heartbeat waits for it. Then the statement ends as well and gives
+    /// its connection back, whatever the connection string says. With many deliveries in hand, those that hang on dead
+    /// connections would otherwise use up the pool.
+    /// </summary>
+    public static int RenewalSeconds(TimeSpan lockTimeout) => (int)Math.Clamp(Math.Ceiling(lockTimeout.TotalSeconds / 3), 1, int.MaxValue);
+
+    /// <summary>
+    /// What a settlement gets in all once its subscriber or host is stopping: a third of the lease, but no more
+    /// than <paramref name="stopTimeout"/>, which startup validation counts. The lease may be long, and the services
+    /// that stop after this one need the rest of the host's time.
+    /// </summary>
+    public static TimeSpan AtStop(TimeSpan lockTimeout, TimeSpan stopTimeout)
+        => lockTimeout / 3 < stopTimeout ? lockTimeout / 3 : stopTimeout;
 }
 
 /// <summary>
-/// The dead-letter retention prune every database transport runs after a publish: throttled to
-/// once per <see cref="Throttle"/> per store on the monotonic clock, drained in bounded batches
-/// under a budget, and guarded so it can never fail the publish it follows. The three stores had
-/// each carried their own copy, and the copies drifted twice: only SQL Server was bounded (one
-/// batch per window, a hard ceiling a poison storm outgrew), only PostgreSQL was guarded (the other
-/// two reported a COMMITTED publish as failed when the prune threw, and the caller's retry ran the
-/// job twice). Each store now supplies only its one-batch delete.
+/// A token for the database driver that follows the caller's, but is tripped on a pool thread.
+/// <para>
+/// A driver may work on a cancellation inside the callback, on the thread that trips the token: Npgsql opens a
+/// second connection there and waits for it, for up to twice its connection timeout while the server is away. That
+/// thread can be the one on which the host stops its services, or the one that is about to acknowledge a finished
+/// job. Neither gets to run a driver's callback this way.
+/// </para>
+/// </summary>
+internal sealed class DbDriverToken : IDisposable
+{
+    // Never disposed: a call that is left behind goes on using it, and without a timer or a wait handle there is
+    // nothing in it to release.
+    private readonly CancellationTokenSource _own = new();
+    private readonly CancellationTokenRegistration _relay;
+
+    /// <param name="followed">The caller's token.</param>
+    public DbDriverToken(CancellationToken followed)
+        => _relay = followed.UnsafeRegister(static source => _ = BoundedCall.TripAsync((CancellationTokenSource)source!), _own);
+
+    public CancellationToken Token => _own.Token;
+
+    /// <summary>Stops following. A token that has tripped by then stays tripped.</summary>
+    public void Dispose() => _relay.Dispose();
+}
+
+/// <summary>
+/// What a claimed row is to say of how often its job was attempted. The claim has counted the delivery already. But one
+/// whose run only waits, or that was never started, is no attempt. Whoever claims the row next goes by that.
+/// </summary>
+/// <param name="claimed">The count of the claim, this delivery included.</param>
+internal sealed class DbAttemptCount(int claimed)
+{
+    /// <summary>
+    /// For the next renewal: the run only waits. Then the row also moves to the end of its lease in the order of the
+    /// claims.
+    /// </summary>
+    public bool OnlyWaits { get; set; }
+
+    /// <summary>For the release.</summary>
+    public bool WasNoAttempt { get; set; }
+
+    /// <summary>What a renewal writes.</summary>
+    public int WhileHeld => OnlyWaits ? claimed - 1 : claimed;
+
+    /// <summary>What the release writes.</summary>
+    public int OnceReleased => WasNoAttempt ? claimed - 1 : claimed;
+}
+
+/// <summary>
+/// What becomes of a claim whose answer comes late. Its lease began when the server began to work on it, so a claim that
+/// had to wait for a lock can arrive with most of its lease used up, or all of it. And one that was still on its way at
+/// the claim loop's stop arrives when nobody starts its job any more.
+/// </summary>
+internal static class DbLateClaim
+{
+    /// <summary>
+    /// Runs <paramref name="claim"/> until it answers with a delivery that may be handed out, or with <c>null</c>
+    /// because nothing is due.
+    /// </summary>
+    /// <param name="claim">
+    /// The statement, with a limit of its own. A stop does not cancel it, but ends only the wait for it: the server may
+    /// carry it out all the same, and a driver that is told to cancel may drop the answer.
+    /// </param>
+    /// <param name="lockTimeout">The lease the claim asks for.</param>
+    /// <param name="providerName">The provider's name, for the error of a renewal without an answer.</param>
+    /// <param name="clock">The store's clock.</param>
+    /// <param name="stopping">The claim loop's stop.</param>
+    public static async Task<DbTransportDelivery?> HandOutAsync(
+        Func<Task<DbTransportDelivery?>> claim,
+        TimeSpan lockTimeout,
+        string providerName,
+        TimeProvider clock,
+        CancellationToken stopping)
+    {
+        while (true)
+        {
+            stopping.ThrowIfCancellationRequested();
+            var claiming = claim();
+            try
+            {
+                // After a third of the lease the heartbeat would renew it, so a claim that took longer is renewed here,
+                // before its job starts.
+                var claimed = await claiming.WaitAsync(stopping).ConfigureAwait(false);
+                if (claimed is null || claimed.LeaseAge < lockTimeout / 3)
+                    return claimed;
+
+                var sent = clock.GetTimestamp();
+                var held = await BoundedCall.RunAsync(
+                    token => claimed.RenewAsync(token).AsTask(),
+                    TimeLimit,
+                    $"The {providerName} transport's confirmation of a claim",
+                    stopping,
+                    clock).ConfigureAwait(false);
+                if (held)
+                    return claimed with { LeaseAge = clock.GetElapsedTime(sent) };
+
+                // A peer has taken the row over. The next one, then.
+            }
+            catch (Exception)
+            {
+                _ = GiveBackAsync(claiming);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Releases at once what <paramref name="claim"/> has taken, since nobody here will start it. One try, which nobody
+    /// waits for: if it fails, the row comes back when its lease ends. Never throws.
+    /// </summary>
+    private static async Task GiveBackAsync(Task<DbTransportDelivery?> claim)
+    {
+        try
+        {
+            if (await claim.ConfigureAwait(false) is not { } claimed)
+                return;
+
+            claimed.Count.WasNoAttempt = true;
+            await claimed.NakAsync(TimeSpan.Zero).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The claim itself has failed, or the release.
+        }
+    }
+
+    /// <summary>What the SQL drivers give a statement by themselves.</summary>
+    private static readonly TimeSpan TimeLimit = TimeSpan.FromSeconds(30);
+}
+
+/// <summary>The correlation id of one response, kept once it has been read, since its body may have to be parsed for that.</summary>
+internal sealed record DbCorrelationId(string? Value);
+
+/// <summary>
+/// Writes the dead-letter copy of a job that was acknowledged early. Its row is gone, so the copy is its only
+/// durable record, and the outage that failed the job often refuses the copy as well. So it is repeated for as
+/// long as the ACK of a finished job is, always under one id: a repetition after a lost reply adds no second copy.
+/// <para>
+/// Once the drain has lapsed there is less time (see <see cref="DbMessageDispatcherBase.CopyReserve"/>).
+/// </para>
+/// </summary>
+internal static class DbDeadLetterCopy
+{
+    public static Task WriteAsync(
+        Func<Task> insert,
+        Func<Exception, bool> isTransient,
+        TimeSpan patience,
+        DbTransportOptions options,
+        string sourceQueue,
+        Guid messageId,
+        string providerName,
+        ILogger? logger,
+        TimeProvider clock,
+        CancellationToken stopping)
+    {
+        var subscriber = string.Equals(sourceQueue, options.WorkerQueue, StringComparison.Ordinal) ? options.WorkerSubscriber : options.ResponseSubscriber;
+        return SettlementRetry.RunAsync(
+            insert,
+            isTransient,
+            patience,
+            DbMessageDispatcherBase.CopyReserve(subscriber),
+            "The write of a dead-letter copy",
+            stopping,
+            clock,
+            (error, failing) => SafeLog.Try((Logger: logger, Error: error, Provider: providerName, Id: messageId, Queue: sourceQueue, Failing: failing, Patience: patience), static s => s.Logger?.LogWarning(
+                s.Error,
+                "The dead-letter copy of already-ACKed {Provider} message {MessageId} from queue {SourceQueue} has been failing for {Elapsed}. It is repeated for up to {Budget} in all, and its background worker starts no other job meanwhile.",
+                s.Provider,
+                s.Id,
+                s.Queue,
+                s.Failing,
+                s.Patience)));
+    }
+}
+
+/// <summary>
+/// The dead-letter retention prune every database transport runs after a publish: throttled to once
+/// per <see cref="Throttle"/> per store on the monotonic clock, drained in bounded batches under a
+/// budget, and guarded so it can never fail the publish it follows. A prune that throws would
+/// report a COMMITTED publish as failed, and the caller's retry would run the job twice; a single
+/// batch per window would be a hard ceiling that a poison storm outgrows. All of that lives here,
+/// once, so that the three stores cannot drift apart in it: each supplies only its one-batch
+/// delete.
 /// <para>
 /// A publish inside the caller's transaction neither runs the prune nor waits for it: the prune starts
 /// once that transaction has ended. As a part of the transaction, a failed delete would do harm that

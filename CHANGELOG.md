@@ -69,6 +69,413 @@ work that has landed on `main` but not yet shipped. Security reporters credited 
 
 ### Changed
 
+- **Round-70 review (2026-12-24, whole repository, checked against real servers): other jobs run while a durable flow waits,
+  crashes no longer use up the attempts of flows that wait, hosts leave the old primary after a failover, a stop no longer
+  hangs on a silent server, and about eighty further fixes.** "The database channels" and "the database transports" are
+  the ones on PostgreSQL, SQL Server and MongoDB.
+  - *Upgrading: setups that the host start refuses. Each error names the cause and what to do.*
+    - **MySQL flow store: a list of hosts is refused.** MySqlConnector does not tell the writer from a replica, whatever
+      `Load Balance` says, and a flow that a replica did not have yet lost its only wake-up. Name one host in
+      `ConnectionString`: the writer, or an address that follows it (a cluster endpoint, a proxy, one DNS name for
+      several proxies). The earlier advice to use `Load Balance=FailOver` was wrong.
+    - **Cosmos DB flow store: an unfit container is refused.** It needs the configured partition key and TTL, has to
+      exist when `AutoCreateContainer` is `false`, and the `CosmosClient`'s serializer has to keep the ledger's property
+      names. Before, such a host started, and every flow ended in the dead-letter queue. If your application creates the
+      container itself, do it before the host runs or in `IHostedLifecycleService.StartingAsync`.
+    - **MongoDB flow store: indexes that block the TTL index are refused.** That is any other ascending index on
+      `expires_at_utc` alone, while there is no complete TTL index. A TTL index with a `partialFilterExpression` is one
+      of them: it was accepted, and runs outside its filter were never removed. Drop it. The store then creates the
+      right index; with `AutoCreateIndexes = false`, create it yourself.
+    - **Flow stores: settings that never worked fail the host start.** They used to fail the first flow. SQL Server,
+      SQLite and Oracle refuse a connection string that their client cannot parse. SQLite refuses a database that
+      belongs to one connection (`Data Source=:memory:`): use a file, or in a test `Data
+      Source=a-name;Mode=Memory;Cache=Shared` with one connection kept open. Oracle refuses reserved words and names
+      that do not begin with a letter as table names.
+    - **NATS channel: `NatsOpts.Echo = false` is refused.** With it a process never hears the responses it publishes
+      itself, so the recovery callback ran beside a live waiter. Leave `Echo` at `true`, its default, and give code that
+      needs `false` a connection of its own.
+    - **Kafka: consumer settings that skip or repeat messages are refused.** In `ConfigureConsumer` these are an
+      `AutoOffsetReset` other than `Earliest`, a `GroupId` other than the configured consumer group, and
+      `ConsumeResultFields` without `topic` and `headers`. Name the group in `WorkerConsumerGroup` or
+      `ResponseConsumerGroup` instead.
+    - **SQL Server transport: early ACK counts five more seconds at a stop.** With `AckAfterEnqueue`, startup adds the
+      last acknowledgement of a stopping subscriber (5 s, or a third of `LockTimeout` if that is shorter) to the time
+      that has to fit into `HostShutdownTimeout`, once for each such subscriber. If your `BackgroundDrainTimeout` left
+      no room for it, shorten it, or raise `HostShutdownTimeout` together with the host's own
+      `HostOptions.ShutdownTimeout`.
+  - *Upgrading: code that has to change.*
+    - **A flow cannot wait inside a predicate or a trigger.** An awaited step, a timer and an unfinished child flow
+      throw `InvalidOperationException` in an `until` predicate. They do so in a trigger as well, except for a timer up
+      to `TimerInProcessThreshold`. The attempt fails until the flow is corrected. In a predicate it also costs the
+      message in hand: if that was the answer, the step waits until its deadline. So give such waits a step of their own
+      before you deploy. Local steps (`StepAsync`) work in both.
+    - **A payload type's own exception becomes an `InvalidDataException`.** When a constructor, setter or converter
+      throws while a payload is read, waiters, recovery, job arguments and stored flow data report
+      `InvalidDataException` instead. It names the types, the method that threw and the size. The original exception is
+      not attached, because its message can quote the payload. Catch the new type where you caught your own. A fault of
+      the type itself, or a type or member that the deployment lacks, is still reported in full.
+    - **Stores of your own: two contracts ask for more.** Before a recovery callback runs,
+      `IRecoveryStateStore.GetAllAsync` is asked twice, and only a registration that comes back both times with the same
+      `RegistrationId` is called. A decorator around a relational flow store has to forward `LoadCurrentAsync` too,
+      because these stores now implement it themselves. And every member of `IFlowStateStore` has to end by itself when
+      its backend does not answer: the engine limits only the renewal and the release of a lease.
+  - *Upgrading: before and during a rolling deploy.*
+    - **PostgreSQL channel: the default of `NotificationChannel` follows `SchemaName`.** It stays
+      `asyncresponse_channel_notify` in `public` and is `asyncresponse_channel_notify_{SchemaName}` in any other schema,
+      so that applications in one database no longer hear each other's correlation ids. Until all hosts of such a schema
+      are replaced, a response between an old and a new one can take 5 s longer, and its recovery callback can run
+      although the waiter lives. To avoid that, set `NotificationChannel` to the old name.
+    - **MongoDB channel: responses are read through a new index.** The first host of this version builds
+      `{MessageCollection}_correlation_created_id_idx` on `correlation_id, created_at, _id`. With `AutoCreateIndexes =
+      false`, create it before the deploy. A page of a long history then costs what it returns; before, the server read
+      and sorted the rest for every page. Drop `{MessageCollection}_correlation_created_idx` once no host runs an
+      earlier version.
+    - **NATS channel: a waiter acknowledges a response only to an inbox.** That is a subject that begins with `_INBOX`,
+      or one below its own `NatsOpts.InboxPrefix`. Before, a sender could name any subject and have it published to with
+      the application's rights, for example to purge a stream. If your hosts have different inbox prefixes, begin all of
+      them with `_INBOX_`: otherwise each response between them takes about 7 s, and a warning at start says so. Do not
+      grant `allow_responses` any more.
+    - **NATS transport: waiting flows count against `max_ack_pending`.** This limit holds for all hosts together, and
+      once as many flows wait, no job is delivered. New consumers are created without it. An existing consumer is never
+      changed: raise its limit (1000 by default) with `nats consumer edit`, -1 for none. A warning names a consumer
+      whose limit is enough for fewer than four hosts.
+    - **RabbitMQ: older hosts misjudge the copied wake-up of a long flow.** The wake-up of a flow that takes longer than
+      three quarters of `BrokerConsumerTimeout` (22.5 minutes by default) is now replaced by a copy. A host of the
+      previous version that receives the copy while the flow runs counts failed attempts, and dead-letters it at its
+      `MaxDeliveryAttempts`. Finish the rollout within that time, or call `ResumeAsync(flowId)` for such flows
+      afterwards.
+  - *Upgrading: what behaves differently without a change on your side.*
+    - **Other jobs run while a durable flow waits.** A flow that waited in process (for an answer, a timer, its lease)
+      held the only worker slot, so a step that waited for a job of the same application waited until its timeout. Now
+      the next job runs meanwhile, by default still one at a time. Up to 256 flows per replica wait like this
+      (`MaxWaitingJobs`; `0` restores the old order), each with its DI scope: hold no lock or database connection across
+      a wait. Kafka and Google Pub/Sub are unchanged.
+    - **Test harness: runs interleave at their waits, even with one worker.** As on the in-memory transport, a second
+      run no longer stays queued behind one that waits. A test that relies on the old order needs `options.Transport =
+      transport => transport.MaxWaitingJobs = 0`.
+    - **SQS: a waiting flow's message comes back unless its visibility is renewed.** No step runs twice, but every
+      return costs a delivery and a publish, and on a FIFO queue a flow gives its slot away only with renewal on. Where
+      flows wait for answers, set `WorkerSubscriber.VisibilityTimeout` and `VisibilityRenewalInterval`.
+    - **SQS, Azure Service Bus: a crash costs every waiting flow one delivery.** A flow whose message comes again goes
+      on under a fresh one, which takes a second delivery. So allow at least 3 where durable flows run:
+      `maxReceiveCount` on SQS, `MaxDeliveryCount` on the Service Bus queue. With 1, a single crash sends the wake-ups
+      of all flows that waited in the process to the dead-letter queue.
+    - **RabbitMQ: `PrefetchCount` limits how many flows wait on a replica.** Each waiting flow keeps one prefetched
+      delivery. With as many as `PrefetchCount` (16 by default) the subscriber receives nothing more, and warns. Make
+      `WorkerSubscriber.PrefetchCount` larger than the number of flows that wait on one replica at a time, plus
+      `MaxConcurrency` and a few for failed jobs, and `ResponseSubscriber.PrefetchCount` larger than the longest burst
+      of responses to one wait.
+    - **A response subscriber handles 16 responses at once.** One busy waiter no longer holds up everybody else's
+      answer; responses with the same correlation id keep their order. Recovery callbacks run as part of a delivery, so
+      those of different ids can now run at the same time in one process. If yours cannot, set
+      `ResponseSubscriber.MaxConcurrency = 1`. Kafka has no such option: it handles the responses of different
+      partitions side by side. Google Pub/Sub is unchanged.
+    - **RabbitMQ: a failed message waits five seconds for its next delivery.** All attempts used to be over within
+      milliseconds, and without a dead-letter exchange RabbitMQ 4.0 to 4.2 dropped the message after 20 of them. With
+      `MaxDeliveryAttempts = 5` on a quorum queue a job now survives about 20 s without its dependency.
+      `RedeliveryDelay` sets the pause for each subscriber; `0` restores the old behaviour.
+    - **Kafka: five attempts are spread over 9 to 18 seconds.** `HandlerRetryBaseDelay` is 2.5 s by default (was 100
+      ms), so a job survives about 10 s without its dependency; it used to be dead-lettered after about one second. A
+      message that always fails holds its partition for as long, or a background worker under early ACK, and other
+      partitions go on. Lower the option where that is worse than an outage.
+    - **Kafka, Google Pub/Sub: an unanswered publish fails after 30 seconds.** Kafka used to wait five minutes, Google
+      Pub/Sub for as long as the outage lasted. Set `MessageTimeoutMs` in `ConfigureProducer`, or `PublishTimeout`, for
+      another limit. The job can have arrived all the same, so enqueuing it again may run it twice. On Pub/Sub the
+      `TimeoutException` says whether the job was sent, and one that was not is never sent late.
+    - **Database channels: a publish right after an outage takes longer.** It waits until a live waiter would have
+      renewed its registration (20 s by default, 25 s at most) instead of failing with
+      `RecoveryStateUnconfirmedException`, so a job that publishes its own response is not run again. This concerns
+      waits with a recovery callback for which no live waiter is counted. The caller's token ends the wait. On SQS, keep
+      the visibility timeout of the response queue above that time.
+    - **Flow stores: "no such run" counts only from a writable server.** (PostgreSQL, SQL Server, MySQL, Oracle, EF
+      Core.) On a server that takes no writes, `GetStateAsync` now throws an `InvalidOperationException` for a run that
+      it does not find; it returned `null`. A status page that reads from a replica has to expect that. So does an
+      account that counts as read-only on the primary: turn `read_only` off on a MySQL primary, and give a PostgreSQL
+      role `SELECT` alone instead of `default_transaction_read_only`.
+    - **Recovery gauges have no value until a scan has succeeded.** `asyncresponse.recovery.*` showed zero before the
+      first watchdog scan, after a failed one and after the watchdog had stopped, which ended alerts while recovery was
+      blind. After a failed scan they now keep their last values, and the new gauge `asyncresponse.recovery.scan_failed`
+      is 1. Alert on it, and let other rules look back over the gap of a deploy, for example with `last_over_time`.
+  - *New options.*
+    - **The defaults need no change, apart from the notes above.** `MaxConcurrency` and `MaxWaitingJobs` apply to
+      `AckAfterHandlerCompletes`.
+
+      | Option | Default | Where | What it does |
+      | --- | --- | --- | --- |
+      | `MaxConcurrency` | 1; 16 on `ResponseSubscriber` | Subscriber options of the database transports, Redis, NATS, RabbitMQ, SQS and Azure Service Bus | Jobs or responses that one subscriber works on at once |
+      | `MaxWaitingJobs` | 256 | The same, and `InMemoryWorkerTransportOptions` | Flows that may wait without holding up the next job (`0`: none) |
+      | `RedeliveryDelay` | 5 s | `RabbitMqSubscriberOptions` | Pause before a failed message is delivered again (`0`: none) |
+      | `PublishTimeout` | 30 s | `GooglePubSubAsyncResponseOptions` | Longest wait for one publish |
+      | `NotifyOnPublish` | `true` | `PostgreSqlAsyncResponseTransportOptions` | `false` leaves out the `NOTIFY` of each publish, which limits how many jobs per second PostgreSQL can take; an idle subscriber then finds a job at its next poll |
+
+  - *Added.*
+    - **`FlowState.AttemptsWithoutProgress` shows a run that is stuck.** It says how many executions in a row have led
+      nowhere: no step, timer or child completed, and no new value stored. Watch it next to `Attempts`, which grows with
+      every healthy wake-up as well.
+    - **`OnBackgroundFailure` carries the job on the database transports.** `Payload` and `Headers` are new on
+      `PostgreSqlBackgroundFailureContext`, `SqlServerBackgroundFailureContext` and `MongoDbBackgroundFailureContext`,
+      so that the hook can keep a job for which no dead-letter copy could be written. Both can hold personal data, so
+      keep them out of logs.
+    - **A subscriber that receives nothing says why.** Kafka: its brokers cannot be reached or refuse the login. Google
+      Pub/Sub: no streaming pull has worked for a minute. RabbitMQ: everything it may hold is waiting. NATS: the client
+      has given the connection up for good, so the process has to be restarted; `NatsOpts.IgnoreAuthErrorAbort = true`,
+      now in the documented examples, avoids that.
+    - **A message that is given up leaves a line in the log.** On Azure Service Bus this was missing for a body that
+      cannot be read (AMQP Value or Sequence, as JMS clients send), on RabbitMQ for the last attempt of a job. RabbitMQ
+      also warns at start when `MaxDeliveryAttempts` is 0 and no `DeadLetterExchange` is set, and reports a stream used
+      as a queue: every host gets every message there, and a failed one never comes again.
+  - *Changed.*
+    - **Database transports: the dead-letter copy of an early-ACKed job outlasts outages.** It is repeated for as long
+      as `LockTimeout` (MongoDB: at least 90 s); an outage of more than a fraction of a second used to cost a failed job
+      its copy. `PublishMaxAttempts` no longer applies to it. `OnBackgroundFailure` is called once the copy is written
+      or given up, so it can come that much later.
+    - **A flow that cannot go on for five minutes is requeued.** When the running jobs of a replica leave no room for
+      that long, a flow whose wait is over goes back into the queue as a fresh wake-up, which an idle replica can take,
+      and a warning names it. So a long job, or a lock held across an awaited step, does not stop it for good. After any
+      wait for its turn it reads its ledger again, and stops if somebody has suspended or ended the run.
+    - **After a crash a flow can go on 20 seconds later.** (Database transports, SQS, Azure Service Bus.) A wake-up that
+      finds the lease of a dead process is put off until one `ExecutionLeaseRenewInterval` (20 s by default) past the
+      end of that lease. It used to ask the store until the lease ended. `asyncresponse.flow.own_job_redeliveries` with
+      `resolution` = `redelayed` counts these wake-ups as well.
+    - **A flow that hands itself over goes on at once in the same process.** A wake-up that arrived before the run had
+      given its lease back looked again after two seconds. It is told now.
+    - **A flow that returns ends what it has left running.** A local step is waited for and its result is stored. A
+      child flow is started, and the run waits for it. An awaited step or a timer that the flow no longer waits for is
+      given up at once, with a warning, and leaves no waiter and no recovery registration behind. For a trigger that is
+      still running the end waits one minute, and then the attempt fails. Once the run has ended, no call of its context
+      runs a step or changes the outcome any more; a call left running could do both.
+    - **A trigger that runs again names the local step it skipped.** After a timeout the trigger sends its request
+      again, but a local step in it that has completed is answered from its checkpoint. If that step sends the request,
+      nothing has been sent, and the new warning says so. Never put the request itself into a step.
+    - **A trigger runs under the correlation id of its step.** A job that it enqueues carries that id, so on Kafka it
+      can land in another partition, and on an SQS FIFO queue in another message group.
+    - **RabbitMQ: durable timers wait longer in process.** The transport advertises half of `BrokerConsumerTimeout` as
+      the time for which it can hold a delivery, not a share for each prefetched delivery, so a long timer goes through
+      the queue less often.
+    - **Kafka: `DetachHandlerAfter` no longer delays other responses.** On the response subscriber it only decides when
+      the partition of a slow response is paused. For workers it works as before.
+    - **Kafka: a stopping host returns jobs that wait for a retry.** They go back to the consumer group as soon as the
+      host begins to stop, so that a live replica runs them; their attempts start afresh there.
+    - **Errors about a missing type point to an unfinished deploy.** A host that gets a flow, a worker job or a recovery
+      callback whose type, registration or method it does not have now says so: deploy the new version to every replica
+      that reads the queue before anything starts or calls it.
+  - *Fixed in several areas.*
+    - **After a failover the former primary is neither used nor believed.** (PostgreSQL and SQL Server; flow stores on
+      MySQL, Oracle and EF Core too.) Pooled connections kept leading to the old server, which still answers reads. A
+      host took no more jobs, and a response or the only wake-up of a flow could be acknowledged for nothing. A refused
+      write now empties the pool, and "nobody waits" or "no such run" counts only from a server that takes writes. Until
+      the address has moved, calls fail and are repeated.
+    - **A stop no longer hangs on a server that does not answer.** On the database transports a claim, a lease renewal
+      or the `LISTEN` connection held it for up to a minute, and with a long `LockTimeout` an acknowledgement could use
+      up the host's whole shutdown time. The PostgreSQL channel, the NATS transport and the Kafka response subscriber
+      had the same fault; on Kafka it cost an early-ACK worker its queued jobs. Each of these waits has a limit now.
+    - **Early ACK: a stop reports every job it leaves behind.** On SQS, Azure Service Bus and Google Pub/Sub one slow
+      `OnBackgroundFailure` cut off the reports of the other jobs. On Redis and NATS jobs went unreported when the
+      server did not answer.
+    - **Logs and traces no longer quote what a payload type refuses.** A value that a constructor, setter, getter or
+      converter objected to could appear there in the text of its exception, when a payload was read as well as when it
+      was written, the input of a schedule included. The line now names the exception's type and the method that threw
+      it.
+    - **Logs: text from others stays on one line and is cut.** Ids and names that come from stored data or from the
+      sender of a message (correlation ids, recovery keys, stream names, message ids) could write lines of their own
+      into the log. This concerned all channels but the in-memory one, and the MongoDB and Azure Service Bus transports.
+    - **SQS and DynamoDB: the clients that the packages create have time limits.** A try waits at most 30 s for an
+      answer on SQS and 10 s on DynamoDB, and 5 s for a connection. On a connection that had died silently a call hung
+      for up to 100 s per try. A client that you register keeps its own limits: set `Timeout` (on SQS above the 20 s of
+      a long poll) and `ConnectTimeout`.
+    - **PostgreSQL: a connection closed right after its start counts as an outage.** The channel, the transport and the
+      flow store repeat the call now. The driver can report it as a bare socket error, as it does on macOS, and that was
+      not recognized.
+  - *Fixed in the channels.*
+    - **A response is not lost while a wait is handed over.** (Redis, NATS, in-memory.) When a stopping host, or a flow
+      that had lost its lease, gave its wait up, a response that arrived at that moment counted as delivered, and nobody
+      had it. It now completes that wait, or goes to the next one or to the recovery callback.
+    - **Database channels: a busy waiter gets progress and failures meant for it.** Progress, or a failure without a
+      failure callback, was lost when it was published while the `Until` predicate was still busy and the wait had
+      recovery callbacks. It is stored for the waiter now.
+    - **Database channels: an outage no longer runs a live waiter's callback.** When the database goes away while a
+      response waits for its waiter, the waiter gets `DeliveryConfirmationTimeout` again once the database is back, so a
+      publish can take up to three times as long. A wait that could not be registered counts as a sign of the outage
+      too. The watchdog's probe then answers "unknown" instead of "nobody waits".
+    - **Database channels: one silent read no longer delays the other waiters.** It held up their responses for up to 40
+      s. Silent reads and heartbeats are repeated on another connection until one answers. Waiters of one process that
+      share a correlation id all get a response at once, not one behind the clean-up of the other.
+    - **Database channels: a consumed response is not given to a later wait.** It could reach the next waiter with the
+      same correlation id when the database answered the insert late.
+    - **Database channels: a publish outlasts a restart or failover of the database.** It repeats its count of live
+      waiters when that fails, so a job that publishes its own response is not run again for it.
+    - **SQL Server channel: hosts no longer deadlock when they renew their waiters.** After an outage, hosts that all
+      created their waiters' rows again ended in deadlocks (1205), and a registration waited for another host's
+      heartbeat. These statements take no range locks any more, and in a deadlock with the clean-up it is the clean-up
+      that gives way.
+    - **PostgreSQL and SQL Server channels: waiting operations share one failed connection.** While the database could
+      not be reached, operations that waited for the channel's first connection sat out a timeout each, one after the
+      other.
+    - **PostgreSQL and SQL Server channels: a failover leaves no finished wait behind.** When the clean-up of a wait met
+      the former primary, its registration stayed for up to seven days. It was reported as stuck, and a late copy of the
+      response could run its callback. The clean-up is repeated on the new primary now.
+    - **MongoDB channel: a convention for string ids no longer breaks waits.** Every wait failed when the application
+      had a mapping convention that stores string ids as `ObjectId`.
+    - **Redis channel: a response reaches waiters on the primary as well.** It missed them when the publishing process
+      had its own subscription on a replica.
+    - **NATS channel: a refused response is no longer taken for delivered.** When the user may not publish it, the
+      publish fails with an error that names the subject, and the transport delivers it again. A wait whose subscription
+      is refused, or is over the server's `max_subscriptions`, fails before its trigger runs. When the server ends a
+      subscription later, only a wait without callbacks fails; one with callbacks goes on and is recovered.
+    - **NATS channel: a silent waiter costs later responses half a second.** After a response that nobody had
+      acknowledged, each further one for the same wait took up to 7 s.
+  - *Fixed in the transports.*
+    - **A crash no longer uses up the attempts of flows that wait.** Every process that died cost the flow that waited
+      in it a delivery attempt, so after a few crashes a flow that had never failed was in the dead-letter queue. The
+      database transports and Redis do not count a delivery while its flow only waits; on RabbitMQ, NATS, SQS, Azure
+      Service Bus and Google Pub/Sub (with a dead-letter policy) the flow goes on under a fresh message. Kafka never
+      counted this. A flow that ends its own process, or a step that times out every time, still reaches the limit:
+      after five executions in a row that led nowhere a run keeps its message.
+    - **A second delivery of a running flow's wake-up is no failure.** Brokers deliver it again when a flow takes longer
+      than they hold a message. On RabbitMQ, Redis and NATS that no longer counts as a failed attempt; on Google Pub/Sub
+      and SQS FIFO queues it is kept back for some minutes and then goes on as a fresh message. It is not logged as an
+      Error, counted as a failed job or marked as an error in traces any more, and the engine's own warning comes once
+      per execution.
+    - **Redis, NATS: an acknowledgement that does not get through is repeated.** One lost write left a finished job to
+      run again, or to be dead-lettered. It is now repeated for as long as the message is held:
+      `PendingMessageMinIdleTime` on Redis, `AckWait` on NATS.
+    - **Kafka, RabbitMQ: a response outlasts an outage of its channel.** Kafka dead-lettered it after about eight
+      seconds, and on RabbitMQ it used up its attempts. It is now kept, without counting attempts, for up to four
+      minutes while the channel is away and for up to four more once it is back.
+    - **A forged attempt count no longer stops a queue or partition.** On PostgreSQL and SQL Server one row with the
+      largest possible count stopped its whole queue, and a negative one escaped `MaxDeliveryAttempts`, on MongoDB as
+      well. On Kafka a made-up count or time in the `asyncResponsePutBack` header held the partition.
+    - **Database transports: a job does not start on a used-up lease.** A claim that had waited for a lock could start
+      its job so late that a second replica ran it as well. Such a claim is renewed first.
+    - **SQL Server, MongoDB transports: a stop gives back what it just claimed.** Such a job or response is released at
+      once and without a used-up attempt. It could stay locked until `LockTimeout` had passed.
+    - **Redis: a running job's failed heartbeat is repeated within seconds.** It used to wait for a whole interval, so a
+      short outage could start the job a second time. After a longer outage it is back about a second after Redis.
+    - **Redis: a consumer whose ACL forbids scripts can settle its jobs.** It uses `XACK` and `XDEL` as two commands
+      then. Without the right to `XDEL` settled jobs stay in the worker stream until it is full, and a warning says so.
+    - **SQS, Azure Service Bus: each message is renewed on its own.** That starts with its receive and ends when it is
+      settled, so a renewal that hangs no longer costs the rest of its batch their hold. An outage that fails many
+      renewals is one warning, repeated every five minutes.
+    - **RabbitMQ: a long flow no longer runs into `consumer_timeout`.** When a wait or a single step took longer than
+      that, the broker took the wake-up back together with everything else the subscriber held. The subscriber now
+      replaces the wake-up by a copy in time. The attempts of a flow that fails count, however long they take.
+    - **RabbitMQ: jobs that only wait behind long ones are not given up.** With `MaxDeliveryAttempts` set, a quorum
+      queue's job was dead-lettered after ten returns, even if it had never run. The limit follows `PrefetchCount` now.
+    - **RabbitMQ: a publish that finds its queue deleted declares it again.** With `DeclareTopology` on, the job is then
+      published once more. The publish used to fail, and a flow that slept was not woken up any more.
+    - **RabbitMQ: a channel that does not open ends in a `TimeoutException`.** The publish looked as if its caller had
+      cancelled it.
+    - **Kafka: an unconfirmed copy is waited for, not written twice.** This holds for a response that goes back to the
+      end of its partition, and for a dead letter.
+    - **NATS: a subscriber notices a moved consumer leader within six seconds.** An idle one took up to 30 s.
+    - **In-memory transport: jobs dropped at a stop are reported.** One warning says how many had not started when the
+      stop had to end, and `asyncresponse.worker.jobs` counts them as `dropped`; they used to vanish without a trace. A
+      flow that waits for an answer takes every stop to that point, so expect the warning at each deploy with one.
+    - **In-memory transport: too many jobs at start no longer hang the host.** A hosted service whose `StartAsync`
+      publishes more jobs than fit before the workers run gets an `InvalidOperationException` after 30 s that says what
+      to change.
+  - *Fixed in durable flows.*
+    - **A step counts as completed only when its body got through.** A body that swallowed a host stop or a failed call
+      of the engine was stored as completed. It runs again now.
+    - **A channel that is down does not look like a failed step.** When an awaited step could not register its wait,
+      flow code got a step failure, and a compensation ran for a request that had never been sent. The attempt is
+      retried instead.
+    - **A failed progress report does not send the request again.** When a message met a failed call of the engine, or a
+      cancelled wait, inside an `until` predicate, the step started over. The next attempt now goes on waiting for the
+      same answer.
+    - **A local step inside a predicate runs once per wait.** At the second message of the same wait it failed as a name
+      used twice. It is answered from its checkpoint now.
+    - **Every call given `ApplicationStopping` hands its delivery back at a stop.** With this token local steps, child
+      flows and value writes cost a failed attempt at every deploy; timers and awaited steps already did it right.
+    - **A lease renewal without an answer does not cost the lease.** On a connection that a firewall had dropped
+      silently a healthy flow lost its lease. A renewal is given up after a third of `ExecutionLeaseDuration` and sent
+      again, also on Oracle, where it took 55 s. The end of an execution does not wait for it either.
+    - **A run whose ledger is full can still be ended.** At the store's size limit neither `Failed` nor `Succeeded`
+      could be stored. The reason is now shortened to what fits, and the log has all of it. A failure that is retried
+      reaches the transport as itself, not as a `FlowStateTooLargeException`.
+    - **`OnStepCompletedAsync` also reports responses stored after a lost lease.** Such a response is no longer logged
+      as discarded.
+  - *Fixed in the flow stores.*
+    - **PostgreSQL, SQL Server, Oracle: a missing expiry index fails no operation.** Every operation on an existing
+      table failed when the login may not create the index, or while the table was busy. It is one warning now, and a
+      later clean-up tries again. An index that begins with `expires_at_utc` is accepted under any name. On a large
+      table create it before the rollout, because writes wait while it is built.
+    - **Clean-up no longer waits behind a locked row.** (PostgreSQL, SQL Server, MySQL, EF Core.) It leaves out a run
+      that somebody has open and removes the others; one such row used to hold up the whole batch.
+    - **A statement that the server has rolled back is repeated.** A deadlock on PostgreSQL, SQL Server or MySQL, or a
+      serialization failure on PostgreSQL under a raised `default_transaction_isolation`, ended the execution of the
+      flow. The EF Core store repeats it on these servers too.
+    - **SQL Server flow store: a trigger no longer decides on leases.** Rows that a trigger on the flow table changed
+      counted as the store's own, so two workers could execute one run. With EF Core such a trigger still has to begin
+      with `SET NOCOUNT ON`.
+    - **SQL Server flow store: large ledgers load much faster.** The time grew with the square of the size, and 16 MB
+      took about 10 s. It now grows with the size. The EF Core store still loads the old way.
+    - **A flow id that ends in a space is not found.** (SQL Server and MySQL, also with EF Core.) These servers ignore
+      the space, so the id led to the run without it, and the call failed with `FlowStateUnreadableException`.
+    - **Oracle flow store: a table behind a PUBLIC synonym is used.** The store created a second, empty one beside it.
+    - **MongoDB flow store: every call has a time limit.** It is 30 s, and for writes the `wtimeout` on top. On a
+      connection that a firewall had dropped silently, a checkpoint, a lease renewal or `StartAsync` could wait about 15
+      minutes.
+    - **MongoDB flow store: a long index build no longer holds up flows.** The build of the TTL index goes on in the
+      background and is reported in the log.
+    - **DynamoDB flow store: a table in status `UPDATING` is used.** While auto scaling, a new index or another change
+      of the table was under way, newly started hosts failed every flow operation.
+    - **Cosmos DB flow store: a throttled request is repeated for 15 seconds.** A 429 that was left after the SDK's own
+      tries failed the checkpoint, and the finished step ran again. The store waits at least as long as the service
+      asks.
+  - *Fixed in recovery and metrics.*
+    - **A resume callback that fails briefly is repeated within its delivery.** When its store or broker was away for a
+      moment, it used up all attempts of the response within milliseconds on a broker that redelivers at once. The
+      ingress now calls it up to three more times within about two seconds, and then hands the response back. So the
+      callback can run several times per delivery, and has to stay idempotent.
+    - **A wait that its response completes does not run its callback too.** That happened when the publisher counted
+      nobody (Redis, with the subscription on a replica), or when the wait ended while the response was being
+      dispatched.
+    - **Stored text that is not valid Unicode counts as unreadable.** Half a surrogate pair in a job, a recovery
+      registration or a flow ledger threw an `ArgumentException`. Such a job is now acknowledged and counted as
+      `rejected`, and one such row no longer fails the whole watchdog scan.
+    - **`asyncresponse.lost_subscriber.dispatches` also counts failed callbacks.** Each failed attempt counts, with the
+      new tag `failed` set to `true`; every other measurement has it at `false`.
+  - *Testing kit.*
+    - **`IAsyncResponseIngress` from `harness.Services` moves the virtual clock.** It passes its own short pauses by
+      itself, up to 1.75 s in all, as `PublishAsync` does. So a test can await a webhook whose recovery callback fails.
+    - **The harness sees runs that a test drives itself.** For runs through `Engine.FlowExecutor` the clock waits for
+      their code, and a simulated restart is refused while they work.
+    - **`DropAmbientContext` asks the callback authorizer first.** It is asked before the job's own context is restored,
+      as on a broker. A test whose authorizer reads ambient state can fail now.
+  - *CI and releases.*
+    - **Releases are pushed from a job of their own.** `publish.yml` builds and tests in one job and pushes from a
+      second one in the GitHub environment `nuget`, after a green CodeQL run of the commit. Maintainers have to move
+      `NUGET_API_KEY` into that environment; "Releasing" in docs/operations.md has the steps and the settings that
+      protect the key. The benchmark, load-test and coverage workflows publish from jobs of their own as well.
+    - **One version never mixes packages of two commits.** The push stops before its first package when nuget.org has
+      the version from another commit. A repeated push also sends the symbol packages that had failed. A project that
+      was not packed, or not for every framework, fails CI and the release.
+    - **CI covers more servers, frameworks and time zones.** Every push runs the stress harness, the Redis tests on
+      Redis 6.2 and one unit-test leg outside UTC. A weekly job adds RabbitMQ 4, MariaDB and the packages' .NET 8 build.
+    - **The transport contract has seven more facts, 24 in all.** Among them: jobs run while a flow waits, one busy
+      waiter does not delay the others, and a sleeping run survives a deploy. New are also a PostgreSQL failover with
+      three hosts at work, and two replicas with one cron schedule. `ASYNCRESPONSE_ITEST_TFM=net8.0` runs the
+      integration suite on .NET 8; `ASYNCRESPONSE_ITEST_RABBITMQ_IMAGE` and `ASYNCRESPONSE_ITEST_MYSQL_IMAGE` replace
+      those servers.
+  - *Documentation.*
+    - **The compensation sample keeps its decision when the flow runs again.** The old one forgot it, and its exception
+      filter took an `HttpClient` time-out for an interruption. If you have copied it, compare it with "Compensation" in
+      docs/durable-flows.md: store the decision with `SetValueAsync` before anything is undone, and exclude
+      `DurableFlowInterruptedException` and `DurableFlowLeaseLostException`, not every `OperationCanceledException`.
+    - **The sample's public `/healthz` route shows the status alone.** Correlation ids, payload types and store errors
+      appear only with the test endpoints on. If you have copied the route, check what yours shows.
+    - **A remote system can be limited to sending responses.** On the database transports the right to answer is also
+      the right to insert jobs. docs/postgresql.md and docs/sqlserver.md have a ready policy against that; MongoDB has
+      no such rule.
+    - **Redis: trim response streams by age, not by length.** `MAXLEN` deletes responses that nobody has read.
+      docs/transport-semantics.md has the command (`XADD … MINID ~`).
+    - **Kafka: a new consumer group runs every retained job again.** docs/transport-semantics.md says how to take the
+      offsets of the old group along.
+    - **Schedules outside UTC need the same time-zone data on every replica.** Otherwise one occurrence can run twice.
+      See docs/timers-and-scheduling.md.
+    - **The document stores' limits are written down.** The MongoDB flow store does not support Amazon DocumentDB. The
+      rights that the DynamoDB and Cosmos DB stores need are listed, and what throttling does on Cosmos DB.
 - **Round-69 review (2026-12-23, whole repository, checked against real servers): responses no longer get lost over a
   short database outage or behind a busy waiter, a job no longer outlives the transaction it was published in,
   recovery works on Redis Cluster and next to other listeners, and about ninety further fixes.**

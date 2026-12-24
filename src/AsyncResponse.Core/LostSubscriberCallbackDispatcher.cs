@@ -24,9 +24,8 @@ namespace AsyncResponse;
 internal readonly record struct LostSubscriberDispatchResult(RecoveryAction? Action, bool CallbackInvoked)
 {
     /// <summary>
-    /// <c>true</c> when a live subscriber re-appeared between the caller's empty snapshot and the
-    /// recovery-state read. No callback was invoked and no state was consumed — the caller should
-    /// re-snapshot and dispatch live.
+    /// <c>true</c> when a waiter is live after all: one has subscribed since the caller found nobody. No
+    /// callback was invoked and no state was consumed — the caller should look again and dispatch live.
     /// </summary>
     public bool RetryLive { get; init; }
 
@@ -85,23 +84,13 @@ internal sealed class LostSubscriberCallbackDispatcher(
         CancellationToken cancellationToken,
         Func<ValueTask<bool>>? hasLiveSubscriber = null)
     {
-        var recoveryStates = await LoadRegistrationsAsync(recoveryStateStore, correlationId, hasLiveSubscriber, cancellationToken).ConfigureAwait(false);
+        var recoveryStates = await FindLostRegistrationsAsync(recoveryStateStore, correlationId, hasLiveSubscriber, cancellationToken).ConfigureAwait(false);
         if (recoveryStates is null)
             return new LostSubscriberDispatchResult(null, false) { RetryLive = true };
 
-        // A waiter registers its subscription before saving its recovery state, so the snapshot
-        // race has two shapes — and the re-check must run before the empty-state early return:
-        // a recovery state visible here implies its subscription is visible too, and, inversely, a
-        // freshly registered subscription may not have saved its state yet, in which case
-        // recoveryStates is empty precisely because the waiter is about to go live. Either way a
-        // live subscriber means the "nobody listening" premise was stale — hand the response back
-        // for live delivery instead of consuming registrations or dropping it unrecoverably.
-        if (hasLiveSubscriber is not null && await hasLiveSubscriber().ConfigureAwait(false))
-            return new LostSubscriberDispatchResult(null, false) { RetryLive = true };
-
-        // Nothing to classify or invoke: no wire form is needed (building one serialized the
-        // whole payload a second time on every typed publish that found nobody at all, a late
-        // duplicate or progress after completion included).
+        // Nothing to classify or invoke, so no wire form is built: that would serialize the whole
+        // payload a second time on every typed publish that finds nobody at all, a late duplicate
+        // or progress after completion included.
         if (recoveryStates.Count == 0)
             return await DispatchLostResponse(null, response, channel).ConfigureAwait(false);
 
@@ -110,9 +99,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
         var wirePayload = WirePayload(response);
 
         var callbackInvoked = false;
-        RecoveryAction? action = null;
-        var routeSet = false;
-        var routeMixed = false;
+        var route = new FanOutRoute();
         List<ExceptionDispatchInfo>? failures = null;
         var batchDeletion = recoveryStateStore as IRecoveryStateBatchDeletion;
         List<Guid>? consumed = null;
@@ -123,17 +110,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
             {
                 try
                 {
-                    var result = await DispatchLostResponse(recoveryState, wirePayload, channel).ConfigureAwait(false);
-                    if (!routeSet)
-                    {
-                        action = result.Action;
-                        routeSet = true;
-                    }
-                    else if (action != result.Action)
-                    {
-                        routeMixed = true;
-                    }
-
+                    var result = await DispatchLostResponse(recoveryState, wirePayload, channel, route).ConfigureAwait(false);
                     if (!result.CallbackInvoked)
                         continue;
 
@@ -166,12 +143,12 @@ internal sealed class LostSubscriberCallbackDispatcher(
         if (failures is not null)
         {
             if (!callbackInvoked)
-                ThrowUnsettled(failures, correlationId);
+                ThrowUnsettled(failures, correlationId, "response", route);
 
-            SettleResidualFailures(failures, correlationId, channel, "response");
+            SettleResidualFailures(failures, correlationId, channel, "response", route);
         }
 
-        return new LostSubscriberDispatchResult(routeMixed ? null : action, callbackInvoked) { RouteMixed = routeMixed };
+        return new LostSubscriberDispatchResult(route.Mixed ? null : route.Action, callbackInvoked) { RouteMixed = route.Mixed };
     }
 
     /// <summary>
@@ -186,21 +163,16 @@ internal sealed class LostSubscriberCallbackDispatcher(
         CancellationToken cancellationToken,
         Func<ValueTask<bool>>? hasLiveSubscriber = null)
     {
-        var recoveryStates = await LoadRegistrationsAsync(recoveryStateStore, correlationId, hasLiveSubscriber, cancellationToken).ConfigureAwait(false);
+        var recoveryStates = await FindLostRegistrationsAsync(recoveryStateStore, correlationId, hasLiveSubscriber, cancellationToken).ConfigureAwait(false);
         if (recoveryStates is null)
-            return new LostSubscriberDispatchResult(RecoveryAction.Fail, false) { RetryLive = true };
-
-        // Same snapshot-race re-check as DispatchLostResponses, and for the same reason it must
-        // precede the empty-state early return: an empty snapshot may mean the waiter registered
-        // its subscription but has not saved its recovery state yet. A live subscriber means the
-        // exception should be delivered live instead of consumed here.
-        if (hasLiveSubscriber is not null && await hasLiveSubscriber().ConfigureAwait(false))
             return new LostSubscriberDispatchResult(RecoveryAction.Fail, false) { RetryLive = true };
 
         if (recoveryStates.Count == 0)
             return new LostSubscriberDispatchResult(RecoveryAction.Fail, await DispatchLostException(null, exception, channel).ConfigureAwait(false));
 
         var callbackInvoked = false;
+        var route = new FanOutRoute();
+        route.Note(RecoveryAction.Fail);
         List<ExceptionDispatchInfo>? failures = null;
         var batchDeletion = recoveryStateStore as IRecoveryStateBatchDeletion;
         List<Guid>? consumed = null;
@@ -242,9 +214,9 @@ internal sealed class LostSubscriberCallbackDispatcher(
         if (failures is not null)
         {
             if (!callbackInvoked)
-                ThrowUnsettled(failures, correlationId);
+                ThrowUnsettled(failures, correlationId, "exception", route);
 
-            SettleResidualFailures(failures, correlationId, channel, "exception");
+            SettleResidualFailures(failures, correlationId, channel, "exception", route);
         }
 
         // Exception envelopes always take the failure route, so the action is fixed at Fail.
@@ -252,13 +224,61 @@ internal sealed class LostSubscriberCallbackDispatcher(
     }
 
     /// <summary>
+    /// The registrations of <paramref name="correlationId"/> whose waiter is gone, or <c>null</c> when a
+    /// waiter is live and the signal has to be published to it.
+    /// <para>
+    /// The store is asked first, and then who is live. A wait subscribes before it registers: whoever has
+    /// registered by the first question can be seen by the second, and an empty answer to the first may be a
+    /// wait that is about to go live, so the second is asked then as well.
+    /// </para>
+    /// <para>
+    /// After a "nobody" the store is asked once more. A wait removes its registration before it unsubscribes,
+    /// so a registration that has gone meanwhile belongs to a wait that has just ended, maybe with this very
+    /// signal: PUBLISH on a Redis primary counts nobody although the message reaches a waiter whose
+    /// subscription sits on a replica. Its callback must not run as well. A registration that another one has
+    /// replaced belongs to a wait that was taken up again (a flow's step registers anew, then removes the
+    /// registration of the execution before it). That one is live by now and has not had the signal.
+    /// </para>
+    /// <para>
+    /// Without <paramref name="hasLiveSubscriber"/> the first answer stands: a database channel has claimed the
+    /// signal for recovery, and no waiter can get it any more. These channels hand in the answer of one lookup
+    /// in place of their store, so for them it stands in any case. Nobody can have had a signal that they have
+    /// not stored yet.
+    /// </para>
+    /// </summary>
+    private static async Task<IReadOnlyList<RecoveryState>?> FindLostRegistrationsAsync(
+        IRecoveryStateStore recoveryStateStore,
+        string correlationId,
+        Func<ValueTask<bool>>? hasLiveSubscriber,
+        CancellationToken cancellationToken)
+    {
+        var found = await LoadRegistrationsAsync(recoveryStateStore, correlationId, hasLiveSubscriber, cancellationToken).ConfigureAwait(false);
+        if (found is null || hasLiveSubscriber is null)
+            return found;
+
+        if (await hasLiveSubscriber().ConfigureAwait(false))
+            return null;
+
+        if (found.Count == 0)
+            return found;
+
+        var current = await LoadRegistrationsAsync(recoveryStateStore, correlationId, hasLiveSubscriber, cancellationToken).ConfigureAwait(false);
+        if (current is null || ReferenceEquals(current, found))
+            return current;
+
+        var known = found.Select(static state => state.RegistrationId).ToHashSet();
+        var lost = current.Where(state => known.Contains(state.RegistrationId)).ToList();
+        var replaced = lost.Count < found.Count && lost.Count < current.Count;
+        return replaced ? null : lost;
+    }
+
+    /// <summary>
     /// The registrations of <paramref name="correlationId"/>, or <c>null</c> when the store refused
     /// them as unreadable (<see cref="RecoveryStateUnreadableException"/>) while a live subscriber
-    /// has appeared: the snapshot-race re-check below must still win over the refusal. Once any
+    /// has appeared: the question who is live must still win over the refusal. Once any
     /// registration is unreadable the store refuses the whole lookup, readable siblings included,
-    /// and failing a response that a waiter subscribed in time to take live — a direct
-    /// <c>SetResponse</c> caller saw the store's exception — would be a regression of that re-check.
-    /// With no live subscriber the refusal propagates, so the delivery is not acknowledged.
+    /// and a response that a waiter has subscribed in time to take live must not fail with the store's
+    /// exception. With no live subscriber the refusal propagates, so the delivery is not acknowledged.
     /// </summary>
     private static async Task<IReadOnlyList<RecoveryState>?> LoadRegistrationsAsync(
         IRecoveryStateStore recoveryStateStore,
@@ -280,23 +300,22 @@ internal sealed class LostSubscriberCallbackDispatcher(
     }
 
     /// <summary>
-    /// Rethrows for a fan-out in which NO registration's callback succeeded. A sibling whose
-    /// failure-callback ladder was already exhausted (<see cref="RecoveryCallbackFailedException"/>)
-    /// wins whatever its position: the ingress passes that shape through untouched, so the
-    /// transport redelivers the still-unacknowledged signal to every registration — instead of
-    /// the ingress burning its own retry ladder on an earlier sibling's failure and then escalating
-    /// through <c>SetException</c>, which re-invokes the very failure callback that just gave up.
-    /// Any other transient failure is wrapped for the same redelivery path. Only an entirely
-    /// deterministic set is rethrown raw, and no bundled route produces one any more: a resume
-    /// that can never be wired up is settled on its own registration's failure callback
-    /// (<see cref="DispatchResumeFaultToFailureCallback"/>), and a failure callback's deterministic
-    /// faults are logged and acknowledged where they happen. The raw rethrow is a backstop; the
-    /// ingress would escalate it through <c>SetException</c> on the first attempt (it excludes
-    /// <see cref="IsPermanentCallbackFailure"/> from its retry ladder) — the whole-id escalation
-    /// that failed a KeepWaiting sibling when a resume fault still took this path.
+    /// Rethrows for a fan-out in which NO registration's callback succeeded. A failure callback that has had
+    /// all its attempts (<see cref="RecoveryCallbackFailedException"/>) wins, whatever its position: the ingress
+    /// hands that back to the transport as it is. Any other transient failure is thrown with one attempt, for
+    /// which the ingress repeats the publish first, and that would give the failure callback all its attempts
+    /// once more each time.
+    /// <para>
+    /// Only an entirely deterministic set is rethrown as it is, as a backstop: a resume that can never be
+    /// wired up is settled on its own registration's failure callback
+    /// (<see cref="DispatchResumeFaultToFailureCallback"/>), and a failure callback's deterministic faults are
+    /// logged and acknowledged where they happen.
+    /// </para>
     /// </summary>
-    private static void ThrowUnsettled(List<ExceptionDispatchInfo> failures, string correlationId)
+    private static void ThrowUnsettled(List<ExceptionDispatchInfo> failures, string correlationId, string kind, FanOutRoute route)
     {
+        CountFailed(kind, route);
+
         foreach (var failure in failures)
         {
             if (failure.SourceException is RecoveryCallbackFailedException)
@@ -306,7 +325,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
         // No successful sibling does not make a transient resume failure a business failure.
         // In particular, RecoverAsync may have checkpointed the response before its wake-up
         // publish failed. Escalating through SetException then consumes its registration without
-        // publishing that wake-up. Preserve the original signal for transport redelivery.
+        // publishing that wake-up. Preserve the original signal, to be repeated.
         foreach (var failure in failures)
         {
             if (!IsPermanentCallbackFailure(failure.SourceException))
@@ -317,28 +336,20 @@ internal sealed class LostSubscriberCallbackDispatcher(
     }
 
     /// <summary>
-    /// Settles a fan-out dispatch in which at least one registration's callback succeeded (and
-    /// was consumed) while one or more others failed. Shared-correlation registrations are an
-    /// expected shape — a worker that died mid-await leaves its registration beside the
-    /// replacement's — and each carries its own delivery guarantee, so the verdict is taken over
-    /// the WHOLE set of failures, never the first one alone.
+    /// Settles a fan-out in which at least one registration's callback succeeded (and was consumed) while
+    /// others failed. Several registrations under one id are an expected shape (a worker that died in the
+    /// middle of a wait leaves its registration beside its replacement's), and each has a delivery guarantee
+    /// of its own, so the verdict is taken over ALL failures, whatever their order.
     /// <para>
-    /// A <b>deterministic</b> failure (the target is unauthorized, unresolvable, not registered,
-    /// or no longer binds) is logged: redelivery cannot fix it and its registration stays for the
-    /// watchdog to surface. A <b>transient</b> one — any failure that is not deterministic —
-    /// propagates as <see cref="RecoveryCallbackFailedException"/>, which the ingress passes
-    /// through untouched (no second retry ladder, no <c>SetException</c> escalation that would
-    /// invoke the FAILURE callbacks of registrations whose resume merely blipped), so the
-    /// transport redelivers the terminal signal; the consumed registrations are already deleted,
-    /// so the redelivery reaches only the registrations that failed. The message is acknowledged
-    /// only when EVERY failure was deterministic. Before round 39 the verdict was taken from the
-    /// first failure alone: a deterministic failure first in the set hid a transient sibling
-    /// behind it, the message was acknowledged, and the transient registration — a valid waiter
-    /// whose dependency was briefly down — lost the only copy of its payload, with the outcome
-    /// depending on the order the store returned the registrations in.
+    /// A <b>deterministic</b> one (the target is unauthorized, unresolvable, not registered, or no longer
+    /// binds) is logged: no repetition can fix it, and its registration stays for the watchdog. A
+    /// <b>transient</b> one propagates as <see cref="RecoveryCallbackFailedException"/>, so that the message is
+    /// not acknowledged. The consumed registrations are deleted by now, so whoever repeats the message, the
+    /// ingress within the delivery or the transport with the next one, reaches only the ones that failed. The
+    /// message is acknowledged only when EVERY failure is deterministic.
     /// </para>
     /// </summary>
-    private void SettleResidualFailures(List<ExceptionDispatchInfo> failures, string correlationId, string channel, string kind)
+    private void SettleResidualFailures(List<ExceptionDispatchInfo> failures, string correlationId, string channel, string kind, FanOutRoute route)
     {
         ExceptionDispatchInfo? exhausted = null;
         Exception? transient = null;
@@ -372,7 +383,10 @@ internal sealed class LostSubscriberCallbackDispatcher(
         }
 
         if (exhausted is not null)
+        {
+            CountFailed(kind, route);
             exhausted.Throw();
+        }
 
         if (transient is null)
         {
@@ -386,15 +400,23 @@ internal sealed class LostSubscriberCallbackDispatcher(
 
         SafeLog.Try((Logger: _logger, Error: transient, Kind: kind, CorrelationId: correlationId, Channel: channel), static state => state.Logger.LogError(
             state.Error,
-            "Lost-{Kind} dispatch for correlationId {CorrelationId} on {Channel} partially failed transiently after another registration's callback succeeded; the consumed registrations are deleted, the failed ones stay armed, and the message is left unacknowledged so the transport redelivers it to those registrations alone.",
+            "Lost-{Kind} dispatch for correlationId {CorrelationId} on {Channel} partially failed transiently after another registration's callback succeeded; the consumed registrations are deleted, the failed ones stay armed, and the message is not acknowledged, so that it is repeated for those alone.",
             state.Kind,
             state.CorrelationId,
             state.Channel));
+        CountFailed(kind, route);
         throw new RecoveryCallbackFailedException(correlationId, attempts: 1, transient);
     }
 
+    /// <summary>
+    /// Counts a dispatch that ends with a failed callback. The channels count the ones that return, and with
+    /// only those the metric would go quiet exactly while recovery does not work.
+    /// </summary>
+    private static void CountFailed(string kind, FanOutRoute route)
+        => AsyncResponseDiagnostics.RecordLostSubscriber(kind, route.Action, callbackInvoked: true, route.Mixed, failed: true);
+
     /// <summary>Dispatches a successfully published payload that no subscriber received.</summary>
-    public async Task<LostSubscriberDispatchResult> DispatchLostResponse<T>(RecoveryState? recoveryState, T response, string channel)
+    public async Task<LostSubscriberDispatchResult> DispatchLostResponse<T>(RecoveryState? recoveryState, T response, string channel, FanOutRoute? route = null)
     {
         var activity = AsyncResponseDiagnostics.StartActivity(
             "asyncresponse.lost_subscriber.dispatch",
@@ -421,6 +443,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
                 ? default
                 : PayloadRecoveryClassifier.Classify(response, recoveryState.PayloadTypeFullName);
             var action = classification.Action;
+            route?.Note(action);
 
             // Said out loud: the response, which may well be a success, is about to take the
             // failure route because of this deployment, and nothing about the payload shows it.
@@ -440,13 +463,13 @@ internal sealed class LostSubscriberCallbackDispatcher(
             {
                 // A non-terminal checkpoint (progress report) with nobody listening: invoking the
                 // resume callback here would spawn a worker per checkpoint, and the failure route
-                // would fail a flow that is still running — both consume the registration and
-                // leave the REAL terminal response with nothing to route against (the flow then
-                // deadlocks re-attached to a correlation id nothing can answer). Invoke nothing;
-                // the caller keeps the registration armed, bounded by its TTL and visible to the
-                // watchdog. Guarded, above all here: a logging provider that threw on this line
-                // failed the dispatch, and the ingress escalated the checkpoint through
-                // SetException — to the failure callback this branch exists to keep it from.
+                // would fail a flow that is still running — both consume the registration and leave
+                // the REAL terminal response with nothing to route against (the flow then deadlocks
+                // re-attached to a correlation id nothing can answer). Invoke nothing; the caller
+                // keeps the registration armed, bounded by its TTL and visible to the watchdog.
+                // Guarded, above all here: an exception of the logging provider would fail the
+                // dispatch, and the ingress would escalate the checkpoint through SetException — to
+                // the failure callback this branch exists to keep it from.
                 SafeLog.Try((Logger: _logger, Channel: channel), static state => state.Logger.LogInformation(
                     "No subscribers for channel {Channel}; payload is a non-terminal checkpoint (KeepWaiting) — recovery registration retained.",
                     state.Channel));
@@ -472,11 +495,11 @@ internal sealed class LostSubscriberCallbackDispatcher(
             // action == Resume implies recoveryState is non-null (the verdict is null otherwise).
             if (recoveryState!.ResumeCallback == null)
             {
-                // A resumable response with no resume callback registered: the flow cannot
-                // proceed, which is exactly what the failure route reports — engage the armed
-                // failure callback rather than repeatedly discarding the terminal signal until
-                // the registration's TTL. Mirrors the unclassifiable route's conservatism; a
-                // registration with NEITHER callback keeps the old warn-and-retain behavior.
+                // A resumable response with no resume callback registered: the flow cannot proceed,
+                // which is exactly what the failure route reports — engage the armed failure
+                // callback rather than repeatedly discarding the terminal signal until the
+                // registration's TTL. Mirrors the unclassifiable route's conservatism. A
+                // registration with NEITHER callback is only warned about and kept.
                 if (recoveryState.FailureCallback != null)
                 {
                     SafeLog.Try((Logger: _logger, Channel: channel), static state => state.Logger.LogWarning(
@@ -554,12 +577,12 @@ internal sealed class LostSubscriberCallbackDispatcher(
             SafeLog.Try((Logger: _logger, Channel: channel), static state => state.Logger.LogWarning(
                 "No subscribers for channel {Channel}; invoking failure callback.", state.Channel));
 
-            // The same ladder and the same settlement as the response route's failure callback:
-            // a deterministic fault (unauthorized, unresolvable, malformed, no longer binding) is
-            // logged and acknowledged with the registration kept — this route IS the SetException
-            // escalation, so rethrowing it only made the transport redeliver the same fault
-            // forever (RabbitMQ's default requeue has no cap) and handed a direct SetException
-            // caller an internal exception type.
+            // The same ladder and the same settlement as the response route's failure callback: a
+            // deterministic fault (unauthorized, unresolvable, malformed, no longer binding) is
+            // logged and acknowledged with the registration kept. This route IS the SetException
+            // escalation: rethrown, the fault would only make the transport redeliver it forever
+            // (RabbitMQ's default requeue has no cap) and hand a direct SetException caller an
+            // internal exception type.
             var invoked = await InvokeFailureCallbackAsync(recoveryState, payload: null, exception, channel, activity).ConfigureAwait(false);
             activity?.SetTag("asyncresponse.recovery.callback_invoked", invoked);
 
@@ -588,9 +611,9 @@ internal sealed class LostSubscriberCallbackDispatcher(
         try
         {
             // The wire representation (declared-type-normalized JSON or raw ingress JSON), reused
-            // verbatim for diagnostics. Re-serializing the MATERIALIZED instance by its runtime
-            // type dropped a polymorphic base's discriminator and every wire member the registered
-            // type does not declare — PayloadJson then differed from what was published.
+            // verbatim for diagnostics. The MATERIALIZED instance, serialized by its runtime type,
+            // would lack a polymorphic base's discriminator and every wire member the registered
+            // type does not declare, and PayloadJson would differ from what was published.
             payloadJson = wirePayload switch
             {
                 string s => s,
@@ -664,13 +687,12 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// under the same ladder and settlement as every other failure-callback invocation, and a
     /// successful invocation consumes the registration.
     /// <para>
-    /// Before this the fault was rethrown out of the fan-out and the broker ingress escalated it
-    /// through <c>SetException</c> for the whole correlation id. With one registration that is the
-    /// same outcome; with several it was not: the escalation reloaded EVERY registration of the id
-    /// and invoked their failure callbacks too — including a sibling whose payload had just
-    /// classified as <see cref="RecoveryAction.KeepWaiting"/>, a flow still running remotely, which
-    /// was failed and deleted, leaving its real terminal response with nothing to route against.
-    /// A direct <c>SetResponse</c> caller was handed the internal fault type as well.
+    /// Not rethrown out of the fan-out: the broker ingress would escalate the fault through
+    /// <c>SetException</c> for the whole correlation id, and that reloads EVERY registration of the
+    /// id and invokes their failure callbacks too. A sibling whose payload has just classified as
+    /// <see cref="RecoveryAction.KeepWaiting"/>, a flow still running remotely, would be failed and
+    /// deleted, leaving its real terminal response with nothing to route against. And a direct
+    /// <c>SetResponse</c> caller would be handed the internal fault type.
     /// </para>
     /// </summary>
     private async Task<LostSubscriberDispatchResult> DispatchResumeFaultToFailureCallback(
@@ -684,9 +706,9 @@ internal sealed class LostSubscriberCallbackDispatcher(
 
         if (recoveryState.FailureCallback == null)
         {
-            // Nothing to fail the flow through: the same answer the SetException escalation gave
-            // (no failure callback — warn, keep the registration, acknowledge), said at Error
-            // with the fault, because a resume that cannot be wired up is a misconfiguration.
+            // Nothing to fail the flow through: settled like an exception envelope without a
+            // failure callback (keep the registration, acknowledge), but said at Error with the
+            // fault, because a resume that cannot be wired up is a misconfiguration.
             SafeLog.Try((Logger: _logger, Error: resumeFault, Channel: channel), static state => state.Logger.LogError(
                 state.Error,
                 "Resume callback for channel {Channel} cannot be invoked (deterministic fault) and no failure callback is registered; the message is acknowledged and the registration stays for the watchdog.",
@@ -733,16 +755,14 @@ internal sealed class LostSubscriberCallbackDispatcher(
 
             // Bounded in-process retry, mirroring the ingress's transient-fault policy: a failure
             // callback is re-invocable by contract (broker redelivery re-invokes it the same way),
-            // and a one-shot invoke turned a transient dependency blip into a silently dropped
-            // domain-failure signal that nothing ever revisited (the watchdog is report-only).
+            // and the ladder rides out a dependency blip without costing the message a delivery.
             //
-            // Retry only what a retry can fix. A blanket "everything is transient" spent the full
-            // ~1.75s backoff ladder on faults that are deterministic by construction — a callback
-            // whose target is not registered in DI, or whose persisted type/method no longer
-            // resolves, fails identically on attempt 4 — so a single misconfiguration taxed EVERY
-            // lost-response dispatch on the publisher's thread and compounded with the transport's
-            // own redelivery. Those cases now fail fast and loudly on the first attempt; genuine
-            // dependency blips keep the full ladder.
+            // Retry only what a retry can fix. A fault that is deterministic by construction — a
+            // callback whose target is not registered in DI, or whose persisted type/method no
+            // longer resolves — fails identically on attempt 4. With everything treated as
+            // transient, a single misconfiguration would spend the backoff ladder (up to 1.75 s) on
+            // EVERY lost-response dispatch, on the publisher's thread, and compound with the
+            // transport's own redelivery. Such a fault fails fast and loudly on the first attempt.
             await AsyncResponseRetry.ExecuteAsync(
                 async _ =>
                 {
@@ -822,18 +842,19 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// <summary>
     /// Deletes a registration whose callback has already been invoked successfully. Best-effort by
     /// contract: the callback IS the outcome, and a cleanup fault must never be reinterpreted as a
-    /// failed response — rethrowing here made the ingress retry the whole delivery (re-invoking
-    /// the callback) and then publish the CLEANUP exception through SetException, invoking the
-    /// failure callback for a flow whose resume had already succeeded. A failed delete leaves the
-    /// registration to its TTL and the watchdog; recovery is at-least-once, so a later delivery
-    /// re-invoking the callback is within contract.
+    /// failed response. Rethrown here, it would make the ingress retry the whole delivery
+    /// (re-invoking the callback) and then publish the CLEANUP exception through SetException,
+    /// invoking the failure callback for a flow whose resume has already succeeded. A failed delete
+    /// leaves the registration to its TTL and the watchdog; recovery is at-least-once, so a later
+    /// delivery re-invoking the callback is within contract.
     /// <para>
     /// Deliberately NOT under the publisher's cancellation token: that token scopes the publish's
     /// own I/O (broker send, recovery-state lookup), and once the callback has run the delete is
-    /// its bookkeeping. A caller cancelling late — an HTTP <c>RequestAborted</c> while the resume
-    /// ran — left the consumed registration armed for its TTL, so the watchdog flagged a resumed
-    /// flow as stuck and a retried publish re-invoked the callback. The store client's own
-    /// timeouts bound the call, as they bound the channel's cleanup delete.
+    /// its bookkeeping. Under that token, a caller cancelling late — an HTTP <c>RequestAborted</c>
+    /// while the resume runs — would leave the consumed registration armed for its TTL: the
+    /// watchdog would flag a resumed flow as stuck, and a retried publish would re-invoke the
+    /// callback. The store client's own timeouts bound the call, as they bound the channel's
+    /// cleanup delete.
     /// </para>
     /// </summary>
     private async Task DeleteConsumedRegistrationAsync(
@@ -847,8 +868,8 @@ internal sealed class LostSubscriberCallbackDispatcher(
         }
         catch (Exception ex)
         {
-            // Best-effort means best-effort: a throwing logging provider here turned the
-            // succeeded callback into a dispatch failure and a redelivery that invoked it again.
+            // Best-effort means best-effort: an exception of the logging provider would turn the
+            // succeeded callback into a dispatch failure and a redelivery that invokes it again.
             SafeLog.Try((Logger: _logger, Error: ex, CorrelationId: correlationId, RegistrationId: registrationId), static state => state.Logger.LogWarning(
                 state.Error,
                 "Recovery callback for correlationId {CorrelationId} succeeded but deleting its registration {RegistrationId} failed; the registration remains until its TTL or the next delivery.",
@@ -860,7 +881,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// <summary>
     /// Removes every registration one fan-out consumed in a single store operation (see
     /// <see cref="IRecoveryStateBatchDeletion"/>): in a store that keeps a correlation id's
-    /// registrations in one value, a delete per registration rewrote the whole remainder each
+    /// registrations in one value, a delete per registration would rewrite the whole remainder each
     /// time, quadratic in the fan-out. Best-effort like <see cref="DeleteConsumedRegistrationAsync"/>.
     /// </summary>
     private async Task DeleteConsumedRegistrationsAsync(
@@ -884,11 +905,11 @@ internal sealed class LostSubscriberCallbackDispatcher(
 
     /// <summary>
     /// Tags <c>asyncresponse.payload_type</c> with the payload's real type. The dispatch receives
-    /// the WIRE form (a JSON string or <see cref="JsonElement"/>), whose runtime type said nothing:
-    /// the tag read <c>System.String</c> or <c>System.Text.Json.JsonElement</c> for every lost
-    /// response. Prefers the materialized type, then the registration's persisted type name (store
-    /// text, so bounded and escaped), then a typed instance; a raw payload with no registration
-    /// leaves the tag unset rather than naming its JSON container.
+    /// the WIRE form (a JSON string or <see cref="JsonElement"/>), whose runtime type says nothing:
+    /// the tag would read <c>System.String</c> or <c>System.Text.Json.JsonElement</c> for every
+    /// lost response. Prefers the materialized type, then the registration's persisted type name
+    /// (store text, so bounded and escaped), then a typed instance; a raw payload with no
+    /// registration leaves the tag unset rather than naming its JSON container.
     /// </summary>
     private static void TagPayloadType<T>(Activity? activity, object? materialized, RecoveryState? recoveryState, T response)
     {
@@ -904,14 +925,14 @@ internal sealed class LostSubscriberCallbackDispatcher(
     }
 
     /// <summary>
-    /// Normalizes a typed payload to its WIRE representation — serialized as the publisher's
-    /// DECLARED <typeparamref name="T"/>, exactly as <c>AsyncResponseEnvelope&lt;T&gt;</c> writes
-    /// it. Reusing the live instance leaked state that never crosses the wire
-    /// (<c>[JsonIgnore]</c>) into recovery routing, and serializing the RUNTIME type dropped the
-    /// polymorphic discriminators only the declared-type contract emits — either way the verdict
-    /// depended on which side of a serialization boundary the publisher sat. The marker interface is
-    /// the one declared type that leaves the choice to the payload (<see cref="PayloadWireType"/>). Raw
-    /// ingress payloads (<see cref="JsonElement"/> / JSON string) already are wire representations.
+    /// Normalizes a typed payload to its WIRE representation — serialized as the publisher's DECLARED
+    /// <typeparamref name="T"/>, exactly as <c>AsyncResponseEnvelope&lt;T&gt;</c> writes it. The live
+    /// instance would leak state that never crosses the wire (<c>[JsonIgnore]</c>) into recovery
+    /// routing, and its RUNTIME type would drop the polymorphic discriminators only the declared-type
+    /// contract emits — either way the verdict would depend on which side of a serialization boundary
+    /// the publisher sits. The marker interface is the one declared type that leaves the choice to the
+    /// payload (<see cref="PayloadWireType"/>). Raw ingress payloads (<see cref="JsonElement"/> / JSON
+    /// string) already are wire representations.
     /// </summary>
     private static object? WirePayload<T>(T response)
     {
@@ -941,11 +962,11 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// carries for whoever publishes the lost signal.
     /// <para>
     /// A propagator can restore a value but not take one away: on the publisher's flow, a callback
-    /// registered without a tenant ran as the tenant whose webhook published the response. So where
-    /// something of the publisher's would show through, the callback runs apart from that flow. The flow
-    /// engine's callbacks always do. A run has its context in its ledger, and the wake-up they publish
-    /// would join a transaction the publisher has open (PostgreSQL and SQL Server transports) and vanish
-    /// if that rolls back, while the registration is consumed for good.
+    /// registered without a tenant would run as the tenant whose webhook published the response. So
+    /// where something of the publisher's would show through, the callback runs apart from that flow.
+    /// The flow engine's callbacks always do. A run has its context in its ledger, and the wake-up they
+    /// publish would join a transaction the publisher has open (PostgreSQL and SQL Server transports)
+    /// and vanish if that rolls back, while the registration is consumed for good.
     /// </para>
     /// </summary>
     private Task InvokeAsync(ReflectionInvocationDto invocation, IReadOnlyDictionary<string, string>? context)
@@ -1074,4 +1095,25 @@ internal sealed class LostSubscriberCallbackDispatcher(
         }
     }
 
+    /// <summary>
+    /// The route of one fan-out: the one its registrations took, or mixed where they took different ones.
+    /// Noted before a callback is called, so that a registration whose callback fails counts as well.
+    /// </summary>
+    internal sealed class FanOutRoute
+    {
+        private bool _noted;
+
+        public RecoveryAction? Action { get; private set; }
+
+        public bool Mixed { get; private set; }
+
+        public void Note(RecoveryAction? action)
+        {
+            if (!_noted)
+                Action = action;
+            else if (Action != action)
+                Mixed = true;
+            _noted = true;
+        }
+    }
 }

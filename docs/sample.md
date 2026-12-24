@@ -148,7 +148,7 @@ curl -X POST 'http://localhost:5000/durable-flow-child?tenant=acme'          # p
 curl      'http://localhost:5000/durable-flow/<flowId>'                     # observe state: status, step checkpoints, progress
 curl -X POST 'http://localhost:5000/durable-flow/<flowId>/resume'            # kick a run (no-op when already terminal)
 curl -X POST 'http://localhost:5000/emit-response?correlationId=<id>&status=Completed&useAttribute=true' # raw response via the transport's ingress (non-in-memory transports)
-curl      'http://localhost:5000/healthz'                                   # health report incl. recovery watchdog findings
+curl      'http://localhost:5000/healthz'                                   # health status; with the test endpoints on, also the recovery watchdog's findings
 curl      'http://localhost:5000/alive'                                     # liveness check
 
 # Recovery after a "redeploy" (needs a durable channel):

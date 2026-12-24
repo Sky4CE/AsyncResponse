@@ -64,17 +64,17 @@ internal static class SqlServerTransientFaults
     public static bool IsTransient(Exception exception)
         => exception is not OperationCanceledException
            && (exception is SqlException sqlException && IsTransient(sqlException)
-               || exception is TimeoutException);
+               || exception is TimeoutException or ReadOnlyServerException); // the last: a question that a former primary was asked
 
     /// <summary>
     /// Opens <paramref name="connection"/>, rethrowing SqlClient's pool-exhaustion failure as a
     /// (transient) <see cref="TimeoutException"/>. SqlClient reports "Timeout expired … obtaining a
-    /// connection from the pool" as a plain <see cref="InvalidOperationException"/> — the same type
-    /// as every usage error, so <see cref="IsTransient(Exception)"/> cannot accept it — and a
-    /// sustained exhaustion then never counted toward the retry policies or the database channel's
-    /// outage breaker: each sweep waited out the connect timeout once per correlation id, adding
-    /// eight more contenders to the exhausted pool each time. Npgsql raises the same condition as a
-    /// transient <c>NpgsqlException</c> over a <see cref="TimeoutException"/>.
+    /// connection from the pool" as a plain <see cref="InvalidOperationException"/>, the same type
+    /// as every usage error, so <see cref="IsTransient(Exception)"/> cannot accept it. Passed on
+    /// unchanged, a sustained exhaustion would count neither for the retry policies nor for the
+    /// database channel's outage breaker, and each sweep would wait out the connect timeout once
+    /// per correlation id, with more contenders for the exhausted pool each time. Npgsql raises the
+    /// same condition as a transient <c>NpgsqlException</c> over a <see cref="TimeoutException"/>.
     /// </summary>
     public static async Task OpenAsync(SqlConnection connection, CancellationToken cancellationToken)
     {

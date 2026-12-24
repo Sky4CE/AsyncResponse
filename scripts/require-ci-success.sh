@@ -8,6 +8,7 @@
 # main, so a tag pushed (or a release published) on a commit whose integration batches, matrix
 # shards, Native AOT legs or cross-platform units failed — or had not finished — went to nuget.org
 # on the strength of the unit suite alone. This asks GitHub for the commit's CI run instead.
+# publish.yml asks it twice: for ci.yml and, through CI_WORKFLOW_FILE, for codeql.yml.
 #
 # The verdict is the LATEST CI run for the commit that was triggered by a push to main (a re-run is
 # a new attempt of the same run, so auto-retry.yml's re-runs are judged by their last attempt):

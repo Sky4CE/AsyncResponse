@@ -182,9 +182,10 @@ public sealed class Round35NewApiTests
             Assert.Equal(FlowRunStatus.Succeeded, state?.Status);
             Assert.True(state!.Attempts >= 11, $"expected one execution per child wake-up, saw {state.Attempts}");
 
-            // ~1 KiB growing to a few KiB: a handful of doublings, not one warning per execution.
+            // ~1 KiB growing to a few KiB: a handful of doublings, not one warning per execution. (The
+            // children, whose ids begin with this one, are about as large as the threshold.)
             var warnings = logger.Messages.Where(m => m.Contains("LedgerSizeWarningBytes threshold", StringComparison.Ordinal)
-                && m.Contains(id, StringComparison.Ordinal)).ToArray();
+                && m.StartsWith($"Durable flow {id} ledger", StringComparison.Ordinal)).ToArray();
             Assert.InRange(warnings.Length, 1, 4);
 
             // Precommit review (A3): and the FIRST crossing is logged. The input alone put the

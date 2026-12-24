@@ -70,6 +70,15 @@ public sealed class GooglePubSubAsyncResponseOptions
         "DagJsonParameters.CorrelationId"
     ];
 
+    /// <summary>
+    /// The longest a publish may take, building the publisher client on first use included. Past it the
+    /// publish ends with a <see cref="TimeoutException"/> that says whether the job was not sent, or may
+    /// have been accepted all the same: then a retry can run it twice. A caller's own token ends the wait
+    /// earlier, but takes back no job that the client library already has. Must be positive and at most
+    /// the .NET timer ceiling. Default: <c>30s</c>.
+    /// </summary>
+    public TimeSpan PublishTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     /// <summary>Initial delay before restarting a failed hosted subscriber.</summary>
     public TimeSpan SubscriberRetryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(100);
 

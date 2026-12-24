@@ -19,6 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\Shared\RedisRefusal.cs" Link="RedisRefusal.cs" />
     <Compile Include="..\..\Shared\RedisReplies.cs" Link="RedisReplies.cs" />
   </ItemGroup>
 

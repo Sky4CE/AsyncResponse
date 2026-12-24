@@ -25,10 +25,14 @@
   <ItemGroup>
     <Compile Include="..\Shared\CorrelationIdJsonPaths.cs" Link="CorrelationIdJsonPaths.cs" />
     <Compile Include="..\Shared\SubscriberSupervisor.cs" Link="SubscriberSupervisor.cs" />
+    <Compile Include="..\Shared\HoldRenewalPace.cs" Link="HoldRenewalPace.cs" />
+    <Compile Include="..\Shared\SettlementRetry.cs" Link="SettlementRetry.cs" />
+    <Compile Include="..\Shared\StopBudget.cs" Link="StopBudget.cs" />
     <Compile Include="..\Shared\WorkerIntakeGate.cs" Link="WorkerIntakeGate.cs" />
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\Shared\RedisRefusal.cs" Link="RedisRefusal.cs" />
     <Compile Include="..\..\Shared\RedisReplies.cs" Link="RedisReplies.cs" />
   </ItemGroup>
 

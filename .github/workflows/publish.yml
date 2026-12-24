@@ -3,8 +3,11 @@
 # Trigger: publish a GitHub Release (or push a tag) named like `v1.2.3`.
 # The version is derived from the tag, overriding the <Version> in Directory.Build.props.
 #
-# Required repository secret: NUGET_API_KEY — create it at
-# https://www.nuget.org/account/apikeys (scope: Push, glob: AsyncResponse.*).
+# Two jobs. `build` checks the tagged commit, tests it and packs it. `publish` only downloads those packages
+# and pushes them. It runs in the GitHub environment `nuget`, which holds the key and asks a reviewer first.
+# GitHub runs the workflow file of the TAGGED commit, so a check in this file stops a mistake, but not somebody
+# who can push a tag and brings a file of their own. The environment's reviewer and tag rule do. They are
+# settings of the repository, and the owner makes them: docs/operations.md#releasing.
 name: Publish NuGet
 
 on:
@@ -20,11 +23,14 @@ concurrency:
   group: publish-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
-    # Up to 45 minutes waiting for the commit's CI run (see "Require a green CI run" below) plus
-    # the build, the two unit legs and the push.
+    # Up to 45 minutes waiting for the commit's CI run (see "Require a green CI run" below), up to 15 for its
+    # CodeQL run, plus the build and the two unit legs.
     timeout-minutes: 90
     permissions:
       contents: read
@@ -36,10 +42,8 @@ jobs:
           # The ancestry check below needs history, not just the tagged commit.
           fetch-depth: 0
 
-      # A tag can be pushed to ANY commit, including one that never went through a pull request.
-      # Without this, tag-creation rights alone were enough to publish unreviewed code to nuget.org
-      # under the repository's push key. Publishing only what `main` already contains keeps a
-      # side-branch commit off the feed — but `main` itself takes direct pushes and is not a
+      # A tag can be put on ANY commit, one of a side branch included. Publishing only what `main`
+      # contains keeps such a commit off the feed. But `main` itself takes direct pushes and is not a
       # gate: being on main proves only that a commit is there, not that anything tested it. The
       # next step is what proves that.
       - name: Verify the tagged commit is on main
@@ -51,10 +55,10 @@ jobs:
           fi
           echo "Tagged commit is an ancestor of origin/main."
 
-      # CI runs AFTER a commit lands on main, so without this a tag on a commit whose integration
-      # batches, matrix shards, Native AOT legs or cross-platform units failed — or had not
-      # finished yet — was published on the strength of the unit suite below alone. The gate
-      # requires the commit's latest ci.yml run from a push to main to have concluded `success`
+      # CI runs AFTER a commit lands on main, so a tag can name a commit whose integration batches,
+      # matrix shards, Native AOT legs or cross-platform units failed or have not finished yet, and
+      # the unit suite below would not tell. The gate requires the commit's latest ci.yml run from
+      # a push to main to have concluded `success`
       # (so a run auto-retry.yml re-ran green counts, and one still re-running is waited for). A
       # run still in progress is waited for up to 45 minutes (a CI run takes 20–25); a failed,
       # cancelled — e.g. superseded in CI's concurrency queue — or missing run, or an API error,
@@ -68,6 +72,17 @@ jobs:
           CI_POLL_SECONDS: "60"
         run: COMMIT_SHA="$(git rev-parse HEAD)" bash scripts/require-ci-success.sh
 
+      # The same question about the security scan, which is a workflow of its own. It starts together with CI
+      # and takes less time, so by now it has normally finished.
+      - name: Require a green CodeQL run of the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CI_WORKFLOW_FILE: codeql.yml
+          CI_WAIT_SECONDS: "900"
+          CI_POLL_SECONDS: "60"
+        run: COMMIT_SHA="$(git rev-parse HEAD)" bash scripts/require-ci-success.sh
+
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -76,9 +91,8 @@ jobs:
             10.0.x
 
       # Strict SemVer 2.0 shape: prerelease and build-metadata identifiers are limited to
-      # [0-9A-Za-z.-]. The ancestry check above exists so that tag-push rights alone cannot decide
-      # what gets published; a looser pattern (anything after the first '-') left the tag NAME as a
-      # build input — MSBuild splits -p: on ';', so v1.0.0-a;Version=2.0.0 published 2.0.0.
+      # [0-9A-Za-z.-]. The name of the tag becomes a build input, and MSBuild splits -p: on ';': under
+      # a looser pattern the tag v1.0.0-a;Version=2.0.0 would publish 2.0.0.
       - name: Derive package version from tag
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -119,36 +133,59 @@ jobs:
 
       - name: Pack
         # Solution-level pack: every non-src project sets IsPackable=false, so this packs exactly
-        # the shipped src/** packages without a hand-maintained list.
+        # the shipped src/** packages.
         run: dotnet pack AsyncResponse.slnx --configuration Release --no-build -p:Version="$PACKAGE_VERSION" -o ./artifacts
 
-      - name: Verify sibling package dependencies are pinned
+      - name: Verify the packages
         # The packages share internals, so a mixed-version install fails at runtime rather than at
         # restore. src/Directory.Build.targets pins each sibling dependency to an exact version
-        # through a private NuGet pack target; this is the check from outside it (ci.yml runs it
-        # on every push too, so a broken pin is seen long before a release).
+        # through a private NuGet pack target; this is the check from outside it, and it also fails
+        # when a project under src was not packed, or not for every framework (ci.yml runs it on
+        # every push too, so either is seen long before a release).
         run: bash scripts/verify-package-dependencies.sh ./artifacts
 
+      - name: Upload the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          retention-days: 14
+          name: nuget-packages
+          overwrite: true
+          path: |
+            ./artifacts/*.nupkg
+            ./artifacts/*.snupkg
+          if-no-files-found: error
+
+  publish:
+    # A failed push is repeated with "Re-run failed jobs": that runs this job alone, with the very packages the
+    # first attempt pushed. Whatever is on nuget.org already stays as it is.
+    needs: build
+    runs-on: ubuntu-latest
+    # The pushes take minutes. The rest is for a version the feed has and does not show yet, which
+    # scripts/push-packages.sh waits for.
+    timeout-minutes: 60
+    # Holds the secret NUGET_API_KEY. Nothing of the build runs in this job, so no package the tests use ever
+    # runs next to the key.
+    environment: nuget
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Download the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuget-packages
+          path: artifacts
+
+      # First asks nuget.org which of the packages it has and stops if one of them comes from another commit.
+      # Then the packages, in dependency order, then all symbol packages. Logic and fixtures:
+      # scripts/push-packages.sh, scripts/check-published-versions.sh and their tests in scripts/tests.
       - name: Push to nuget.org
-        # Dependency order: a consumer that restores a provider package the moment it appears must
-        # find the Abstractions/Core it pins already on the feed. A mid-push failure then leaves a
-        # resolvable graph instead of satellites whose exact-pinned Core does not exist yet.
-        # --skip-duplicate makes a re-run of this job idempotent.
         env:
           NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
-        run: |
-          push() {
-            dotnet nuget push "$1" \
-              --api-key "$NUGET_API_KEY" \
-              --source https://api.nuget.org/v3/index.json \
-              --skip-duplicate
-          }
-
-          push "./artifacts/AsyncResponse.Abstractions.*.nupkg"
-          push "./artifacts/AsyncResponse.Core.*.nupkg"
-          for package in ./artifacts/*.nupkg; do
-            case "$(basename "$package")" in
-              AsyncResponse.Abstractions.*|AsyncResponse.Core.*) continue ;;
-            esac
-            push "$package"
-          done
+        run: bash scripts/push-packages.sh ./artifacts

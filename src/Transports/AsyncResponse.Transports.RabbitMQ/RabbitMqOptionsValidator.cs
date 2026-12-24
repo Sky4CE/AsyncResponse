@@ -12,13 +12,13 @@ internal static class RabbitMqOptionsValidator
 
     /// <summary>
     /// Bounds the knobs copied verbatim into the RabbitMQ <c>ConnectionFactory</c>, which would
-    /// otherwise fail at the FIRST connect — long after registration. AMQP 0-9-1 heartbeats are
-    /// 16-bit seconds (zero disables them). The recovery interval is used directly by the
-    /// client's automatic-recovery loop as a <c>Task.Delay</c>: a negative value faults (and
-    /// TERMINATES) that loop and zero spins it, so the interval must be strictly positive and
-    /// under the timer ceiling — there is no client-side fallback. The connection string is parsed
-    /// here too (no network): malformed, it failed only at the first connect, so the host started
-    /// cleanly while every subscriber retry-warned forever and every publish threw.
+    /// otherwise fail at the FIRST connect, long after registration. AMQP 0-9-1 heartbeats are
+    /// 16-bit seconds (zero disables them). The recovery interval is used directly by the client's
+    /// automatic-recovery loop as a <c>Task.Delay</c>: a negative value faults (and TERMINATES)
+    /// that loop and zero spins it, so the interval must be strictly positive and under the timer
+    /// ceiling; there is no client-side fallback. The connection string is parsed here too (no
+    /// network): with a malformed one the host would start cleanly, and then every subscriber would
+    /// retry with a warning for ever and every publish would throw.
     /// </summary>
     public static void ValidateConnection(RabbitMqAsyncResponseOptions options)
     {

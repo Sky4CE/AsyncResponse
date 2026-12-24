@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\DurableFlowStoreShared.cs" Link="DurableFlowStoreShared.cs" />
+    <Compile Include="..\Shared\ExpiryIndexUpkeep.cs" Link="ExpiryIndexUpkeep.cs" />
   </ItemGroup>
 
   <ItemGroup>

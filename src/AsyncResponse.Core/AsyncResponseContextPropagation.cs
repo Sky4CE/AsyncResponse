@@ -73,7 +73,7 @@ internal sealed class AsyncResponseContextPropagation
     }
 
     // The flow id is the first argument of every method of the executor. A job off the wire has it as a JSON element.
-    private static bool IsJobFor(WorkerJobEnvelope job, string flowId)
+    internal static bool IsJobFor(WorkerJobEnvelope job, string flowId)
         => IsFlowJob(job.Call)
             && job.Call.Params is [{ Value: { } id }, ..]
             && string.Equals(id.ToString(), flowId, StringComparison.Ordinal);
@@ -137,11 +137,10 @@ internal sealed class AsyncResponseContextPropagation
         if (second is not null)
             return new CompositeScope2(first!, second, _logger);
 
-        // Wrapped even though it is a single scope: returning it raw made disposal behavior depend
-        // on how many propagators happen to be registered — with one, a throwing Dispose escaped
-        // the caller's `using` and failed a dispatch whose work had already completed (at the
-        // worker ingress, that redelivers an executed job); with two or more it vanished silently.
-        // One rule for every count: cleanup never fails the dispatch, and never fails invisibly.
+        // Wrapped even though it is a single scope, so that one rule holds however many propagators
+        // are registered: cleanup never fails the dispatch, and never fails invisibly. Returned
+        // raw, a throwing Dispose would escape the caller's `using` and fail a dispatch whose work
+        // has already completed (at the worker ingress, that redelivers an executed job).
         return first is null ? NullScope.Instance : new GuardedScope(first, _logger);
     }
 
@@ -174,8 +173,8 @@ internal sealed class AsyncResponseContextPropagation
         }
         catch (Exception ex)
         {
-            // Guarded: a logging provider that throws here escaped the caller's `using` and failed
-            // a dispatch whose work had already completed, which then ran a second time.
+            // Guarded: an exception of the logging provider would escape the caller's `using` and
+            // fail a dispatch whose work has already completed, which would then run a second time.
             SafeLog.Try((Logger: logger, Error: ex, ScopeType: scope.GetType().FullName), static state => state.Logger?.LogError(
                 state.Error,
                 "An AsyncResponse context propagator scope ({ScopeType}) failed to dispose; ambient context it restored may still be attached to this thread.",
@@ -359,12 +358,12 @@ internal sealed class AsyncResponseContextPropagation
 /// The context a worker job brought along for a run of the flow engine, ambient while the run is looked up and
 /// its lease is held.
 /// <para>
-/// A store may choose its database by the propagated tenant, and the ledger that names the run's own tenant
-/// is in that database, so the job's context is all there is to find it by. The run must not execute under it,
+/// A store may choose its database by the propagated tenant, and the ledger that names the run's own tenant is
+/// in that database, so the job's context is all there is to find it by. The run must not execute under it,
 /// though. A wake-up is published by whoever happens to cause it: an operator's resume, a webhook whose
-/// response is recovered, a finished child. A run started without a tenant went on under theirs, and
-/// passed it on to its next wake-ups and its child flows. A propagator can only restore a context, not
-/// clear one, so <see cref="RunOutsideAsync"/> goes back to the execution context from before.
+/// response is recovered, a finished child. A run started without a tenant would go on under theirs, and pass
+/// it on to its next wake-ups and its child flows. A propagator can only restore a context, not clear one, so
+/// <see cref="RunOutsideAsync"/> goes back to the execution context from before.
 /// </para>
 /// <para>
 /// The scope stays open until the lease is released: the renewals run beside the flow under the execution context

@@ -45,10 +45,9 @@ public sealed class RedisAsyncResponseOptions : DurableAsyncResponseChannelOptio
         // through the ONE base guard set.
         ValidateShared(nameof(RedisAsyncResponseOptions));
 
-        // Sibling-channel parity: RemoteStackTrace.Cap treats any non-positive cap as "leave the
-        // trace unchanged", so a negative value (a plausible "unlimited", or a bad configuration
-        // binding) silently disabled the DoS bound in both directions. The other four channels
-        // reject it at startup; Redis was the only one that accepted it.
+        // RemoteStackTrace.Cap treats any non-positive cap as "leave the trace unchanged", so a
+        // negative value (a plausible "unlimited", or a bad configuration binding) would silently
+        // disable the DoS bound in both directions.
         if (MaxRemoteStackTraceLength < 0)
             throw new InvalidOperationException($"{nameof(RedisAsyncResponseOptions)}.{nameof(MaxRemoteStackTraceLength)} must not be negative.");
 

@@ -68,11 +68,8 @@ internal static class CorrelationIdJsonPaths
     private static string[][] GetSplitPaths(string[] jsonPaths)
         => SplitPathCache.GetValue(jsonPaths, static paths =>
         {
-            // A blank configured path is dropped here rather than cached as a no-op entry,
-            // mirroring the pre-shared walker's per-call IsNullOrWhiteSpace(path) short-circuit.
-            // A non-blank path of only dots/whitespace (e.g. ".") is NOT blank by that check, so
-            // it is kept even though it splits to zero segments — TryReadPath below walks zero
-            // steps and reads the message root itself, same as the pre-shared walker did.
+            // A blank path is dropped. A path of only dots (".") is NOT blank: it splits to zero
+            // segments, so TryReadPath below walks no step and reads the message root itself.
             var nonBlankCount = 0;
             foreach (var path in paths)
             {
@@ -128,8 +125,9 @@ internal static class CorrelationIdJsonPaths
             // has no UTF-16 string form, so transcoding it (JsonProperty.Name on any property of a
             // walked object, GetString on the value or on an embedded-JSON candidate) throws
             // InvalidOperationException, not JsonException. Same rule as the duplicate key below:
-            // unresolvable, NOT a failure — an escape here made an unroutable inbound message a
-            // handler failure, which on RabbitMQ's default MaxDeliveryAttempts = 0 requeues forever.
+            // unresolvable, NOT a failure. If it left this method, an unroutable inbound message
+            // would become a handler failure, which on RabbitMQ's default MaxDeliveryAttempts = 0
+            // requeues for ever.
             return null;
         }
         finally
@@ -138,13 +136,10 @@ internal static class CorrelationIdJsonPaths
         }
     }
 
-    // Mirrors JsonObject.TryGetPropertyValue then a case-insensitive scan: an exact (ordinal) match
-    // wins when present, else the first case-insensitive match in document order. JsonObject
-    // materializes its whole backing dictionary the instant any property is touched, so on this
-    // runtime looking up ANY property of an object that contains an exact-duplicate key anywhere —
-    // not only when the duplicate is the key being requested — throws ArgumentException. A
-    // JsonElement walk materializes nothing, so the object is scanned once here to detect and
-    // reproduce that rather than silently resolving to one of the duplicates.
+    // An exact (ordinal) match wins when present, else the first case-insensitive match in document
+    // order. The whole object is scanned either way: a key that occurs twice, any key and not only
+    // the requested one, makes the object ambiguous. Then nothing is found in it, rather than
+    // silently one of the duplicates.
     private static bool TryGetProperty(JsonElement obj, string name, out JsonElement value)
     {
         var seen = RentSeenNames();
@@ -158,8 +153,8 @@ internal static class CorrelationIdJsonPaths
         }
     }
 
-    // The duplicate-key scan needs a set of the object's property names, and used to allocate a
-    // fresh one — set, buckets, and every growth step on the way to the object's size — for every
+    // The duplicate-key scan needs a set of the object's property names. A fresh one would be
+    // allocated — set, buckets, and every growth step on the way to the object's size — for every
     // segment of every configured path of every delivered message. The walk is synchronous and
     // never re-enters itself, so one set per thread serves them all; a set grown by an unusually
     // wide object is dropped rather than pinned on the thread for good.
@@ -194,16 +189,16 @@ internal static class CorrelationIdJsonPaths
         foreach (var property in obj.EnumerateObject())
         {
             // Read ONCE: JsonProperty.Name transcodes a new string on every call, and the three
-            // reads below used to cost three strings per property of every object walked.
+            // reads below would cost three strings per property of every object walked.
             var propertyName = property.Name;
             if (!seen.Add(propertyName))
             {
                 // Unresolvable, NOT a failure: extraction cannot choose between the duplicates, so
-                // the id is simply not in this body. Throwing here made an unroutable inbound
-                // message a handler failure, which the ingress explicitly refuses to do (see
-                // AsyncResponseIngress: an id that cannot route is acknowledged, never redelivered,
-                // because RabbitMQ's default MaxDeliveryAttempts = 0 has no cap). Returning false
-                // lets the caller log-and-ack it instead of hot-looping at broker rate.
+                // the id is simply not in this body. False lets the caller log and acknowledge the
+                // message, as the ingress does with every id that cannot route (see
+                // AsyncResponseIngress). A throw would make it a handler failure, which is
+                // redelivered: without end on RabbitMQ, whose default MaxDeliveryAttempts = 0 has
+                // no cap.
                 //
                 // The duplicate's NAME is deliberately not surfaced anywhere: it comes straight off
                 // an untrusted body, and the "never logs a message body" guarantee covers it.
@@ -240,7 +235,7 @@ internal static class CorrelationIdJsonPaths
     }
 
     // A JSON-string-encoded object/array (e.g. a broker envelope carrying its payload as an escaped
-    // string) is parsed and descended into transparently, same as the pre-shared walker.
+    // string) is parsed and descended into transparently.
     private static JsonElement UnwrapJsonString(JsonElement element, ref JsonDocument? scratch)
     {
         if (element.ValueKind != JsonValueKind.String)

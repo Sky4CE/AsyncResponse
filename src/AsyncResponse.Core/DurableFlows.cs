@@ -81,20 +81,20 @@ internal sealed class DurableFlowService : IDurableFlows
         // before executing — so the publish is the single durable commit point of a start:
         //  - a crash before the publish leaves nothing behind (the caller sees a fault and retries);
         //  - a crash after the publish leaves a job whose execution creates and runs the flow.
-        // The previous order (create, then publish) had an unrecoverable gap: a process dying
-        // between the two left a committed Running ledger with Attempts = 0 that nothing would
-        // ever execute, and IFlowStateStore has no enumeration for a reconciler to go find it.
-        // The publish still runs the retry ladder the ingress uses, and a publish that fails for
-        // good surfaces the id (DurableFlowNotDispatchedException) — now with nothing persisted.
+        // The other order (create, then publish) has an unrecoverable gap: a process dying between
+        // the two leaves a committed Running ledger with Attempts = 0 that nothing will ever
+        // execute, and IFlowStateStore has no enumeration for a reconciler to go find it. The
+        // publish runs the retry ladder the ingress uses, and a publish that fails for good surfaces
+        // the id (DurableFlowNotDispatchedException) with nothing persisted.
         var id = flowId;
         var initialStateJson = FlowStateJson.Serialize(state);
         store.ValidateCreate(flowId, state, _options.StateExpiry);
 
         // A caller-chosen id already bound to different work is refused BEFORE anything is
-        // published. Checked only after the publish, the conflict reached the caller while its start
-        // job was already queued — and if the old ledger expired before that job ran, the job
-        // created the run the caller had just been told was refused (a caller that reacted by
-        // retrying under another id then ran the work twice). Best-effort: a read that fails
+        // published. Checked only after the publish, the conflict would reach the caller with its
+        // start job already queued. If the old ledger expired before that job runs, the job would
+        // create the run the caller has just been told was refused, and a caller that reacts by
+        // retrying under another id would run the work twice. Best-effort: a read that fails
         // publishes anyway, and the post-publish check still covers the create race.
         if (explicitId)
         {
@@ -136,12 +136,10 @@ internal sealed class DurableFlowService : IDurableFlows
         // propagates, including from custom stores whose preflight uses the no-op default.
         //
         // Past the publish nothing is interruptible (CancellationToken.None) and no store failure
-        // costs the caller the id: the run WILL execute, and a StartAsync that threw after its job
-        // was published handed a caller retrying with a generated id a second, independent run.
-        // Nor does a logging failure: every line from here on goes through SafeLog, because a
-        // provider that throws (MEL's aggregate logger rethrows a provider's failure) did exactly
-        // that — the start was published, the ledger created, and the caller got the logger's
-        // exception instead of the id.
+        // costs the caller the id: the run WILL execute, and a StartAsync that throws after its job
+        // was published hands a caller retrying with a generated id a second, independent run. Nor
+        // does a logging failure: every line from here on goes through SafeLog, because a provider
+        // that throws (MEL's aggregate logger rethrows a provider's failure) would do exactly that.
         bool created;
         try
         {
@@ -250,8 +248,8 @@ internal sealed class DurableFlowService : IDurableFlows
                 // Only the CALLER's cancellation ends the ladder. An OperationCanceledException
                 // whose token is not the caller's is a transport or SDK timeout — brokers surface
                 // those as TaskCanceledException all the time — and that is exactly the transient
-                // shape this retry exists for. Excluding the whole exception type meant the most
-                // common recoverable publish failure got zero retries. An envelope over the
+                // shape this retry exists for: with the whole exception type excluded, the most
+                // common recoverable publish failure would get zero retries. An envelope over the
                 // ingress's size budget is deterministic (the same input serializes to the same
                 // length): no attempt can succeed, so it is not retried either.
                 isTransient: ex => ex is not WorkerJobTooLargeException
@@ -280,10 +278,10 @@ internal sealed class DurableFlowService : IDurableFlows
         catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
             // The CALLER cancelled — the ladder stops on its token by design — which says nothing
-            // about the transport: wrapped as DurableFlowNotDispatchedException it logged a false
-            // Error here, and the scheduler, whose stop-token filter it slipped past, logged a
-            // second one and queued a re-drive for a loop that was stopping. The documented
-            // reading is a cancellation.
+            // about the transport, and the documented reading is a cancellation. Wrapped as
+            // DurableFlowNotDispatchedException it would log a false Error here and slip past the
+            // scheduler's stop-token filter, which would log a second one and queue a re-drive for
+            // a loop that is stopping.
             //
             // It still carries the id: a publish the cancellation interrupted (or an earlier
             // attempt whose failure was ambiguous) may have landed — the case the not-dispatched
@@ -301,7 +299,7 @@ internal sealed class DurableFlowService : IDurableFlows
         {
             // Through SafeLog: a failed attempt may have landed all the same, and the exception
             // below is the only thing that hands the caller the id to retry with — a logging
-            // provider that throws here replaced it with its own.
+            // provider that throws here would replace it with its own.
             if (callers.Exists)
             {
                 SafeLog.Try((Logger: _logger, Error: ex, FlowId: flowId), static s => s.Logger.LogError(
@@ -330,13 +328,14 @@ internal sealed class DurableFlowService : IDurableFlows
         var state = await store.LoadAsync(flowId, cancellationToken).ConfigureAwait(false);
 
         // Ignoring the resume writes nothing, so no fence corrects a stale read behind it (the
-        // executor's ResumeAsync does the same): a store whose loads can serve an older copy of a
+        // executor's ResumeAsync does the same). A store whose loads can serve an older copy of a
         // present ledger (Cosmos session reads from another process) may still show the Suspended
         // run an operator has just set back to Running — the documented un-park is exactly this
-        // call — and the resume was dropped with the run left Running and nothing queued. A null
-        // look falls back to the first read: a ledger that vanished in between makes ignoring the
-        // resume harmless, and a test double mocking the store (Moq answers the default interface
-        // member with null) keeps ignoring a finished run instead of reporting it unknown.
+        // call — and the resume would be dropped with the run left Running and nothing queued. A
+        // null look falls back to the first read: a ledger that vanished in between makes ignoring
+        // the resume harmless, and a test double mocking the store (Moq answers the default
+        // interface member with null) keeps ignoring a finished run instead of reporting it
+        // unknown.
         if (state is not null && state.Status != FlowRunStatus.Running)
             state = await store.LoadCurrentAsync(flowId, cancellationToken).ConfigureAwait(false) ?? state;
 

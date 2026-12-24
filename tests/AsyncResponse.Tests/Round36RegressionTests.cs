@@ -674,8 +674,10 @@ public sealed class Round36RegressionTests
         Assert.True(store.ReleaseToken.CanBeCanceled, "the release must receive a token the store can honor");
         Assert.False(dispose.IsCompleted);
 
+        // The budget starts a moment after the release was asked for.
+        await DurableFlowContextTestSupport.WaitForArmedTimerAsync(clock, TimeSpan.FromSeconds(11));
         clock.Advance(TimeSpan.FromSeconds(11));
-        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        await dispose.WaitAsync(TimeSpan.FromSeconds(30));
 
         Assert.True(store.ReleaseToken.IsCancellationRequested);
         Assert.Contains(logger.Messages, message => message.Contains("release did not complete within", StringComparison.Ordinal));

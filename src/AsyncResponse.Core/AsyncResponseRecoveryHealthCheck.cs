@@ -58,7 +58,7 @@ public sealed class AsyncResponseRecoveryHealthCheck(AsyncResponseWatchdogState 
     /// <summary>Caps the number of stale entries listed in the health payload.</summary>
     private const int MaxReportedStaleEntries = 10;
 
-    /// <summary>Runs the CheckHealthAsync operation.</summary>
+    /// <summary>Judges the snapshot the watchdog published last.</summary>
     public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
         => Task.FromResult(Evaluate(_state.Latest, _state.Activation, (_timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime));
 
@@ -70,10 +70,10 @@ public sealed class AsyncResponseRecoveryHealthCheck(AsyncResponseWatchdogState 
         if (snapshot is null)
             return EvaluateBeforeFirstScan(activation, utcNow);
 
-        // A healthy next snapshot lands up to Interval + jitter + scan duration after the last
-        // one (the loop waits a jittered interval, then scans, then stamps). A bare 2 x Interval
-        // budget left only Interval - jitter for the scan itself — none at the maximum legal
-        // jitter — so a healthy watchdog read "stopped reporting" for up to one scan duration.
+        // A healthy next snapshot lands up to Interval + jitter + scan duration after the last one
+        // (the loop waits a jittered interval, then scans, then stamps). A bare 2 x Interval budget
+        // would leave only Interval - jitter for the scan itself — none at the maximum legal jitter
+        // — and a healthy watchdog would read "stopped reporting" for up to one scan duration.
         var jitter = activation?.IntervalJitter ?? TimeSpan.Zero;
         var snapshotAge = utcNow - snapshot.ScanCompletedUtc;
         if (snapshotAge > snapshot.ScanInterval * 2 + jitter)
@@ -99,9 +99,9 @@ public sealed class AsyncResponseRecoveryHealthCheck(AsyncResponseWatchdogState 
 
         if (report.UnreadableEntries > 0)
         {
-            // Unreadable registrations are not in any other count, so without this a store whose
-            // only registrations were corrupt or newer-schema read as a clean, empty pass while
-            // every response for them would be refused at delivery.
+            // Unreadable registrations are not in any other count. Without this, a store whose only
+            // registrations are corrupt or newer-schema would read as a clean, empty pass, while
+            // every response for them is refused at delivery.
             return HealthCheckResult.Degraded(
                 $"{report.UnreadableEntries} stored async-response recovery registration(s) are unreadable by this build (malformed, incomplete identity, or an unsupported schema version); their recovery callbacks cannot run. Deploy a build that can read them, or remove them (the store logs a warning for each).",
                 data: BuildData(snapshot));
@@ -208,7 +208,7 @@ public sealed class AsyncResponseRecoveryHealthCheck(AsyncResponseWatchdogState 
             // health data reaches JSON writers, UIs and publishers that log the report: quoted
             // bounded and escaped exactly as the watchdog's own log line quotes them, so a CR/LF
             // inside one cannot forge output and megabytes of it cannot bloat every probe. An
-            // ordinary value reads exactly as before.
+            // ordinary value is unchanged.
             data["staleEntries"] = report.StaleEntries
                 .Take(MaxReportedStaleEntries)
                 .Select(static e => new AsyncResponseStaleRecoveryEntry(

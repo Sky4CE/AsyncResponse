@@ -119,7 +119,7 @@ public sealed class Round40LeaseObservationTests
             })),
             new SqliteFlowStateStore(Options.Create(new SqliteDurableFlowOptions
             {
-                ConnectionString = "Data Source=:memory:",
+                ConnectionString = "Data Source=unused;Mode=Memory;Cache=Shared",
                 AutoCreateSchema = false
             })),
             new OracleFlowStateStore(Options.Create(new OracleDurableFlowOptions

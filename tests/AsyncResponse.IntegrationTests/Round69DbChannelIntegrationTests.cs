@@ -30,9 +30,10 @@ public sealed class Round69DbChannelIntegrationTests(DataBatchFixture fixture) :
         SqlServer
     }
 
-    // Rows that last for seconds instead of half a minute, so that the outage can be short.
+    // Rows that last for seconds instead of half a minute, so that the outage can be short. The publisher waits for
+    // the difference between the two, in which the waiter's process has to get through again.
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan HeartbeatTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan HeartbeatTimeout = TimeSpan.FromSeconds(12);
 
     // Not what is tested, and a loaded server may be slow to hand a response over.
     private static readonly TimeSpan ConfirmationTimeout = TimeSpan.FromSeconds(20);
@@ -101,20 +102,16 @@ public sealed class Round69DbChannelIntegrationTests(DataBatchFixture fixture) :
             publisherLink.Restore();
             // After a failed login the SQL Server channel waits up to a second before the next one.
             await Task.Delay(TimeSpan.FromSeconds(1));
-            var accepted = await DeliverAsync();
-            // Without a callback the response is stored for the waiter. With one the publish is refused, and
-            // the transport keeps the response until the waiter's row is back.
-            Assert.Equal(!withCallback, accepted);
+            // Without a callback the response is stored for the waiter at once. With one the same publish waits until
+            // the waiter's row is back.
+            var delivery = DeliverAsync();
+            if (!withCallback)
+                Assert.True(await delivery, "The response was refused although no callback can take it from its waiter.");
+            await Task.Delay(TimeSpan.FromSeconds(1));
             Assert.Empty(spy.Resumed);
 
             waiterLink.Restore();
-            guard = DateTime.UtcNow + HangGuard;
-            while (!accepted)
-            {
-                accepted = await DeliverAsync();
-                Assert.True(DateTime.UtcNow < guard, "The response was never accepted.");
-            }
-
+            Assert.True(await delivery, "The response was refused although its waiter was only cut off.");
             Assert.Equal("done", (await waiter.ResponseTask.WaitAsync(HangGuard)).Message);
             Assert.Empty(spy.Resumed);
             Assert.Empty(spy.Failures);

@@ -46,7 +46,7 @@ public sealed class RelationalDurableFlowFailureTests
     {
         var sqlite = new SqliteFlowStateStore(Options.Create(new SqliteDurableFlowOptions
         {
-            ConnectionString = "Data Source=:memory:",
+            ConnectionString = "Data Source=unused;Mode=Memory;Cache=Shared",
             AutoCreateSchema = false
         }));
         var sqlServer = new SqlServerFlowStateStore(Options.Create(new SqlServerDurableFlowOptions

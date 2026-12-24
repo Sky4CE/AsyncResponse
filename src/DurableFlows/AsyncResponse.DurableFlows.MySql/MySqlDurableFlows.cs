@@ -30,7 +30,7 @@ namespace AsyncResponse.DurableFlows.MySql
 /// <summary>Options for the MySQL/MariaDB durable-flow state store.</summary>
 public sealed class MySqlDurableFlowOptions : DurableFlowOptions, IFlowStateSizeCap
 {
-    /// <summary>MySQL or MariaDB connection string. Required.</summary>
+    /// <summary>MySQL or MariaDB connection string, with one host: the writer, or an address that moves with it. Required.</summary>
     public string? ConnectionString { get; set; }
 
     /// <summary>Table storing one durable-flow ledger row per flow id.</summary>
@@ -43,19 +43,19 @@ public sealed class MySqlDurableFlowOptions : DurableFlowOptions, IFlowStateSize
     /// How often <see cref="MySqlFlowStateStore.TryCreateAsync"/> opportunistically runs a
     /// budgeted prune of expired rows: batches of 1000 until one comes back short or
     /// <see cref="PruneBudget"/> lapses (loads already treat expired state as absent; pruning
-    /// bounds table growth). Zero or negative prunes on every save. Default: 5 minutes.
+    /// bounds table growth). Zero or negative prunes on every create. Default: 5 minutes.
     /// </summary>
     public TimeSpan PruneInterval { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// Wall-clock budget one opportunistic prune may spend draining expired rows in batches of
-    /// 1000 after its first batch (the first always runs). A single batch per interval capped
-    /// cleanup at ~3 rows/second, which any busier instance outgrew forever; the prune now drains
-    /// batches until one comes back short or this budget lapses, and reports the outcome on the
-    /// <c>AsyncResponse</c> meter (<c>asyncresponse.flow_state.pruned_rows</c>,
-    /// <c>prune_failures</c>, <c>prune_budget_exhausted</c>) and the store's logger. The create
-    /// that triggers the prune waits for it, so this bounds that create's added latency. Zero
-    /// keeps the historical single batch. Default: 2 seconds.
+    /// Wall-clock budget of one opportunistic prune. The prune deletes expired rows in batches of
+    /// 1000 until one comes back short or this budget lapses; the first batch always runs, and
+    /// zero means that batch alone. One batch per default interval is about 3 rows per second,
+    /// and the table of an instance that creates flows faster than that grows without end. The
+    /// create that triggers the prune waits for it, so the budget also bounds that create's added
+    /// latency. The outcome is reported on the <c>AsyncResponse</c> meter
+    /// (<c>asyncresponse.flow_state.pruned_rows</c>, <c>prune_failures</c>,
+    /// <c>prune_budget_exhausted</c>) and the store's logger. Default: 2 seconds.
     /// </summary>
     public TimeSpan PruneBudget { get; set; } = DurableFlowStoreShared.DefaultPruneBudget;
 
@@ -70,8 +70,8 @@ public sealed class MySqlDurableFlowOptions : DurableFlowOptions, IFlowStateSize
     /// <c>@@max_allowed_packet</c> once (at host start, or when it first verifies its table;
     /// restart the process after raising it) and from then on also refuses a ledger whose ESCAPED
     /// size exceeds it, less 64 KiB for the rest of the statement. Without that check such a
-    /// write failed with a packet or connection error every redelivery, naming neither the ledger
-    /// nor its size.
+    /// write would fail at every redelivery with a packet or connection error that names neither
+    /// the ledger nor its size.
     /// </summary>
     public long? MaxStateBytes { get; set; }
 
@@ -79,11 +79,32 @@ public sealed class MySqlDurableFlowOptions : DurableFlowOptions, IFlowStateSize
     public void Validate()
     {
         DurableFlowStoreShared.ValidateConnectionString(ConnectionString, nameof(MySqlDurableFlowOptions));
-        RejectUseAffectedRows(ConnectionString!);
+        var connection = DurableFlowStoreShared.ParseConnectionString(
+            ConnectionString!, nameof(MySqlDurableFlowOptions), "MySqlConnector", static text => new MySqlConnectionStringBuilder(text));
+        RejectSeveralHosts(connection);
+        RejectUseAffectedRows(connection);
         DurableFlowStoreShared.ValidateIdentifier(TableName, $"{nameof(MySqlDurableFlowOptions)}.{nameof(TableName)}", "MySQL", identifierCap: 64);
         DurableFlowStoreShared.ValidateMaxStateBytes(MaxStateBytes, nameof(MySqlDurableFlowOptions));
         DurableFlowStoreShared.ValidateLedgerWarningBelowCap(this, MaxStateBytes, nameof(MySqlDurableFlowOptions));
         DurableFlowStoreShared.ValidatePruneBudget(PruneBudget, nameof(MySqlDurableFlowOptions));
+    }
+
+    /// <summary>
+    /// Refuses a list of hosts, whatever <c>Load Balance</c> says. MySqlConnector goes on to the next host of the
+    /// list when one does not answer for a moment and does not ask whether that one takes writes; and the connection
+    /// it makes there is in order, so the pool keeps it. A replica that is not set to <c>read_only</c> would be taken
+    /// at its word: a flow that was started a moment before does not exist there yet, and its only wake-up would be
+    /// acknowledged.
+    /// </summary>
+    private static void RejectSeveralHosts(MySqlConnectionStringBuilder connection)
+    {
+        if (connection.ConnectionProtocol is not MySqlConnectionProtocol.Sockets || !connection.Server.Contains(',', StringComparison.Ordinal))
+            return;
+
+        throw new InvalidOperationException(
+            $"{nameof(MySqlDurableFlowOptions)}.{nameof(ConnectionString)} names several servers. MySqlConnector does not tell a writer from a replica and moves to the next " +
+            "server when one is briefly unavailable, so the store would read from a server that may not have the newest runs. Name one host: the writer, or an address " +
+            "that follows it (a cluster's writer endpoint, a proxy, a DNS name).");
     }
 
     /// <summary>
@@ -92,29 +113,10 @@ public sealed class MySqlDurableFlowOptions : DurableFlowOptions, IFlowStateSize
     /// the result becomes rows CHANGED, so an UPDATE that rewrites identical values (a renewal
     /// landing in the same microsecond as the stored expiry, a stalled clock) reports 0 and a
     /// healthy execution aborts as "lease lost" — sporadic and unattributable from logs.
-    /// <para>
-    /// Decided from the connection string alone, so it runs here — in the constructor, which the
-    /// startup validator calls at host start — and not on the store's first operation, where it
-    /// used to: the flow starter publishes first and tolerates a store fault after the publish,
-    /// so every start was accepted, returned its id, and dead-lettered in the workers.
-    /// </para>
     /// </summary>
-    private static void RejectUseAffectedRows(string connectionString)
+    private static void RejectUseAffectedRows(MySqlConnectionStringBuilder connection)
     {
-        MySqlConnectionStringBuilder builder;
-        try
-        {
-            builder = new MySqlConnectionStringBuilder(connectionString);
-        }
-        catch (ArgumentException ex)
-        {
-            // MySqlConnector names the offending keyword; the string itself (credentials and
-            // all) is never echoed.
-            throw new InvalidOperationException(
-                $"{nameof(MySqlDurableFlowOptions)}.{nameof(ConnectionString)} is not a valid MySqlConnector connection string: {ex.Message}", ex);
-        }
-
-        if (builder.UseAffectedRows)
+        if (connection.UseAffectedRows)
         {
             throw new InvalidOperationException(
                 $"{nameof(MySqlDurableFlowOptions)}.{nameof(ConnectionString)} sets UseAffectedRows=true, " +
@@ -140,10 +142,14 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         => $"TIMESTAMPADD(MICROSECOND, {parameterName} * 1000, UTC_TIMESTAMP(6))";
 
     private readonly MySqlDurableFlowOptions _options;
+    private readonly MySqlFormerPrimary _formerPrimary;
     private readonly FirstUseGate _ensureGate = new();
     private readonly bool _noBackslashEscapes;
     private long _lastPruneTicks;
     private volatile bool _created;
+
+    /// <summary>Whether the server has said that it does not know SKIP LOCKED (see <see cref="PruneExpiredAsync"/>).</summary>
+    private volatile bool _lacksSkipLocked;
 
     /// <summary>
     /// The escaped ledger bytes a write can carry under the server's <c>max_allowed_packet</c>
@@ -172,8 +178,8 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     /// The size <paramref name="stateJson"/> occupies in the statement: MySqlConnector sends an
     /// unprepared command's parameters inline, escaped, so every quote and backslash is doubled
     /// (a JSON ledger is full of backslashes — a step result is JSON inside a JSON string). The
-    /// exact count, not a worst-case bound: halving the budget instead refused ledgers that fit,
-    /// including in-flight runs that had been checkpointing fine under the same server.
+    /// exact count, not a worst-case bound: halving the budget instead would refuse ledgers that
+    /// fit, those of running flows included.
     /// </summary>
     internal static long EscapedLedgerBytes(string stateJson)
     {
@@ -201,10 +207,10 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     /// <summary>
     /// What the store wants to know before the first flow starts (see
     /// <see cref="IFlowStateStoreStartupProbe"/>): whether the table is one it refuses, and the server's
-    /// packet limit, so that the starter's pre-publish check (<see cref="ValidateCreate"/>) already applies
-    /// it to the first start in the process — learned only by the first schema verification, an oversized
-    /// first start published and then failed in the worker. No DDL, and an absent table is left to the
-    /// first operation.
+    /// packet limit. Learned only by the first schema verification, the limit would be unknown to the
+    /// starter's pre-publish check (<see cref="ValidateCreate"/>) of the first start in the process, and an
+    /// oversized one would be published and then fail in the worker. No DDL, and an absent table is left to
+    /// the first operation.
     /// </summary>
     Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
         => _created
@@ -216,10 +222,14 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
 
     private async Task CheckExistingTableAsync(CancellationToken cancellationToken)
     {
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await LearnPacketLedgerBudgetAsync(connection, cancellationToken).ConfigureAwait(false);
-        if (await VerifyFlowTableAsync(connection, mayRepair: false, cancellationToken).ConfigureAwait(false))
+        if (await OnConnectionAsync(async (connection, token) =>
+            {
+                await LearnPacketLedgerBudgetAsync(connection, token).ConfigureAwait(false);
+                return await VerifyFlowTableAsync(connection, mayRepair: false, token).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false))
+        {
             _created = true;
+        }
     }
 
     private async Task LearnPacketLedgerBudgetAsync(MySqlConnection connection, CancellationToken cancellationToken)
@@ -259,30 +269,64 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         _logger = logger;
         _options = options.Value;
         _options.Validate();
+        _formerPrimary = new MySqlFormerPrimary(_options.ConnectionString!);
         _noBackslashEscapes = new MySqlConnectionStringBuilder(_options.ConnectionString!).NoBackslashEscapes;
     }
 
-    public async Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
+    public Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
+        => LoadRunAsync(flowId, mustBeCurrent: false, cancellationToken);
+
+    /// <summary>
+    /// <see cref="LoadAsync"/>, but a run that is there counts only from a server that takes
+    /// writes, too: a replica may have an older copy of it.
+    /// </summary>
+    Task<FlowState?> IFlowStateStore.LoadCurrentAsync(string flowId, CancellationToken cancellationToken)
+        => LoadRunAsync(flowId, mustBeCurrent: true, cancellationToken);
+
+    private async Task<FlowState?> LoadRunAsync(string flowId, bool mustBeCurrent, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
-        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT state_json, revision FROM {Table} WHERE flow_id = @flow_id AND expires_at_utc > UTC_TIMESTAMP(6);";
-        command.Parameters.AddWithValue("@flow_id", flowId);
-
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
             return null;
 
-        return DurableFlowStoreShared.ReadState(flowId, reader.GetString(0), reader.GetInt64(1));
+        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        return await RunAsync(async (connection, token) =>
+        {
+            await using var command = connection.CreateCommand();
+            command.Parameters.AddWithValue("@flow_id", flowId);
+            if (!mustBeCurrent)
+            {
+                command.CommandText = $"SELECT state_json, revision FROM {Table} WHERE flow_id = @flow_id AND expires_at_utc > UTC_TIMESTAMP(6);";
+                await using var found = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+                if (await found.ReadAsync(token).ConfigureAwait(false))
+                    return DurableFlowStoreShared.ReadState(flowId, found.GetString(0), found.GetInt64(1));
+            }
+
+            command.CommandText = AskAboutRun("run.state_json, run.revision", "run.flow_id = @flow_id AND run.expires_at_utc > UTC_TIMESTAMP(6)");
+            await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            await reader.ReadAsync(token).ConfigureAwait(false);
+            if (reader.GetInt64(2) != 0)
+                throw _formerPrimary.Refuse($"The state of durable flow {DurableFlowStoreShared.Quoted(flowId)}");
+
+            return reader.IsDBNull(0) ? null : DurableFlowStoreShared.ReadState(flowId, reader.GetString(0), reader.GetInt64(1));
+        }, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// A question about the row of one run that is answered with one row in any case: the columns asked for, all NULL
+    /// when there is no such run, and behind them whether the server takes no writes (see
+    /// <see cref="MySqlFormerPrimary.RefusesWrites"/>). In one statement, because a proxy may not take two at once and may
+    /// send a second one to another server. An ordinary load does without as long as it finds its run: a proxy such as
+    /// ProxySQL stops sharing a connection between clients once a statement has asked for a server variable.
+    /// </summary>
+    private string AskAboutRun(string columns, string condition)
+        => $"SELECT {columns}, {MySqlFormerPrimary.RefusesWrites} AS refuses_writes FROM (SELECT 1 AS one) AS asked LEFT JOIN {Table} AS run ON {condition};";
 
     /// <inheritdoc />
     public void ValidateCreate(string flowId, FlowState state, TimeSpan ttl)
     {
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
+        DurableFlowStoreShared.RefuseIgnoredSpace(flowId, "MySQL");
         if (_options.MaxStateBytes is not null || Volatile.Read(ref _packetLedgerBudget) > 0)
             EnsureFitsPacket(flowId, DurableFlowStoreShared.PreflightBounded(flowId, state, _options.MaxStateBytes, "MySQL"));
     }
@@ -290,6 +334,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     public async Task<bool> TryCreateAsync(string flowId, FlowState state, TimeSpan ttl, CancellationToken cancellationToken = default)
     {
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
+        DurableFlowStoreShared.RefuseIgnoredSpace(flowId, "MySQL");
         // Schema first: the first verification is what learns the packet-derived cap the
         // serialization below enforces (see MaxStateBytes).
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
@@ -298,78 +343,80 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         if (DurableFlowStoreShared.ShouldPrune(ref _lastPruneTicks, _options.PruneInterval))
             await DurableFlowStoreShared.PruneQuietlyAsync(() => PruneExpiredAsync(cancellationToken), _options.PruneBudget, "MySQL", _logger, cancellationToken).ConfigureAwait(false);
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.Parameters.AddWithValue("@flow_id", flowId);
-        command.Parameters.AddWithValue("@state_json", stateJson);
-        command.Parameters.AddWithValue("@ttl_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(ttl));
-        command.Parameters.AddWithValue("@revision", state.Revision);
+        var revision = state.Revision;
+        return await RunAsync(async (connection, token) =>
+        {
+            await using var command = connection.CreateCommand();
+            command.Parameters.AddWithValue("@flow_id", flowId);
+            command.Parameters.AddWithValue("@state_json", stateJson);
+            command.Parameters.AddWithValue("@ttl_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(ttl));
+            command.Parameters.AddWithValue("@revision", revision);
 
-        return await CreateAsync(
-            insert: async () =>
-            {
-                command.CommandText =
-                    $"""
-                    INSERT INTO {Table} (flow_id, state_json, expires_at_utc, updated_at_utc, revision)
-                    VALUES (@flow_id, @state_json, {AddMilliseconds("@ttl_ms")}, UTC_TIMESTAMP(6), @revision);
-                    """;
-                try
+            return await CreateAsync(
+                insert: async () =>
                 {
-                    await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                    return null;
-                }
-                catch (MySqlException exception) when (exception.Number == 1062)
+                    command.CommandText =
+                        $"""
+                        INSERT INTO {Table} (flow_id, state_json, expires_at_utc, updated_at_utc, revision)
+                        VALUES (@flow_id, @state_json, {AddMilliseconds("@ttl_ms")}, UTC_TIMESTAMP(6), @revision);
+                        """;
+                    try
+                    {
+                        await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+                        return null;
+                    }
+                    catch (MySqlException exception) when (exception.Number == 1062)
+                    {
+                        // Only an expired row may be replaced; do not use INSERT IGNORE here because
+                        // it also suppresses truncation and other data errors.
+                        return exception;
+                    }
+                },
+                exists: () => ExistsAsync(connection, flowId, token),
+                // Exactly one caller can replace an expired ledger: after its conditional update,
+                // every competing caller sees the new future expiry and matches nothing. This avoids
+                // relying on MySQL's configurable "changed rows" versus "matched rows" semantics.
+                replaceExpired: async () =>
                 {
-                    // Only an expired row may be replaced; do not use INSERT IGNORE here because
-                    // it also suppresses truncation and other data errors.
-                    return exception;
-                }
-            },
-            exists: () => ExistsAsync(connection, flowId, cancellationToken),
-            // Exactly one caller can replace an expired ledger: after its conditional update,
-            // every competing caller sees the new future expiry and matches nothing. This avoids
-            // relying on MySQL's configurable "changed rows" versus "matched rows" semantics.
-            replaceExpired: async () =>
-            {
-                command.CommandText =
-                    $"""
-                    UPDATE {Table}
-                    SET state_json = @state_json,
-                        revision = @revision,
-                        lease_id = NULL,
-                        lease_expires_at_utc = NULL,
-                        updated_at_utc = UTC_TIMESTAMP(6),
-                        expires_at_utc = {AddMilliseconds("@ttl_ms")}
-                    WHERE flow_id = @flow_id AND expires_at_utc <= UTC_TIMESTAMP(6);
-                    """;
-                return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
-            }).ConfigureAwait(false);
+                    command.CommandText =
+                        $"""
+                        UPDATE {Table}
+                        SET state_json = @state_json,
+                            revision = @revision,
+                            lease_id = NULL,
+                            lease_expires_at_utc = NULL,
+                            updated_at_utc = UTC_TIMESTAMP(6),
+                            expires_at_utc = {AddMilliseconds("@ttl_ms")}
+                        WHERE flow_id = @flow_id AND expires_at_utc <= UTC_TIMESTAMP(6);
+                        """;
+                    return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) > 0;
+                }).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// The create decision over its three statements, split out so the table is exercised without
-    /// a server (the relation verifiers' <c>Evaluate</c> precedent). Two tries:
+    /// The create decision over its three statements, split out so the table is exercised without a
+    /// server (the relation verifiers' <c>Evaluate</c> precedent). Two tries:
     /// <list type="bullet">
     /// <item><description>
-    /// 1062 says "some unique constraint rejected this row" — NOT "this flow id exists". A legacy
-    /// PREFIX key alongside the required one (<c>UNIQUE (flow_id(100))</c>) raises 1062 for a
-    /// DIFFERENT id sharing the prefix, and reading that as "already exists" reported a successful
-    /// start for a flow with no row and no run. Startup verification refuses such tables, but this
-    /// store also runs against schemas it did not inspect first (AutoCreateSchema off, table
-    /// created later), so the row must actually be there before the error is believed.
+    /// 1062 says "some unique constraint rejected this row" — NOT "this flow id exists". A PREFIX
+    /// key beside the required one (<c>UNIQUE (flow_id(100))</c>) raises 1062 for a DIFFERENT id
+    /// sharing the prefix, and "already exists" would then report a successful start for a flow with
+    /// no row and no run. Startup verification asks only for a key on the whole id and accepts such
+    /// a table, so the row must actually be there before the error is believed.
     /// </description></item>
     /// <item><description>
-    /// No row under the id after a 1062 is either that foreign key or a peer's prune that deleted
-    /// the expired row the insert collided with (the autocommit insert already released its
-    /// locks). The second insert tells them apart: into the gap it succeeds, a prefix key refuses it
-    /// again and its 1062 is rethrown. Rethrowing on the first cost the job a delivery attempt and
-    /// an error log for a create that would now succeed.
+    /// No row under the id after a 1062 is either that prefix key or a peer's prune that deleted the
+    /// expired row the insert collided with (the autocommit insert already released its locks). The
+    /// second insert tells them apart: into the gap it succeeds, a prefix key refuses it again and
+    /// its 1062 is rethrown. Rethrown the first time, it would cost the job a delivery attempt and
+    /// an error log for a create that can succeed now.
     /// </description></item>
     /// <item><description>
     /// A replace that matches nothing normally means a live owner holds the id — unless the prune
-    /// deleted the expired row between the existence check and the replace, and there is no row
-    /// at all. "Exists" there sent the executor to load an absent ledger and acknowledge the start
-    /// job: the run was never created. Insert into the gap instead.
+    /// deleted the expired row between the existence check and the replace, and there is no row at
+    /// all. "Exists" would be wrong there: the executor would load an absent ledger and acknowledge
+    /// the start job, and the run would never be created. Insert into the gap instead.
     /// </description></item>
     /// </list>
     /// </summary>
@@ -404,12 +451,11 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
 
     /// <summary>
     /// Whether a row with EXACTLY this flow id exists, expired or not — the question a 1062 does
-    /// not answer on its own. Runs on the caller's already-open connection: <c>TryCreateAsync</c>
-    /// holds its connection across the 1062 handling, and opening a SECOND one from inside that
-    /// window meant every duplicate create occupied one pooled connection while waiting for
-    /// another — with <c>MaximumPoolSize=1</c> a single duplicate start timed out with "All pooled
-    /// connections are in use", and under concurrent idempotent starts the pool starved whatever
-    /// size it had.
+    /// not answer on its own. Runs on the caller's already-open connection, which
+    /// <c>TryCreateAsync</c> holds across the 1062 handling. With a SECOND one, every duplicate
+    /// create would occupy one pooled connection while waiting for another: concurrent idempotent
+    /// starts could starve a pool of any size, and with <c>MaximumPoolSize=1</c> a single
+    /// duplicate start would time out with "All pooled connections are in use".
     /// </summary>
     private async Task<bool> ExistsAsync(MySqlConnection connection, string flowId, CancellationToken cancellationToken)
     {
@@ -428,13 +474,15 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         CancellationToken cancellationToken = default)
     {
         DurableFlowStoreShared.ValidateUpdate(flowId, state, expectedRevision, ttl);
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return false;
+
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "MySQL");
         EnsureFitsPacket(flowId, stateJson);
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText =
+        var newRevision = state.Revision;
+        return await ExecuteAsync(
             $"""
             UPDATE {Table}
             SET state_json = @state_json,
@@ -445,14 +493,17 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
               AND revision = @expected_revision
               AND expires_at_utc > UTC_TIMESTAMP(6)
               AND (@lease_id IS NULL OR (lease_id = @lease_id AND lease_expires_at_utc > UTC_TIMESTAMP(6)));
-            """;
-        command.Parameters.AddWithValue("@flow_id", flowId);
-        command.Parameters.AddWithValue("@state_json", stateJson);
-        command.Parameters.AddWithValue("@ttl_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(ttl));
-        command.Parameters.AddWithValue("@expected_revision", expectedRevision);
-        command.Parameters.AddWithValue("@new_revision", state.Revision);
-        command.Parameters.AddWithValue("@lease_id", (object?)leaseId ?? DBNull.Value);
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+            """,
+            parameters =>
+            {
+                parameters.AddWithValue("@flow_id", flowId);
+                parameters.AddWithValue("@state_json", stateJson);
+                parameters.AddWithValue("@ttl_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(ttl));
+                parameters.AddWithValue("@expected_revision", expectedRevision);
+                parameters.AddWithValue("@new_revision", newRevision);
+                parameters.AddWithValue("@lease_id", (object?)leaseId ?? DBNull.Value);
+            },
+            cancellationToken).ConfigureAwait(false) > 0;
     }
 
     public Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
@@ -463,77 +514,188 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
 
     public async Task ReleaseLeaseAsync(string flowId, string leaseId, CancellationToken cancellationToken = default)
     {
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return;
+
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"UPDATE {Table} SET lease_id = NULL, lease_expires_at_utc = NULL WHERE flow_id = @flow_id AND lease_id = @lease_id;";
-        command.Parameters.AddWithValue("@flow_id", flowId);
-        command.Parameters.AddWithValue("@lease_id", leaseId);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(
+            $"UPDATE {Table} SET lease_id = NULL, lease_expires_at_utc = NULL WHERE flow_id = @flow_id AND lease_id = @lease_id;",
+            parameters =>
+            {
+                parameters.AddWithValue("@flow_id", flowId);
+                parameters.AddWithValue("@lease_id", leaseId);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task<FlowLeaseObservation?> ObserveLeaseAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return FlowLeaseObservation.Unheld;
+
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
         // The two lease columns exactly as stored — deliberately no UTC_TIMESTAMP(6) predicate,
         // unlike every other statement in this store: an expired lease nobody has taken over must
         // keep reading as the same lease, because the engine's proof of a live holder is that two
         // observations DIFFER. Whether it has lapsed stays UpdateLeaseAsync's call, on the
-        // database clock.
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT lease_id, lease_expires_at_utc FROM {Table} WHERE flow_id = @flow_id;";
-        command.Parameters.AddWithValue("@flow_id", flowId);
+        // database clock. For the same reason only a server that takes writes may answer: an older
+        // answer from a replica, followed by one from the primary, differs without any holder.
+        return await RunAsync(async (connection, token) =>
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = AskAboutRun("run.lease_id, run.lease_expires_at_utc", "run.flow_id = @flow_id");
+            command.Parameters.AddWithValue("@flow_id", flowId);
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            return FlowLeaseObservation.Unheld;
+            await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            await reader.ReadAsync(token).ConfigureAwait(false);
+            if (reader.GetInt64(2) != 0)
+                throw _formerPrimary.Refuse($"The lease of durable flow {DurableFlowStoreShared.Quoted(flowId)}");
 
-        // datetime(6) carries no zone and the value is UTC_TIMESTAMP(6) arithmetic, so it IS UTC
-        // whatever kind the connection labels it with: MySqlConnector's DateTimeKind=Local option
-        // relabels the same digits as local time without converting them, and the shared shaper
-        // would then shift a Local value by the host's offset. Strip the label first.
-        return DurableFlowStoreShared.LeaseObservation(
-            reader.IsDBNull(0) ? null : reader.GetString(0),
-            reader.IsDBNull(1) ? null : DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Unspecified));
+            // datetime(6) carries no zone and the value is UTC_TIMESTAMP(6) arithmetic, so it IS UTC
+            // whatever kind the connection labels it with: MySqlConnector's DateTimeKind=Local option
+            // relabels the same digits as local time without converting them, and the shared shaper
+            // would then shift a Local value by the host's offset. Strip the label first.
+            return DurableFlowStoreShared.LeaseObservation(
+                reader.IsDBNull(0) ? null : reader.GetString(0),
+                reader.IsDBNull(1) ? null : DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Unspecified));
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
-        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return false;
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"DELETE FROM {Table} WHERE flow_id = @flow_id;";
-        command.Parameters.AddWithValue("@flow_id", flowId);
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        return await ExecuteAsync(
+            $"DELETE FROM {Table} WHERE flow_id = @flow_id;",
+            parameters => parameters.AddWithValue("@flow_id", flowId),
+            cancellationToken).ConfigureAwait(false) > 0;
     }
 
-    private async Task<int> PruneExpiredAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Deletes one bounded batch of expired rows; DurableFlowStoreShared.PruneQuietlyAsync repeats it under
+    /// the PruneBudget while batches come back full (policy shared by all relational stores): an
+    /// unbatched DELETE over a large expired backlog holds row locks and bloats one
+    /// transaction for the unlucky create that triggered the prune. Loads already filter on
+    /// expiry, so any backlog beyond the budget just waits for the next interval.
+    /// </summary>
+    /// <remarks>
+    /// It leaves out the rows that another session holds: waiting for one would keep the create it rides on waiting
+    /// too. MySQL has no such clause for a DELETE, so the rows are locked first and exactly these are deleted. Servers
+    /// before MySQL 8.0.1 and MariaDB 10.6 do not know the clause at all; there a plain DELETE has to wait. What wait
+    /// is left ends after a second, and the batch with it, as a skipped prune. That limit is the session's, so the
+    /// session is the prune's own and not one of the pool, which might hand it on.
+    /// </remarks>
+    private Task<int> PruneExpiredAsync(CancellationToken cancellationToken)
+        => LeavingAFormerPrimaryAsync(async token =>
+        {
+            await using var connection = await OpenOwnSessionAsync(token).ConfigureAwait(false);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1;";
+            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+
+            if (!_lacksSkipLocked)
+            {
+                try
+                {
+                    return await PruneUnlockedAsync(connection, token).ConfigureAwait(false);
+                }
+                catch (MySqlException ex) when (ex.ErrorCode is MySqlErrorCode.ParseError or MySqlErrorCode.NotSupportedYet)
+                {
+                    _lacksSkipLocked = true;
+                }
+            }
+
+            command.CommandText = $"DELETE FROM {Table} WHERE expires_at_utc <= UTC_TIMESTAMP(6) LIMIT {DurableFlowStoreShared.PruneBatchSize};";
+            return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        }, cancellationToken);
+
+    private async Task<int> PruneUnlockedAsync(MySqlConnection connection, CancellationToken cancellationToken)
     {
-        // One bounded batch per call; DurableFlowStoreShared.PruneQuietlyAsync repeats it under
-        // the PruneBudget while batches come back full (policy shared by all relational stores): an
-        // unbatched DELETE over a large expired backlog holds row locks and bloats one
-        // transaction for the unlucky create that triggered the prune. Loads already filter on
-        // expiry, so any backlog beyond the batch just waits for the next interval.
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"DELETE FROM {Table} WHERE expires_at_utc <= UTC_TIMESTAMP(6) LIMIT {DurableFlowStoreShared.PruneBatchSize};";
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        // The locks have to last from the one statement to the other.
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var expired = new List<string>();
+        await using (var lockRows = connection.CreateCommand())
+        {
+            lockRows.Transaction = transaction;
+            lockRows.CommandText = $"SELECT flow_id FROM {Table} WHERE expires_at_utc <= UTC_TIMESTAMP(6) LIMIT {DurableFlowStoreShared.PruneBatchSize} FOR UPDATE SKIP LOCKED;";
+            await using var reader = await lockRows.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                expired.Add(reader.GetString(0));
+        }
+
+        if (expired.Count == 0)
+            return 0;
+
+        await using var delete = connection.CreateCommand();
+        delete.Transaction = transaction;
+        for (var i = 0; i < expired.Count; i++)
+            delete.Parameters.AddWithValue($"@id{i}", expired[i]);
+        delete.CommandText = $"DELETE FROM {Table} WHERE flow_id IN ({string.Join(", ", delete.Parameters.Select(static parameter => parameter.ParameterName))});";
+        var pruned = await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return pruned;
+    }
+
+    /// <summary>
+    /// Runs one statement and returns how many rows it changed. "None" is an answer wherever it comes from:
+    /// MySQL refuses a write on a read-only server whether or not it would come to a row.
+    /// </summary>
+    private Task<int> ExecuteAsync(string sql, Action<MySqlParameterCollection> addParameters, CancellationToken cancellationToken)
+        => RunAsync(async (connection, token) =>
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            addParameters(command.Parameters);
+            return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        }, cancellationToken);
+
+    /// <summary>
+    /// Runs one operation on a run, and again when the server has chosen it as the victim of a deadlock (see
+    /// <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>).
+    /// </summary>
+    private Task<T> RunAsync<T>(Func<MySqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+        => DurableFlowStoreShared.RepeatRolledBackAsync(
+            token => OnConnectionAsync(operation, token),
+            static failure => failure is MySqlException { ErrorCode: MySqlErrorCode.LockDeadlock },
+            cancellationToken);
+
+    /// <summary>Opens a connection and runs <paramref name="operation"/> on it (see <see cref="LeavingAFormerPrimaryAsync{T}"/>).</summary>
+    private Task<T> OnConnectionAsync<T>(Func<MySqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+        => LeavingAFormerPrimaryAsync(async token =>
+        {
+            await using var connection = await OpenConnectionAsync(token).ConfigureAwait(false);
+            return await operation(connection, token).ConfigureAwait(false);
+        }, cancellationToken);
+
+    /// <summary>
+    /// Every statement of the store goes through here: one that a former primary refuses has to empty the pool (see
+    /// <see cref="MySqlFormerPrimary"/>).
+    /// </summary>
+    private async Task<T> LeavingAFormerPrimaryAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await operation(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
+        {
+            throw;
+        }
     }
 
     private Task EnsureCreatedAsync(CancellationToken cancellationToken)
-        => _created ? Task.CompletedTask : _ensureGate.RunAsync(() => _created, EnsureCreatedCoreAsync, cancellationToken);
+        => _created ? Task.CompletedTask : _ensureGate.RunAsync(() => _created, token => OnConnectionAsync(EnsureCreatedCoreAsync, token), cancellationToken);
 
-    private async Task EnsureCreatedCoreAsync(CancellationToken cancellationToken)
+    private async Task<bool> EnsureCreatedCoreAsync(MySqlConnection connection, CancellationToken cancellationToken)
     {
         // (UseAffectedRows=true, the connection-string half of these checks, is refused by
         // MySqlDurableFlowOptions.Validate in the constructor — at host start.)
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await LearnPacketLedgerBudgetAsync(connection, cancellationToken).ConfigureAwait(false);
 
         // Look first: CREATE TABLE IF NOT EXISTS asks for the right to create whether or not there is
@@ -543,9 +705,10 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         // under AutoCreateSchema = false must keep re-verifying, or a migration that lands
         // AFTER the first operation would never have its unique-key/collation/charset checks
         // run for the process lifetime.
-        _created = await VerifyFlowTableAsync(connection, mayRepair: true, cancellationToken).ConfigureAwait(false);
-        if (_created || !_options.AutoCreateSchema)
-            return;
+        if (await VerifyFlowTableAsync(connection, mayRepair: true, cancellationToken).ConfigureAwait(false))
+            return _created = true;
+        if (!_options.AutoCreateSchema)
+            return false;
 
         await using (var command = connection.CreateCommand())
         {
@@ -565,14 +728,14 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        _created = await VerifyFlowTableAsync(connection, mayRepair: true, cancellationToken).ConfigureAwait(false);
+        return _created = await VerifyFlowTableAsync(connection, mayRepair: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Reads <c>@@max_allowed_packet</c> (the session value, which is the global value at connect
     /// time) and turns it into <see cref="PacketLedgerBudget"/>. A server or proxy that will not
-    /// answer leaves the store uncapped — exactly as it was before the cap existed — rather than
-    /// failing every operation over a guard.
+    /// answer leaves the store without this cap, rather than failing every operation over a
+    /// guard.
     /// </summary>
     private async Task<long> ReadPacketLedgerBudgetAsync(MySqlConnection connection, CancellationToken cancellationToken)
     {
@@ -594,8 +757,8 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
 
     /// <summary>
     /// Checks the table this store will actually use, independently of who created it.
-    /// <c>CREATE TABLE IF NOT EXISTS</c> leaves a table made by an earlier build (or by hand)
-    /// exactly as it was, and <c>AutoCreateSchema = false</c> issues no DDL at all — so the DDL
+    /// <c>CREATE TABLE IF NOT EXISTS</c> leaves a table made by another build (or by hand)
+    /// exactly as it is, and <c>AutoCreateSchema = false</c> issues no DDL at all — so the DDL
     /// above only ever protects a table this build created. Two properties of that table are
     /// load-bearing and both fail SILENTLY when absent, which is why they are checked at startup
     /// rather than left to the first query:
@@ -701,7 +864,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         // utf8mb4 or nothing: MySQL's older `utf8` is three bytes and holds no supplementary
         // character, and a single-byte set like latin1 holds almost nothing. Either one turns a
         // perfectly legal flow id — an emoji, a Han character, most non-Latin text — into an insert
-        // error or a mangled key, and the collation check above cannot see it because latin1_bin
+        // error or a mangled key, and the collation check below cannot see it because latin1_bin
         // ends in _bin just like utf8mb4_bin does.
         if (flowIdColumn.CharacterSet is not { } characterSet
             || !characterSet.Equals("utf8mb4", StringComparison.OrdinalIgnoreCase))
@@ -728,20 +891,19 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         // The ledger JSON needs the same alphabet as the ids it embeds: on a latin1-default
         // server a table that inherited the database charset stores state_json in latin1, so any
         // non-Latin-1 state (a name, an emoji in a step result) hard-fails every update under
-        // strict mode or is silently truncated at the first bad byte otherwise — malformed JSON
-        // that deserializes to null, a flow that can neither load nor be re-created.
+        // strict mode or is silently truncated at the first bad byte otherwise — malformed JSON,
+        // and so a flow that can neither load nor be re-created.
         var isComplete = true;
         var stateJsonColumn = columns["state_json"];
         if (stateJsonColumn.CharacterSet is not { } stateJsonCharacterSet
             || !stateJsonCharacterSet.Equals("utf8mb4", StringComparison.OrdinalIgnoreCase))
         {
-            // Tables created by builds before this charset was pinned declared state_json with no
-            // CHARACTER SET and inherited the server default, so an unconditional throw would
-            // hard-fail every pre-existing deployment on a latin1/utf8mb3-default server with no
-            // way back: CREATE TABLE IF NOT EXISTS cannot alter an existing table. Under
-            // AutoCreateSchema this store owns the DDL, so it repairs the column in place — MODIFY
+            // An older table may declare state_json with no CHARACTER SET and so have the server's
+            // default. CREATE TABLE IF NOT EXISTS cannot alter it, and an unconditional throw
+            // would leave a deployment on a latin1/utf8mb3-default server with no way on. Under
+            // AutoCreateSchema this store owns the DDL, so it repairs the column in place: MODIFY
             // converts the stored text to utf8mb4, lossless for everything the old charset could
-            // actually represent. Operator-managed schemas keep the throw, with the exact ALTER.
+            // represent. An operator-managed schema gets the throw, with the exact ALTER.
             if (_options.AutoCreateSchema)
             {
                 if (mayRepair)
@@ -770,16 +932,15 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     /// </summary>
     private async Task RepairLedgerCharsetAsync(CancellationToken cancellationToken)
     {
-        var connectionString = new MySqlConnectionStringBuilder(_options.ConnectionString!) { Pooling = false }.ConnectionString;
-        await using var connection = await DurableFlowStoreShared.OpenConnectionAsync<MySqlConnection>(connectionString, cancellationToken).ConfigureAwait(false);
+        await using var connection = await OpenOwnSessionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = CharsetRepairCommand(connection, Table);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// The one-time conversion of the ledger column to utf8mb4. It copies the table, so it may run for an
-    /// hour, like the PostgreSQL store's one-time rewrite: under the default command timeout of 30 s a
-    /// large table's conversion was cut off, rolled back, and started again by every operation. Its WAIT
+    /// hour, like the PostgreSQL store's one-time rewrite. The default command timeout of 30 s would cut
+    /// a large table's conversion off, roll it back, and have every operation start it again. Its WAIT
     /// for the table's metadata lock keeps those 30 s: while it waits, every other statement on the table
     /// queues behind it.
     /// </summary>
@@ -915,25 +1076,29 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         CancellationToken cancellationToken)
     {
         DurableFlowStoreShared.ValidateLeaseArgs(flowId, leaseId, leaseDuration);
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return false;
 
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
+
         // Lease fencing runs entirely on the database clock: acquire steals only leases the
         // database considers expired, and renew/extend stays relative to UTC_TIMESTAMP(6), so
         // worker clock skew can never make two nodes hold the same lease.
-        command.CommandText =
+        return await ExecuteAsync(
             $"""
             UPDATE {Table}
             SET lease_id = @lease_id, lease_expires_at_utc = {AddMilliseconds("@lease_ms")}
             WHERE flow_id = @flow_id
               AND expires_at_utc > UTC_TIMESTAMP(6)
               AND {(acquire ? "(lease_id IS NULL OR lease_expires_at_utc <= UTC_TIMESTAMP(6) OR lease_id = @lease_id)" : "lease_id = @lease_id AND lease_expires_at_utc > UTC_TIMESTAMP(6)")};
-            """;
-        command.Parameters.AddWithValue("@flow_id", flowId);
-        command.Parameters.AddWithValue("@lease_id", leaseId);
-        command.Parameters.AddWithValue("@lease_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(leaseDuration));
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+            """,
+            parameters =>
+            {
+                parameters.AddWithValue("@flow_id", flowId);
+                parameters.AddWithValue("@lease_id", leaseId);
+                parameters.AddWithValue("@lease_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(leaseDuration));
+            },
+            cancellationToken).ConfigureAwait(false) > 0;
     }
 
     // Row-count semantics: this store's lease renewal (and update fencing) treats
@@ -942,6 +1107,11 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     // rejects a connection string that sets UseAffectedRows=true before any of those UPDATEs can run.
     private Task<MySqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
         => DurableFlowStoreShared.OpenConnectionAsync<MySqlConnection>(_options.ConnectionString, cancellationToken);
+
+    /// <summary>A connection that is not the pool's and ends when it is closed, for work that changes settings of its session.</summary>
+    private Task<MySqlConnection> OpenOwnSessionAsync(CancellationToken cancellationToken)
+        => DurableFlowStoreShared.OpenConnectionAsync<MySqlConnection>(
+            new MySqlConnectionStringBuilder(_options.ConnectionString!) { Pooling = false }.ConnectionString, cancellationToken);
 
     private string Table => Quote(_options.TableName);
     private string IndexName => Quote(DurableFlowStoreShared.DerivedName(_options.TableName, "_expires_idx", 64));

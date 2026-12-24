@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using Npgsql;
 
 namespace AsyncResponse.Internal;
@@ -22,8 +23,10 @@ internal static class PostgreSqlTransientFaults
     {
         OperationCanceledException => false,
         TimeoutException => true,
+        ReadOnlyServerException => true, // a question that a former primary was asked
         PostgresException server => server.IsTransient || CannotTakeItNow(server.SqlState),
         NpgsqlException driver => driver.IsTransient || NoHostIsUsable(driver),
+        SocketException => true, // as it is: from an open whose connection was accepted and closed again at once
         _ => false
     };
 

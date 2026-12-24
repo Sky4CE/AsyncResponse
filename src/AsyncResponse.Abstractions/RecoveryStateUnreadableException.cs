@@ -9,27 +9,29 @@ namespace AsyncResponse;
 /// rewrite that read "unreadable" as "missing" would commit just the new registration over
 /// registrations it could not enumerate, destroying every armed callback the blob held.
 /// <para>
-/// The same distinction <see cref="FlowStateUnreadableException"/> draws for durable-flow ledgers,
-/// applied to the recovery path. An empty registration list means "nobody ever armed a recovery
+/// It draws for the recovery path the distinction that <see cref="FlowStateUnreadableException"/>
+/// draws for durable-flow ledgers. An empty registration list means "nobody ever armed a recovery
 /// callback for this response", and the lost-subscriber dispatcher answers that by acknowledging
-/// the delivery — correctly, because there is nothing to run. Filtering unreadable rows down to an
-/// empty list made a corrupt or newer-schema registration indistinguishable from that, so a
-/// terminal response was acknowledged while the callback that should have received it never ran and
-/// the response ceased to exist.
+/// the delivery — correctly, because there is nothing to run. If unreadable registrations were
+/// filtered out, the list would be empty as well: a terminal response would be acknowledged
+/// although the callback that should receive it never runs, and it would cease to exist.
 /// </para>
 /// <para>
-/// <b>One unreadable registration refuses the whole lookup</b>, readable siblings included, and
-/// the lookup is refused before any callback runs. Until round 49 a lookup that also found readable
-/// registrations returned those alone: the dispatcher invoked and consumed them and the transport
-/// acknowledged the response, while the unreadable registration stayed armed with no payload left
-/// to deliver — deploying a build that could read it, or repairing it, recovered nothing. Now no
-/// registration of the correlation id is dispatched; the delivery is retried or dead-lettered, and
-/// a build that can read every registration (the newer one a rolling upgrade is bringing up), or an
-/// operator who repairs or removes the unreadable one, settles all of them from the retained
-/// payload. Nothing is invoked twice: the readable siblings were never called. On the database
-/// channels and NATS, a registration rejected because it carries another correlation id (a legacy
-/// case-insensitive collation's match) is readable and belongs elsewhere; it counts as absent, not
-/// unreadable. Redis keys are exact, so there such an entry is corrupt and counts as unreadable.
+/// <b>One unreadable registration refuses the whole lookup</b>, readable siblings included, and the
+/// lookup is refused before any callback runs. If the readable ones were returned alone, the
+/// dispatcher would invoke and consume them and the transport would acknowledge the response, while
+/// the unreadable registration stays armed with no payload left to deliver: then neither a build
+/// that can read it nor a repair would recover anything. So no registration of the correlation id
+/// is dispatched, and the delivery is retried or dead-lettered. A build that can read every
+/// registration (the newer one a rolling upgrade is bringing up), or an operator who repairs or
+/// removes the unreadable one, settles all of them from the retained payload. Nothing is invoked
+/// twice, because the readable siblings have not been called.
+/// </para>
+/// <para>
+/// On the database channels and NATS, a registration rejected because it carries another
+/// correlation id (one that a case-insensitive collation matched) is readable and belongs
+/// elsewhere; it counts as absent, not unreadable. Redis keys are exact, so there such an entry is
+/// corrupt and counts as unreadable.
 /// </para>
 /// </summary>
 public sealed class RecoveryStateUnreadableException : InvalidOperationException

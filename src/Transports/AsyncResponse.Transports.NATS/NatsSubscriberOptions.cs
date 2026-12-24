@@ -69,13 +69,32 @@ public sealed class NatsSubscriberOptions
     public NatsAckMode AckMode { get; set; } = NatsAckMode.AckAfterHandlerCompletes;
 
     /// <summary>
+    /// How many messages one subscriber works on at once in
+    /// <see cref="NatsAckMode.AckAfterHandlerCompletes"/>. At least 1. Default: <c>1</c> for worker jobs
+    /// (<see cref="NatsAsyncResponseTransportOptions.WorkerSubscriber"/>), <c>16</c> for responses
+    /// (<see cref="NatsAsyncResponseTransportOptions.ResponseSubscriber"/>). Raise it for jobs only when
+    /// they may run beside each other in one process. Responses with the same correlation id keep their
+    /// order. In <see cref="NatsAckMode.AckAfterEnqueue"/> <see cref="BackgroundWorkerCount"/> decides.
+    /// </summary>
+    public int MaxConcurrency { get; set; } = 1;
+
+    /// <summary>
+    /// How many durable flows may wait in process (for an answer, a timer, the lease of their run) without
+    /// keeping the worker subscriber from its next job, in
+    /// <see cref="NatsAckMode.AckAfterHandlerCompletes"/>. Each keeps its message unacknowledged for the
+    /// whole wait, which costs an in-progress signal every third of the ack wait. Past the limit the next
+    /// waiting flow holds up the queue, with a warning. <c>0</c>: every wait does. Default: <c>256</c>.
+    /// </summary>
+    public int MaxWaitingJobs { get; set; } = 256;
+
+    /// <summary>
     /// Maximum number of messages one fetch pulls from the consumer in
     /// <see cref="NatsAckMode.AckAfterEnqueue"/> mode, where each message is settled as it is
     /// accepted into the background queue. In the default
-    /// <see cref="NatsAckMode.AckAfterHandlerCompletes"/> mode every fetch pulls exactly one
-    /// message, whatever this is set to: JetStream counts a delivery when it hands a message over,
-    /// so messages prefetched behind a handler that kills the process would lose a delivery attempt
-    /// without ever running. Default: <c>16</c>.
+    /// <see cref="NatsAckMode.AckAfterHandlerCompletes"/> mode a fetch pulls no more messages than can
+    /// start at once (<see cref="MaxConcurrency"/>), whatever this is set to: JetStream counts a delivery
+    /// when it hands a message over, so messages prefetched behind a handler that kills the process would
+    /// lose a delivery attempt without ever running. Default: <c>16</c>.
     /// </summary>
     public int BatchSize { get; set; } = 16;
 
@@ -99,7 +118,10 @@ public sealed class NatsSubscriberOptions
     /// </summary>
     public int BackgroundQueueCapacity { get; set; }
 
-    /// <summary>Maximum time to wait for queued/running background handlers while the hosted subscriber stops.</summary>
+    /// <summary>
+    /// Maximum time to wait for queued/running background handlers while the hosted subscriber stops. Settlements
+    /// that get no answer from the server take at most a quarter of it, and at most 5 seconds. Default: <c>20s</c>.
+    /// </summary>
     public TimeSpan BackgroundDrainTimeout { get; set; } = TimeSpan.FromSeconds(20);
 
     /// <summary>

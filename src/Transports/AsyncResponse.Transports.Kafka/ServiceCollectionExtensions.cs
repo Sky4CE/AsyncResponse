@@ -41,7 +41,8 @@ public static class KafkaAsyncResponseTransportServiceCollectionExtensions
             provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value,
             provider.GetService<ILogger<KafkaProducerClientAdapter>>()));
         services.TryAddSingleton<IKafkaConsumerClientFactory>(provider => new KafkaConsumerClientFactory(
-            provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value));
+            provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value,
+            provider.GetService<ILogger<KafkaConsumerClientFactory>>()));
         services.TryAddSingleton<IKafkaAdminClient>(provider => new KafkaAdminClientAdapter(
             provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value));
 

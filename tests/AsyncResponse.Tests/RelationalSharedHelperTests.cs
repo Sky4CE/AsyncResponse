@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Reflection;
 using AsyncResponse.Channels.PostgreSQL;
 using AsyncResponse.Channels.SqlServer;
@@ -143,6 +144,8 @@ public sealed class RelationalSharedHelperTests
         {
             (transientDriverFailure, true),
             (new TimeoutException(), true),
+            // What an open throws on macOS when something in front of the server takes the connection and closes it at once.
+            (new SocketException((int)SocketError.InvalidArgument), true),
             (permanentDriverFailure, false),
             (new OperationCanceledException(), false),
             (new InvalidOperationException(), false),

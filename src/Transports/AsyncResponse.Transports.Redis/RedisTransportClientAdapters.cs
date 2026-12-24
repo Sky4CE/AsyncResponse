@@ -67,20 +67,35 @@ internal interface IRedisStreamDatabase
         => Task.FromResult(Array.Empty<RedisValue>());
 
     /// <summary>
+    /// The same claim, which also sets how many deliveries of the entries Redis counts (XCLAIM … RETRYCOUNT … JUSTID).
+    /// Carries a default that leaves the count alone so out-of-package fakes keep compiling.
+    /// </summary>
+    Task<RedisValue[]> StreamClaimIdsOnlyAsync(
+        RedisKey stream,
+        RedisValue groupName,
+        RedisValue consumerName,
+        long minIdleTimeInMilliseconds,
+        RedisValue[] messageIds,
+        int deliveryCount,
+        CancellationToken cancellationToken)
+        => StreamClaimIdsOnlyAsync(stream, groupName, consumerName, minIdleTimeInMilliseconds, messageIds, cancellationToken);
+
+    /// <summary>
     /// Idempotent XADD: appends <paramref name="values"/> only when <paramref name="dedupKey"/>
     /// is not yet claimed (the marker and the append commit atomically, marker expiring after
     /// <paramref name="dedupTtl"/>), returning <see cref="RedisValue.Null"/> when a previous
     /// attempt's append already committed. Publish retries ride on this: XADD has no natural
-    /// identity (the entry id is server-generated), so a retry after an ambiguous timeout — the
-    /// adapter abandons the in-flight command best-effort while the multiplexer keeps running
-    /// it — appended the same worker job twice.
+    /// identity (the entry id is server-generated). After an ambiguous timeout — the adapter
+    /// abandons the in-flight command best-effort while the multiplexer keeps running it — a
+    /// plain retry would append the same worker job twice.
     /// <para>
-    /// <paramref name="maxLength"/> is a capacity, never an eviction: a stream already holding
-    /// that many entries first loses only the ones <paramref name="settlingGroup"/> has settled
-    /// (delivered and no longer pending), and when it is still full the append is REFUSED with a
-    /// server error starting with <see cref="RedisStreamDatabaseAdapter.StreamFullErrorCode"/>
-    /// (NATS Discard=New parity) — length-based trimming deleted jobs nobody had run. Carries a
-    /// non-idempotent, unbounded pass-through default so out-of-package fakes keep compiling.
+    /// <paramref name="maxLength"/> is a capacity, never an eviction, because trimming by length
+    /// deletes jobs nobody has run. A stream already holding that many entries first loses only
+    /// the ones <paramref name="settlingGroup"/> has settled (delivered and no longer pending),
+    /// and when it is still full the append is REFUSED with a server error starting with
+    /// <see cref="RedisStreamDatabaseAdapter.StreamFullErrorCode"/> (NATS Discard=New parity).
+    /// Carries a non-idempotent, unbounded pass-through default so out-of-package fakes keep
+    /// compiling.
     /// </para>
     /// </summary>
     Task<RedisValue> StreamAddOnceAsync(
@@ -112,10 +127,10 @@ internal interface IRedisStreamDatabase
 
     /// <summary>
     /// Settles a worker entry for good: XACK and XDEL in one server-side step, so a settled job
-    /// leaves the stream at once and the worker stream holds only unsettled work (NATS
-    /// work-queue retention parity) — <see cref="StreamAddOnceAsync"/>'s capacity counts entries,
-    /// and an ACKed entry left behind counted against it until a trim reached it. Returns the
-    /// XACK count. Carries an ACK-only default so out-of-package fakes keep compiling.
+    /// leaves the stream at once and the worker stream holds only unsettled work (NATS work-queue
+    /// retention parity) — <see cref="StreamAddOnceAsync"/>'s capacity counts entries, and an
+    /// ACKed entry left behind would count against it until a trim reaches it. Returns the XACK
+    /// count. Carries an ACK-only default so out-of-package fakes keep compiling.
     /// </summary>
     Task<long> StreamAcknowledgeAndDeleteAsync(
         RedisKey stream,
@@ -123,6 +138,14 @@ internal interface IRedisStreamDatabase
         RedisValue messageId,
         CancellationToken cancellationToken)
         => StreamAcknowledgeAsync(stream, groupName, messageId, cancellationToken);
+
+    /// <summary>
+    /// XDEL: takes a settled entry out of the stream, for a server or an ACL that runs no scripts (see
+    /// <see cref="StreamAcknowledgeAndDeleteAsync"/>). Carries a delete-nothing default so out-of-package fakes keep
+    /// compiling.
+    /// </summary>
+    Task<long> StreamDeleteAsync(RedisKey stream, RedisValue messageId, CancellationToken cancellationToken)
+        => Task.FromResult(0L);
 
     /// <summary>
     /// Deletes <paramref name="consumerName"/> from the group only while it has no pending
@@ -155,9 +178,9 @@ internal sealed class RedisStreamDatabaseAdapter(IDatabase _database, TimeSpan _
     // last-delivered id or '' (not read yet: nothing is trimmed), [4] that group's name,
     // [5..] the entry's field/value pairs.
     //
-    // The capacity is enforced by REFUSAL, never by length trimming: `XADD … MAXLEN ~ N` trimmed
-    // by length alone, so past the cap it deleted jobs no consumer had read and jobs pending in a
-    // handler, with no dead-letter copy — a durable flow's wake-up included. Only a full stream
+    // The capacity is enforced by REFUSAL, never by length trimming: `XADD … MAXLEN ~ N` trims by
+    // length alone, so past the cap it would delete jobs no consumer has read and jobs pending in
+    // a handler, with no dead-letter copy — a durable flow's wake-up included. Only a full stream
     // pays anything: it first drops the entries the worker group has SETTLED — every id below
     // both its last-delivered id (passed in, see StreamAddOnceAsync) and its oldest pending id
     // (read here, atomically with the trim) — with `XTRIM … MINID` (Redis 6.2+), and refuses the
@@ -255,9 +278,9 @@ internal sealed class RedisStreamDatabaseAdapter(IDatabase _database, TimeSpan _
         // portable across Redis 8+, Valkey, and Dragonfly by construction — independent of whether the
         // StackExchange.Redis version would otherwise fold KEEPREF into the wire form. This path
         // writes only the dead-letter stream, which nothing consumes: MAXLEN makes it a bounded
-        // evict-oldest archive. Worker publishes never go through it — MAXLEN trims by length
-        // alone, whatever the consumer group has read, so it deleted unread and pending jobs; the
-        // append script refuses a full worker stream instead.
+        // evict-oldest archive. Worker publishes never go through it — MAXLEN trims by length alone,
+        // whatever the consumer group has read, so it would delete unread and pending jobs; the append
+        // script refuses a full worker stream instead.
         => WithCancellation(
             static (database, s) => database.StreamAddAsync(
                 s.stream,
@@ -391,6 +414,13 @@ internal sealed class RedisStreamDatabaseAdapter(IDatabase _database, TimeSpan _
             (stream, groupName, messageId),
             cancellationToken).ConfigureAwait(false);
 
+    /// <summary>Runs the StreamDeleteAsync operation.</summary>
+    public Task<long> StreamDeleteAsync(RedisKey stream, RedisValue messageId, CancellationToken cancellationToken)
+        => WithCancellation(
+            static (database, s) => database.StreamDeleteAsync(s.stream, [s.messageId]),
+            (stream, messageId),
+            cancellationToken);
+
     /// <summary>Runs the TryDeleteIdleConsumerAsync operation.</summary>
     public async Task<bool> TryDeleteIdleConsumerAsync(
         RedisKey stream,
@@ -504,14 +534,31 @@ internal sealed class RedisStreamDatabaseAdapter(IDatabase _database, TimeSpan _
             (stream, groupName, consumerName, minIdleTimeInMilliseconds, messageIds),
             cancellationToken);
 
+    /// <summary>Runs the StreamClaimIdsOnlyAsync operation with a delivery count, which the client has no parameter for.</summary>
+    public async Task<RedisValue[]> StreamClaimIdsOnlyAsync(
+        RedisKey stream,
+        RedisValue groupName,
+        RedisValue consumerName,
+        long minIdleTimeInMilliseconds,
+        RedisValue[] messageIds,
+        int deliveryCount,
+        CancellationToken cancellationToken)
+    {
+        object[] args = [stream, groupName, consumerName, minIdleTimeInMilliseconds, .. messageIds, "RETRYCOUNT", deliveryCount, "JUSTID"];
+        return (RedisValue[]?)await WithCancellation(
+            static (database, arguments) => database.ExecuteAsync("XCLAIM", arguments),
+            args,
+            cancellationToken).ConfigureAwait(false) ?? [];
+    }
+
     /// <summary>
     /// Starts the command only once the caller's token has been checked, then bounds it. The
     /// command is built INSIDE, not by the caller: StackExchange.Redis queues a command the moment
-    /// it is called, so a caller already cancelled — a stop landing between two loop steps — still
-    /// sent it, and an XREADGROUP or XCLAIM moved entries into the stopping consumer's pending list
-    /// while its reply was discarded. Settlements pass <see cref="CancellationToken.None"/> and are
-    /// unaffected. <paramref name="start"/> is static and takes its arguments as
-    /// <paramref name="state"/>, so a call allocates no closure.
+    /// it is called, so a caller already cancelled — a stop landing between two loop steps — would
+    /// still send it, and an XREADGROUP or XCLAIM would move entries into the stopping consumer's
+    /// pending list while its reply is discarded. Settlements pass
+    /// <see cref="CancellationToken.None"/> and are unaffected. <paramref name="start"/> is static
+    /// and takes its arguments as <paramref name="state"/>, so a call allocates no closure.
     /// </summary>
     private async Task<T> WithCancellation<TState, T>(
         Func<IDatabase, TState, Task<T>> start,
@@ -572,16 +619,16 @@ internal static class RedisTransportRetry
 
     /// <summary>
     /// Whether a failed publish is worth retrying. Besides lost connections and timeouts, that is
-    /// the server errors a cluster in transition answers with — TRYAGAIN (the idempotent append is
-    /// a two-key script, refused while its slot migrates with only one key moved), CLUSTERDOWN,
+    /// the server errors a cluster in transition answers with — TRYAGAIN (the idempotent append is a
+    /// two-key script, refused while its slot migrates with only one key moved), CLUSTERDOWN,
     /// LOADING, MASTERDOWN and READONLY (a failover in progress) — and BUSY, while somebody's script
-    /// blocks the server: it raises them BEFORE
-    /// running anything, and the append is keyed by its dedup marker, so a retry cannot apply it
-    /// twice. Read as permanent, every publish in a migration or failover window failed at once.
-    /// The append script's full-stream refusal is retried too (NATS parity: JetStream answers a
-    /// full Discard=New work queue with a 503, which its publish retries): it is raised before
-    /// anything is appended, and a worker settling one entry is all it takes to clear it. Any
-    /// other server error (WRONGTYPE, NOSCRIPT, OOM …) stays permanent.
+    /// blocks the server. Redis raises them BEFORE running anything, and the append is keyed by its
+    /// dedup marker, so a retry cannot apply it twice. Read as permanent, they would fail every
+    /// publish in a migration or failover window at once. The append script's full-stream refusal is
+    /// retried too (NATS parity: JetStream answers a full Discard=New work queue with a 503, which
+    /// its publish retries): it is raised before anything is appended, and a worker settling one
+    /// entry is all it takes to clear it. Any other server error (WRONGTYPE, NOSCRIPT, OOM …) stays
+    /// permanent.
     /// </summary>
     public static bool IsTransient(Exception exception)
         => exception is RedisConnectionException

@@ -53,8 +53,8 @@ public sealed class AzureServiceBusWorkerTransport : IWorkerTransport, IDelayedW
     private async Task<IAzureServiceBusSender> GetSenderAsync(CancellationToken cancellationToken)
     {
         // The lock-free fast path checks disposal too: dispose leaves the cached sender in place,
-        // so every publish after the first one reached the SDK's own disposed sender instead of
-        // the transport-named ObjectDisposedException the gated path throws.
+        // so a publish after it would reach the SDK's own disposed sender instead of the
+        // transport-named ObjectDisposedException the gated path throws.
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         var sender = Volatile.Read(ref _sender);
         if (sender is not null)

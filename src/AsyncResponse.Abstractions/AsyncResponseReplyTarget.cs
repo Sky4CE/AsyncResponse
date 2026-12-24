@@ -29,8 +29,8 @@ public sealed class AsyncResponseReplyTarget
     {
         get => _properties;
         // The deserializer assigns a wire null over the initializer (nullable annotations are not
-        // enforced on read), and the worker executor then pushed that target ambiently: a handler
-        // reading AsyncResponseContext.ReplyTarget.Properties threw on every delivery.
+        // enforced on read), and the worker executor makes the target ambient: a handler reading
+        // AsyncResponseContext.ReplyTarget.Properties would throw on every delivery.
         init => _properties = value ?? new(StringComparer.Ordinal);
     }
 

@@ -14,7 +14,13 @@ namespace AsyncResponse.Transports.AzureServiceBus;
 /// before that receiver closes (<see cref="AbandonAllAsync"/>).
 /// </para>
 /// </summary>
-internal sealed class AzureServiceBusRetryHold(TimeSpan redeliveryDelay, int prefetchCount, TimeProvider clock, ILogger logger, string queue)
+internal sealed class AzureServiceBusRetryHold(
+    TimeSpan redeliveryDelay,
+    int prefetchCount,
+    TimeProvider clock,
+    ILogger logger,
+    string queue,
+    Func<int> waitingFlows)
 {
     /// <summary>
     /// Once this many messages wait, nothing more is received: each holds a lock at the broker and its
@@ -41,10 +47,11 @@ internal sealed class AzureServiceBusRetryHold(TimeSpan redeliveryDelay, int pre
     private TaskCompletionSource? _empty;
 
     /// <summary>
-    /// The most messages that may wait next to a prefetch window: a third of it, rounded up, and none
-    /// with a window of one. A waiting message keeps its place in the window, and the client library
-    /// tells Service Bus of free places only once two thirds of the window have been settled. With more
-    /// messages waiting that never comes about, and nothing at all is received until a delay is over.
+    /// The most messages that may wait next to a prefetch window, those of waiting durable flows included: a
+    /// third of it, rounded up, and none with a window of one. A waiting message keeps its place in the
+    /// window, and the client library tells Service Bus of free places only once two thirds of the window
+    /// have been settled. With more messages waiting that never comes about, and nothing at all is received
+    /// until a delay is over or a flow goes on.
     /// </summary>
     internal static int MostWaiting(int prefetchCount)
         => prefetchCount switch
@@ -70,13 +77,14 @@ internal sealed class AzureServiceBusRetryHold(TimeSpan redeliveryDelay, int pre
 
         lock (_gate)
         {
-            if (_held >= _mostWaiting)
+            // Without a window, which is the default, there is nothing to add up.
+            if (_mostWaiting != int.MaxValue && _held + waitingFlows() >= _mostWaiting)
                 return false;
 
             _held++;
         }
 
-        _ = AbandonAfterAsync(wait, delivery.MessageId, delivery.AbandonAsync);
+        _ = AbandonAfterAsync(wait, delivery.LogId, delivery.AbandonAsync);
         return true;
     }
 

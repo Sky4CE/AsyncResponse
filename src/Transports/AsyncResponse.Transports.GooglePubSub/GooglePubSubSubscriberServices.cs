@@ -15,6 +15,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     private readonly IHostApplicationLifetime? _hostLifetime;
     private CancellationTokenRegistration _hostStoppingRegistration;
 
+    /// <summary>Says so when nothing is received because no pull works; one for all clients this service builds.</summary>
+    private PullWatch? _pulls;
+
     /// <summary><see cref="Clock"/> timestamp of <c>ApplicationStopping</c>, when the host stop began.</summary>
     private long _hostStoppingAt = HostStopNotSeen;
 
@@ -23,7 +26,7 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
         IOptions<GooglePubSubAsyncResponseOptions> options,
         ILogger logger,
         IHostApplicationLifetime? hostLifetime)
-        : this(options, logger, CreateSubscriberAsync, hostLifetime)
+        : this(options, logger, subscriberFactory: null, hostLifetime)
     {
     }
 
@@ -31,12 +34,12 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     protected GooglePubSubSubscriberService(
         IOptions<GooglePubSubAsyncResponseOptions> options,
         ILogger logger,
-        Func<SubscriptionName, GooglePubSubSubscriberOptions, CancellationToken, Task<IGooglePubSubSubscriberClient>> subscriberFactory,
+        Func<SubscriptionName, GooglePubSubSubscriberOptions, CancellationToken, Task<IGooglePubSubSubscriberClient>>? subscriberFactory,
         IHostApplicationLifetime? hostLifetime)
     {
         Options = options.Value;
         Logger = logger;
-        _subscriberFactory = subscriberFactory;
+        _subscriberFactory = subscriberFactory ?? CreateSubscriberAsync;
         _hostLifetime = hostLifetime;
     }
 
@@ -59,14 +62,14 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     /// </summary>
     /// <remarks>
     /// Bounded by its own option, not by the whole host budget: a handler parked on an awaited
-    /// durable-flow response cannot return until the channel shuts down at provider disposal —
-    /// after the host stop — so a wait sized to the host budget spent all of it on every deploy
-    /// with such a flow. Measured from <c>ApplicationStopping</c>, not assumed whole: hosted
-    /// services stop one after another, so the response subscriber (stopped first) may already
-    /// have spent its own drain, and the worker's then overran the host budget — the process
-    /// exited before the client stop handed the leased messages back. A hosted service always runs
-    /// inside a host that registers <see cref="IHostApplicationLifetime"/>; without one (direct
-    /// construction) the host stop counts as just begun.
+    /// durable-flow response cannot return until the channel shuts down at provider disposal, after
+    /// the host stop, so a wait sized to the host budget would spend all of it on every deploy with
+    /// such a flow. Measured from <c>ApplicationStopping</c>, not assumed whole: hosted services
+    /// stop one after another, so the response subscriber (stopped first) may already have spent
+    /// its own drain. A worker's drain that counts on the whole budget would overrun it, and the
+    /// process would exit before the client stop hands the leased messages back. A hosted service
+    /// always runs inside a host that registers <see cref="IHostApplicationLifetime"/>; without one
+    /// (direct construction) the host stop counts as just begun.
     /// </remarks>
     internal static TimeSpan ResolveInFlightDrainBudget(
         GooglePubSubAsyncResponseOptions options,
@@ -121,36 +124,41 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     protected abstract Task HandleMessageAsync(PubsubMessage message, CancellationToken cancellationToken);
 
     [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
-    private static async Task<IGooglePubSubSubscriberClient> CreateSubscriberAsync(
+    private async Task<IGooglePubSubSubscriberClient> CreateSubscriberAsync(
         SubscriptionName subscriptionName,
         GooglePubSubSubscriberOptions subscriberOptions,
         CancellationToken cancellationToken)
     {
-        // The token reaches the build itself (publisher parity): a stalled credential/metadata
-        // lookup during a supervised rebuild otherwise ignored the host stop.
-        var subscriber = await CreateSubscriberBuilder(subscriptionName, subscriberOptions).BuildAsync(cancellationToken).ConfigureAwait(false);
+        // The token reaches the build itself: a credential or metadata lookup that stalls during a
+        // supervised rebuild would otherwise ignore the host stop.
+        var subscriber = await CreateBuilder(subscriptionName, subscriberOptions).BuildAsync(cancellationToken).ConfigureAwait(false);
         return new GooglePubSubSubscriberClientAdapter(subscriber);
     }
+
+    /// <summary>The builder of this service's own clients, whose pulls it watches.</summary>
+    internal SubscriberClientBuilder CreateBuilder(SubscriptionName subscriptionName, GooglePubSubSubscriberOptions subscriberOptions)
+        => CreateSubscriberBuilder(subscriptionName, subscriberOptions, _pulls);
 
     /// <summary>
     /// Every streaming-pull knob is set explicitly. Left to the SDK they default to one connection
     /// per CPU, 1,000 outstanding messages <em>per connection</em> and a 60-minute ack-extension
-    /// ceiling nothing in this package knew about — so a process leased thousands of jobs it was
-    /// not running, and a handler outliving the ceiling had its message redelivered mid-run with
-    /// no option to raise it and nothing advertising it to the durable-flow engine.
+    /// ceiling. The process would then lease thousands of jobs it is not running, and a handler
+    /// that outlives the ceiling would have its message redelivered mid-run, with no option to
+    /// raise it and nothing that advertises it to the durable-flow engine.
     /// </summary>
     internal static SubscriberClientBuilder CreateSubscriberBuilder(
         SubscriptionName subscriptionName,
-        GooglePubSubSubscriberOptions subscriberOptions)
+        GooglePubSubSubscriberOptions subscriberOptions,
+        PullWatch? pulls = null)
     {
         // EmulatorOrProduction honors PUBSUB_EMULATOR_HOST when present (local dev / tests) and uses
-        // real Google Cloud otherwise — no behavior change in production.
+        // real Google Cloud otherwise.
         return new SubscriberClientBuilder
         {
             SubscriptionName = subscriptionName,
             EmulatorDetection = EmulatorDetection.EmulatorOrProduction,
             ClientCount = subscriberOptions.ClientCount,
-            ApiSettings = new SubscriberServiceApiSettings { Interceptor = new RefusedPullInterceptor() },
+            ApiSettings = new SubscriberServiceApiSettings { Interceptor = new RefusedPullInterceptor(pulls) },
             Settings = new SubscriberClient.Settings
             {
                 MaxTotalAckExtension = subscriberOptions.MaxTotalAckExtension,
@@ -170,11 +178,11 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     }
 
     /// <summary>
-    /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
-    /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
-    /// background-exception handling — or never, when a fast stop discards the queued work —
-    /// instead of failing host startup synchronously.
+    /// Validates the subscriber options here, so that a bad one fails the host's start. At the top
+    /// of <c>ExecuteAsync</c> it would not: from Microsoft.Extensions.Hosting.Abstractions 10.0.0
+    /// on, <c>BackgroundService.StartAsync</c> only queues that method, and a throw there surfaces
+    /// only through the host's background-exception handling, or never, when a fast stop discards
+    /// the queued work.
     /// </summary>
     public override Task StartAsync(CancellationToken cancellationToken)
     {
@@ -207,6 +215,7 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
         var projectId = GooglePubSubOptionsValidator.Required(Options.ProjectId, nameof(Options.ProjectId));
         var subscriptionId = SubscriptionId;
         var subscriptionName = SubscriptionName.FromProjectSubscription(projectId, subscriptionId);
+        _pulls = new PullWatch(Logger, subscriptionName.ToString(), SubscriberRole.ToString(), Clock);
 
         // The transport intentionally has no MaxDeliveryAttempts and no library-managed dead-letter
         // queue for Pub/Sub: capping redelivery is delegated to the subscription's native
@@ -226,12 +235,12 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
 
         // The dispatcher outlives every supervised attempt; only host stop drains it. A streaming-pull
         // fault (one the SDK does not retry itself, as it does a network blip or UNAVAILABLE: a
-        // deleted subscription, a revoked permission) ends an attempt, not the host — yet scoped to
-        // the attempt, the early-ACK dispatcher's dispose ran its STOP-TIME drain on each one:
-        // consumption paused for up to BackgroundDrainTimeout, then queued work already ACKed at the
-        // broker (which Pub/Sub will never redeliver) was refused as "drain budget lapsed" on a host
-        // that was not stopping. It captures nothing per attempt, so every rebuilt client feeds the
-        // same queue.
+        // deleted subscription, a revoked permission) ends an attempt, not the host. Scoped to the
+        // attempt, the early-ACK dispatcher's dispose would run its STOP-TIME drain on each of those
+        // faults: consumption would pause for up to BackgroundDrainTimeout, and queued work already
+        // ACKed at the broker (which Pub/Sub will never redeliver) would then be refused as "drain
+        // budget lapsed" on a host that is not stopping. It captures nothing per attempt, so every
+        // rebuilt client feeds the same queue.
         // The worker's early-ACK dispatcher also stops acknowledging at ApplicationStopping (the
         // intake gate); a response subscriber keeps serving waiters and is never gated.
         await using var dispatcher = GooglePubSubMessageDispatcher.Create(
@@ -241,7 +250,8 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
             Logger,
             subscriptionId,
             SubscriberRole,
-            SubscriberRole is GooglePubSubSubscriberRole.Worker ? new WorkerIntakeGate(_hostLifetime) : null);
+            SubscriberRole is GooglePubSubSubscriberRole.Worker ? new WorkerIntakeGate(_hostLifetime) : null,
+            Clock);
 
         await SubscriberSupervisor.RunAsync(
             ct => RunSubscriberAsync(subscriptionName, dispatcher, ct),
@@ -274,11 +284,12 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
                 SubscriberOptions.AckMode));
 
             // A pull failure the SDK does not retry ends its client: it cancels the handlers' token at
-            // once, but completes the run task only after every handler has returned — and the ingress
-            // takes no token. Awaiting the run task alone kept the dead client in place, consuming
-            // nothing and logging nothing, for as long as the longest handler ran: a flow waiting on a
-            // timer or a response. The token is the only prompt sign, so it is watched too; the SDK
-            // cancels all handlers of a client together, so the first delivery's token is enough.
+            // once, but completes the run task only after every handler has returned, and the ingress
+            // takes no token. With the run task alone awaited, the dead client would stay in place,
+            // consuming nothing and logging nothing, for as long as the longest handler runs, which
+            // for a flow waiting on a timer or a response can be days. The token is the only prompt
+            // sign, so it is watched too; the SDK cancels all handlers of a client together, so the
+            // first delivery's token is enough.
             var clientEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var watched = 0;
             var runTask = subscriber.StartAsync((message, handlerToken) =>
@@ -328,12 +339,13 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
 
                 // Bounded here, not by the SDK: its ShutdownOptions.Timeout only decides when it
                 // cancels the handlers' token, and its stop completes only once every handler it
-                // started has returned — the ingress takes no token, so one handler outliving the
-                // drain (a job parked on an awaited durable-flow response) held this stop for the
-                // whole remaining host budget, and every hosted service stopped after it (the
-                // worker subscriber, behind the response one) got an already-cancelled token: its
-                // own drain and client stop raced process exit. One ShutdownTimeout, as the drain
-                // budget reserves for it; past it the stop is abandoned.
+                // started has returned. The ingress takes no token, so one handler outliving the
+                // drain (a job parked on an awaited durable-flow response) would hold this stop for
+                // the whole remaining host budget. Every hosted service stopped after it (the
+                // worker subscriber, behind the response one) would then get an already-cancelled
+                // token, and its own drain and client stop would race process exit. One
+                // ShutdownTimeout, as the drain budget reserves for it; past it the stop is
+                // abandoned.
                 var stopStarted = Clock.GetTimestamp();
                 var stop = subscriber.StopAsync(
                     new SubscriberClient.ShutdownOptions
@@ -413,7 +425,7 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     /// <summary>
     /// Awaits <paramref name="task"/> for at most <paramref name="budget"/> on <see cref="Clock"/>;
     /// <c>false</c> when the budget lapsed first, the abandoned task's eventual fault observed. A
-    /// task that fails within the budget throws, as before.
+    /// task that fails within the budget throws what it failed with.
     /// </summary>
     private async Task<bool> CompletesWithinAsync(Task task, TimeSpan budget)
     {
@@ -424,9 +436,10 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
         }
         catch (TimeoutException)
         {
-            // Not a filter on IsCompleted: a task finishing between the timer firing and the
-            // filter running made the filter false, so the TimeoutException escaped the stop as a
-            // fault. Completed by now → it made it (its own fault, if any, is rethrown as before).
+            // Not a filter on IsCompleted: a task can finish between the timer firing and the
+            // filter running. The filter would then be false, and the TimeoutException would escape
+            // the stop as a fault. Completed by now → it made it (its own fault, if any, is
+            // rethrown).
             if (task.IsCompleted)
             {
                 await task.ConfigureAwait(false);
@@ -464,9 +477,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
             TaskScheduler.Default);
 
     /// <summary>
-    /// The least a run task that should be ending gets before it counts as still running: a stop
-    /// that finished close to <c>ShutdownTimeout</c> left it a zero budget, so it was reported as
-    /// not stopping before its continuation could run.
+    /// The least a run task that should be ending gets before it counts as still running. A stop
+    /// that finishes close to <c>ShutdownTimeout</c> leaves it no budget, and it would be reported
+    /// as not stopping before its continuation can run.
     /// </summary>
     private static readonly TimeSpan MinRunTaskBudget = TimeSpan.FromMilliseconds(100);
 

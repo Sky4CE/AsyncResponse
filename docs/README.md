@@ -45,5 +45,6 @@ recipes; come back here to go deeper.
 | Apply the production best practices | [Best practices](operations.md#best-practices) |
 | Build the solution and run the unit/integration suites | [Building and testing](operations.md#building-and-testing) |
 | Benchmark, stress-test, or load-test the library | [Benchmarking and load testing](operations.md#benchmarking-and-load-testing) |
+| Release a new version to nuget.org | [Releasing](operations.md#releasing) |
 | Diagnose a symptom — stuck flow, lock-lost redeliveries, slow MongoDB wakes, analyzer errors | [troubleshooting.md](troubleshooting.md) |
 | See what's planned next — capabilities and backends — and what was rejected, and why | [roadmap.md](roadmap.md) |

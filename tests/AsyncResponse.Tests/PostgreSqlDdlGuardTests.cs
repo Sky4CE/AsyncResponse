@@ -70,13 +70,13 @@ public sealed class PostgreSqlDdlGuardTests
     [Fact]
     public void ChannelDdl_AltersAndIndexesOnlyWhatTheCatalogShowsMissing()
     {
-        var ddl = Literals(AsyncBody(typeof(PostgreSqlChannelSql), nameof(PostgreSqlChannelSql.EnsureCreatedAsync)));
+        var ddl = Literals(AsyncBody(typeof(PostgreSqlChannelSql), "EnsureCreatedCoreAsync"));
         Assert.Contains(ddl, literal => literal.Contains("CREATE TABLE IF NOT EXISTS", StringComparison.Ordinal));
         Assert.DoesNotContain(ddl, literal => literal.Contains("ALTER TABLE", StringComparison.Ordinal));
         Assert.DoesNotContain(ddl, literal => literal.Contains("CREATE INDEX", StringComparison.Ordinal));
         Assert.DoesNotContain(ddl, literal => literal.Contains("DO $$", StringComparison.Ordinal));
 
-        var calls = Decode(AsyncBody(typeof(PostgreSqlChannelSql), nameof(PostgreSqlChannelSql.EnsureCreatedAsync)))
+        var calls = Decode(AsyncBody(typeof(PostgreSqlChannelSql), "EnsureCreatedCoreAsync"))
             .Select(instruction => instruction.Operand).OfType<MethodBase>().Select(method => method.Name).ToArray();
         Assert.Contains("ExecuteLongRunningAsync", calls);
 
@@ -379,7 +379,7 @@ public sealed class PostgreSqlDdlGuardTests
 
     private static (Type Store, string Method) DdlMethod(Package package) => package switch
     {
-        Package.Channel => (typeof(PostgreSqlChannelSql), nameof(PostgreSqlChannelSql.EnsureCreatedAsync)),
+        Package.Channel => (typeof(PostgreSqlChannelSql), "EnsureCreatedCoreAsync"),
         Package.Transport => (typeof(PostgreSqlTransportStore), "EnsureCreatedCoreAsync"),
         _ => (typeof(PostgreSqlFlowStateStore), "EnsureCreatedCoreAsync")
     };

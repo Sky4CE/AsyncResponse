@@ -1264,7 +1264,8 @@ public class KafkaDispatcherTests
             new FakeKafkaConsumerClient(),
             new FakeKafkaProducerClient(),
             KafkaTestData.NewOptions(),
-            new KafkaSubscriberOptions().UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(5)),
+            new KafkaSubscriberOptions { HandlerRetryBaseDelay = TimeSpan.FromMilliseconds(1), HandlerRetryMaxDelay = TimeSpan.FromMilliseconds(1) }
+                .UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(5)),
             logger,
             Topic,
             Group,

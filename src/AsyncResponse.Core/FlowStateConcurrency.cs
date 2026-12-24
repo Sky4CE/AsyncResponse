@@ -45,12 +45,12 @@ internal static class FlowStateConcurrency
     /// <see cref="FlowStateJson.InputEquivalent{TInput}"/> on the starter; on the executor the
     /// registration's round trip, or for a flow executed by reflection the same round trip through
     /// the input type resolved from the ledger once it passed the flow-contract check), as child
-    /// starts already are: inputs are written with their nulls and defaults, so a member added to
-    /// the input type since the ledger was written made an idempotent re-start — the scheduler's
-    /// startup re-drive of a never-executed occurrence, a caller's retry across a deploy — differ in
-    /// shape, report a conflict, and drop the published start job with the run stuck behind it. The
-    /// JSON shape decides only when no delegate is passed, or the executor's reflection path cannot
-    /// resolve the input type or it fails that check.
+    /// starts are. Inputs are written with their nulls and defaults, so their JSON changes shape as
+    /// soon as the input type gains a member. Compared by shape, an idempotent re-start (the
+    /// scheduler's startup re-drive of a never-executed occurrence, a caller's retry across a deploy)
+    /// would then be reported as a conflict, and the published start job dropped with the run stuck
+    /// behind it. The JSON shape decides only when no delegate is passed, or the executor's
+    /// reflection path cannot resolve the input type or it fails that check.
     /// </para>
     /// </summary>
     internal static bool IsSameStart(
@@ -65,7 +65,7 @@ internal static class FlowStateConcurrency
 
     /// <summary>
     /// Enforces the portable flow-id contract on every final id at creation — the single door all
-    /// creates walk through. Three independent limits, because the stores disagree about what an
+    /// creates walk through. The limits are independent, because the stores disagree about what an
     /// id may be, and an id that works on one store and fails on another is not portable:
     /// <list type="bullet">
     /// <item>length in UTF-16 code units, for the 400-unit <c>flow_id</c> columns (SQL Server,
@@ -139,8 +139,8 @@ internal static class FlowStateConcurrency
         "name as \"sched:{name}:{timestamp}\".";
 
     // Escaped, not merely truncated: the ids quoted here are rejected because they are malformed,
-    // and a start job's id is written by whoever can publish to the worker stream — quoted raw, a
-    // CR/LF inside it wrote its own log line (the correlation-id twins were switched in round 42).
+    // and a start job's id is written by whoever can publish to the worker stream. Quoted raw, a
+    // CR/LF inside it would write a log line of its own.
     private static string Excerpt(string flowId) => DiagnosticText.EscapedExcerpt(flowId);
 
     public static async Task<FlowExecutionLease?> TryAcquireExecutionLeaseAsync(
@@ -151,7 +151,8 @@ internal static class FlowStateConcurrency
         TimeProvider? timeProvider = null,
         CancellationToken cancellationToken = default,
         string? jobTag = null,
-        IServiceScopeFactory? renewalScopes = null)
+        IServiceScopeFactory? renewalScopes = null,
+        FlowLeaseReleases? releases = null)
     {
         ValidateOptions(options);
 
@@ -166,10 +167,9 @@ internal static class FlowStateConcurrency
         // Stamp the deadline BEFORE the call, not after it returns. The store starts the lease when
         // it executes the command; every millisecond after that — network latency, a delayed
         // continuation, a GC pause between the response arriving and this line running — is lease
-        // time already spent. Anchoring afterwards handed that whole interval back to the client as
-        // if it were still owned, so a worker could believe it held a 60s lease 20s past the point
-        // another replica was free to take it. Anchoring first is conservative in the safe
-        // direction: the client's deadline can only be EARLIER than the server's.
+        // time already spent. Anchored afterwards, that time would count as still owned: a worker
+        // could believe it holds a 60 s lease 20 s past the point where another replica may take it.
+        // Anchored first, the client's deadline can only be EARLIER than the server's, the safe side.
         var acquiredAt = LeaseTermStart.Now(clock);
 
         if (!await store.TryAcquireLeaseAsync(
@@ -183,16 +183,29 @@ internal static class FlowStateConcurrency
         // records the pre-call anchor, and starts the renewal loop (whose first Task.Delay faults
         // the loop task, never the constructor). Were that ever to change, lease expiry is the
         // backstop for the persisted row.
-        return new FlowExecutionLease(store, flowId, leaseId, options, logger, clock, acquiredAt, renewalScopes);
+        return new FlowExecutionLease(store, flowId, leaseId, options, logger, clock, acquiredAt, renewalScopes, releases);
     }
 
+    /// <summary>
+    /// Reads the ledger, applies <paramref name="mutate"/> to it and writes it back without a lease, again if
+    /// another write came in between.
+    /// </summary>
+    /// <param name="store">The flow state store.</param>
+    /// <param name="flowId">The run.</param>
+    /// <param name="ttl">How long the store keeps the ledger, raised to its retention floor.</param>
+    /// <param name="timeProvider">The clock; the system's by default.</param>
+    /// <param name="mutate">Changes the ledger; <c>false</c> writes nothing.</param>
+    /// <param name="cancellationToken">Cancels the calls to the store.</param>
+    /// <param name="makeRoom">What the ledger can do without if the store refuses it for its size (see <see cref="WriteAsync"/>).</param>
+    /// <returns><c>false</c> when there is no ledger.</returns>
     public static async Task<bool> MutateAsync(
         IFlowStateStore store,
         string flowId,
         TimeSpan ttl,
         TimeProvider? timeProvider,
         Func<FlowState, bool> mutate,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<FlowState, bool>? makeRoom = null)
     {
         for (var attempt = 0; attempt < MaxUpdateAttempts; attempt++)
         {
@@ -207,7 +220,8 @@ internal static class FlowStateConcurrency
             state.Revision = checked(expectedRevision + 1);
             var nowUtc = (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime;
             state.UpdatedAtUtc = nowUtc;
-            if (await store.TryUpdateAsync(
+            if (await WriteAsync(
+                    store,
                     flowId,
                     state,
                     expectedRevision,
@@ -215,12 +229,96 @@ internal static class FlowStateConcurrency
                     // live run's ledger under a park it knows nothing about.
                     FlowStateRetention.EffectiveTtl(state, ttl, nowUtc),
                     leaseId: null,
+                    makeRoom,
                     cancellationToken).ConfigureAwait(false))
                 return true;
         }
 
         throw new InvalidOperationException(
             $"Durable flow '{flowId}' changed repeatedly while applying a recovery update; retry the operation.");
+    }
+
+    /// <summary>
+    /// One conditional write. A ledger that the store refuses for its size is offered again for as long as
+    /// <paramref name="makeRoom"/> takes something out of it. The store refuses it before it sends anything, so nothing
+    /// is in doubt between two attempts, and a lease that fences them is as good as before.
+    /// </summary>
+    internal static Task<bool> WriteAsync(
+        IFlowStateStore store,
+        string flowId,
+        FlowState state,
+        long expectedRevision,
+        TimeSpan ttl,
+        string? leaseId,
+        Func<FlowState, bool>? makeRoom,
+        CancellationToken cancellationToken)
+        => makeRoom is null
+            ? store.TryUpdateAsync(flowId, state, expectedRevision, ttl, leaseId, cancellationToken)
+            : WriteWhatFitsAsync(store, flowId, state, expectedRevision, ttl, leaseId, makeRoom, cancellationToken);
+
+    private static async Task<bool> WriteWhatFitsAsync(
+        IFlowStateStore store,
+        string flowId,
+        FlowState state,
+        long expectedRevision,
+        TimeSpan ttl,
+        string? leaseId,
+        Func<FlowState, bool> makeRoom,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            try
+            {
+                return await store.TryUpdateAsync(flowId, state, expectedRevision, ttl, leaseId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (FlowStateTooLargeException)
+            {
+                if (!makeRoom(state))
+                    throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Takes out of a ledger what a run can do without: its message first, by halves, then the steps that were
+    /// entered and have stored nothing, which read like steps never entered, and last the number of its attempts without
+    /// progress, whose absence only puts the limit on them off. For the engine's own writes: the count of an
+    /// attempt, a recovered response, the end of the run. They add a few bytes, or the text of a failure, to a ledger that
+    /// may have no room for them, and refused for that, they would be refused at every delivery. The log has the whole text.
+    /// </summary>
+    /// <returns><c>false</c> when nothing of the kind is left.</returns>
+    internal static bool MakeRoom(FlowState state)
+    {
+        if (state.LastMessage is { } message)
+        {
+            state.LastMessage = FlowLedgerText.Halve(message);
+            return true;
+        }
+
+        if (state.Steps is { } steps && steps.Values.Any(HoldsNothing))
+        {
+            // Replaced, not changed in place: it is read without the ledger gate as well.
+            state.Steps = steps.Where(static step => !HoldsNothing(step.Value)).ToDictionary(StringComparer.Ordinal);
+            return true;
+        }
+
+        if (state.AttemptsWithoutProgress is null)
+            return false;
+
+        state.AttemptsWithoutProgress = null;
+        return true;
+
+        static bool HoldsNothing(FlowStepState step) => step is
+        {
+            Completed: false,
+            Faulted: false,
+            ResultJson: null,
+            Message: null,
+            PendingCorrelationId: null,
+            ChildFlowId: null,
+            WakeAtUtc: null
+        };
     }
 
     internal static void ValidateOptions(DurableFlowOptions options)
@@ -261,9 +359,9 @@ internal static class FlowStateConcurrency
         // Timer remainders at or under the threshold arm an in-process Task.Delay, so the knob is
         // timer-backed; zero legitimately means "always suspend".
         AsyncResponseChannelOptions.EnsureTimerBackedAllowZero(options.TimerInProcessThreshold, nameof(DurableFlowOptions), nameof(options.TimerInProcessThreshold));
-        // Here with the rest, not only in the lazily built starter: a worker-only host never
-        // resolves it, and zero (read as "always hand over", like TimerInProcessThreshold's zero)
-        // turned every in-process timer into a hot publish/acquire/save loop.
+        // Here with the rest, not only in the lazily built starter, which a worker-only host never
+        // resolves. A zero (easily read as "always hand over", like TimerInProcessThreshold's zero)
+        // would turn every in-process timer into a hot publish/acquire/save loop.
         options.ValidateInProcessPark();
     }
 }
@@ -279,6 +377,7 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     private readonly TimeProvider _timeProvider;
     // Where each renewal gets a store of its own from; null when _store may be called at any time.
     private readonly IServiceScopeFactory? _renewalScopes;
+    private readonly FlowLeaseReleases? _releases;
     private readonly CancellationTokenSource _stop = new();
     private readonly CancellationTokenSource _lost = new();
     private readonly Task _deadline;
@@ -287,27 +386,33 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     private CancellationTokenSource _renewalStop;
     private Task _renewal;
     // When the current lease term was anchored — the acquire, then each successful renewal — on both
-    // clocks, in one immutable object: a renewal replaces the pair with a single reference write
-    // (Volatile, like the reads), so the execution path never pairs one term's timestamp with
-    // another's wall clock. The term is over once ExecutionLeaseDuration has passed on EITHER clock
-    // (see Remaining), because each is blind to something the store's own clock is not. A backward
-    // wall-clock step (an NTP correction) during a renewal outage holds a wall-clock deadline open by
-    // the size of the step. A suspended host (system sleep, hibernation, a VM paused, or restored
-    // from a snapshot) resumes with a monotonic clock that did not count the pause, while its wall
-    // clock has stepped forward over it. Judged by either clock alone, step bodies kept starting
-    // beside the replica that had taken the run over.
+    // clocks, in one immutable object: a renewal exchanges the pair as a single reference (see
+    // StartTerm), so the execution path never pairs one term's timestamp with another's wall clock.
+    // The term is over once ExecutionLeaseDuration has passed on EITHER clock (see Remaining), because
+    // each is blind to something the store's own clock is not. A backward wall-clock step (an NTP
+    // correction) during a renewal outage holds a wall-clock deadline open by the size of the step. A
+    // suspended host (system sleep, hibernation, a VM paused, or restored from a snapshot) resumes
+    // with a monotonic clock that did not count the pause, while its wall clock has stepped forward
+    // over it. Judged by either clock alone, step bodies would go on starting beside the replica that
+    // has taken the run over.
     private LeaseTermStart _term;
+    // Renewals that the store has been sent and has not answered: under way, given up on, or ended in an error. The
+    // store may yet carry out each of them, and change the lease with it. See PauseRenewalAsync.
+    private int _unansweredRenewals;
     private int _disposed;
     // 1 once the lease has been released — by a committed park, or by disposal. See EndForParkAsync.
     private int _ended;
     private Task<bool>? _end;
+    // Whether the store has confirmed that release.
+    private bool _released;
 
     // Every write of this execution's ledger, and every read whose answer is adopted into the
     // in-memory one, holds this gate. Flow code can write from more than one place at once — a
     // progress report from an `until` predicate while the step re-extends its ledger, reports from
-    // parallel work inside one step body — and overlapping writes share one FlowState: the second
-    // moved its revision while a store still held the first one's serialized JSON, so the stored
-    // revision and the one inside the JSON disagreed, and the ledger could never be loaded again.
+    // parallel work inside one step body — and those writes share one FlowState. If two overlapped,
+    // the second would move its revision while a store still holds the first one's serialized JSON:
+    // the stored revision and the one inside the JSON would disagree, and the ledger could never be
+    // loaded again.
     // Never disposed: a write can still hold it, or wait for it, when the execution ends (and there is
     // nothing to free, since nobody asks it for a wait handle).
     private readonly SemaphoreSlim _ledgerGate = new(1, 1);
@@ -336,12 +441,10 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     private static readonly TimeSpan MaxDeadlineChunk = TimeSpan.FromDays(1);
 
     /// <summary>
-    /// Budget for joining the renewal and deadline loops on disposal. The renewal loop can be
-    /// stuck inside a store call that ignores its cancellation token (a wedged connection, a
-    /// database that accepts the request and never answers — the exact case the deadline watcher
-    /// exists for); an unbounded join there wedged the whole worker job. Past the budget the
-    /// loops are abandoned: the deadline watcher has already marked the lease lost and the
-    /// server-side lease expires on its own.
+    /// Budget for joining the renewal and deadline loops: when a park pauses the renewal, which lets one
+    /// that is under way finish, and at the end of the execution, which gives up on it and has nothing to
+    /// wait for but a store that blocks the thread it is called on. Past the budget the loops are
+    /// abandoned, and the server-side lease expires on its own.
     /// </summary>
     internal static readonly TimeSpan DisposeJoinLimit = TimeSpan.FromSeconds(30);
 
@@ -369,9 +472,10 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     /// <param name="renewalScopes">
     /// Given for a store that is not a singleton: each renewal then resolves one from a scope of its own.
     /// The renewal runs on a timer, beside the flow's code, and a scoped store may share its <c>DbContext</c>
-    /// or connection with that code. Used at the same time, a context refuses the second caller: the lease ran
-    /// out under a step that was only busy, and the step ran again.
+    /// or connection with that code. Used at the same time, a context refuses the second caller: the lease would
+    /// run out under a step that is only busy, and the step would run again.
     /// </param>
+    /// <param name="releases">Told once the lease has been given back.</param>
     public FlowExecutionLease(
         IFlowStateStore store,
         string flowId,
@@ -380,10 +484,12 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
         ILogger logger,
         TimeProvider? timeProvider = null,
         LeaseTermStart? acquiredAt = null,
-        IServiceScopeFactory? renewalScopes = null)
+        IServiceScopeFactory? renewalScopes = null,
+        FlowLeaseReleases? releases = null)
     {
         _store = store;
         _renewalScopes = renewalScopes;
+        _releases = releases;
         _flowId = flowId;
         _leaseId = leaseId;
         _options = options;
@@ -458,13 +564,29 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
 
         // Anchored before the call, like every renewal.
         var renewedAt = LeaseTermStart.Now(_timeProvider);
-        if (!await _store.TryRenewLeaseAsync(_flowId, _leaseId, _options.ExecutionLeaseDuration, LostToken).ConfigureAwait(false))
+        if (!await SendRenewalAsync(_store, LostToken).ConfigureAwait(false))
         {
             MarkLost();
             ThrowIfLost();
         }
 
-        Volatile.Write(ref _term, renewedAt);
+        StartTerm(renewedAt);
+    }
+
+    /// <summary>
+    /// Counts the lease from <paramref name="start"/> on, unless a renewal that was sent later has been answered
+    /// already: the store may take its time over the answer to one of them.
+    /// </summary>
+    private void StartTerm(LeaseTermStart start)
+    {
+        var running = Volatile.Read(ref _term);
+        while (start.Timestamp >= running.Timestamp)
+        {
+            var seen = Interlocked.CompareExchange(ref _term, start, running);
+            if (ReferenceEquals(seen, running))
+                return;
+            running = seen;
+        }
     }
 
     /// <summary>
@@ -497,18 +619,26 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     /// <c>false</c> when there is nothing left to write; a throw writes nothing and leaves the lease
     /// alone. Must not call back into this lease.
     /// </param>
+    /// <param name="makeRoom">
+    /// What the ledger can do without if the store refuses it for its size (see
+    /// <see cref="FlowStateConcurrency.WriteAsync"/>), for the engine's own records: an attempt, or how it or the run
+    /// has ended. The gate and the lease are held meanwhile. A checkpoint of flow code has none. What it was to store is
+    /// in <paramref name="state"/> and not in the ledger then, so the refusal ends the lease like any failed write:
+    /// no step may run after it, a compensation least of all.
+    /// </param>
     /// <returns><c>true</c> once written; <c>false</c> when <paramref name="prepare"/> declined.</returns>
     public async Task<bool> SaveAsync(
         FlowState state,
         TimeSpan ttl,
         CancellationToken cancellationToken = default,
         Exception? cause = null,
-        Func<bool>? prepare = null)
+        Func<bool>? prepare = null,
+        Func<FlowState, bool>? makeRoom = null)
     {
         await EnterLedgerAsync(cancellationToken, cause).ConfigureAwait(false);
         try
         {
-            return await SaveCoreAsync(state, ttl, cancellationToken, cause, prepare).ConfigureAwait(false);
+            return await SaveCoreAsync(state, ttl, cancellationToken, cause, prepare, makeRoom).ConfigureAwait(false);
         }
         finally
         {
@@ -590,7 +720,8 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
         TimeSpan ttl,
         CancellationToken cancellationToken,
         Exception? cause,
-        Func<bool>? prepare)
+        Func<bool>? prepare,
+        Func<FlowState, bool>? makeRoom)
     {
         // An earlier checkpoint whose caller cancelled it mid-write may have committed after all:
         // settled first, or this write's compare-and-swap would be judged against a revision the
@@ -605,10 +736,9 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
             catch
             {
                 // A settle read that failed leaves this checkpoint unwritten like any failed write,
-                // and marks the lease lost like one: every throwing save does, so the executor takes
-                // its lost-lease path and runs no failure-path save after it. Left live, that save
-                // settled on a retry and persisted the attempt's terminal status with the store
-                // error as its message — a Succeeded run no parent was ever told about.
+                // and marks the lease lost like one, as every throwing save does. The executor then
+                // takes its lost-lease path and saves nothing more, and flow code that catches the
+                // exception cannot run another step on top of a checkpoint the ledger does not have.
                 MarkLost();
                 if (cause is not null)
                     LogCauseOfFailedCheckpoint(cause);
@@ -628,42 +758,46 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
 
         // What this write would be recognised by, should its outcome become unknown below. Read before
         // it goes out: the executor puts a failed attempt's message on the state without waiting for a
-        // turn here, and a report flow code cancelled as it failed was then taken for someone else's.
+        // turn here. Read afterwards, a report that flow code cancelled as it failed would carry that
+        // message, not match the one in the ledger, and be taken for another writer's.
         var (status, message) = (state.Status, state.LastMessage);
 
         try
         {
-            if (await _store.TryUpdateAsync(
+            if (await FlowStateConcurrency.WriteAsync(
+                    _store,
                     _flowId,
                     state,
                     expectedRevision,
                     // Every checkpoint carries the ledger's retention floor forward (see
                     // FlowStateRetention): the executor's per-attempt save and an ancestor's
-                    // re-park stamp the plain StateExpiry, and used to shrink a ledger a
-                    // descendant had extended for a wait still in progress.
+                    // re-park stamp the plain StateExpiry, which must not shrink a ledger that a
+                    // descendant has extended for a wait still in progress.
                     FlowStateRetention.EffectiveTtl(state, ttl, nowUtc),
                     _leaseId,
+                    makeRoom,
                     cancellationToken).ConfigureAwait(false))
                 return true;
         }
         catch (Exception ex) when (cancellationToken.IsCancellationRequested)
         {
             // The CALLER cancelled the write — flow code's own token on a progress, value, park or
-            // breadcrumb save. That says nothing about the lease: marking it lost here turned every
-            // later context call into a misdiagnosed "lost its execution lease" and skipped the
-            // attempt's failure checkpoint. Judged by the TOKEN, not the exception's type:
-            // SqlClient and ODP.NET report a cancellation that interrupts a running command as
+            // breadcrumb save. That says nothing about the lease, so it stays: marked lost here, it
+            // would make every later context call fail with a wrong "lost its execution lease", and the
+            // attempt's failure checkpoint would be skipped. Judged by the TOKEN, not the exception's
+            // type: SqlClient and ODP.NET report a cancellation that interrupts a running command as
             // their own exception ("Operation cancelled by user", ORA-01013), and only one raised
             // before the command ran as OperationCanceledException.
             //
             // Nor does it say the write did not happen: the server may have applied it before the
             // cancellation reached it (an attention that arrives after the autocommit UPDATE, an
             // HTTP request the store already holds). The outcome is recorded as UNKNOWN and settled
-            // by a read before the next step body or checkpoint (see ResolveUncertainSaveAsync) —
-            // carrying on as if it had failed ran the next step's side effect before a
-            // compare-and-swap that could only fail, and blamed the wrong writer.
+            // by a read before the next step body or checkpoint (see ResolveUncertainSaveAsync). Taken
+            // for a failure, a write that did commit would let the next step's side effect run ahead of
+            // a compare-and-swap that can only fail, and another writer would be blamed for it.
             state.Revision = expectedRevision;
-            _uncertainSave = new UncertainSave(expectedRevision, nowUtc, status, message);
+            // Room that was made for this write has changed the message since.
+            _uncertainSave = new UncertainSave(expectedRevision, nowUtc, status, makeRoom is null ? message : state.LastMessage);
             if (ex is OperationCanceledException)
                 throw;
             throw new OperationCanceledException(
@@ -676,8 +810,7 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
             state.Revision = expectedRevision;
             MarkLost();
 
-            // The store exception propagates; keep the failure this save was recording from
-            // vanishing with it.
+            // Keeps the failure this save was recording from vanishing behind the store's own.
             if (cause is not null)
                 LogCauseOfFailedCheckpoint(cause);
             throw;
@@ -760,14 +893,14 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     private void LogCauseOfFailedCheckpoint(Exception cause)
         => SafeLog.Try(
             (Logger: _logger, Cause: cause, FlowId: _flowId),
-            static s => s.Logger.LogWarning(s.Cause, "Durable flow '{FlowId}' failed to checkpoint; the failure it was recording is attached here and the store error propagates.", s.FlowId));
+            static s => s.Logger.LogWarning(s.Cause, "Durable flow '{FlowId}' failed to checkpoint; the failure it was recording is attached here.", s.FlowId));
 
     /// <summary>
     /// Builds the exception for a rejected checkpoint write. The store's compare-and-swap only
     /// returns <c>false</c>, so the reason is diagnosed with a best-effort re-read: a revision
     /// conflict — a concurrent lease-bypassing writer such as <c>RecoverAsync</c>, <c>FailAsync</c>,
-    /// or an operator parking the run — is reported as such instead of as a lost lease, which sent
-    /// operators hunting phantom lease problems. Behavior is unchanged either way: the lease is
+    /// or an operator parking the run — is reported as such, not as a lost lease, so that no operator
+    /// hunts a lease problem that is not there. What happens is the same either way: the lease is
     /// abandoned (<see cref="MarkLost"/> already ran) and the delivery retries from the last
     /// checkpoint; <paramref name="cause"/> rides along as the inner exception so the failure that
     /// triggered the save is not discarded.
@@ -805,9 +938,9 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     {
         // A FAILED beat retries on a short backoff instead of waiting out another full interval
         // (the database transports' lock renewal does the same): with the default 60 s lease and
-        // 20 s interval, two failed beats — a 25-second store blip — lost a healthy lease, and one
-        // renewal that took 20 s to time out lost it on its own. Floored at a millisecond: a zero
-        // wait would spin. The retries back off from there (see RenewalRetryDelay).
+        // 20 s interval, two failed beats — a 25-second store blip — would lose a healthy lease.
+        // Floored at a millisecond: a zero wait would spin. The retries back off from there (see
+        // RenewalRetryDelay).
         var interval = _options.ExecutionLeaseRenewInterval;
         var retryInterval = TimeSpan.FromTicks(Math.Max(
             TimeSpan.TicksPerMillisecond,
@@ -827,14 +960,16 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
                 var renewedAt = LeaseTermStart.Now(_timeProvider);
 
                 // Not cancelled by a park's pause, only by the end of the execution: a store goes on with a
-                // request its caller has given up on (see PauseRenewalAsync).
-                if (!await RenewAsync(_endedToken).ConfigureAwait(false))
+                // request its caller has given up on (see PauseRenewalAsync). And by its limit: on a
+                // connection that has died silently it would wait past the end of the lease, while a retry
+                // gets another connection.
+                if (!await EngineGuardTimers.RunAsync(RenewAsync, RenewalLimit(_options.ExecutionLeaseDuration, Remaining()), "The renewal", _timeProvider, _endedToken).ConfigureAwait(false))
                 {
                     MarkLost();
                     return;
                 }
 
-                Volatile.Write(ref _term, renewedAt);
+                StartTerm(renewedAt);
                 wait = interval;
                 failures = 0;
             }
@@ -854,8 +989,8 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
                 else
                     MarkLost();
 
-                // Decided first, logged second, and guarded: a logging provider that throws ended
-                // this loop, and nothing renewed the lease for the rest of the execution. Only the
+                // Decided first, logged second, and guarded: a logging provider that throws would end
+                // this loop, and nothing would renew the lease for the rest of the execution. Only the
                 // first failure of a streak is a warning, or a store outage would log one per retry
                 // per running flow.
                 SafeLog.Try(
@@ -875,26 +1010,48 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// How long one renewal may take: at most a third of the lease, which leaves time for others after one that gets no
+    /// answer, and at most half of what is <paramref name="left"/> of it, so that they come closer together as it nears
+    /// its end. But a second in any case, which a healthy store may need over a fresh connection, and never more than a
+    /// .NET timer can wait for.
+    /// </summary>
+    private static TimeSpan RenewalLimit(TimeSpan lease, TimeSpan left)
+        => TimeSpan.FromTicks(Math.Clamp(
+            Math.Min(lease.Ticks / 3, left.Ticks / 2),
+            TimeSpan.TicksPerSecond,
+            AsyncResponseChannelOptions.MaxTimerBackedTimeout.Ticks));
+
     /// <summary>One renewal, through a store of its own when the execution's may be busy (see the constructor).</summary>
     private async Task<bool> RenewAsync(CancellationToken cancellationToken)
     {
         if (_renewalScopes is null)
-            return await _store.TryRenewLeaseAsync(_flowId, _leaseId, _options.ExecutionLeaseDuration, cancellationToken).ConfigureAwait(false);
+            return await SendRenewalAsync(_store, cancellationToken).ConfigureAwait(false);
 
         await using var scope = new FlowServiceScope(_renewalScopes, _flowId, _logger);
-        return await scope.ServiceProvider.GetRequiredService<IFlowStateStore>()
-            .TryRenewLeaseAsync(_flowId, _leaseId, _options.ExecutionLeaseDuration, cancellationToken).ConfigureAwait(false);
+        return await SendRenewalAsync(scope.ServiceProvider.GetRequiredService<IFlowStateStore>(), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Asks the store to renew the lease, and keeps count of the calls it has not answered.</summary>
+    private async Task<bool> SendRenewalAsync(IFlowStateStore store, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _unansweredRenewals);
+        var renewed = await store.TryRenewLeaseAsync(_flowId, _leaseId, _options.ExecutionLeaseDuration, cancellationToken).ConfigureAwait(false);
+
+        // Not after an exception, a cancellation included: that says nothing about what the store still does.
+        Interlocked.Decrement(ref _unansweredRenewals);
+        return renewed;
     }
 
     /// <summary>
     /// The wait before the next renewal attempt after <paramref name="failures"/> consecutive
     /// failed ones: half-jitter exponential backoff from <paramref name="retryInterval"/>, capped at
     /// the renew interval and at half the time the lease has <paramref name="left"/> — never under
-    /// <paramref name="retryInterval"/>. A fixed one-second cadence multiplied the store's renewal
-    /// load about twentyfold, per running flow, for as long as the store was failing; backing off
-    /// alone would have stretched the last waits past the deadline and lost a lease a blip ending
-    /// just before it could have kept. Capped at half of what is left, the attempts keep landing
-    /// before the deadline, closer together as it nears.
+    /// <paramref name="retryInterval"/>. A fixed one-second cadence would put about twenty times the
+    /// ordinary renewal load on a store that is failing, for every running flow. Backoff alone would
+    /// stretch the last waits past the deadline, and the lease would be lost although the store came
+    /// back just before it. Capped at half of what is left, the attempts keep landing before the
+    /// deadline, closer together as it nears.
     /// </summary>
     internal static TimeSpan RenewalRetryDelay(int failures, TimeSpan retryInterval, TimeSpan interval, TimeSpan left)
     {
@@ -905,14 +1062,12 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     /// <summary>
     /// Cancels <see cref="LostToken"/> when the lease deadline passes, on a clock of its own.
     /// <para>
-    /// <see cref="RenewLoopAsync"/> cannot be trusted to do this: it only learns the lease is gone
-    /// by completing a store round-trip, so a renewal call that hangs — a wedged connection, a
-    /// database that accepts the request and never answers — leaves the token live indefinitely
-    /// while the server-side lease expires and another replica takes the flow over. Checkpoints
-    /// stay fenced regardless (<see cref="ThrowIfLost"/> and the lease-fenced CAS both check the
-    /// clock), but anything watching the TOKEN — a step body, a linked operation — saw nothing.
-    /// This loop closes that gap: it re-reads the deadline each pass, so a successful renewal
-    /// simply pushes it out, and it fires whether or not the renewal path is responsive.
+    /// <see cref="RenewLoopAsync"/> cannot be trusted to do this: it judges the lease between two
+    /// renewals only, and a store that blocks the calling thread holds it for as long as it likes.
+    /// Checkpoints stay fenced regardless (<see cref="ThrowIfLost"/> and the lease-fenced CAS both
+    /// check the clock), but anything watching the TOKEN — a wait, a linked operation — would see
+    /// nothing. This loop re-reads the deadline each pass, so a successful renewal simply pushes it
+    /// out, and it fires whether or not the renewal path is responsive.
     /// </para>
     /// </summary>
     private async Task DeadlineLoopAsync()
@@ -925,8 +1080,8 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
 
                 if (remaining <= TimeSpan.Zero)
                 {
-                    // Marked first, logged second and guarded: a throwing logging provider left
-                    // LostToken live past the deadline, the one thing this loop exists to fire.
+                    // Marked first, logged second and guarded: a throwing logging provider must not
+                    // leave LostToken live past the deadline, the one thing this loop exists to fire.
                     MarkLost();
                     SafeLog.Try(this, static lease => lease._logger.LogWarning(
                         "Durable flow {FlowId} execution lease reached its deadline without a successful renewal; abandoning this execution.",
@@ -962,16 +1117,22 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     /// <summary>
     /// Stops renewing and waits for a renewal already in flight to land, so that from here on the
     /// lease in the store never changes again on this execution's account. A park calls it after
-    /// its checkpoint and BEFORE it publishes the wake-up: that wake-up judges the lease it finds
+    /// its checkpoint and BEFORE it publishes the wake-up (and so does the executor for a wake-up whose
+    /// turn does not come): that wake-up judges the lease it finds
     /// by whether it changes (<see cref="FlowLeaseContention"/>), and a renewal landing after its
     /// first look reads as a live holder executing a different job — proof enough to acknowledge
     /// it as a duplicate, although it is the park's own continuation. That is also why the call in flight is
     /// left to finish rather than cancelled: cancelling it ends the wait here, not the request the server may
     /// already be working on. The deadline watcher keeps running. Bounded like disposal.
+    /// <para>
+    /// A renewal that never got an answer may still land at any time, however long ago it was given up on.
+    /// Only a lease that is gone is out of its reach, since a store renews none but the one it holds. So the
+    /// lease is released here then, ahead of the wake-up instead of right after it.
+    /// </para>
     /// </summary>
     /// <returns>
-    /// <c>false</c> when the renewal did not stop within <see cref="DisposeJoinLimit"/> — a store
-    /// call is still in flight and may yet land, so the caller must not publish anything that judges this
+    /// <c>false</c> when a renewal may still land: one did not finish within <see cref="DisposeJoinLimit"/>,
+    /// or the store has not confirmed the release. The caller must not publish anything then that judges this
     /// lease by whether it changes.
     /// </returns>
     internal async Task<bool> PauseRenewalAsync()
@@ -993,7 +1154,17 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
             // all a pause needs.
         }
 
-        return true;
+        if (Volatile.Read(ref _unansweredRenewals) == 0)
+            return true;
+
+        await EndAsync().ConfigureAwait(false);
+        if (_released)
+            return true;
+
+        // Given up, and nobody can say whether it is gone. The attempt ends like one that has lost the run, and
+        // so with the reason why it could not park.
+        MarkLost();
+        return false;
     }
 
     /// <summary>
@@ -1001,11 +1172,18 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
     /// the execution goes on (as the retriable failure it is) and still owns the run. The first
     /// renewal is due at once, not a full interval later: the publish ran through the builder's
     /// retry ladder with nothing renewing, so the lease may have little left — waiting another
-    /// interval let it lapse, and the attempt's failure checkpoint was refused with it.
+    /// interval would let it lapse, and the attempt's failure checkpoint would be refused with it.
+    /// A lease that the pause had to release does not come back: the attempt ends like one that has lost the run.
     /// </summary>
     internal void ResumeRenewal()
     {
-        if (Volatile.Read(ref _ended) != 0 || _stop.IsCancellationRequested || _lost.IsCancellationRequested || !_renewal.IsCompleted)
+        if (Volatile.Read(ref _ended) != 0)
+        {
+            MarkLost();
+            return;
+        }
+
+        if (_stop.IsCancellationRequested || _lost.IsCancellationRequested || !_renewal.IsCompleted)
             return;
 
         _renewalStop.Dispose();
@@ -1015,15 +1193,12 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
 
     /// <summary>
     /// Releases the lease as soon as a park has committed (checkpoint written, wake-up published),
-    /// instead of when the executor disposes it — which happens only after the flow body has
-    /// unwound: every user <c>finally</c>, <c>await using</c> and <c>catch (OperationCanceledException)</c>
-    /// on the way out, since a park is a cancellation. Until then the store still showed a held
-    /// lease, and the wake-up the park had just published (a child finishing at once, a timer
-    /// hand-over) could only wait behind it; had it seen one more renewal it would have been
-    /// acknowledged as a duplicate of a live holder whose own job, far from being redelivered if
-    /// the holder died, was about to be acknowledged too. Released, the lease is free for the
-    /// wake-up on its next poll. Idempotent with disposal, which afterwards only frees resources.
-    /// Every later use of this lease to fence a write throws (see <see cref="ThrowIfLost"/>).
+    /// so that the wake-up (a child finishing at once, a timer hand-over) finds it free on its next
+    /// poll. The executor disposes the lease only after the flow body has unwound: every user
+    /// <c>finally</c>, <c>await using</c> and <c>catch (OperationCanceledException)</c> on the way
+    /// out, since a park is a cancellation. The wake-up would wait behind all of that. Idempotent with
+    /// disposal, which afterwards only frees resources. Every later use of this lease to fence a write
+    /// throws (see <see cref="ThrowIfLost"/>).
     /// </summary>
     internal Task EndForParkAsync() => EndAsync();
 
@@ -1043,8 +1218,8 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
         _lost.Dispose();
     }
 
-    // Called on the execution path only (a park, then disposal after the body returned), never
-    // concurrently: the first call does the work and every later one observes its outcome.
+    // Called on the execution path only (a park, or the pause before it, then disposal after the body
+    // returned), never concurrently: the first call does the work and every later one observes its outcome.
     private Task<bool> EndAsync() => _end ??= EndCoreAsync();
 
     /// <summary>
@@ -1066,10 +1241,9 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
         }
         catch (TimeoutException) when (!loops.IsCompleted)
         {
-            // The store call the renewal loop is stuck in ignores cancellation, so releasing the
-            // lease through the same store would hang this disposal all over again. Skip the
-            // release (the server-side lease expires) and leave the cancellation sources
-            // undisposed for the abandoned loops.
+            // The store blocks the loop's own thread, so releasing the lease through it would hang
+            // this disposal all over again. Skip the release (the server-side lease expires) and
+            // leave the cancellation sources undisposed for the abandoned loops.
             SafeLog.Try(this, static lease => lease._logger.LogWarning(
                 "Durable flow {FlowId} execution lease loops did not stop within {DisposeJoinLimit}; abandoning them (the lease will expire server-side).",
                 lease._flowId,
@@ -1083,16 +1257,18 @@ internal sealed class FlowExecutionLease : IAsyncDisposable
             // that follows a run already saved and notified.
         }
 
-        // Bounded release (see ReleaseLimit), with a token the store can honor. An unbounded,
-        // uncancelable release kept a FINISHED execution's disposal — and with it the executor's
-        // `await using`, the job's DI scope, the worker slot, and the transport acknowledgement —
-        // pending for as long as a wedged store took to answer, which can be forever.
+        // Bounded release (see ReleaseLimit), with a token the store can honor. Without a bound it
+        // would keep a FINISHED execution's disposal — and with it the executor's `await using`, the
+        // job's DI scope, the worker slot, and the transport acknowledgement — pending for as long as a
+        // wedged store takes to answer, which can be forever.
         var releaseCancellation = new CancellationTokenSource();
         Task? release = null;
         try
         {
             release = _store.ReleaseLeaseAsync(_flowId, _leaseId, releaseCancellation.Token);
             await EngineGuardTimers.WaitAsync(release, ReleaseLimit, _timeProvider).ConfigureAwait(false);
+            _released = true;
+            _releases?.Announce(_flowId);
             releaseCancellation.Dispose();
         }
         catch (TimeoutException) when (release is { IsCompleted: false })
@@ -1178,12 +1354,13 @@ internal sealed record LeaseTermStart(long Timestamp, DateTimeOffset Utc)
 
 /// <summary>
 /// Arms the timers the engine marks as its own for the test kit. There are two kinds. The HANG GUARDS
-/// — the execution lease's renew and deadline loops, the bounded joins and release of its disposal
-/// (<see cref="FlowExecutionLease.DisposeJoinLimit"/>) — bound real I/O, a store call that never
+/// — the execution lease's renew and deadline loops, the limit of each renewal, the bounded joins and release of its
+/// disposal (<see cref="FlowExecutionLease.DisposeJoinLimit"/>) — bound real I/O, a store call that never
 /// answers, while the execution is running code: they are no wait of its own. The others are waits the
 /// harness already counts by other means: a timer step waiting in process and an awaited step (both
-/// reported as parked, the latter while it looks at its ledger now and then), and the executor's
-/// lease-contention poll (<see cref="DurableFlowExecutor.LeaseContentionWaits"/>).
+/// reported as parked, the latter while it looks at its ledger now and then), the executor's
+/// lease-contention poll (<see cref="DurableFlowExecutor.LeaseContentionWaits"/>), and the wait for a turn
+/// (<see cref="InMemoryWorkerTransport.CountPlaces"/>), which only its limit is a timer of.
 /// <para>
 /// In production they behave exactly like <c>Task.Delay</c> / <c>WaitAsync</c> on the injected clock.
 /// Under a virtual clock they are attributed to <see cref="Owner"/>
@@ -1211,6 +1388,25 @@ internal static class EngineGuardTimers
         try
         {
             return Task.Delay(delay, timeProvider, cancellationToken);
+        }
+        finally
+        {
+            InMemoryWorkerTransport.TimerAttribution.Current = previous;
+        }
+    }
+
+    /// <summary><see cref="BoundedCall.RunAsync{T}"/> for a store call of the engine's, attributed as a hang guard.</summary>
+    public static Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> call, TimeSpan limit, string what, TimeProvider timeProvider, CancellationToken cancellationToken)
+    {
+        if (ReferenceEquals(timeProvider, TimeProvider.System))
+            return BoundedCall.RunAsync(call, limit, what, cancellationToken, timeProvider);
+
+        // The limit is armed before the first await, like the timers above.
+        var previous = InMemoryWorkerTransport.TimerAttribution.Current;
+        InMemoryWorkerTransport.TimerAttribution.Current = Owner;
+        try
+        {
+            return BoundedCall.RunAsync(call, limit, what, cancellationToken, timeProvider);
         }
         finally
         {

@@ -167,24 +167,38 @@ public sealed class DurableFlowOwnJobRedeliveryTests
         await firstDelivery.WaitAsync(TimeSpan.FromSeconds(15));
     }
 
-    [Fact]
-    public async Task ALiveHoldersRenewals_NeverExtendTheOwnJobDeliverysDeadline()
+    [Theory]
+    [InlineData(false, false, null, false, false)]
+    [InlineData(true, false, null, false, false)]
+    [InlineData(true, true, null, false, true)]
+    [InlineData(true, true, 4, false, true)]
+    [InlineData(true, true, 5, false, false)]
+    [InlineData(true, true, null, true, false)]
+    public async Task HoldersOwnJob_IsGivenBackAsSoonAsTheHolderHasRenewed(
+        bool onABrokerThatCountsEveryDelivery, bool whereTheHolderCannotTakeItBack, int? attemptsWithoutProgress, bool theBrokerIsDown, bool publishedAnew)
     {
-        // A holder that renews forever, on the virtual clock: every observation reports the same
-        // own-job lease with an expiry one full lease ahead of "now". The delivery must come back
-        // to the transport on the deadline fixed by the FIRST observation (its expiry plus one
-        // window: 60 s + 80 s with the defaults) — not chase the renewals.
+        // Nothing here can delay the job past the lease. One renewal proves that the holder lives, and more polls of the
+        // store tell nothing new: the transport looks at the job again later, by a pause of its own. No copy is made where
+        // the broker counts, as long as the holder keeps this very message by its heartbeat. Where it cannot, looking alone
+        // would use the message up, so it goes on as a fresh one. Not for a run that gets no further, and if the broker
+        // takes none, the message stays.
         var time = new VirtualTimeProvider();
         var options = new DurableFlowOptions();
-        var job = ExecuteJob("own-job-deadline", "job-deadline");
+        var job = ExecuteJob("own-job-alive", "job-alive");
         var leaseId = FlowLeaseContention.NewLeaseId(FlowLeaseContention.JobTag(job.JobId));
-        var store = await RenewingHolderStore.CreateAsync(
-            "own-job-deadline",
-            () => new FlowLeaseObservation(leaseId, time.GetUtcNow().UtcDateTime + options.ExecutionLeaseDuration));
-        await using var contender = new Deployment(store, new ParkedFlow(), options, new RecordingTransport(), time);
-
         var started = time.GetUtcNow();
-        var delivery = contender.DeliverAsync(Wire(job));
+        var store = await RenewingHolderStore.CreateAsync(
+            "own-job-alive",
+            () => new FlowLeaseObservation(
+                leaseId,
+                (time.GetUtcNow() - started < options.ExecutionLeaseRenewInterval ? started : time.GetUtcNow()).UtcDateTime + options.ExecutionLeaseDuration));
+        var ledger = (await store.LoadAsync("own-job-alive"))!;
+        ledger.AttemptsWithoutProgress = attemptsWithoutProgress;
+        Assert.True(await store.TryUpdateAsync("own-job-alive", ledger, ledger.Revision++, TimeSpan.FromMinutes(5)));
+        var transport = new RecordingTransport { FailPublishWith = theBrokerIsDown ? new IOException("the broker is down") : null };
+        await using var contender = new Deployment(store, new ParkedFlow(), options, transport, time);
+
+        var delivery = DeliverAsync();
         for (var step = 0; step < 600 && !delivery.IsCompleted; step++)
         {
             await WaitForArmedTimerOrCompletionAsync(time, delivery);
@@ -193,9 +207,83 @@ public sealed class DurableFlowOwnJobRedeliveryTests
         }
 
         Assert.True(delivery.IsCompleted, "Ten virtual minutes in, the delivery is still polling a lease its own job's holder keeps renewing.");
+        if (publishedAnew)
+        {
+            await delivery;
+            Assert.Equal(job.JobId, Read(Assert.Single(transport.Immediate)).JobId);
+            return;
+        }
+
+        Assert.Empty(transport.Immediate);
         var contended = await Assert.ThrowsAsync<DurableFlowLeaseContendedException>(() => delivery);
+        Assert.True(contended.IsHeldByOwnJob);
         Assert.Contains("in-flight ceiling", contended.Reason, StringComparison.Ordinal);
-        Assert.InRange(time.GetUtcNow() - started, TimeSpan.FromSeconds(139), TimeSpan.FromSeconds(145));
+        Assert.InRange(time.GetUtcNow() - started, options.ExecutionLeaseRenewInterval, options.ExecutionLeaseRenewInterval + TimeSpan.FromSeconds(2));
+
+        async Task DeliverAsync()
+        {
+            var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ = new DeliverySlots(places: 1, waitingLimit: 1).RunAsync(async () =>
+            {
+                DeliverySlot.Current!.IsRedelivery = onABrokerThatCountsEveryDelivery;
+                DeliverySlot.Current!.EarlierHoldIsGone = whereTheHolderCannotTakeItBack;
+                await DeliverySlot.TakeTurnAsync();
+                try
+                {
+                    await contender.DeliverAsync(Wire(job));
+                    ended.SetResult();
+                }
+                catch (Exception ex)
+                {
+                    ended.SetException(ex);
+                }
+            });
+            await ended.Task;
+        }
+    }
+
+    /// <summary>
+    /// A flow may wait for days, and a broker that cannot be told so hands its wake-up out again every few minutes. The
+    /// process that looks at it says so once for each execution of the run, not once for each look.
+    /// </summary>
+    [Fact]
+    public async Task HoldersOwnJob_ThatKeepsComingBack_IsReportedOncePerHolder()
+    {
+        var time = new VirtualTimeProvider();
+        var options = new DurableFlowOptions();
+        var job = ExecuteJob("own-job-again", "job-again");
+        var holder = NewHolder();
+        var store = await RenewingHolderStore.CreateAsync(
+            "own-job-again",
+            () => new FlowLeaseObservation(holder, time.GetUtcNow().UtcDateTime + options.ExecutionLeaseDuration));
+        await using var contender = new Deployment(store, new ParkedFlow(), options, new RecordingTransport(), time);
+
+        await LookAsync();
+        await LookAsync();
+        holder = NewHolder(); // its process has died, and another delivery of the same job has taken the run over
+        await LookAsync();
+        await LookAsync();
+
+        Assert.Equal(
+            [LogLevel.Warning, LogLevel.Debug, LogLevel.Warning, LogLevel.Debug],
+            contender.Log.Entries
+                .Where(entry => entry.Message.Contains("is a redelivery of the job its live lease holder is still executing", StringComparison.Ordinal))
+                .Select(entry => entry.Level));
+
+        string NewHolder() => FlowLeaseContention.NewLeaseId(FlowLeaseContention.JobTag(job.JobId));
+
+        async Task LookAsync()
+        {
+            var delivery = contender.DeliverAsync(Wire(job));
+            while (!delivery.IsCompleted)
+            {
+                await WaitForArmedTimerOrCompletionAsync(time, delivery);
+                if (!delivery.IsCompleted)
+                    time.Advance(TimeSpan.FromSeconds(2));
+            }
+
+            Assert.True((await Assert.ThrowsAsync<DurableFlowLeaseContendedException>(() => delivery)).IsHeldByOwnJob);
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -305,12 +393,12 @@ public sealed class DurableFlowOwnJobRedeliveryTests
     public async Task ADeadHolderOfTheSameJob_IsWaitedOut_AndTheRedeliveryTakesTheRunOver()
     {
         // The ordinary crash: the holder died, the broker redelivers its job inside the unexpired
-        // lease window. The lease never changes, so nothing is re-published or acknowledged — the
-        // redelivery waits to the persisted expiry and executes.
+        // lease window. The lease never changes, so nothing is acknowledged — the redelivery waits to
+        // the persisted expiry and executes. (A transport that can delay lets it come back then.)
         var store = new InMemoryFlowStateStore();
         var flow = new ParkedFlow();
         flow.Release.SetResult();
-        var transport = new RecordingDelayedTransport();
+        var transport = new RecordingTransport();
         await using var contender = new Deployment(store, flow, ContenderLease, transport);
         await store.TryCreateAsync("own-job-dead-holder", RunningState("own-job-dead-holder"), TimeSpan.FromMinutes(5));
 
@@ -322,7 +410,7 @@ public sealed class DurableFlowOwnJobRedeliveryTests
 
         await contender.DeliverAsync(Wire(job)).WaitAsync(TimeSpan.FromSeconds(30));
 
-        Assert.Empty(transport.Delayed);
+        Assert.Empty(transport.Immediate);
         Assert.Equal(1, flow.Executions);
         Assert.Equal(FlowRunStatus.Succeeded, (await store.LoadAsync("own-job-dead-holder"))!.Status);
     }
@@ -652,8 +740,12 @@ public sealed class DurableFlowOwnJobRedeliveryTests
     {
         public ConcurrentQueue<string> Immediate { get; } = new();
 
+        public Exception? FailPublishWith { get; init; }
+
         public Task PublishAsync(WorkerJobEnvelope job, CancellationToken cancellationToken = default)
         {
+            if (FailPublishWith is not null)
+                return Task.FromException(FailPublishWith);
             Immediate.Enqueue(Wire(job));
             return Task.CompletedTask;
         }

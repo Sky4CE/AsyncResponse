@@ -309,7 +309,7 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
     [Fact]
     public async Task ACluster_BehindAnOrdinaryConnectionString_IsScanned()
     {
-        await using var multiplexer = await ConnectionMultiplexer.ConnectAsync(await PrepareClusterAsync());
+        await using var multiplexer = await ConnectionMultiplexer.ConnectAsync(await PrepareClusterAsync(fixture));
         await using var provider = BuildProvider(multiplexer);
         var registration = Registration("sharded");
         await provider.GetRequiredService<IRecoveryStateStore>().SaveAsync("sharded", registration, TimeSpan.FromMinutes(2));
@@ -328,7 +328,7 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
     {
         // Nothing listens on port 1. The client lists it for good, not connected and taken for a primary,
         // like the old primary that a failover leaves behind.
-        var options = ConfigurationOptions.Parse(await PrepareClusterAsync());
+        var options = ConfigurationOptions.Parse(await PrepareClusterAsync(fixture));
         options.EndPoints.Add("127.0.0.1", 1);
         options.AbortOnConnectFail = false;
         await using var multiplexer = await ConnectionMultiplexer.ConnectAsync(options);
@@ -348,7 +348,7 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
     [Fact]
     public async Task InACluster_AWaiterBesideAPatternSubscriber_IsStillTheOneThatCounts()
     {
-        var connectionString = await PrepareClusterAsync() + ",channelPrefix=tenant-1:";
+        var connectionString = await PrepareClusterAsync(fixture) + ",channelPrefix=tenant-1:";
         await using var multiplexer = await ConnectionMultiplexer.ConnectAsync(connectionString);
         await using var observer = await ConnectionMultiplexer.ConnectAsync(connectionString);
         await observer.GetSubscriber().SubscribeAsync(RedisChannel.Pattern("*"), static (_, _) => { });
@@ -462,7 +462,7 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
     /// Gives the batch's cluster node every slot, and the address it can be reached at from here: the
     /// container cannot know the port it is mapped to, and the client goes by what the node announces.
     /// </summary>
-    private async Task<string> PrepareClusterAsync()
+    internal static async Task<string> PrepareClusterAsync(IntegrationFixture fixture)
     {
         var endPoint = fixture.RedisClusterEndPoint;
         var port = int.Parse(endPoint[(endPoint.LastIndexOf(':') + 1)..], CultureInfo.InvariantCulture);
@@ -509,14 +509,24 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
             Callback(nameof(IRound69RedisFlow.FailAsync), PlaceholderType.Exception),
             timeout: TimeSpan.FromHours(1));
 
-    /// <summary>Closes the pub/sub connection of the user's client, which may not subscribe any more.</summary>
+    /// <summary>
+    /// Closes the pub/sub connection of the user's client, which may not subscribe any more, and waits until that is back:
+    /// it gives a missing waiter its whole grace again, and must not do so after the test has moved the clock.
+    /// </summary>
     private static async Task TakeTheSubscriptionAwayAsync(RedisUser user, IServiceProvider provider, string correlationId)
     {
         var probe = provider.GetRequiredService<IActiveSubscriberProbe>();
         Assert.Equal(1, await probe.CountActiveSubscribersAsync(correlationId));
+        var isBack = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        provider.GetRequiredService<IConnectionMultiplexer>().ConnectionRestored += (_, e) =>
+        {
+            if (e.ConnectionType == ConnectionType.Subscription)
+                isBack.TrySetResult();
+        };
 
         await user.SetAsync("-subscribe");
         await user.KillAsync("TYPE", "pubsub");
+        await isBack.Task.WaitAsync(HangGuard);
         await PollUntilAsync(async () => await probe.CountActiveSubscribersAsync(correlationId) <= 0, "the subscription survived the kill");
     }
 
@@ -544,7 +554,7 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
         Params = [CallbackParam.ForPlaceholder(argument), CallbackParam.ForPlaceholder(PlaceholderType.CorrelationId)]
     };
 
-    private static async Task PollUntilAsync(Func<Task<bool>> condition, string failure)
+    internal static async Task PollUntilAsync(Func<Task<bool>> condition, string failure)
     {
         var deadline = DateTime.UtcNow + HangGuard;
         while (!await condition())
@@ -556,7 +566,7 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
     }
 
     /// <summary>A Redis user of the test's own, whose rights it can change while a client is signed in.</summary>
-    private sealed class RedisUser : IAsyncDisposable
+    internal sealed class RedisUser : IAsyncDisposable
     {
         private readonly ConnectionMultiplexer _admin;
         private readonly string _name = "r69-" + Guid.NewGuid().ToString("N");

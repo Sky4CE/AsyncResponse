@@ -17,9 +17,9 @@ namespace AsyncResponse.Internal;
 /// </para>
 /// <para>
 /// Every store runs it AFTER its DDL transaction committed, outside any transaction (a transaction
-/// that has just run DDL still holds schema-modification locks, and catalog reads under those
-/// deadlocked against the store's own live traffic). The schema-keyed <c>sp_getapplock</c> the
-/// AsyncResponse SQL Server stores share serialized the DDL itself, and what these checks look for
+/// that has just run DDL still holds schema-modification locks, and catalog reads under those can
+/// deadlock with the store's own live traffic). The DDL itself is serialized by the schema-keyed
+/// <c>sp_getapplock</c> the AsyncResponse SQL Server stores share, and what these checks look for
 /// is somebody ELSE'S committed object occupying a name, never a store's own uncommitted work.
 /// Source-linked into the channel, transport, and durable-flow packages (separate packages cannot
 /// share compiled code).
@@ -60,8 +60,8 @@ internal static class SqlServerRelationVerifier
         /// <summary>
         /// Treats the width of a <c>nvarchar(n)</c>/<c>varchar(n)</c> <c>Type</c> as a MINIMUM: the
         /// same base type at a larger width (or <c>max</c>) is accepted, as the MySQL and Oracle
-        /// verifiers accept a more generous schema. Opt-in per column, for a store that has
-        /// reviewed its queries against any wider width; everything else stays exact.
+        /// verifiers accept a more generous schema. Opt-in per column, for a store whose queries
+        /// stay correct at any wider width; everything else stays exact.
         /// </summary>
         public bool MinimumWidth { get; init; }
     }
@@ -173,8 +173,8 @@ internal static class SqlServerRelationVerifier
     /// <para>
     /// <paramref name="failedTransaction"/> is rolled back FIRST (best effort). Without
     /// XACT_ABORT a statement-level error leaves the batch running, so objects created before the
-    /// failing statement sat uncommitted in the still-open transaction — and the fresh
-    /// connection's catalog read of exactly those names waited on its locks until the command
+    /// failing statement are still uncommitted in the open transaction, and the fresh
+    /// connection's catalog read of exactly those names would wait on its locks until the command
     /// timeout. And only the verifier's OWN diagnosis may replace the original error: anything
     /// else the diagnosis hits (a pool-timeout <see cref="InvalidOperationException"/> on open, a
     /// <see cref="SqlException"/> from a catalog query) returns, so the caller's <c>throw;</c>
@@ -250,9 +250,9 @@ internal static class SqlServerRelationVerifier
 
         // OrdinalIgnoreCase, matching how the server itself matched: under a case-insensitive
         // catalog collation (the common default) the IN list above returns a foreign object whose
-        // name differs from the configured spelling only in case — keyed ordinally, every
-        // downstream lookup by the CONFIGURED spelling missed it, so the kind/column/PK checks
-        // silently skipped the collision and the final absence loop misreported the object as
+        // name differs from the configured spelling only in case. Keyed ordinally, every later
+        // lookup by the CONFIGURED spelling would miss it: the kind/column/PK checks would
+        // silently skip the collision, and the final absence loop would report the object as
         // "does not exist".
         var actual = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -297,10 +297,9 @@ internal static class SqlServerRelationVerifier
         {
             var name = reader.GetString(0);
             var type = reader.GetString(1);
-            // NULL for a non-bigint sequence: a same-name decimal/numeric sequence keeps its default
-            // MAXVALUE of 10^38-1, which an unconditional CAST AS bigint turned into arithmetic
-            // overflow 8115 — pre-empting EvaluateSequence's actionable "found decimal" message,
-            // and in diagnosis mode replacing the original DDL error altogether.
+            // NULL for a non-bigint sequence. A same-name decimal/numeric one keeps its default
+            // MAXVALUE of 10^38-1, and an unconditional CAST AS bigint would end in arithmetic
+            // overflow 8115 before EvaluateSequence can give its actionable "found decimal" message.
             long? increment = reader.IsDBNull(2) ? null : reader.GetInt64(2);
             var cycles = reader.GetBoolean(3);
             long? maximum = reader.IsDBNull(4) ? null : reader.GetInt64(4);
@@ -377,9 +376,8 @@ internal static class SqlServerRelationVerifier
         // OrdinalIgnoreCase throughout, matching how the server itself matched (see the note on
         // LoadObjectKindsAsync): under a case-insensitive catalog collation the IN list above
         // returns rows whose table/column names may differ from the configured spelling only in
-        // case — keyed ordinally, every lookup by the configured spelling missed them, so a
-        // correctly-shaped case-variant table was rejected as "missing the column" while the
-        // real shape checks were silently skipped.
+        // case. Keyed ordinally, every lookup by the configured spelling would miss them, and a
+        // correctly shaped table would be refused as "missing the column".
         var actual = new Dictionary<(string Table, string Column), ActualColumn>(TableColumnComparer.Instance);
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
@@ -445,8 +443,8 @@ internal static class SqlServerRelationVerifier
                 // error 515, and a different one silently changes behavior — a shifted created_at
                 // moves every watermark comparison, a future available_at strands the job forever.
                 // A default this login may not read is there, so only its text goes unchecked:
-                // reported as missing, it stopped every operation of a runtime login that has just
-                // the data permissions the store needs.
+                // reported as missing, it would stop every operation of a runtime login that has
+                // just the data permissions the store needs.
                 if (column.DefaultExpression is { } expectedDefault
                     && !found.DefaultHidden
                     && !string.Equals(found.Default, expectedDefault, StringComparison.OrdinalIgnoreCase))
@@ -533,8 +531,8 @@ internal static class SqlServerRelationVerifier
     /// <see cref="EvaluateIndexes"/>) so the unit suite can run it without a server. Only KEY
     /// columns take part — belt and braces with the query's <c>key_ordinal &gt; 0</c> filter:
     /// SQL Server lists a nonclustered primary key's clustering key at ordinal 0, and it is not
-    /// part of the key, so counting it rejected the standard random-GUID layout (nonclustered PK
-    /// over a clustered timestamp index) as "a primary key over (created_at, id)".
+    /// part of the key. Counting it would refuse the standard random-GUID layout (nonclustered
+    /// PK over a clustered timestamp index) as "a primary key over (created_at, id)".
     /// </summary>
     internal static void EvaluatePrimaryKeys(
         string schemaName,
@@ -687,9 +685,9 @@ internal static class SqlServerRelationVerifier
     /// Renders a <c>sys.types</c> row the way the DDL declares it. <c>max_length</c> is in bytes,
     /// so the Unicode types halve it, and -1 is the <c>(max)</c> sentinel. The fractional-seconds
     /// types render their SCALE instead: a bare <c>datetime2</c> is <c>datetime2(7)</c>, and
-    /// dropping the digits made a reduced-scale column indistinguishable from a full-precision one
-    /// — SQL Server ROUNDS on store, so <c>datetime2(0)</c> is not a coarser view of the same
-    /// instant but a different one, which reorders the timestamps the stores compare.
+    /// without the digits a reduced-scale column would look like a full-precision one. SQL Server
+    /// ROUNDS on store, so <c>datetime2(0)</c> is not a coarser view of the same instant but a
+    /// different one, which reorders the timestamps the stores compare.
     /// </summary>
     internal static string RenderType(string typeName, short maxLength, byte scale) => typeName switch
     {
@@ -735,10 +733,9 @@ internal static class SqlServerRelationVerifier
         => $"{(type is null ? "" : type + " ")}{(nullable ? "NULL" : "NOT NULL")}";
 
     // ONLY a binary collation compares by code point, which is what an ordinal contract requires.
-    // A merely case-SENSITIVE collation is not enough: _CS_AI still folds accents (probed on SQL
-    // Server 2022: 'cafe' = 'café'), and even _CS_AS is width-insensitive unless it also carries
-    // _WS ('ab' = the full-width 'ａｂ'). Two ids the engine considers different would still
-    // collide on the key.
+    // A merely case-SENSITIVE collation is not enough: _CS_AI still folds accents ('cafe' =
+    // 'café'), and even _CS_AS is width-insensitive unless it also carries _WS ('ab' = the
+    // full-width 'ａｂ'). Two ids the engine considers different would still collide on the key.
     private static bool IsOrdinalCollation(string collation)
         => collation.Contains("_BIN", StringComparison.OrdinalIgnoreCase);
 

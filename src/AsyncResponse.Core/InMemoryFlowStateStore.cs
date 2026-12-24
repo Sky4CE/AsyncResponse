@@ -5,19 +5,19 @@ namespace AsyncResponse;
 /// <summary>Atomic process-local flow-state store for development, tests, and single-process apps.</summary>
 internal sealed class InMemoryFlowStateStore : IFlowStateStore
 {
-    // Saturating expiry and lease stamps: the ttl and lease duration arrive from callers as well
-    // as options, and the external stores deliberately saturate the same arithmetic — a raw Add
-    // threw ArgumentOutOfRangeException on large values where every other store clamped.
+    // Saturating expiry and lease stamps: the ttl and lease duration arrive from callers as well as
+    // options, and the external stores deliberately saturate the same arithmetic — a raw Add would
+    // throw ArgumentOutOfRangeException on large values where every other store clamps.
     private static DateTime Expiry(DateTime now, TimeSpan ttl) => FlowStateRetention.AddSaturating(now, ttl);
 
     /// <summary>
     /// How often <see cref="TryCreateAsync"/> sweeps expired entries whose ids are never touched
-    /// again. Expiry used to be enforced only on access to the SAME id (a load or a replacement),
-    /// which a completed run normally never gets — so a long-lived process minting unique flow
-    /// ids retained every expired ledger (inputs, memoized results, value bags) for its lifetime;
-    /// <c>StateExpiry</c> hid them from reads without ever bounding memory. On the engine's clock,
-    /// like every other stamp here: a virtual clock that never advances never sweeps, and
-    /// nothing has expired under it either.
+    /// again. An expired entry is otherwise dropped only on access to the SAME id (a load or a
+    /// replacement), which a completed run normally never gets: a long-lived process minting unique
+    /// flow ids would retain every expired ledger (inputs, memoized results, value bags) for its
+    /// lifetime, hidden from reads but never freed. On the engine's clock, like every other stamp
+    /// here: a virtual clock that never advances never sweeps, and nothing has expired under it
+    /// either.
     /// </summary>
     internal static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
 

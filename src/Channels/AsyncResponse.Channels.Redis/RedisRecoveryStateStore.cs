@@ -28,6 +28,9 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     private readonly TimeProvider _timeProvider;
     private readonly int _maxRegistrationsPerCorrelationId;
 
+    // Of a key that this library writes: its prefix, and the longest correlation id.
+    private readonly int _maxKeyLength;
+
     // Of the script that removes the only registration of an id.
     private readonly RedisRefusal _scriptRefusal;
 
@@ -56,7 +59,14 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         _timeProvider = timeProvider ?? TimeProvider.System;
         _scriptRefusal = new RedisRefusal(_timeProvider);
         _maxRegistrationsPerCorrelationId = options.Value.MaxRecoveryRegistrationsPerCorrelationId;
+        _maxKeyLength = _keys.RecoveryKeyPattern.Length + AsyncResponseChannelOptions.MaxCorrelationIdLength;
     }
+
+    /// <summary>
+    /// A key for a log line. A scan finds whatever lies under the prefix, whoever wrote it, so a line break in it
+    /// must not begin a line of its own, nor its length fill the log. An ordinary key comes out unchanged.
+    /// </summary>
+    private string Shown(string recoveryKey) => DiagnosticText.EscapedExcerpt(recoveryKey, _maxKeyLength);
 
     /// <inheritdoc />
     public async Task SaveAsync(
@@ -89,11 +99,11 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         if (await _database.StringSetAsync(recoveryKey, Serialize(alone), MaxRemaining(alone.Registrations, registeredAtUtc), ValueCondition.NotExists).ConfigureAwait(false))
             return;
 
-        // The id is shared. Optimistic read-modify-write: two waiters registering the same correlation id
-        // concurrently must both survive, so each write commits only while the stored value is
-        // still the one we read (transaction condition), retrying on a conflict — after a pause
-        // (see RecoveryStateContention): retried at once, the losers of a burst collided again
-        // and all but a handful gave up.
+        // The id is shared. Optimistic read-modify-write: two waiters registering the same correlation
+        // id concurrently must both survive, so each write commits only while the stored value is still
+        // the one we read (transaction condition), retrying on a conflict — after a pause (see
+        // RecoveryStateContention): retried at once, the losers of a burst would collide again and all
+        // but a handful give up.
         for (var attempt = 0; attempt < RecoveryStateContention.MaxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -108,10 +118,9 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             var entries = stored.Registrations!;
             if (legacy)
             {
-                // Legacy blobs (a bare state list) carry no per-entry expiry — under that format
-                // every save re-armed the whole key with a full TTL anyway, so re-stamping each
-                // entry with this save's full TTL preserves that ceiling exactly once; from here
-                // on the blob is enveloped and expiry is per entry.
+                // Legacy blobs (a bare state list) carry no per-entry expiry: in that format every save
+                // re-arms the whole key with a full TTL. So each entry gets this save's full TTL, this
+                // once; from here on the blob is enveloped and expiry is per entry.
                 foreach (var entry in entries)
                     entry.ExpiresAtUtc = nowUtc + ttl;
             }
@@ -137,10 +146,10 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             if (await transaction.ExecuteAsync().ConfigureAwait(false))
             {
                 // EXEC succeeding says the condition held, not that the SET did: Redis runs every
-                // queued command and reports each one's own error in the reply, so a rejected
-                // write left the registration unsaved while this method returned success. The
-                // command's task carries that outcome. (Only after a committed EXEC: an aborted
-                // transaction cancels its queued commands.)
+                // queued command and reports each one's own error in the reply, so a rejected write
+                // would leave the registration unsaved while this method returns success. The command's
+                // task carries that outcome. (Only after a committed EXEC: an aborted transaction
+                // cancels its queued commands.)
                 await write.ConfigureAwait(false);
                 return;
             }
@@ -202,8 +211,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         if (targets.Count == 0)
             return 0;
 
-        // One read and one conditional rewrite for the whole set: deleting the registrations one
-        // at a time re-read, re-parsed and re-wrote everything that remained each time.
+        // One read and one conditional rewrite for the whole set: one at a time, each delete would
+        // re-read, re-parse and re-write everything that remains.
         var removed = await RemoveRegistrationsAsync(correlationId, targets.Contains, cancellationToken).ConfigureAwait(false);
         if (removed is not null)
             return removed.Value;
@@ -281,8 +290,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             }
             if (await transaction.ExecuteAsync().ConfigureAwait(false))
             {
-                // Same as SaveAsync: a committed EXEC does not mean the write succeeded. Reporting
-                // "deleted" over a rejected one left the consumed registration armed.
+                // Same as SaveAsync: a committed EXEC does not mean the write succeeded. Reported as
+                // "deleted", a rejected one would leave the consumed registration armed.
                 await mutation.ConfigureAwait(false);
                 return removed;
             }
@@ -332,8 +341,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
 
         foreach (var server in await ResolveScanTargetsAsync().ConfigureAwait(false))
         {
-            // KeysAsync, not Keys: the synchronous enumerator blocked its thread on every SCAN
-            // page of what is, by definition, a walk of the whole keyspace.
+            // KeysAsync, not Keys: the synchronous enumerator blocks its thread on every SCAN page of
+            // what is, by definition, a walk of the whole keyspace.
             await foreach (var key in server.KeysAsync(pattern: _keys.RecoveryKeyPattern, pageSize: ScanPageSize)
                                .WithCancellation(cancellationToken)
                                .ConfigureAwait(false))
@@ -366,9 +375,9 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         }
 
         // Registrations this build cannot read are not absence: skipped silently, a corrupt or
-        // newer-schema blob left the scan "complete" and the recovery health check Healthy while
-        // the responses it guards could not be recovered (delivery refuses them). Reported after
-        // every readable registration has been yielded, so the rest of the scan still counts.
+        // newer-schema blob would leave the scan "complete" and the recovery health check Healthy while
+        // the responses it guards cannot be recovered (delivery refuses them). Reported after every
+        // readable registration has been yielded, so the rest of the scan still counts.
         if (unreadable > 0)
             throw new RecoveryStateScanUnreadableException(unreadable);
     }
@@ -376,13 +385,13 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     private const int ScanPageSize = 250;
 
     /// <summary>
-    /// Values read per pipelined batch. Each registration blob used to be awaited before the next
-    /// GET was even sent — one network round trip per key, so a 100,000-key scan at 2 ms spent
-    /// over three minutes on latency alone. The reads are independent, so a batch is issued
-    /// back to back on the multiplexer's pipeline and awaited together; the bound keeps the scan
-    /// streaming (the watchdog buffers only the fields it classifies on) instead of holding the
-    /// keyspace's values in memory. Individual GETs rather than one MGET: on a cluster the keys of
-    /// a batch hash to different slots, and the multiplexer routes each GET to its own shard.
+    /// Values read per pipelined batch. One after the other, each GET waits out a network round trip:
+    /// at 2 ms, a 100,000-key scan takes over three minutes on latency alone. The reads are
+    /// independent, so a batch is issued back to back on the multiplexer's pipeline and awaited
+    /// together; the bound keeps the scan streaming (the watchdog buffers only the fields it classifies
+    /// on) instead of holding the keyspace's values in memory. Individual GETs rather than one MGET: on
+    /// a cluster the keys of a batch hash to different slots, and the multiplexer routes each GET to
+    /// its own shard.
     /// </summary>
     private const int ScanReadBatchSize = 128;
 
@@ -394,8 +403,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         for (var i = 0; i < reads.Length; i++)
             reads[i] = _database.StringGetAsync(recoveryKeys[i]);
 
-        // A failed read fails the scan (see ResolveScanTargets): skipping the key would report
-        // the registrations behind it as absent.
+        // A failed read fails the scan (see ResolveScanTargetsAsync): skipping the key would report the
+        // registrations behind it as absent.
         var values = await Task.WhenAll(reads).ConfigureAwait(false);
 
         var states = new List<RecoveryState>(values.Length);
@@ -418,17 +427,15 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     }
 
     /// <summary>
-    /// The servers whose keyspaces make up a complete scan — or an exception when that set cannot
-    /// be inspected. Disconnected servers used to be filtered out silently, so with Redis down
-    /// the scan "succeeded" over zero servers: the watchdog published an empty report with no
-    /// error and the recovery health check went from Degraded to Healthy BECAUSE of the outage.
-    /// An empty keyspace and an unreadable one are different answers; only the first is a scan.
+    /// The servers whose keyspaces make up a complete scan — or an exception when that set cannot be
+    /// inspected. Disconnected servers must not be left out silently: with Redis down the scan would
+    /// "succeed" over zero servers, the watchdog would publish an empty report with no error, and the
+    /// recovery health check would go from Degraded to Healthy BECAUSE of the outage. An empty keyspace
+    /// and an unreadable one are different answers; only the first is a scan.
     /// <para>
-    /// Primaries only. Every replica holds a copy of the same keys, so scanning them too walked
-    /// the keyspace once per node and produced nothing the primary had not already yielded —
-    /// the dedupe hid the duplicate entries but not the round trips. It also aimed a full
-    /// keyspace scan at nodes that exist to serve reads cheaply. On a single-node deployment
-    /// this changes nothing: that node is the primary.
+    /// Primaries only. Every replica holds a copy of the same keys, so scanning them too would walk the
+    /// keyspace once per node and produce nothing the primary has not already yielded (the dedupe hides
+    /// the duplicate entries, not the round trips), on nodes that exist to serve reads cheaply.
     /// </para>
     /// </summary>
     private async Task<List<IServer>> ResolveScanTargetsAsync()
@@ -486,15 +493,14 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             return primaries;
         }
 
-        // With the table read, coverage decides: every slot owner it lists must be one of the
-        // servers about to be scanned, and once that holds, an unreachable endpoint cannot hold a
-        // shard the scan misses. That excuses a node that has NEVER connected since this process
-        // started (a replica down at startup still reports the default — not a replica — and
-        // failed every scan of a cluster whose slot owners were all reachable), and equally a
-        // configured seed endpoint the cluster no longer lists (a decommissioned node, a DNS name
-        // that stopped resolving), which the multiplexer never prunes and which failed every scan
-        // until a restart although every shard was scanned. The shared rule is the liveness
-        // probe's too (RedisClusterNodeTable.UncoveredSlotOwners).
+        // With the table read, coverage decides: every slot owner it lists must be one of the servers
+        // about to be scanned, and once that holds, an unreachable endpoint cannot hold a shard the
+        // scan misses. Two kinds of endpoint would otherwise fail every scan although every shard is
+        // scanned: a node that has NEVER connected since this process started (a replica down at
+        // startup still reports the default — not a replica), and a configured seed endpoint the
+        // cluster does not list any more (a decommissioned node, a DNS name that stopped resolving),
+        // which the multiplexer never prunes. The shared rule is the liveness probe's too
+        // (RedisClusterNodeTable.UncoveredSlotOwners).
         PromoteListedSlotOwners(nodes, primaries, connectedReplicas);
         var uncovered = RedisClusterNodeTable.UncoveredSlotOwners(
             nodes,
@@ -513,10 +519,10 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     }
 
     /// <summary>
-    /// A connected node the table names as a slot owner is scanned whatever the multiplexer's
-    /// flag says. After a failover the promoted node can still carry the pre-failover "replica"
-    /// flag and be skipped as one — so the scan walked the remaining shards, found them healthy,
-    /// and reported a complete, possibly empty keyspace with a whole shard's registrations unread.
+    /// A connected node the table names as a slot owner is scanned whatever the multiplexer's flag
+    /// says. After a failover the promoted node can still carry the pre-failover "replica" flag.
+    /// Skipped as one, it would leave a whole shard's registrations unread: the scan walks the
+    /// remaining shards, finds them healthy, and reports a complete, possibly empty keyspace.
     /// </summary>
     private static void PromoteListedSlotOwners(List<RedisClusterNodeTable.Node> nodes, List<IServer> primaries, List<IServer>? connectedReplicas)
     {
@@ -547,14 +553,14 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         var (stored, _) = DeserializeEntriesCore(value, recoveryKey, correlationId, logAsError: true, now, preserveUnreadable: false, throwOnUnreadableEnvelope: false, out var unreadable);
 
         // A live registration this build cannot interpret — or a blob that will not parse at all,
-        // counted once — refuses the whole lookup, readable siblings or not. An empty list reads
-        // as "no registration was ever armed" and the readable rest as "these are all of them":
-        // either way the dispatcher consumed the response and the transport acknowledged it while
-        // the unreadable registration stayed armed with no payload left to deliver. Refused before
-        // any callback runs, redelivery or dead-lettering keeps the payload for a build or an
-        // operator that can resolve it (see RecoveryStateUnreadableException). Lapsed entries are
-        // dropped before the readability check, so a registration past its expiry is gone rather
-        // than counted: failing on it would redeliver against a record that is meant to disappear.
+        // counted once — refuses the whole lookup, readable siblings or not. An empty list reads as "no
+        // registration was ever armed" and the readable rest as "these are all of them": either way the
+        // dispatcher would consume the response and the transport acknowledge it while the unreadable
+        // registration stays armed with no payload left to deliver. Refused before any callback runs,
+        // redelivery or dead-lettering keeps the payload for a build or an operator that can resolve it
+        // (see RecoveryStateUnreadableException). Lapsed entries are dropped before the readability
+        // check, so a registration past its expiry is gone rather than counted: failing on it would
+        // redeliver against a record that is meant to disappear.
         if (unreadable > 0)
             throw new RecoveryStateUnreadableException(correlationId, unreadable);
 
@@ -562,14 +568,14 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     }
 
     /// <summary>
-    /// The package-local envelope metadata CHAINED behind the library's resolver, not used alone.
-    /// A callback argument is <see cref="CallbackParam"/>.Value, typed <c>object</c>, so it
-    /// serializes by runtime type — and the source generator only emitted what this envelope
-    /// references transitively (string, int, Guid, DateTime). On its own the context therefore
-    /// threw NotSupportedException at waiter registration for a perfectly ordinary literal
-    /// (a bool, a long, an enum, a DTO), on these two channels only, and bypassed
-    /// AsyncResponseJsonSerialization.RegisterResolver — the documented trim/AOT seam — entirely.
-    /// The wire format is unchanged: the envelope's own metadata still resolves first.
+    /// The package-local envelope metadata with the library's resolver CHAINED behind it, not used
+    /// alone. A callback argument is <see cref="CallbackParam"/>.Value, typed <c>object</c>, so it
+    /// serializes by runtime type — and the source generator only emits what this envelope references
+    /// transitively (string, int, Guid, DateTime). On its own the context would throw
+    /// NotSupportedException at waiter registration for a perfectly ordinary literal (a bool, a long,
+    /// an enum, a DTO), and leave out AsyncResponseJsonSerialization.RegisterResolver, the documented
+    /// trim/AOT seam. The envelope's own metadata resolves first, so its wire format does not depend on
+    /// what the application registers.
     /// </summary>
     private static readonly JsonSerializerOptions _envelopeOptions = new()
     {
@@ -577,7 +583,7 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             .WithAddedModifier(UnknownRegistrationMembers.Keep)
     };
 
-    /// <summary>Legacy bare-array blobs, read with the same case-sensitive matching as before.</summary>
+    /// <summary>Legacy bare-array blobs; property names match case-sensitively.</summary>
     private static readonly JsonTypeInfo<List<RecoveryState>> _legacyTypeInfo =
         AsyncResponseJson.GetTypeInfo<List<RecoveryState>>(AsyncResponseJson.Default);
 
@@ -588,12 +594,12 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     private static RedisValue Serialize(StoredRecoveryState stored) => JsonSerializer.Serialize(stored, _envelopeTypeInfo);
 
     /// <summary>
-    /// The key TTL: the longest remaining entry lifetime, rounded UP to a whole millisecond.
-    /// Redis keeps key expiry in milliseconds, and a TimeSpan that is not a whole number of
-    /// seconds goes out as <c>PX</c> with its milliseconds truncated — so a remaining lifetime
-    /// under 1 ms (a sub-millisecond TTL, or a surviving sibling about to lapse) was sent as
-    /// <c>PX 0</c>, which Redis rejects as an invalid expire time inside the transaction. Rounding
-    /// up also keeps the key from ever lapsing before its longest entry.
+    /// The key TTL: the longest remaining entry lifetime, rounded UP to a whole millisecond. Redis
+    /// keeps key expiry in milliseconds, and a TimeSpan that is not a whole number of seconds goes out
+    /// as <c>PX</c> with its milliseconds truncated. A remaining lifetime under 1 ms (a sub-millisecond
+    /// TTL, or a surviving sibling about to lapse) would go out as <c>PX 0</c>, which Redis rejects as
+    /// an invalid expire time inside the transaction. Rounding up also keeps the key from ever lapsing
+    /// before its longest entry.
     /// </summary>
     private static TimeSpan MaxRemaining(List<StoredRegistration> entries, DateTimeOffset nowUtc)
     {
@@ -615,12 +621,12 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
 
     /// <summary>
     /// Deserializes the stored blob; the registration list of the result is never <c>null</c>.
-    /// <c>preserveUnreadable</c>: write paths pass true. A read filters out an entry this build cannot INTERPRET (a newer
-    /// schema version, a null state, a blank registration id), but a read-modify-write must carry
-    /// it through untouched: rewriting the shared blob from the readable subset silently deleted a
-    /// sibling registration written by a newer host mid-rolling-upgrade — the write path treating
-    /// "unreadable" as "missing", which is exactly what the read path was hardened to refuse.
-    /// Expired entries are still pruned either way; those are genuinely gone.
+    /// <c>preserveUnreadable</c>: write paths pass true. A read filters out an entry this build cannot
+    /// INTERPRET (a newer schema version, a null state, a blank registration id), but a
+    /// read-modify-write must carry it through untouched: rewritten from the readable subset, the
+    /// shared blob would silently lose a sibling registration written by a newer host
+    /// mid-rolling-upgrade — "unreadable" read as "missing", which the read path refuses too. Expired
+    /// entries are still pruned either way; those are genuinely gone.
     /// </summary>
     private (StoredRecoveryState Stored, bool Legacy) DeserializeEntries(
         RedisValue value,
@@ -659,8 +665,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
                 var legacyEntries = new List<StoredRegistration>(states.Count);
                 foreach (var state in states)
                 {
-                    // A legacy entry has no expiry of its own; it lives until the key's TTL, as it
-                    // always did (SaveAsync stamps one when it rewrites the blob enveloped).
+                    // A legacy entry has no expiry of its own; it lives until the key's TTL (SaveAsync
+                    // stamps one when it rewrites the blob enveloped).
                     if (preserveUnreadable || IsStateReadable(state, recoveryKey, correlationId))
                         legacyEntries.Add(new StoredRegistration { State = state });
                     else
@@ -673,17 +679,17 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             var stored = JsonSafety.SafeDeserialize(json, _envelopeTypeInfo);
             if (stored?.Registrations is not { } entries)
             {
-                // A JSON null, or an object without the registration list: no build writes either,
-                // so it is not an empty value but an unreadable one. Read as "no registrations" it
-                // acknowledged the response every registration the key once held was waiting for.
-                // Guarded, like every line below: a logging provider that throws would replace the refusal
-                // with its own exception, which the ingress answers by failing the waiter.
+                // A JSON null, or an object without the registration list: no version writes either, so
+                // it is not an empty value but an unreadable one. Read as "no registrations", it would
+                // let the response be acknowledged that every registration the key once held is waiting
+                // for. Guarded, like every line below: a logging provider that throws would replace the
+                // refusal with its own exception, which the ingress answers by failing the waiter.
                 SafeLog.Try(
-                    (_logger, logAsError, recoveryKey),
-                    static s => s._logger.Log(
+                    (Store: this, logAsError, recoveryKey),
+                    static s => s.Store._logger.Log(
                         s.logAsError ? LogLevel.Error : LogLevel.Warning,
                         "Recovery state at {RecoveryKey} holds no registration list; refusing it as unreadable.",
-                        s.recoveryKey));
+                        s.Store.Shown(s.recoveryKey)));
                 if (throwOnUnreadableEnvelope)
                     throw new RecoveryStateUnreadableException(correlationId, 1);
 
@@ -691,12 +697,12 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
                 return (new StoredRecoveryState { Registrations = [] }, false);
             }
 
-            // Structure before expiry. Every build that wrote this shape stamped each entry, and a
-            // missing stamp deserialized to DateTimeOffset.MinValue — long expired — so the prune
-            // below removed the entry as lapsed: a lookup reported it absent and the response was
-            // acknowledged, and a save rewrote the key without it. An entry whose expiry cannot be
-            // established (or a null entry) is unreadable instead. A read drops it and counts it;
-            // a write refuses to rewrite the value at all, since carrying it through would have to
+            // Structure before expiry. Every version that writes this shape stamps each entry, and a
+            // missing stamp must not be read as DateTimeOffset.MinValue — long expired. The prune below
+            // would then remove the entry as lapsed: a lookup would report it absent and the response
+            // would be acknowledged, and a save would rewrite the key without it. An entry whose expiry
+            // cannot be established (or a null entry) is unreadable instead. A read drops it and counts
+            // it; a write refuses to rewrite the value at all, since carrying it through would have to
             // invent an expiry for it (see SaveAsync's refusal of an unparseable value).
             var incomplete = 0;
             foreach (var entry in entries)
@@ -708,11 +714,11 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             if (incomplete > 0)
             {
                 SafeLog.Try(
-                    (_logger, logAsError, recoveryKey, incomplete),
-                    static s => s._logger.Log(
+                    (Store: this, logAsError, recoveryKey, incomplete),
+                    static s => s.Store._logger.Log(
                         s.logAsError ? LogLevel.Error : LogLevel.Warning,
                         "Recovery state at {RecoveryKey} has {Incomplete} registration(s) without an expiry; refusing them as unreadable rather than treating them as expired.",
-                        s.recoveryKey,
+                        s.Store.Shown(s.recoveryKey),
                         s.incomplete));
                 if (preserveUnreadable)
                 {
@@ -739,23 +745,23 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
         {
             // Through JsonSafety, so `ex` is the body-free rebuild (size and position), never the
-            // reader's own message: that one appends `Path: $.States[0].Context['<key>']` built
-            // from the stored registration's context keys — tenant and auth baggage — and this
-            // log line is what carried them into the application log.
+            // reader's own message: that one appends `Path: $.States[0].Context['<key>']` built from
+            // the stored registration's context keys — tenant and auth baggage — and this log line
+            // would carry them into the application log.
             SafeLog.Try(
-                (_logger, ex, logAsError, recoveryKey),
+                (Store: this, ex, logAsError, recoveryKey),
                 static s =>
                 {
                     if (s.logAsError)
-                        s._logger.LogError(s.ex, "Failed to deserialize recovery state at {RecoveryKey}.", s.recoveryKey);
+                        s.Store._logger.LogError(s.ex, "Failed to deserialize recovery state at {RecoveryKey}.", s.Store.Shown(s.recoveryKey));
                     else
-                        s._logger.LogWarning(s.ex, "Unreadable recovery state at {RecoveryKey}; skipping.", s.recoveryKey);
+                        s.Store._logger.LogWarning(s.ex, "Unreadable recovery state at {RecoveryKey}; skipping.", s.Store.Shown(s.recoveryKey));
                 });
 
-            // The rewrite path must refuse, not overwrite: an empty result here would make
-            // SaveAsync commit just the new registration over a blob whose registrations it could
-            // not even ENUMERATE, destroying every armed callback the blob held — "unreadable"
-            // read as "missing", which is exactly what the read path was hardened to refuse.
+            // The rewrite path must refuse, not overwrite: an empty result here would make SaveAsync
+            // commit just the new registration over a blob whose registrations it could not even
+            // ENUMERATE, destroying every armed callback the blob held — "unreadable" read as
+            // "missing", which the read path refuses too.
             if (throwOnUnreadableEnvelope)
                 throw new RecoveryStateUnreadableException(correlationId, 1);
 
@@ -781,20 +787,20 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         if (state is null || state.RegistrationId == Guid.Empty)
         {
             SafeLog.Try(
-                (_logger, recoveryKey),
-                static s => s._logger.LogWarning(
+                (Store: this, recoveryKey),
+                static s => s.Store._logger.LogWarning(
                     "Recovery state at {RecoveryKey} has no registration id; rejecting it because it cannot be deleted safely.",
-                    s.recoveryKey));
+                    s.Store.Shown(s.recoveryKey)));
             return false;
         }
 
         if (!RecoveryStateSchema.IsReadable(state.SchemaVersion))
         {
             SafeLog.Try(
-                (_logger, recoveryKey, state.SchemaVersion),
-                static s => s._logger.LogWarning(
+                (Store: this, recoveryKey, state.SchemaVersion),
+                static s => s.Store._logger.LogWarning(
                     "Recovery state at {RecoveryKey} has unsupported schema version {SchemaVersion} (current: {Current}); rejecting it instead of risking a misinterpreted recovery.",
-                    s.recoveryKey, s.SchemaVersion, RecoveryStateSchema.Current));
+                    s.Store.Shown(s.recoveryKey), s.SchemaVersion, RecoveryStateSchema.Current));
             return false;
         }
 
@@ -802,16 +808,18 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             return true;
 
         SafeLog.Try(
-            (_logger, recoveryKey, Stored: state.CorrelationId, correlationId),
-            static s => s._logger.LogWarning(
+            (Store: this, recoveryKey, Stored: state.CorrelationId, correlationId),
+            static s => s.Store._logger.LogWarning(
                 "Recovery state at {RecoveryKey} has correlationId {StoredCorrelationId}, expected {CorrelationId}; rejecting it.",
-                s.recoveryKey, s.Stored, s.correlationId));
+                s.Store.Shown(s.recoveryKey),
+                s.Stored is null ? null : DiagnosticText.EscapedExcerpt(s.Stored, AsyncResponseChannelOptions.MaxCorrelationIdLength),
+                DiagnosticText.EscapedExcerpt(s.correlationId, AsyncResponseChannelOptions.MaxCorrelationIdLength)));
         return false;
     }
 
     /// <summary>
-    /// The stored envelope: an object (legacy blobs were a bare array, which is how the two
-    /// shapes are told apart) holding every registration with its own absolute expiry.
+    /// The stored envelope: an object holding every registration with its own absolute expiry. (A
+    /// legacy blob is a bare array, which is how the two shapes are told apart.)
     /// </summary>
     internal sealed class StoredRecoveryState
     {
@@ -831,7 +839,6 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         /// Nullable so that a missing stamp is seen as missing rather than read as
         /// <see cref="DateTimeOffset.MinValue"/> (long expired). Every enveloped entry carries one;
         /// only a legacy bare-array entry, which lives until the key's TTL, has none in memory.
-        /// The wire form is unchanged.
         /// </summary>
         public DateTimeOffset? ExpiresAtUtc { get; set; }
 
@@ -842,9 +849,9 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
 }
 
 /// <summary>
-/// Source-generated metadata for the package-local recovery envelope (trim/AOT-safe; Metadata-mode
+/// Source-generated metadata for the package-local recovery envelope (trim/AOT-safe). Metadata-mode
 /// generation with default options serializes the nested <see cref="RecoveryState"/> exactly like
-/// the reflection-based path did).
+/// reflection-based serialization.
 /// </summary>
 [JsonSourceGenerationOptions(GenerationMode = JsonSourceGenerationMode.Metadata)]
 [JsonSerializable(typeof(RedisRecoveryStateStore.StoredRecoveryState))]

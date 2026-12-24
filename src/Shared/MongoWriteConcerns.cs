@@ -28,28 +28,27 @@ internal static class MongoWriteConcerns
     /// rolls it back — a published job, a stored response, a flow checkpoint the caller already saw
     /// succeed silently disappears.</item>
     /// <item><c>wtimeout</c>: an inherited one survives; an unset one gets
-    /// <paramref name="defaultWTimeout"/>. A bare <c>WriteConcern.WMajority</c> carried NO bound and
-    /// replaced the inherited concern wholesale (discarding the operator's <c>wtimeoutMS</c> and
-    /// <c>journal</c>), so on a primary-secondary-arbiter set with its secondary down — where the
-    /// majority of data-bearing nodes can never acknowledge — every write blocked indefinitely.
-    /// A lapsed bound surfaces as a write-concern error with the write already applied on the
-    /// primary (<see cref="IsReplicationTimeout"/>). It carries no <c>RetryableWriteError</c>
-    /// label, and a retry is no way out of it: the retried write — a no-op by then — waits on the
-    /// same replication and lapses again for as long as the set stays degraded (a
-    /// primary-secondary-arbiter set with its secondary down lapses on every write). So each store
-    /// settles it by what the primary now holds: revision- and lease-fenced flow writes fail as a
-    /// retriable error their fences make safe to repeat; the channel re-reads the response or claim
-    /// it just wrote by id and acts on that; the transport's publish and dead-letter insert count
-    /// as applied with a warning — a same-id re-upsert could re-create a job a subscriber had
-    /// already claimed, run and deleted in the meantime. What the writer gives up for those writes
-    /// is only the majority guarantee: a failover before replication can still roll them back.
-    /// It is not absorbed by a write that stamps a time-bounded lease the caller then acts on — an
-    /// applied-but-thrown claim burns a delivery attempt for work that never ran, and a claim
-    /// acknowledged only after the replication wait can return after its own lease expired — so
-    /// the MongoDB transport claims, renews, and NAKs with <see cref="PrimaryAcknowledged(WriteConcern?)"/>,
-    /// and deletes (ack, burial, prune) with it too: a rolled-back delete only makes a document
-    /// claimable again, while a majority one held the claim loop for the whole bound and then
-    /// reported a delete the primary had applied as failed (see <c>MongoDbTransportStore</c>).</item>
+    /// <paramref name="defaultWTimeout"/>. A bare <c>WriteConcern.WMajority</c> would not do: it has NO
+    /// bound, and it replaces the operator's <c>wtimeoutMS</c> and <c>journal</c>. On a
+    /// primary-secondary-arbiter set with its secondary down, where the majority of data-bearing nodes can
+    /// never acknowledge, every write would block indefinitely.
+    /// A lapsed bound surfaces as a write-concern error with the write already applied on the primary
+    /// (<see cref="IsReplicationTimeout"/>). It carries no <c>RetryableWriteError</c> label, and a retry is
+    /// no way out of it: the retried write, a no-op by then, waits on the same replication and lapses again
+    /// for as long as the set stays degraded. So each store settles it by what the primary now holds:
+    /// revision- and lease-fenced flow writes fail as a retriable error their fences make safe to repeat;
+    /// the channel re-reads the response or claim it just wrote by id and acts on that; the transport's
+    /// publish and dead-letter insert count as applied, with a warning, because a second upsert of the same
+    /// id could re-create a job that a subscriber has claimed, run and deleted in the meantime. What the
+    /// writer gives up for those writes is only the majority guarantee: a failover before replication can
+    /// still roll them back.
+    /// The MongoDB transport's claims, renewals and NAKs do not wait for the majority at all: they stamp a
+    /// time-bounded lease the caller then acts on. An applied claim that throws would burn a delivery
+    /// attempt for work that never ran, and a claim acknowledged only after the replication wait could
+    /// return after its own lease has expired. So they use <see cref="PrimaryAcknowledged(WriteConcern?)"/>,
+    /// and so do its deletes (ack, burial, prune): a rolled-back delete only makes a document claimable
+    /// again, while a majority one could hold the claim loop for the whole bound and then report as failed a
+    /// delete that the primary has applied (see <c>MongoDbTransportStore</c>).</item>
     /// <item><c>journal</c>/<c>fsync</c> are inherited untouched.</item>
     /// </list>
     /// </summary>
@@ -84,15 +83,15 @@ internal static class MongoWriteConcerns
         => PrimaryAcknowledged(database.Settings?.WriteConcern);
 
     /// <summary>
-    /// Whether <paramref name="exception"/> is a lapsed replication bound and nothing else: the
-    /// write succeeded on the primary, and only the wait for its majority acknowledgement timed
-    /// out (<c>WriteConcernFailed</c>, code 64, <c>errInfo.wtimeout</c>). The driver reports it as
-    /// (<c>MaxTimeMSExpired</c>, code 50, in the same place means the same: the write's own time limit
-    /// ended the wait.) The driver reports it as
-    /// a <see cref="MongoWriteConcernException"/> for command writes (<c>findAndModify</c>, which
-    /// throws before the reply's document is read), and as a <see cref="MongoWriteException"/> or
-    /// <see cref="MongoBulkWriteException"/> with a write-concern error and no write error for CRUD
-    /// writes. A write that itself failed is never a replication timeout.
+    /// Whether <paramref name="exception"/> is a lapsed replication bound and nothing else: the write
+    /// succeeded on the primary, and only the wait for its majority acknowledgement timed out
+    /// (<c>WriteConcernFailed</c>, code 64, <c>errInfo.wtimeout</c>). <c>MaxTimeMSExpired</c>
+    /// (code 50) in the same place means the same: the write's own time limit ended the wait. The
+    /// driver reports it as a <see cref="MongoWriteConcernException"/> for command writes
+    /// (<c>findAndModify</c>, which throws before the reply's document is read), and as a
+    /// <see cref="MongoWriteException"/> or <see cref="MongoBulkWriteException"/> with a write-concern
+    /// error and no write error for CRUD writes. A write that itself failed is never a replication
+    /// timeout.
     /// </summary>
     public static bool IsReplicationTimeout(Exception exception) => exception switch
     {

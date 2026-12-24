@@ -1,6 +1,6 @@
 name: Auto-retry failed jobs
 
-# Hosted runners are flaky and this repo runs 24 job legs per push to main. When a run on main
+# Hosted runners are flaky and this repo runs about 30 job legs per push to main. When a run on main
 # fails, re-run only the jobs that did not succeed (and their dependents) — the same button as
 # "Re-run failed jobs" in the UI, pressed automatically — but ONLY when every one of them is provably
 # an infrastructure failure, from the FIRST re-run on (an unconditional first re-run gave an

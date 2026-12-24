@@ -26,6 +26,8 @@ AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions.Mess
 AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions.MessageTable.set -> void
 AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions.NotificationChannel.get -> string!
 AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions.NotificationChannel.set -> void
+AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions.NotifyOnPublish.get -> bool
+AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions.NotifyOnPublish.set -> void
 AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions.PostgreSqlAsyncResponseTransportOptions() -> void
 AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions.PublishMaxAttempts.get -> int
 AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions.PublishMaxAttempts.set -> void
@@ -52,6 +54,8 @@ AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext
 AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext.Attempt.get -> int
 AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext.CorrelationId.get -> string?
 AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext.Exception.get -> System.Exception!
+AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext.Headers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>!
+AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext.Payload.get -> string!
 AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext.Queue.get -> string!
 AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext.SubscriberRole.get -> string!
 AsyncResponse.Transports.PostgreSQL.PostgreSqlReplyTargetOptions
@@ -72,8 +76,12 @@ AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.BatchSize.get ->
 AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.BatchSize.set -> void
 AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.EmptyPollDelay.get -> System.TimeSpan
 AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.EmptyPollDelay.set -> void
+AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.MaxConcurrency.get -> int
+AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.MaxConcurrency.set -> void
 AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.MaxDeliveryAttempts.get -> int
 AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.MaxDeliveryAttempts.set -> void
+AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.MaxWaitingJobs.get -> int
+AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.MaxWaitingJobs.set -> void
 AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.OnBackgroundFailure.get -> System.Func<AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext!, System.Threading.Tasks.ValueTask>?
 AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.OnBackgroundFailure.set -> void
 AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions.PostgreSqlSubscriberOptions() -> void

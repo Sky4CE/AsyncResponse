@@ -7,8 +7,8 @@ namespace AsyncResponse;
 /// resolves, its input deserializes through typed JSON metadata, and <c>ExecuteAsync</c> is a
 /// direct delegate call — no type-name scans, no <c>MakeGenericType</c>, no
 /// <c>MethodInfo.Invoke</c> — which is what lets registered flows run under trimming/Native AOT.
-/// Unregistered flows, and runs with an input type nobody registered, keep the historical
-/// reflection-based resolution (<see cref="ReflectedFlowContract"/>).
+/// Unregistered flows, and runs with an input type nobody registered, are resolved by reflection
+/// (<see cref="ReflectedFlowContract"/>).
 /// </summary>
 internal sealed class DurableFlowRegistration
 {

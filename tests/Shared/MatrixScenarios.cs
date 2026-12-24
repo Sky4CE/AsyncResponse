@@ -1,5 +1,7 @@
+using AsyncResponse.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Xunit;
 
 namespace AsyncResponse.Conformance;
@@ -129,6 +131,62 @@ public static class MatrixScenarios
         // The worker echoes the correlation id it observed. Equality proves the transport restored the
         // enqueuing context rather than the job inventing a fresh one.
         Assert.Equal(correlationId, result.Message);
+    }
+
+    /// <summary>
+    /// Two replicas run the same schedule on one store. Both publish a job for each occurrence, and the store
+    /// has to let exactly one of them run it: the run that is let in goes on once the store has turned the
+    /// other one away. Once per store rather than per cell, since nothing but the store decides it.
+    /// </summary>
+    public static async Task AScheduledOccurrenceRunsOnceAsync(MatrixStore store, MatrixBackends backends)
+    {
+        var cell = new MatrixCell(MatrixChannel.InMemory, MatrixTransport.InMemory, store);
+        SkipWhenStoreIsUnavailable(cell, backends);
+        var names = new MatrixNames(cell, Guid.NewGuid().ToString("N"));
+        var schedule = new ScheduleProbe();
+
+        // The clock of both replicas. It stands half a minute before a full one, when the next occurrence is due,
+        // until both are up, however long that takes.
+        var now = DateTimeOffset.UtcNow;
+        await using var clock = new StoppedClock(new DateTimeOffset(now.Year, now.Month, now.Day, now.Hour, now.Minute, 30, TimeSpan.Zero));
+
+        // The second one is stopped first, so the first one cleans up.
+        await using (var first = await StartReplicaAsync(isLast: true))
+        await using (await StartReplicaAsync(isLast: false))
+        {
+            clock.StartAfter(TimeSpan.FromSeconds(30));
+            await Task.WhenAny(schedule.SecondJob, Task.Delay(CellBudget));
+            Assert.True(schedule.SecondJob.IsCompleted, $"{store}: the store was not asked by both replicas whether they may run the occurrence.");
+            await EventuallyStateAsync(first, await schedule.SecondJob, state => state.Status == FlowRunStatus.Succeeded);
+        }
+
+        // A stopping host works off what its in-memory queue has accepted, the job of the replica that was
+        // turned away included. So nothing can run any more.
+        Assert.Equal(["executed", "worked"], schedule.JournalOf(await schedule.SecondJob));
+
+        Task<MatrixHarness> StartReplicaAsync(bool isLast)
+            => MatrixHarness.CreateAsync(
+                cell,
+                backends,
+                services =>
+                {
+                    services.AddSingleton<TimeProvider>(clock.Time);
+                    services.AddSingleton(schedule);
+                },
+                // Also how often the replica that was not let in looks again.
+                options => options.ExecutionLeaseRenewInterval = TimeSpan.FromMilliseconds(500),
+                builder =>
+                {
+                    builder.WithScheduledFlow<ScheduledFlow, ScheduledFlowInput>(
+                        "everyminute",
+                        "* * * * *",
+                        occurrence => new ScheduledFlowInput { Occurrence = occurrence },
+                        options => options.StartupRedriveWindow = TimeSpan.Zero);
+
+                    builder.Services.Wrap<IFlowStateStore>(inner => new WatchedFlowStateStore(inner, schedule));
+                },
+                sharedNames: names,
+                teardownNamespaces: isLast);
     }
 
     /// <summary>
@@ -326,5 +384,134 @@ public sealed class MatrixWorkerService(IAsyncResponsePublisher publisher) : IMa
         await publisher.SetResponse(
             new MatrixResult { Status = MatrixStatus.Completed, Message = correlationId },
             correlationId);
+    }
+}
+
+/// <summary>What a <see cref="ScheduledFlow"/> is started with: its occurrence.</summary>
+public sealed class ScheduledFlowInput
+{
+    /// <summary>When the occurrence was due.</summary>
+    public DateTimeOffset Occurrence { get; set; }
+}
+
+/// <summary>What the two replicas of <see cref="MatrixScenarios.AScheduledOccurrenceRunsOnceAsync"/> did. They live in one process.</summary>
+public sealed class ScheduleProbe
+{
+    private readonly ConcurrentQueue<(string FlowId, string What)> _journal = new();
+    private readonly TaskCompletionSource<string> _secondJob = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>
+    /// Completes with the run's id once it is clear what becomes of the second job for it: the store has turned
+    /// it away, or it executes the run too.
+    /// </summary>
+    public Task<string> SecondJob => _secondJob.Task;
+
+    /// <summary>What was done for one occurrence, in order.</summary>
+    public IReadOnlyList<string> JournalOf(string flowId) => [.. _journal.Where(entry => entry.FlowId == flowId).Select(entry => entry.What)];
+
+    internal void TurnedAway(string flowId) => _secondJob.TrySetResult(flowId);
+
+    internal void Note(string flowId, string what)
+    {
+        _journal.Enqueue((flowId, what));
+        if (JournalOf(flowId).Count(entry => entry == "executed") > 1)
+            _secondJob.TrySetResult(flowId);
+    }
+}
+
+/// <summary>
+/// The store as one replica sees it. Tells <paramref name="schedule"/> when it does not let the replica have a
+/// run. Every member forwards, those with a default too: the engine would take the default for the answer of the
+/// store.
+/// </summary>
+internal sealed class WatchedFlowStateStore(IFlowStateStore inner, ScheduleProbe schedule) : IFlowStateStore
+{
+    public async Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
+    {
+        var letIn = await inner.TryAcquireLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken);
+        if (!letIn)
+            schedule.TurnedAway(flowId);
+        return letIn;
+    }
+
+    public void ValidateCreate(string flowId, FlowState state, TimeSpan ttl)
+        => inner.ValidateCreate(flowId, state, ttl);
+
+    public Task<bool> TryCreateAsync(string flowId, FlowState state, TimeSpan ttl, CancellationToken cancellationToken = default)
+        => inner.TryCreateAsync(flowId, state, ttl, cancellationToken);
+
+    public Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
+        => inner.LoadAsync(flowId, cancellationToken);
+
+    public Task<FlowState?> LoadCurrentAsync(string flowId, CancellationToken cancellationToken = default)
+        => inner.LoadCurrentAsync(flowId, cancellationToken);
+
+    public Task<bool> TryUpdateAsync(
+        string flowId, FlowState state, long expectedRevision, TimeSpan ttl, string? leaseId = null, CancellationToken cancellationToken = default)
+        => inner.TryUpdateAsync(flowId, state, expectedRevision, ttl, leaseId, cancellationToken);
+
+    public Task<bool> TryRenewLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
+        => inner.TryRenewLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken);
+
+    public Task ReleaseLeaseAsync(string flowId, string leaseId, CancellationToken cancellationToken = default)
+        => inner.ReleaseLeaseAsync(flowId, leaseId, cancellationToken);
+
+    public Task<FlowLeaseObservation?> ObserveLeaseAsync(string flowId, CancellationToken cancellationToken = default)
+        => inner.ObserveLeaseAsync(flowId, cancellationToken);
+
+    public Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
+        => inner.TryDeleteAsync(flowId, cancellationToken);
+}
+
+/// <summary>The flow that the replicas of <see cref="MatrixScenarios.AScheduledOccurrenceRunsOnceAsync"/> schedule.</summary>
+public sealed class ScheduledFlow(ScheduleProbe probe) : IDurableFlow<ScheduledFlowInput>
+{
+    /// <inheritdoc />
+    public async Task ExecuteAsync(IDurableFlowContext flow, ScheduledFlowInput input)
+    {
+        probe.Note(flow.FlowId, "executed");
+        await flow.StepAsync("work", async () =>
+        {
+            // Over any sooner, the run would leave nothing for the two to compete for.
+            await probe.SecondJob.WaitAsync(TimeSpan.FromSeconds(30));
+            probe.Note(flow.FlowId, "worked");
+        });
+    }
+}
+
+/// <summary>A clock that stands still until a test puts it ahead, and runs with the real one from then on.</summary>
+internal sealed class StoppedClock(DateTimeOffset reads) : IAsyncDisposable
+{
+    private readonly CancellationTokenSource _stop = new();
+    private Task _running = Task.CompletedTask;
+
+    /// <summary>What the hosts read.</summary>
+    public VirtualTimeProvider Time { get; } = new(reads);
+
+    /// <summary>Puts the clock ahead and starts it. What has fallen due by then is due at once.</summary>
+    public void StartAfter(TimeSpan ahead)
+    {
+        Time.Advance(ahead);
+        _running = RunAsync();
+    }
+
+    private async Task RunAsync()
+    {
+        var last = Stopwatch.GetTimestamp();
+        while (!_stop.IsCancellationRequested)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), _stop.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            var now = Stopwatch.GetTimestamp();
+            Time.Advance(Stopwatch.GetElapsedTime(last, now));
+            last = now;
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        await _stop.CancelAsync();
+        await _running;
+        _stop.Dispose();
     }
 }

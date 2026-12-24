@@ -26,6 +26,7 @@
     <Compile Include="..\Shared\DbTransportShared.cs" Link="DbTransportShared.cs" />
     <Compile Include="..\Shared\CorrelationIdJsonPaths.cs" Link="CorrelationIdJsonPaths.cs" />
     <Compile Include="..\Shared\SubscriberSupervisor.cs" Link="SubscriberSupervisor.cs" />
+    <Compile Include="..\Shared\SettlementRetry.cs" Link="SettlementRetry.cs" />
     <Compile Include="..\Shared\WorkerIntakeGate.cs" Link="WorkerIntakeGate.cs" />
   </ItemGroup>
 

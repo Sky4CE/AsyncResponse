@@ -52,11 +52,11 @@ internal static class AsyncResponseEnvelopeSchema
 /// reflection-based <see cref="JsonSerializer"/> overloads.
 /// </para>
 /// <para>
-/// Property matching is case-insensitive for the PAYLOAD, matching every other broker-ingress
-/// read (<see cref="AsyncResponseJson.CaseInsensitive"/>): external producers publish payload
-/// JSON in their own casing, and binding it case-sensitively silently completed waiters with
-/// all-default payloads. The envelope's own fields are unaffected — its converter matches them
-/// byte-exact regardless of this flag. Writes are unaffected too (the flag is read-only).
+/// Property matching is case-insensitive for the PAYLOAD, matching every other broker-ingress read
+/// (<see cref="AsyncResponseJson.CaseInsensitive"/>): external producers publish payload JSON in
+/// their own casing, and a case-sensitive binding would silently complete waiters with all-default
+/// payloads. The envelope's own fields are unaffected — its converter matches them byte-exact
+/// regardless of this flag. Writes are unaffected too (the flag is read-only).
 /// </para>
 /// </summary>
 internal static class AsyncResponseEnvelopeOptions<T>
@@ -106,13 +106,22 @@ internal static class AsyncResponseEnvelopeJson
 
     /// <summary>Serializes an envelope for publishing.</summary>
     public static string Serialize<T>(AsyncResponseEnvelope<T> envelope)
-        => JsonSerializer.Serialize(envelope, TypeInfo<T>());
+    {
+        try
+        {
+            return JsonSerializer.Serialize(envelope, TypeInfo<T>());
+        }
+        catch (Exception unwritable) when (JsonSafety.MarkQuoting(unwritable))
+        {
+            throw; // Never reached: the filter marks and passes.
+        }
+    }
 
     /// <summary>
     /// Wraps a response that arrived as raw JSON in a success envelope, without reading it into a type.
     /// <para>
     /// The writer checks the JSON as a reader would, and its message quotes what it could not read. The
-    /// body comes from another system, and that message went to the error log, the trace and the
+    /// body comes from another system, and the message ends up in the error log, the trace and the
     /// waiter's exception, so it is replaced by the size and the position, as everywhere else
     /// (<see cref="JsonSafety"/>).
     /// </para>
@@ -146,12 +155,13 @@ internal static class AsyncResponseEnvelopeJson
 /// <summary>
 /// The type whose contract a published payload is written by: the publisher's DECLARED type, which
 /// is what carries a polymorphic base's discriminator — unless that is
-/// <see cref="IAsyncResponsePayload"/> itself. The marker declares no data, so a payload held in a
-/// variable of that type was written as <c>{}</c> and completed its waiter with an all-default
-/// object. Such a payload is written as whoever declared it would have written it: by the contract
-/// that names its runtime type as a derived one (<c>[JsonDerivedType]</c>), or by the runtime type
-/// where none does. The runtime type alone left the discriminator out, and a waiter for the base
-/// could not read the payload, or got a base object without the derived members.
+/// <see cref="IAsyncResponsePayload"/> itself. The marker declares no data: by its contract a
+/// payload would be written as <c>{}</c>, and complete its waiter with an all-default object. A
+/// payload held in a variable of that type is therefore written as whoever declared it would have
+/// written it: by the contract that names its runtime type as a derived one
+/// (<c>[JsonDerivedType]</c>), or by the runtime type where none does. The runtime type alone would
+/// leave the discriminator out, and a waiter for the base could not read the payload, or would get
+/// a base object without the derived members.
 /// </summary>
 internal static class PayloadWireType
 {
@@ -277,9 +287,9 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
                     // Guarded token check: GetBoolean on a non-boolean token throws
                     // InvalidOperationException, which the ingress would misread as a TRANSIENT
                     // fault and retry — a malformed envelope must fail fast as a JsonException.
-                    // JsonSafety.WireContractFailure builds one: still a JsonException, so that
-                    // classification is unchanged, but marked body-free so the scrub preserves
-                    // this message — it names only the contract's own property, never the body.
+                    // JsonSafety.WireContractFailure builds one that is marked body-free, so the
+                    // scrub preserves this message — it names only the contract's own property,
+                    // never the body.
                     if (reader.TokenType is not (JsonTokenType.True or JsonTokenType.False))
                         throw JsonSafety.WireContractFailure("Success must be a boolean.");
                     success = reader.GetBoolean();
@@ -325,21 +335,21 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
         if (!hasSchemaVersion)
             throw JsonSafety.WireContractFailure("SchemaVersion is required.");
 
-        // Required like SchemaVersion: defaulted to false, {"SchemaVersion":1,"Payload":{...}}
-        // from a foreign producer read as a failure with no message — the waiter faulted with
-        // "Unknown error" and the delivered payload was thrown away — instead of naming the
-        // violation. Every library writer has always emitted it.
+        // Required like SchemaVersion. Defaulted to false, {"SchemaVersion":1,"Payload":{...}} from
+        // a foreign producer would read as a failure with no message: the waiter would fault with
+        // "Unknown error" and the delivered payload would be thrown away, instead of the violation
+        // being named. Every library writer emits it.
         if (!hasSuccess)
             throw JsonSafety.WireContractFailure("Success is required.");
 
         // Every publisher serializes the non-null payload it was handed, so Success=true with a
         // null Payload only arises from a producer-side contract violation — typically a raw
-        // ingress body of literal `null` wrapped verbatim into the envelope. JsonException makes
-        // it fail fast: the ingress classifies it as permanent (no retry burn) and the waiter
-        // faults with the reason instead of completing with a null payload. An ABSENT Payload
-        // is the same violation: the flag above is only ever set inside the Payload branch, so
-        // {"SchemaVersion":1,"Success":true} slipped past this guard and every channel then
-        // handed `envelope.Payload!` — null — to the user's Until predicate and TrySetResult.
+        // ingress body of literal `null` wrapped verbatim into the envelope. JsonException makes it
+        // fail fast: the ingress classifies it as permanent (no retry burn) and the waiter faults
+        // with the reason instead of completing with a null payload. An ABSENT Payload is the same
+        // violation and needs its own flag, because payloadIsNull is only ever set inside the
+        // Payload branch: {"SchemaVersion":1,"Success":true} would slip past, and every channel
+        // would hand `envelope.Payload!` — null — to the user's Until predicate and TrySetResult.
         if (success && (!hasPayload || payloadIsNull))
             throw JsonSafety.WireContractFailure("Payload is null or absent on a Success envelope; a successful response must carry a non-null payload.");
 

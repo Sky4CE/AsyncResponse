@@ -302,7 +302,9 @@ public sealed class Round68CloudTransportTests
         for (var beat = 0; beat < 3; beat++)
         {
             clock.Advance(RenewalInterval);
-            await Until(() => clock.NextTimerDueAt is not null); // a beat arms the next one once it is done
+
+            // A beat arms the next one once it is done; a message that is being abandoned has no further one.
+            await Until(() => (clock.NextTimerDueAt is not null) == (expectedRenewals > 0));
         }
 
         Assert.Equal(expectedRenewals, Volatile.Read(ref renewals));
@@ -484,14 +486,13 @@ public sealed class Round68CloudTransportTests
         var subscriber = RenewingSqsSubscriber(client, release.Task, logger, clock);
 
         await subscriber.StartAsync(CancellationToken.None);
-        for (var beat = 0; beat < 5; beat++)
-        {
-            // A beat arms the next one only when it is done, so none of the five is skipped.
-            await Until(() => clock.NextTimerDueAt is not null);
-            clock.Advance(RenewalInterval);
-        }
-
         await Until(() => clock.NextTimerDueAt is not null);
+        clock.Advance(RenewalInterval);
+        await Until(() => logger.Messages.Any(message => message.Contains("SQS refuses to extend", StringComparison.Ordinal)));
+
+        // The heartbeat of this message has ended: nothing is armed any more.
+        await Until(() => clock.NextTimerDueAt is null);
+        clock.Advance(5 * RenewalInterval);
         Assert.Equal(1, Volatile.Read(ref renewals));
         Assert.Single(logger.Messages, message => message.Contains("SQS refuses to extend the visibility of message m1", StringComparison.Ordinal));
         Assert.DoesNotContain(logger.Messages, message => message.Contains("Failed to renew visibility", StringComparison.Ordinal));

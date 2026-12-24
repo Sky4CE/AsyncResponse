@@ -11,8 +11,31 @@ namespace AsyncResponse.Transports.RabbitMQ;
 /// <param name="Deaths">How often this queue has dead-lettered the message after a delivery, from <c>x-death</c>.</param>
 /// <param name="Deliveries">How often a quorum queue has handed the message out before; 0 on a classic queue.</param>
 /// <param name="Redelivered">It was handed out before without being settled.</param>
-internal readonly record struct RabbitMqDeliveryHistory(long Deaths, long Deliveries, bool Redelivered)
+/// <param name="EarlierRuns">What of that is held against it before it runs (<see cref="EarlierRunsHeader"/>).</param>
+/// <param name="IsCopy">It is a copy that this package has made to take the place of a delivery.</param>
+/// <param name="EarlierDeliveries">What the queue had counted before this copy of it was made (<see cref="EarlierDeliveriesHeader"/>).</param>
+internal readonly record struct RabbitMqDeliveryHistory(
+    long Deaths,
+    long Deliveries,
+    bool Redelivered,
+    long EarlierRuns = 0,
+    bool IsCopy = false,
+    long EarlierDeliveries = 0)
 {
+    /// <summary>
+    /// Set on a copy that takes the place of a delivery, because the broker counts the copy's deliveries from the start: how many
+    /// runs of the flow it wakes had to be given a copy, the one that goes on included. For a message that had not been started
+    /// its returns.
+    /// </summary>
+    internal const string EarlierRunsHeader = "AR-Earlier-Runs";
+
+    /// <summary>
+    /// Set on every copy as well: how often the message had been delivered before, the delivery included whose run goes on. A
+    /// handler that has failed is judged by these too (<see cref="Attempt"/>), or each copy would give it all its attempts once
+    /// more. They are not held against a message before it runs: another job may have sent it back each time.
+    /// </summary>
+    internal const string EarlierDeliveriesHeader = "AR-Earlier-Deliveries";
+
     /// <summary>The number of earlier deliveries a quorum queue tells; from RabbitMQ 4.3 only of those that failed.</summary>
     internal const string DeliveryCountHeader = "x-delivery-count";
 
@@ -25,10 +48,13 @@ internal readonly record struct RabbitMqDeliveryHistory(long Deaths, long Delive
     /// <summary>
     /// From how many returns on a quorum queue's count speaks against a job without any other evidence. The queue
     /// counts what it hands out, not what is started: a deploy or a lost connection returns the jobs still waiting
-    /// their turn as well, and a job that kills its process returns those behind it. A few such returns happen to
-    /// healthy jobs. After ten the job itself is the likeliest reason, and going on would mean going on for ever.
+    /// their turn as well, and a job that kills its process, or runs into <c>consumer_timeout</c>, returns those behind
+    /// it, which then move up by one. So a healthy job can collect as many returns as there are places in the prefetch
+    /// window, and a few more by deploys. Past that the job itself is the likeliest reason. At most
+    /// twenty, however large the window: that many a quorum queue of RabbitMQ 4.0 to 4.2 allows by itself, and past its own
+    /// limit it drops the message without a word.
     /// </summary>
-    internal const int ReturnsThatSpeakForThemselves = 10;
+    internal static int ReturnsThatSpeakForThemselves(int prefetchCount) => Math.Clamp(prefetchCount + 2, 10, 20);
 
     /// <summary>The attempts this very job is known to have had: those it was dead-lettered for, and the last delivery if nobody settled it.</summary>
     private long OwnAttempts => Deaths + (Redelivered ? 1 : 0);
@@ -41,19 +67,35 @@ internal readonly record struct RabbitMqDeliveryHistory(long Deaths, long Delive
     public long PriorAttempts => Math.Max(Deliveries, OwnAttempts);
 
     /// <summary>
-    /// Whether a job with a cap of <paramref name="maxAttempts"/> is given up before it runs. A handler that has failed
-    /// is judged by the whole count (<see cref="Attempt"/>); here nothing says that the job had any part in it.
+    /// Whether a job with a cap of <paramref name="maxAttempts"/>, received within <paramref name="prefetchCount"/>
+    /// others, is given up before it runs. A handler that has failed is judged by the whole count
+    /// (<see cref="Attempt"/>); here nothing says that the job had any part in it.
     /// </summary>
-    public bool ForbidsAnotherRun(int maxAttempts)
-        => OwnAttempts >= maxAttempts || Deliveries >= Math.Max(maxAttempts, ReturnsThatSpeakForThemselves);
+    public bool ForbidsAnotherRun(int maxAttempts, int prefetchCount)
+        => OwnAttempts >= maxAttempts || Deliveries >= Math.Max(maxAttempts, ReturnsThatSpeakForThemselves(prefetchCount));
+
+    /// <summary>
+    /// Whether the flow it wakes is given up because of <see cref="EarlierRuns"/>. A copy does not tell how the run ended that it
+    /// was made for, whether that failed or its process died for reasons of its own, so the limit is the same as for returns.
+    /// </summary>
+    public bool HasHadItsRuns(int maxAttempts, int prefetchCount)
+        => EarlierRuns >= Math.Max(maxAttempts, ReturnsThatSpeakForThemselves(prefetchCount));
+
+    /// <summary>How often the broker has delivered this copy of it before. A classic queue tells only whether it has.</summary>
+    public long Returns => Math.Max(Deliveries, Redelivered ? 1 : 0);
 
     /// <summary>
     /// The 1-based number of this attempt, by which a handler that has failed is judged. A classic queue marks a
     /// message its consumer never started just like one whose handler died, so behind the dead-letter
     /// exchange, which counts every failure by itself, that mark is not held against the job.
     /// </summary>
-    public int Attempt
-        => (int)Math.Min((Deliveries > 0 ? PriorAttempts : Math.Max(Deaths, Redelivered ? 1 : 0)) + 1, int.MaxValue);
+    public int Attempt => (int)Math.Min(EarlierDeliveries + Counted + 1, int.MaxValue);
+
+    /// <summary>What the broker counts of the attempts before this one, for this copy alone.</summary>
+    private long Counted => Deliveries > 0 ? PriorAttempts : Math.Max(Deaths, Redelivered ? 1 : 0);
+
+    /// <summary>What a further copy has to carry (<see cref="EarlierDeliveriesHeader"/>). Not the deaths: <c>x-death</c> goes along with it.</summary>
+    public long DeliveriesForACopy => EarlierDeliveries + Counted - Deaths;
 
     /// <summary>Reads what the broker says about <paramref name="delivery"/>, which came from <paramref name="queue"/>.</summary>
     public static RabbitMqDeliveryHistory Read(RabbitMqDelivery delivery, string queue)
@@ -67,7 +109,13 @@ internal readonly record struct RabbitMqDeliveryHistory(long Deaths, long Delive
         var deliveries = redelivered
             ? Math.Max(ReadCount(headers, DeliveryCountHeader), ReadCount(headers, AcquiredCountHeader))
             : 0;
-        return new RabbitMqDeliveryHistory(ReadDeaths(headers, queue), deliveries, redelivered);
+        return new RabbitMqDeliveryHistory(
+            ReadDeaths(headers, queue),
+            deliveries,
+            redelivered,
+            ReadCount(headers, EarlierRunsHeader),
+            headers.ContainsKey(EarlierRunsHeader),
+            ReadCount(headers, EarlierDeliveriesHeader));
     }
 
     private static long ReadDeaths(IDictionary<string, object?> headers, string queue)

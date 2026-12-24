@@ -6,14 +6,14 @@ namespace AsyncResponse.Internal;
 
 /// <summary>
 /// Index DDL for the MongoDB channel and transport stores (shared source): an index a store
-/// needs that the collection already carries under ANOTHER name is accepted instead of failing
-/// startup. MongoDB refuses to build the same key under a second name (85
-/// <c>IndexOptionsConflict</c>; 86 <c>IndexKeySpecsConflict</c> for a same-named different key),
-/// and exactly such an index is what the stores' own <c>AutoCreateIndexes = false</c> warnings
-/// tell an operator to create — <c>createIndex({ expires_at: 1 }, { expireAfterSeconds: 0 })</c>
-/// is named <c>expires_at_1</c>, not the store's <c>{collection}_expires_idx</c> — so switching
-/// <c>AutoCreateIndexes</c> back on failed every operation with the raw command error (each one
-/// runs EnsureCreated first). The durable-flow store accepts its TTL index the same way.
+/// needs that the collection already carries under ANOTHER name is accepted. MongoDB refuses to
+/// build the same key under a second name (85 <c>IndexOptionsConflict</c>; 86
+/// <c>IndexKeySpecsConflict</c> for a same-named different key), and exactly such an index is
+/// what the stores' own <c>AutoCreateIndexes = false</c> warnings tell an operator to create:
+/// <c>createIndex({ expires_at: 1 }, { expireAfterSeconds: 0 })</c> is named
+/// <c>expires_at_1</c>, not the store's <c>{collection}_expires_idx</c>. If the conflict got
+/// out, every operation would fail once <c>AutoCreateIndexes</c> is switched back on, because
+/// each one runs EnsureCreated first. The durable-flow store accepts its TTL index the same way.
 /// </summary>
 internal static class MongoIndexes
 {

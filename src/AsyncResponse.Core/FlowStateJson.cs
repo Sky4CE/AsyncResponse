@@ -7,7 +7,7 @@ namespace AsyncResponse;
 internal static class FlowStateJson
 {
     // FlowState is a library wire type: its metadata is source-generated
-    // (AsyncResponseJsonContext), and the ledger omits nulls exactly as before.
+    // (AsyncResponseJsonContext), and the ledger omits nulls.
     private static JsonTypeInfo<FlowState> TypeInfo
         => AsyncResponseJson.GetTypeInfo<FlowState>(AsyncResponseJson.IgnoreNullWrites);
 
@@ -111,17 +111,17 @@ internal static class FlowStateJson
     }
 
     /// <summary>
-    /// <see cref="JsonEquivalent"/> for a flow input whose type is known, comparing the VALUE
-    /// rather than the shape a serializer once gave it. Inputs are written with their nulls and
-    /// defaults, so the JSON of one and the same value changes whenever <typeparamref name="TInput"/>
-    /// gains or loses a member: <c>{"TenantId":7}</c> persisted last month and
-    /// <c>{"TenantId":7,"Region":null}</c> serialized today are the same input. The persisted JSON
-    /// is therefore read as <typeparamref name="TInput"/> and written back by today's serializer
-    /// before it is compared. A genuinely different value still differs after the round trip, and
-    /// a persisted input today's type cannot read is a mismatch, never an exception — whatever
-    /// throws: the type's own constructor or setters reject old JSON too (a member added with an
-    /// <c>ArgumentNullException.ThrowIfNull</c> guard), and an escaped exception failed every
-    /// replay of a parent whose child step had long completed.
+    /// <see cref="JsonEquivalent"/> for a flow input whose type is known, comparing the VALUE rather
+    /// than the shape a serializer once gave it. Inputs are written with their nulls and defaults, so
+    /// the JSON of one and the same value changes whenever <typeparamref name="TInput"/> gains or
+    /// loses a member: <c>{"TenantId":7}</c> persisted last month and
+    /// <c>{"TenantId":7,"Region":null}</c> serialized today are the same input. The persisted JSON is
+    /// therefore read as <typeparamref name="TInput"/> and written back by today's serializer before
+    /// it is compared. A genuinely different value still differs after the round trip. A persisted
+    /// input today's type cannot read is a mismatch, never an exception — whatever throws: the type's
+    /// own constructor or setters reject old JSON too (a member added with an
+    /// <c>ArgumentNullException.ThrowIfNull</c> guard), and an exception let out here would fail
+    /// every replay of a parent whose child step has long completed.
     /// </summary>
     public static bool InputEquivalent<TInput>(string? persisted, string requested)
     {
@@ -143,17 +143,17 @@ internal static class FlowStateJson
     /// <summary>
     /// Serializes a child <see cref="FlowState"/> for memoization as a parent step result, without
     /// the captured ambient <see cref="FlowState.Context"/> (propagation machinery — it can carry
-    /// principal/tenant values — that the parent never needs) and without the child's OWN
-    /// memoized child snapshots: a step whose <see cref="FlowStepState.ChildFlowId"/> is set has
-    /// its <see cref="FlowStepState.ResultJson"/> elided (the id, completion, and fault marker
-    /// stay). The snapshot is stored as a JSON <em>string</em> inside the parent's ledger, so every
-    /// ancestor level re-escapes the level below it; carrying grandchild snapshots along made the
-    /// ledger grow exponentially with nesting depth (a 72-byte leaf became ~77 KB at depth 12 and
-    /// ~600 KB at depth 15 — past DynamoDB's item cap — with no business payload at all). Eliding
-    /// them makes a memoized snapshot depth-independent: a parent holds its direct children's
-    /// outcomes and local step results; a grandchild's own snapshot lives in the grandchild's
-    /// ledger, reachable by the elided step's <c>ChildFlowId</c> while that ledger lives.
-    /// The instance handed in is restored before returning.
+    /// principal/tenant values — that the parent never needs) and without the child's OWN memoized
+    /// child snapshots: a step whose <see cref="FlowStepState.ChildFlowId"/> is set has its
+    /// <see cref="FlowStepState.ResultJson"/> elided (the id, completion, and fault marker stay).
+    /// The snapshot is stored as a JSON <em>string</em> inside the parent's ledger, so every
+    /// ancestor level re-escapes the level below it. With grandchild snapshots carried along, the
+    /// ledger would grow exponentially with nesting depth, past DynamoDB's item cap at about depth
+    /// 15 with no business payload at all. Eliding them makes a memoized snapshot
+    /// depth-independent: a parent holds its direct children's outcomes and local step results; a
+    /// grandchild's own snapshot lives in the grandchild's ledger, reachable by the elided step's
+    /// <c>ChildFlowId</c> while that ledger lives. The instance handed in is restored before
+    /// returning.
     /// </summary>
     public static string SerializeSnapshot(FlowState state)
     {

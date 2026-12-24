@@ -39,16 +39,16 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
 
     /// <summary>
     /// One slot per delayed job the transport may hold, from acceptance until the fired job has
-    /// entered the queue (or was dropped). Neither queue bound covered delayed jobs: every
-    /// scheduled publish retained its materialized envelope and captured execution context
-    /// against no limit at all, and when a burst's timers fired, each started an asynchronous
-    /// channel write that pended outside the bounded queue — so a flood of scheduled jobs grew
-    /// the process without either configured capacity giving a signal. Bounded by
-    /// <see cref="InMemoryWorkerTransportOptions.DelayedJobCapacity"/>: an external publisher
-    /// waits for a slot (honoring its cancellation token); a publish from inside a running job
-    /// is rejected instead, as its immediate follow-ups are at the overflow bound — a worker
-    /// waiting for a slot that only a fired timer entering the queue (through that worker) frees
-    /// would be waiting on itself.
+    /// entered the queue (or was dropped). Neither queue bound covers delayed jobs: every scheduled
+    /// publish retains its materialized envelope and captured execution context, and when a burst's
+    /// timers fire, each starts an asynchronous channel write that pends outside the bounded queue.
+    /// Without a bound of their own, a flood of scheduled jobs would grow the process with neither
+    /// configured capacity giving a signal. Bounded by
+    /// <see cref="InMemoryWorkerTransportOptions.DelayedJobCapacity"/>: an external publisher waits
+    /// for a slot (honoring its cancellation token); a publish from inside a running job is
+    /// rejected instead, as its immediate follow-ups are at the overflow bound — a worker waiting
+    /// for a slot that only a fired timer entering the queue (through that worker) frees would be
+    /// waiting on itself.
     /// </summary>
     private readonly SemaphoreSlim _delayedSlots;
 
@@ -74,18 +74,31 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
             AllowSynchronousContinuations = false
         });
         _delayedSlots = new SemaphoreSlim(Options.DelayedJobCapacity, Options.DelayedJobCapacity);
+        // With a limit of 0 every wait keeps its worker because the application wants it so: nothing to report.
+        Slots = new DeliverySlots(Options.WorkerCount, Options.MaxWaitingJobs, Options.MaxWaitingJobs == 0 ? null : WarnThatWaitsHoldUpTheQueue);
         AsyncResponseDiagnostics.TrackInMemoryOverflow(this);
     }
 
     internal ChannelReader<QueuedJob> Reader => _queue.Reader;
+
+    /// <summary>
+    /// The places of the jobs that run, one for each worker. A durable flow that only waits gives its place to
+    /// the next job, and takes one back before its own code goes on.
+    /// </summary>
+    internal DeliverySlots Slots { get; }
+
+    private void WarnThatWaitsHoldUpTheQueue(int limit)
+        => SafeLog.Try((Logger: DrainLogger, Limit: limit), static state => state.Logger?.LogWarning(
+            "{Limit} durable flow(s) wait in process on the in-memory worker transport, as many as may wait without a worker (MaxWaitingJobs). The next one keeps its worker while it waits, and jobs queue up behind it. Raise MaxWaitingJobs or WorkerCount.",
+            state.Limit));
+
     internal InMemoryWorkerTransportOptions Options { get; }
 
     /// <summary>
     /// Follow-up jobs published from inside a running job that did not fit the bounded queue. They
     /// are already counted in <c>_outstanding</c>, so the drain cannot complete the writer while
-    /// any remain; a worker that finishes a job moves them into the queue while it has room and
-    /// runs the rest present at that moment itself before it reads the queue again
-    /// (<see cref="TryTakeOverflow"/>). Bounded by
+    /// any remain; a job that ends moves them into the queue while it has room, and the rest present
+    /// when a worker is free go ahead of the queue (<see cref="TryStartNext"/>). Bounded by
     /// <see cref="InMemoryWorkerTransportOptions.InJobOverflowCapacity"/> (tracked in
     /// <see cref="_overflowDepth"/>): unbounded, a fan-out handler could retain every follow-up
     /// envelope and its captured ExecutionContext until the process ran out of memory, with the
@@ -105,9 +118,9 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     internal int OverflowDepth => Volatile.Read(ref _overflowDepth);
 
     /// <summary>
-    /// Moves overflow jobs into the queue while it has room, so idle workers can share them.
-    /// Called by a worker before it reports a job finished. On its own this does NOT drain the
-    /// overflow — see <see cref="TryTakeOverflow"/>.
+    /// Moves overflow jobs into the queue while it has room. Called before a job is reported finished, and
+    /// by whoever adds to the overflow. On its own this does NOT drain the overflow, see
+    /// <see cref="TryStartNext"/>.
     /// </summary>
     internal void PumpOverflow()
     {
@@ -124,23 +137,70 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         }
     }
 
+    /// <summary>How many follow-ups still go ahead of the next read of the queue. Under the pump gate.</summary>
+    private int _followUpsFirst;
+
+    /// <summary>Whether the last job taken came from the queue. Under the pump gate.</summary>
+    private bool _queueRead;
+
     /// <summary>
-    /// Hands the oldest overflow job straight to the calling worker, bypassing the queue. A
-    /// bounded channel gives a slot freed by a read directly to a producer already parked in
-    /// <c>WriteAsync</c>, so while ANY external producer (or fired delayed job) is waiting for
-    /// room, <see cref="PumpOverflow"/>'s <c>TryWrite</c> finds the queue full every single time:
-    /// under sustained external load the overflow never drained at all. Follow-up work — a child
-    /// flow's start, a parent's wake-up — starved behind an endless supply of NEW external work,
-    /// the overflow filled, and every job that published a follow-up then failed at the bound and
-    /// was eventually dropped. Follow-ups continue work the queue already admitted, so the worker
-    /// that just finished a job runs them before it takes anything new; external producers stay
-    /// parked meanwhile, which is the backpressure the capacity exists to apply.
+    /// Completes with <c>true</c> once a job waits for a worker, and with <c>false</c> when the drained queue is
+    /// complete. What the overflow holds counts: it can be all there is while the job that would move it into
+    /// the queue at its end only waits.
+    /// </summary>
+    internal ValueTask<bool> WaitForJobAsync()
+        => OverflowDepth > 0 ? new ValueTask<bool>(true) : _queue.Reader.WaitToReadAsync();
+
+    /// <summary>
+    /// Takes the next job for the caller, which has a place to run it, and counts it as started
+    /// (<see cref="ExecutingJobs"/>). <c>false</c> when there is none.
     /// <para>
-    /// Under the pump gate: an unguarded dequeue between a pumper's peek and its dequeue would run
-    /// one job twice and drop the next. The job is counted as started under the same gate, and
-    /// none is handed out once a simulated restart has closed starts (<see cref="StopStartingJobs"/>).
+    /// Follow-ups held in the overflow go first, as many as there are when their turn comes, then one job from
+    /// the queue. Room in the queue does not reach them: a read hands it to an external producer, for as long
+    /// as one waits. Nor may a chain of follow-ups, each publishing the next, keep the queued jobs waiting.
+    /// </para>
+    /// <para>
+    /// Until then a job stays where it is, so what has not started can be taken out again
+    /// (<see cref="TakeUnstartedJobs"/>). Under the pump gate, for the reason <see cref="PumpOverflow"/> has, and
+    /// so that no job starts once starts are closed.
     /// </para>
     /// </summary>
+    internal bool TryStartNext(out QueuedJob queued)
+    {
+        lock (_overflowPumpGate)
+        {
+            if (_startsClosed)
+            {
+                HoldBackWhatIsLeft();
+                queued = default;
+                return false;
+            }
+
+            if (_queueRead)
+            {
+                _queueRead = false;
+                _followUpsFirst = OverflowDepth;
+            }
+
+            if (_followUpsFirst > 0 && TryTakeOverflow(out queued))
+            {
+                _followUpsFirst--;
+                return true;
+            }
+
+            _followUpsFirst = 0;
+            if (_queue.Reader.TryRead(out queued))
+            {
+                _queueRead = true;
+                OnJobStarted();
+                return true;
+            }
+
+            return TryTakeOverflow(out queued);
+        }
+    }
+
+    /// <summary>Takes the oldest follow-up out of the overflow and counts it as started.</summary>
     internal bool TryTakeOverflow(out QueuedJob queued)
     {
         lock (_overflowPumpGate)
@@ -156,40 +216,32 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     }
 
     /// <summary>
-    /// Starts a job a worker just read from the queue — counted in <see cref="ExecutingJobs"/> —
-    /// unless a simulated restart has closed starts (<see cref="StopStartingJobs"/>): the job is
-    /// then held back, still outstanding, for <see cref="TakeUnstartedJobs"/> to carry over. Under
-    /// the pump gate, so a read racing the restart's take either started before the starts closed
-    /// (and the restart's quiescence check counts it) or is held back — never started behind it.
+    /// Sets aside what is queued, still outstanding, for <see cref="TakeUnstartedJobs"/>. Left where it is, it
+    /// would call for a worker again and again. Caller holds the pump gate.
     /// </summary>
-    internal bool TryStartJob(QueuedJob queued)
+    private void HoldBackWhatIsLeft()
     {
-        lock (_overflowPumpGate)
-        {
-            if (_startsClosed)
-            {
-                (_heldBack ??= []).Add(queued);
-                return false;
-            }
+        while (_queue.Reader.TryRead(out var queued))
+            (_heldBack ??= []).Add(queued);
 
-            OnJobStarted();
-            return true;
+        while (_overflow.TryDequeue(out var followUp))
+        {
+            Interlocked.Decrement(ref _overflowDepth);
+            (_heldBack ??= []).Add(followUp);
         }
     }
 
     /// <summary>
-    /// AsyncResponse.Testing only: set once a simulated restart has stopped this incarnation. From
-    /// then on no worker starts another job — not one read from the queue (held back instead, see
-    /// <see cref="TryStartJob"/>), not one from the overflow — until the restart's final
-    /// <see cref="TakeUnstartedJobs"/> reopens starts. Without it a worker freed after the stop (a
-    /// lingering execution ending, a park ended by a background reply) read a job beside the
-    /// restart's take and ran it in the dying incarnation, against a provider disposed a moment
-    /// later — failing on every attempt and dropped, never carried over. Under the pump gate.
+    /// Set once this transport starts no more jobs: by the host when its stop may wait no longer
+    /// (<see cref="GiveUpUnstartedJobs"/>), and by AsyncResponse.Testing when a simulated restart has stopped
+    /// this incarnation, until its final <see cref="TakeUnstartedJobs"/>. A worker that becomes free after that
+    /// would run a job beside the restart's take, against services that are disposed a moment later. Under the
+    /// pump gate.
     /// </summary>
     private bool _startsClosed;
     private List<QueuedJob>? _heldBack;
 
-    /// <summary>Jobs a worker read after a simulated restart closed starts (test inspection).</summary>
+    /// <summary>Jobs that called for a worker after starts were closed (test inspection).</summary>
     internal int HeldBackJobs
     {
         get { lock (_overflowPumpGate) return _heldBack?.Count ?? 0; }
@@ -211,8 +263,8 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     /// whose stop models a crash. A job whose retry backoff the stop interrupts is then dropped —
     /// its crashed attempt dies with the incarnation — instead of retrying during the drain, as a
     /// production host stop lets a job with attempts left do. Retried there, the flow's next steps
-    /// ran in the dying incarnation, inside the restart, and a crash-then-restart test could no
-    /// longer assert that nothing ran before its explicit resume.
+    /// would run in the dying incarnation, inside the restart, and a crash-then-restart test could
+    /// not assert that nothing runs before its explicit resume.
     /// </summary>
     internal bool DropsInterruptedBackoffs => _dropInterruptedBackoffs;
 
@@ -222,23 +274,24 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     internal void DropInterruptedBackoffs() => _dropInterruptedBackoffs = true;
 
     /// <summary>
-    /// Admits a follow-up job to the overflow if it is under its capacity. The depth is reserved
-    /// with a compare-and-swap BEFORE the enqueue, so concurrent in-job publishers (several
-    /// workers) cannot overshoot the bound between a check and an add.
+    /// Admits a follow-up job to the overflow if it is under its capacity. Never once the writer has completed:
+    /// nobody reads the overflow any more, so the job would be reported published and never run. Under the pump
+    /// gate, so that what the end of a stop gives up (<see cref="GiveUpUnstartedJobs"/>) includes it, or it is
+    /// refused.
     /// </summary>
     private bool TryEnqueueOverflow(QueuedJob queued)
     {
-        while (true)
+        lock (_overflowPumpGate)
         {
-            var depth = Volatile.Read(ref _overflowDepth);
-            if (depth >= Options.InJobOverflowCapacity)
+            if (_writerCompleted || OverflowDepth >= Options.InJobOverflowCapacity)
                 return false;
 
-            if (Interlocked.CompareExchange(ref _overflowDepth, depth + 1, depth) == depth)
-            {
-                _overflow.Enqueue(queued);
-                return true;
-            }
+            Interlocked.Increment(ref _overflowDepth);
+            _overflow.Enqueue(queued);
+
+            // The publisher need not be a running job, whose end would pump (see Readmit).
+            PumpOverflow();
+            return true;
         }
     }
 
@@ -321,15 +374,15 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     }
 
     /// <summary>
-    /// AsyncResponse.Testing only: the operation that virtual timers created on the ambient flow
-    /// are attributed to — a pending harness publish, which drives the clock to the timers it armed
+    /// AsyncResponse.Testing only: the operation that virtual timers created on the ambient flow are
+    /// attributed to — a pending harness publish, which drives the clock to the timers it armed
     /// itself (its callbacks' retry backoffs). Always <c>null</c> in production. Kept here rather
     /// than in the testing kit because this transport is what must clear it: every job captures its
-    /// enqueuer's ExecutionContext, so a job a recovery callback enqueued inside the publish — a
-    /// flow run, a delayed job — inherited the attribution, and the publish drove the clock to that
-    /// job's lease renewals, step timeouts or due time, firing every unrelated timer in between.
-    /// Cleared when a job starts (<see cref="InJobScope.MarkActive"/>) and suspended while a delayed
-    /// job's due-time timer is armed.
+    /// enqueuer's ExecutionContext, so a job a recovery callback enqueues inside the publish — a
+    /// flow run, a delayed job — would inherit the attribution, and the publish would drive the
+    /// clock to that job's lease renewals, step timeouts or due time, firing every unrelated timer
+    /// in between. Cleared when a job starts (<see cref="InJobScope.MarkActive"/>) and suspended
+    /// while a delayed job's due-time timer is armed.
     /// </summary>
     internal static class TimerAttribution
     {
@@ -351,9 +404,15 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     private int _drainBackingOff;
 
     /// <summary>
-    /// Jobs a worker has taken and not yet finished — running, parked on an engine wait, or
-    /// sleeping in the retry backoff; the rest of <see cref="OutstandingJobs"/> is still waiting
-    /// for a worker. Test-harness quiescence probe: a job that never started runs no user code.
+    /// AsyncResponse.Testing only: the slots of the jobs that have started, once somebody asks for them
+    /// (<see cref="WatchPlaces"/>). Under the pump gate.
+    /// </summary>
+    private HashSet<DeliverySlot>? _watched;
+
+    /// <summary>
+    /// Jobs a worker has taken and not yet finished — running, waiting with or without a place, or
+    /// sleeping in the retry backoff; the rest of <see cref="OutstandingJobs"/> has not started.
+    /// Test-harness quiescence probe: a job that never started runs no user code.
     /// </summary>
     internal int ExecutingJobs => Volatile.Read(ref _executing);
 
@@ -371,9 +430,18 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     /// </summary>
     internal int DrainBackingOffJobs => Volatile.Read(ref _drainBackingOff);
 
-    internal void OnJobStarted() => Interlocked.Increment(ref _executing);
+    /// <summary>A job has started in the place of the caller's flow. Under the pump gate.</summary>
+    private void OnJobStarted()
+    {
+        Interlocked.Increment(ref _executing);
+        Watch(DeliverySlot.Current);
+    }
 
-    internal void OnJobStopped() => Interlocked.Decrement(ref _executing);
+    internal void OnJobStopped()
+    {
+        Interlocked.Decrement(ref _executing);
+        Unwatch(DeliverySlot.Current);
+    }
 
     internal void OnBackoffStarted(bool duringDrain)
     {
@@ -387,6 +455,92 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         if (duringDrain)
             Interlocked.Decrement(ref _drainBackingOff);
         Interlocked.Decrement(ref _backingOff);
+    }
+
+    /// <summary>AsyncResponse.Testing only: makes <see cref="CountPlaces"/> work. Called before the workers start.</summary>
+    internal void WatchPlaces()
+    {
+        lock (_overflowPumpGate)
+            _watched ??= [];
+    }
+
+    internal void Watch(DeliverySlot? slot)
+    {
+        if (_watched is null || slot is null)
+            return;
+
+        slot.BeforeGoingOn = () => StayBehindAsync(slot);
+        lock (_overflowPumpGate)
+            _watched.Add(slot);
+    }
+
+    /// <summary>Never completes; set once this incarnation has been given up (<see cref="LeaveWaitingRunsBehind"/>).</summary>
+    private volatile TaskCompletionSource? _leftBehind;
+
+    /// <summary>
+    /// AsyncResponse.Testing only: a simulated restart gives this incarnation up. A run that only waits by then (for
+    /// an answer, a timer, a worker) does not go on here any more, whatever becomes free: in a crashed process it
+    /// would not either. Its lease is broken, but it learns that at the next renewal, and flow code that goes on
+    /// before would run the next step beside the new incarnation.
+    /// </summary>
+    internal void LeaveWaitingRunsBehind() => _leftBehind ??= new TaskCompletionSource();
+
+    private Task StayBehindAsync(DeliverySlot slot)
+    {
+        // A wake-up that has not begun with its run is let go: it fails against the disposed provider, and gives the
+        // lease back that it may have taken. Held here, it would keep that from the new incarnation.
+        if (_leftBehind is not { } never || !slot.ExecutesRun)
+            return Task.CompletedTask;
+
+        slot.Leave(); // for what still has to fail like that
+        return never.Task;
+    }
+
+    internal void Unwatch(DeliverySlot? slot)
+    {
+        if (_watched is null || slot is null)
+            return;
+
+        lock (_overflowPumpGate)
+            _watched.Remove(slot);
+    }
+
+    /// <summary>AsyncResponse.Testing only: what the jobs that have started do about their places (see <see cref="Places"/>).</summary>
+    internal Places CountPlaces()
+    {
+        lock (_overflowPumpGate)
+        {
+            var paused = 0;
+            var kept = 0;
+            var wanted = 0;
+            foreach (var slot in _watched ?? [])
+            {
+                switch (slot.State)
+                {
+                    // Also when the job sleeps in its backoff by now: whoever comes back gets such a place.
+                    case DeliverySlotState.Idle:
+                        kept++;
+                        break;
+                    case DeliverySlotState.Running when slot.Pauses:
+                        paused++;
+                        break;
+                    case DeliverySlotState.Entering or DeliverySlotState.Returning:
+                        wanted++;
+                        break;
+                }
+            }
+
+            return new Places(paused, kept, wanted);
+        }
+    }
+
+    /// <param name="Paused">How many are held until the clock moves: by a job in its retry backoff, or by a timer inside the trigger of a step.</param>
+    /// <param name="KeptByWaits">How many are held by a flow that only waits, past <see cref="InMemoryWorkerTransportOptions.MaxWaitingJobs"/>.</param>
+    /// <param name="Wanted">How many started jobs want one: their wait is over, and their code goes on in a place only.</param>
+    internal readonly record struct Places(int Paused, int KeptByWaits, int Wanted)
+    {
+        /// <summary>How many workers become free only when the clock moves or a reply comes.</summary>
+        public int HeldByWaits => Paused + KeptByWaits;
     }
 
     /// <summary>
@@ -431,13 +585,13 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     /// AsyncResponse.Testing only. From this call on, the shutdown drain RETAINS delayed jobs in
     /// the returned list instead of dropping them, and a delayed publish that arrives while the
     /// transport is draining (a flow suspending mid-drain) is retained instead of rejected —
-    /// modeling the broker that keeps scheduled messages across a redeploy. A snapshot taken
-    /// before the stop cannot do this: it misses both the drain-time publishes and any job armed
-    /// between the snapshot and the drain. Read the list only after the stop has completed. Each
-    /// entry keeps the <see cref="ExecutionContext"/> its publisher captured, so a retained job
-    /// still runs under the ambient state it was scheduled under after the restart re-schedules
-    /// it — like a job that never started (<see cref="TakeUnstartedJobs"/>), and unlike an
-    /// envelope alone, which re-scheduling captured under the restart caller's context instead.
+    /// modeling the broker that keeps scheduled messages across a redeploy. A snapshot taken before
+    /// the stop cannot do this: it misses both the drain-time publishes and any job armed between
+    /// the snapshot and the drain. Read the list only after the stop has completed. Each entry
+    /// keeps the <see cref="ExecutionContext"/> its publisher captured, so a retained job still
+    /// runs under the ambient state it was scheduled under after the restart re-schedules it, like
+    /// a job that never started (<see cref="TakeUnstartedJobs"/>). An envelope alone would be
+    /// re-scheduled under the restart caller's context.
     /// </summary>
     internal List<QueuedJob> BeginRetainingDelayedJobs()
     {
@@ -467,16 +621,15 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     }
 
     /// <summary>
-    /// AsyncResponse.Testing only: schedules a delayed job the previous incarnation's "broker"
-    /// retained across a simulated restart. It takes a delayed slot when one is free and is
-    /// scheduled WITHOUT one otherwise — never waits for one. The drain frees every slot before it
-    /// retains, so a flow suspending mid-drain is retained on top of the jobs that already held
-    /// them and the retained set can exceed <see cref="InMemoryWorkerTransportOptions.DelayedJobCapacity"/>;
-    /// waiting for a slot here meant waiting for a timer to fire on a virtual clock that cannot
-    /// move while the test is inside the restart — a hang with no guard. A broker keeps every
-    /// scheduled message regardless of a consumer's in-process bound, which is what this models.
-    /// The job keeps the <see cref="ExecutionContext"/> its publisher captured
-    /// (<see cref="BeginRetainingDelayedJobs"/>).
+    /// AsyncResponse.Testing only: schedules a delayed job the previous incarnation's "broker" retained
+    /// across a simulated restart. It takes a delayed slot when one is free and is scheduled WITHOUT one
+    /// otherwise — never waits for one. The drain frees every slot before it retains, so a flow suspending
+    /// mid-drain is retained on top of the jobs that already held them and the retained set can exceed
+    /// <see cref="InMemoryWorkerTransportOptions.DelayedJobCapacity"/>. Waiting for a slot here would mean
+    /// waiting for a timer to fire on a virtual clock that cannot move while the test is inside the restart
+    /// — a hang with no guard. A broker keeps every scheduled message regardless of a consumer's in-process
+    /// bound, which is what this models. The job keeps the <see cref="ExecutionContext"/> its publisher
+    /// captured (<see cref="BeginRetainingDelayedJobs"/>).
     /// </summary>
     internal void ScheduleRetained(QueuedJob queued, TimeSpan delay)
     {
@@ -488,9 +641,9 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     }
 
     /// <summary>
-    /// AsyncResponse.Testing only: takes every job still waiting for a worker — held back by a
-    /// worker after starts closed, queued, or held in the overflow — out of this transport, for a
-    /// simulated restart to carry over (a stop cut short behind a park leaves them there). None of
+    /// Takes every job still waiting for a worker — held back after starts closed, queued, or held in
+    /// the overflow — out of this transport: to drop them (<see cref="GiveUpUnstartedJobs"/>), or for a
+    /// simulated restart of AsyncResponse.Testing to carry over (a stop cut short leaves them there). None of
     /// them ever started, so re-admitting them into the next incarnation cannot run anything twice;
     /// taking them OUT keeps a worker of this incarnation that frees up later (an abandoned park
     /// ending) from running them as well. Each is finished here, so the outstanding count — and the
@@ -498,7 +651,7 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     /// <see cref="ExecutionContext"/>, so a carried-over job still sees the ambient state it was
     /// published under. Starts stay closed (<see cref="StopStartingJobs"/>) unless
     /// <paramref name="reopen"/> — the restart's final take, once the provider is gone: whatever a
-    /// zombie publishes after that runs here as before and fails loudly against the disposed
+    /// zombie publishes after that runs here as usual and fails loudly against the disposed
     /// provider, instead of waiting unseen for a take that never comes.
     /// </summary>
     internal QueuedJob[] TakeUnstartedJobs(bool reopen = false)
@@ -534,6 +687,32 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         foreach (var _ in taken)
             OnJobFinished();
         return [.. taken];
+    }
+
+    /// <summary>
+    /// AsyncResponse.Testing only: the harness ends the stop of an incarnation itself, as soon as only waits are
+    /// left, and what has not started by then is its own to carry over.
+    /// </summary>
+    internal bool StopIsSimulated { get; set; }
+
+    /// <summary>
+    /// The host's stop may wait no longer: whatever has not started never will. It is taken out, so that no
+    /// worker that becomes free now starts it while the services it needs are being disposed, and nothing more
+    /// is accepted. <c>null</c> when the stop is a simulated one (<see cref="StopIsSimulated"/>).
+    /// </summary>
+    /// <returns>How many jobs were queued, how many follow-ups were held back in the overflow, and how many jobs have not ended.</returns>
+    internal (int Queued, int HeldBack, int Running)? GiveUpUnstartedJobs()
+    {
+        if (StopIsSimulated)
+            return null;
+
+        lock (_overflowPumpGate)
+        {
+            // First, so that a publisher that waits for room is told that its job was not accepted.
+            CompleteWriter();
+            var heldBack = OverflowDepth;
+            return (TakeUnstartedJobs().Length - heldBack, heldBack, ExecutingJobs);
+        }
     }
 
     /// <summary>
@@ -611,9 +790,9 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
             if (retention is not null)
                 continue;
 
-            // SafeLog: this runs inside the host's stop cancellation, and a throwing logging
-            // provider aborted the loop before the writer below was completed — the workers then
-            // parked in their reads until the host's stop budget ran out.
+            // SafeLog: this runs inside the host's stop cancellation, and a logging provider that
+            // throws would abort the loop before the writer below is completed — the workers would
+            // then park in their reads until the host's stop budget runs out.
             var logger = DrainLogger;
             SafeLog.Try(() => logger?.LogWarning(
                 "Dropping delayed in-memory worker job {Target}.{Method} due at {NotBeforeUtc} at shutdown; in-memory delayed jobs do not survive the process. A durable flow waiting on this wake-up must be resumed explicitly after restart.",
@@ -683,7 +862,7 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
             else if (InJobScope.Predicate is { } predicate)
                 await WriteFromPredicateAsync(queued, predicate, cancellationToken).ConfigureAwait(false);
             else
-                await _queue.Writer.WriteAsync(queued, cancellationToken).ConfigureAwait(false);
+                await WriteWhenThereIsRoomAsync(queued, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -697,24 +876,84 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         }
     }
 
+    private readonly TaskCompletionSource _workersStarting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>The host starts the workers now.</summary>
+    internal void OnWorkersStarting() => _workersStarting.TrySetResult();
+
+    /// <summary>
+    /// How long a publisher waits for room while the workers have not started. A host starts its services one
+    /// after the other: a publisher that goes on beside that start has its room as soon as the workers run, but
+    /// one that the start itself waits for would wait for ever, and the host with it.
+    /// </summary>
+    internal static readonly TimeSpan WorkerStartLimit = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The clock of <see cref="WorkerStartLimit"/>, which only its tests replace. Real time and not the clock of
+    /// the transport: a virtual one stands still while the host starts.
+    /// </summary>
+    internal TimeProvider WorkerStartClock { get; set; } = TimeProvider.System;
+
+    private ValueTask WriteWhenThereIsRoomAsync(QueuedJob queued, CancellationToken cancellationToken)
+        => _workersStarting.Task.IsCompleted
+            ? _queue.Writer.WriteAsync(queued, cancellationToken)
+            : new ValueTask(WriteBeforeTheWorkersStartAsync(queued, cancellationToken));
+
+    private Task WriteBeforeTheWorkersStartAsync(QueuedJob queued, CancellationToken cancellationToken)
+        => WaitForRoomOrWorkersAsync(
+            token => _queue.Writer.WriteAsync(queued, token).AsTask(),
+            queued.Job,
+            $"{nameof(InMemoryWorkerTransportOptions.QueueCapacity)} = {Options.QueueCapacity}",
+            cancellationToken);
+
+    /// <summary>The same for a place among the delayed jobs.</summary>
+    private Task WaitForDelayedSlotAsync(WorkerJobEnvelope job, CancellationToken cancellationToken)
+        => _workersStarting.Task.IsCompleted
+            ? _delayedSlots.WaitAsync(cancellationToken)
+            : WaitForRoomOrWorkersAsync(
+                _delayedSlots.WaitAsync,
+                job,
+                $"{nameof(InMemoryWorkerTransportOptions.DelayedJobCapacity)} = {Options.DelayedJobCapacity}",
+                cancellationToken);
+
+    private async Task WaitForRoomOrWorkersAsync(Func<CancellationToken, Task> room, WorkerJobEnvelope job, string limit, CancellationToken cancellationToken)
+    {
+        using var refusal = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var waiting = room(refusal.Token);
+        try
+        {
+            // Only until the workers start. From then on they make the room, however long their jobs take.
+            await Task.WhenAny(waiting, _workersStarting.Task).WaitAsync(WorkerStartLimit, WorkerStartClock).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            if (!_workersStarting.Task.IsCompleted)
+                await refusal.CancelAsync().ConfigureAwait(false);
+        }
+
+        try
+        {
+            await waiting.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(
+                $"The in-memory worker transport has no room for another job ({job.Call.ServiceInterfaceFullName}.{job.Call.MethodName}; {nameof(InMemoryWorkerTransportOptions)}.{limit}), " +
+                $"and its workers have not started within {WorkerStartLimit.TotalSeconds:0.#} seconds. They start with the host's hosted services, in the order of their registration, " +
+                "so a hosted service whose StartAsync waits here keeps them, and the host, from starting. " +
+                "Register that service after AddAsyncResponse(), publish once the host has started, or raise the capacity.");
+        }
+    }
+
     /// <summary>Takes follow-up work in without waiting: into the queue, into the overflow, or not at all.</summary>
     private void AdmitFollowUp(QueuedJob queued)
     {
-        if (_queue.Writer.TryWrite(queued))
+        if (_queue.Writer.TryWrite(queued) || TryEnqueueOverflow(queued))
             return;
 
-        // Never into the overflow once the writer has completed: the workers have left
-        // their read loops and nothing would run it. A running job keeps the writer open
-        // (it is outstanding), so only code that OUTLIVED its job gets here — a
-        // fire-and-forget task inherits the flag with the job's execution context — and
-        // it gets what any other publisher after the drain gets.
-        if (!_writerCompleted && TryEnqueueOverflow(queued))
-        {
-            // The publisher need not be a running job, whose end would pump (see Readmit).
-            PumpOverflow();
-            return;
-        }
-
+        // A running job keeps the writer open, so past this only code that OUTLIVED its job gets here (a
+        // fire-and-forget task inherits the flag with the job's execution context), or a job that outlived the
+        // host's stop. It gets what any other publisher gets then.
         var call = queued.Job.Call;
         if (_writerCompleted)
         {
@@ -742,7 +981,7 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     private async Task WriteFromPredicateAsync(QueuedJob queued, IPredicateFlow predicate, CancellationToken cancellationToken)
     {
         if (!_queue.Writer.TryWrite(queued)
-            && !await WaitUnlessAWorkerWaitsAsync(token => _queue.Writer.WriteAsync(queued, token).AsTask(), predicate, cancellationToken).ConfigureAwait(false))
+            && !await WaitUnlessAWorkerWaitsAsync(token => WriteWhenThereIsRoomAsync(queued, token).AsTask(), predicate, cancellationToken).ConfigureAwait(false))
         {
             AdmitFollowUp(queued);
         }
@@ -826,10 +1065,10 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         // when a worker waits for that, as an immediate publish's does (see above).
         if (InJobScope.Predicate is not { } predicate)
         {
-            await _delayedSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await WaitForDelayedSlotAsync(job, cancellationToken).ConfigureAwait(false);
         }
         else if (!_delayedSlots.Wait(0)
-            && !await WaitUnlessAWorkerWaitsAsync(_delayedSlots.WaitAsync, predicate, cancellationToken).ConfigureAwait(false))
+            && !await WaitUnlessAWorkerWaitsAsync(token => WaitForDelayedSlotAsync(job, token), predicate, cancellationToken).ConfigureAwait(false))
         {
             throw DelayedRejection(job);
         }
@@ -880,14 +1119,14 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
                 if (InJobScope.IsActive)
                 {
                     // Published by a job the drain is running — a durable flow suspending on a
-                    // timer. A throw here failed that job: its park became a failed attempt, the
-                    // drain's retry ladder replayed the flow up to MaxDeliveryAttempts times (each
-                    // failing the same way, re-running whatever followed its last checkpoint) and
-                    // then dropped it with an Error. The wake-up is dropped exactly as if it had
-                    // been armed a moment before the drain began, and the park it belongs to
-                    // commits: the flow is left sleeping, to be resumed explicitly after restart.
-                    // SafeLog: this arm returns, so a logging provider that throws must not turn
-                    // it back into a failure.
+                    // timer. A throw here would fail that job: its park would become a failed
+                    // attempt, the drain's retry ladder would replay the flow up to
+                    // MaxDeliveryAttempts times (each failing the same way, re-running whatever
+                    // follows its last checkpoint) and then drop it with an Error. The wake-up is
+                    // dropped exactly as if it had been armed a moment before the drain began, and
+                    // the park it belongs to commits: the flow is left sleeping, to be resumed
+                    // explicitly after restart. SafeLog: this arm returns, so a logging provider
+                    // that throws must not turn it back into a failure.
                     SafeLog.Try((Logger: DrainLogger, job.Call), static state => state.Logger?.LogWarning(
                         "Dropping delayed in-memory worker job {Target}.{Method} published by a job during the shutdown drain; in-memory delayed jobs do not survive the process. A durable flow waiting on this wake-up must be resumed explicitly after restart.",
                         state.Call.ServiceInterfaceFullName, state.Call.MethodName));
@@ -914,10 +1153,10 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
             catch
             {
                 // Not armed, so nothing will ever fire — or drain — this job: hand the reserved
-                // slot back before the publish fails. Without this every failed arming (a time
-                // provider already disposed by a finished test fixture, a provider that rejects
-                // the delay) burned one of DelayedJobCapacity for the life of the transport, and
-                // once they were gone every delayed publish was rejected or blocked forever.
+                // slot back before the publish fails. Kept, every failed arming (a time provider
+                // already disposed by a finished test fixture, a provider that rejects the delay)
+                // would burn one of DelayedJobCapacity for the life of the transport, and once they
+                // are gone every delayed publish would be rejected or block forever.
                 delayed.ReleaseSlot();
                 throw;
             }
@@ -938,10 +1177,10 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
             if (!_delayedJobs.Remove(delayed, out timer))
                 return; // The shutdown drain already claimed (and dropped) it.
 
-            // Count as outstanding INSIDE the gate, atomically with the removal: incremented
-            // after the lock released, a drain snapshotting in that window saw neither the
-            // timer-map entry nor the count — it neither retained nor waited for this job and
-            // completed the writer underneath the write below.
+            // Count as outstanding INSIDE the gate, atomically with the removal. Incremented after
+            // the lock is released, the job could be missed by a drain that snapshots in between:
+            // it would see neither the timer-map entry nor the count, neither retain nor wait for
+            // this job, and complete the writer underneath the write below.
             Interlocked.Increment(ref _outstanding);
         }
 
@@ -984,11 +1223,11 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
     // re-materialized from the publisher's wire JSON — the same representation a broker delivery
     // carries, [JsonIgnore] argument state excluded, post-publish mutations invisible, and a
     // non-serializable argument failing HERE, at the publish, exactly where every broker transport
-    // fails it. Handing the caller's live envelope through (the old path) let tests and single-node
-    // deployments run on state no broker-backed transport can deliver. The publish serializes with
-    // the transports' wire options and re-binds with the broker ingress's case-insensitive options.
-    // The enqueuer's captured ExecutionContext still flows: ambient AsyncLocal state is this
-    // transport's documented in-process feature, not envelope state.
+    // fails it. The caller's live envelope would let tests and single-node deployments run on state
+    // no broker-backed transport can deliver. The publish serializes with the transports' wire
+    // options and re-binds with the broker ingress's case-insensitive options. The enqueuer's
+    // captured ExecutionContext still flows: ambient AsyncLocal state is this transport's
+    // documented in-process feature, not envelope state.
     private static WorkerJobEnvelope MaterializeFromWire(WorkerJobEnvelope job)
         => AsyncResponseJson.DeserializeCaseInsensitive<WorkerJobEnvelope>(AsyncResponseJson.SerializeToUtf8Bytes(job))!;
 
@@ -1020,13 +1259,27 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
 public sealed class InMemoryWorkerTransportOptions
 {
     /// <summary>
-    /// Maximum queued jobs before publishers asynchronously wait. Default: 1024. Delayed jobs
-    /// are bounded separately by <see cref="DelayedJobCapacity"/>.
+    /// Maximum queued jobs before publishers asynchronously wait: until a worker makes room, or for 30
+    /// seconds at most while the host has not started the workers yet, and then the publish throws
+    /// <see cref="InvalidOperationException"/>. Default: 1024. Delayed jobs are bounded separately by
+    /// <see cref="DelayedJobCapacity"/>.
     /// </summary>
     public int QueueCapacity { get; set; } = 1024;
 
-    /// <summary>Number of jobs that may execute concurrently. Default: 1.</summary>
+    /// <summary>
+    /// Number of jobs that may execute concurrently. A durable flow that only waits (see
+    /// <see cref="MaxWaitingJobs"/>) does not count. Default: 1.
+    /// </summary>
     public int WorkerCount { get; set; } = 1;
+
+    /// <summary>
+    /// Durable flows that may wait in process (for the answer to an awaited step, for a timer, for the
+    /// lease of their run) without keeping a worker from its next job. Such a flow takes a worker again
+    /// before its own code goes on, ahead of jobs that have not started. Past the limit the next waiting
+    /// flow keeps its worker until one of the others goes on, and jobs queue up behind it: that is logged
+    /// as a warning. <c>0</c>: every wait keeps its worker. Default: 256.
+    /// </summary>
+    public int MaxWaitingJobs { get; set; } = 256;
 
     /// <summary>
     /// Maximum number of follow-up jobs — publishes made from <em>inside</em> a running job, such
@@ -1090,6 +1343,8 @@ public sealed class InMemoryWorkerTransportOptions
             throw new InvalidOperationException($"{nameof(QueueCapacity)} must be positive.");
         if (WorkerCount <= 0)
             throw new InvalidOperationException($"{nameof(WorkerCount)} must be positive.");
+        if (MaxWaitingJobs < 0)
+            throw new InvalidOperationException($"{nameof(MaxWaitingJobs)} must be zero (every waiting flow keeps its worker) or positive.");
         if (InJobOverflowCapacity < 0)
             throw new InvalidOperationException($"{nameof(InJobOverflowCapacity)} must be zero (no overflow: a follow-up publish that finds the queue full is rejected) or positive.");
         if (DelayedJobCapacity <= 0)
@@ -1111,20 +1366,20 @@ public sealed class InMemoryWorkerTransportOptions
 }
 
 /// <summary>
-/// Background consumer for <see cref="InMemoryWorkerTransport"/>: drains the queue and executes
-/// each job via <see cref="WorkerJobExecutor"/>, under the enqueuer's captured
-/// <see cref="ExecutionContext"/> so ambient context flows in-process. Failures are logged and
-/// never break the loop.
+/// Background consumer for <see cref="InMemoryWorkerTransport"/>: takes a job from the queue whenever one of
+/// its places (<see cref="InMemoryWorkerTransport.Slots"/>) is free and executes it via
+/// <see cref="WorkerJobExecutor"/>, under the enqueuer's captured <see cref="ExecutionContext"/> so ambient
+/// context flows in-process. Failures are logged and never break the loop.
 /// <para>
-/// Deliberately a plain <see cref="IHostedService"/>, not a <see cref="BackgroundService"/>:
-/// since Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c>
-/// queues <c>ExecuteAsync</c> to the thread pool and DISCARDS the queued work when the stopping
-/// token fires before the pool runs it. The shutdown-drain hook is installed inside the
-/// execution loop, so a fast start→stop under thread-pool pressure never installed it — pending
-/// delayed jobs were neither dropped loudly nor retained (the test harness's simulated restart
-/// lost retained wake-ups exactly this way), and accepted queued jobs sat unread forever. The
-/// worker loops and the drain hook are part of this host's STARTED contract, so they come up
-/// synchronously inside <see cref="StartAsync"/>, before it returns.
+/// Deliberately a plain <see cref="IHostedService"/>, not a <see cref="BackgroundService"/>: since
+/// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> queues
+/// <c>ExecuteAsync</c> to the thread pool and DISCARDS the queued work when the stopping token
+/// fires before the pool runs it. The shutdown-drain hook is installed inside the execution loop,
+/// so a fast start→stop under thread-pool pressure would never install it: pending delayed jobs
+/// would be neither dropped loudly nor retained (the test harness's simulated restart would lose
+/// the wake-ups it has to keep), and accepted queued jobs would sit unread forever. The worker loop
+/// and the drain hook are part of this host's STARTED contract, so they come up synchronously
+/// inside <see cref="StartAsync"/>, before it returns.
 /// </para>
 /// </summary>
 internal sealed class InMemoryWorkerHost(
@@ -1135,10 +1390,12 @@ internal sealed class InMemoryWorkerHost(
 {
     private CancellationTokenSource? _stopping;
     private Task? _execution;
+    private bool _reported;
 
-    /// <summary>Starts the worker loops and installs the shutdown-drain hook, synchronously.</summary>
+    /// <summary>Starts the worker loop and installs the shutdown-drain hook, synchronously.</summary>
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        _transport.OnWorkersStarting();
         _stopping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _execution = RunAsync(_stopping.Token);
         return _execution.IsCompleted ? _execution : Task.CompletedTask;
@@ -1146,8 +1403,8 @@ internal sealed class InMemoryWorkerHost(
 
     /// <summary>
     /// Signals the drain (synchronously, via the stop registration) and waits for the workers to
-    /// finish what was accepted, bounded by <paramref name="cancellationToken"/> — the same
-    /// contract <c>BackgroundService.StopAsync</c> has.
+    /// finish what was accepted, flows that wait included, bounded by <paramref name="cancellationToken"/>:
+    /// the same contract <c>BackgroundService.StopAsync</c> has. What is left then is reported.
     /// </summary>
     public async Task StopAsync(CancellationToken cancellationToken)
     {
@@ -1164,7 +1421,28 @@ internal sealed class InMemoryWorkerHost(
             await using var registration = cancellationToken.Register(
                 static state => ((TaskCompletionSource)state!).TrySetResult(), cutoff);
             await Task.WhenAny(_execution, cutoff.Task).ConfigureAwait(false);
+            if (!_execution.IsCompleted)
+                GiveUpWhatIsLeft();
         }
+    }
+
+    /// <summary>
+    /// Nothing outlives the process here, and nobody else knows that these jobs were accepted: the flow starts
+    /// among them have a ledger that says Running, and nothing that would ever run them.
+    /// </summary>
+    private void GiveUpWhatIsLeft()
+    {
+        if (_transport.GiveUpUnstartedJobs() is not { } left || left is (0, 0, 0) || _reported)
+            return;
+
+        _reported = true;
+
+        for (var job = 0; job < left.Queued + left.HeldBack; job++)
+            AsyncResponseDiagnostics.RecordWorkerOutcome("dropped");
+
+        SafeLog.Try((Logger: _logger, Left: left), static state => state.Logger.LogWarning(
+            "The in-memory worker transport could not finish its work before the host's stop had to end (HostOptions.ShutdownTimeout): {Queued} job(s) queued and {HeldBack} follow-up job(s) held back behind the full queue never started and are dropped, and {Running} job(s) running or waiting end with the process. Resume the durable flows among them explicitly after the restart.",
+            state.Left.Queued, state.Left.HeldBack, state.Left.Running));
     }
 
     /// <summary>Parity with <c>BackgroundService.Dispose</c>: cancel, never dispose the source — a
@@ -1184,10 +1462,7 @@ internal sealed class InMemoryWorkerHost(
 
         try
         {
-            var workers = new Task[_transport.Options.WorkerCount];
-            for (var index = 0; index < workers.Length; index++)
-                workers[index] = RunWorkerAsync(stoppingToken);
-            await Task.WhenAll(workers).ConfigureAwait(false);
+            await RunJobsAsync(stoppingToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1195,49 +1470,35 @@ internal sealed class InMemoryWorkerHost(
         }
     }
 
-    private async Task RunWorkerAsync(CancellationToken stoppingToken)
+    private async Task RunJobsAsync(CancellationToken stoppingToken)
     {
-        // Off the caller's thread before the first read. A queue that already holds jobs (published
-        // before the host started, e.g. by an earlier hosted service's StartAsync) completes the
-        // read synchronously, so without this each backlog job's synchronous prefix — a whole
-        // CPU-bound or blocking handler — ran INSIDE StartAsync: host startup waited for the
-        // backlog, spent its startup timeout on it, and deadlocked when a handler waited on a
-        // service started later. The drain hook is already installed by RunAsync. Onto the thread
-        // pool, never the caller's SynchronizationContext (which Task.Yield posts to): a host
-        // started on a UI thread, or under any single-threaded context, ran no worker until that
-        // thread pumped — and deadlocked if it then blocked on a job's result.
+        // Off the caller's thread before the first read. A queue that already holds jobs (published before the
+        // host started, e.g. by an earlier hosted service's StartAsync) completes it synchronously, and a job's
+        // synchronous prefix would run INSIDE StartAsync: the host's start would wait for a whole CPU-bound or
+        // blocking handler, for ever if that waits for a service started later. Onto the thread pool, never the
+        // caller's SynchronizationContext (which Task.Yield posts to): that of a UI thread runs nothing while
+        // the thread blocks. The drain hook is already installed by RunAsync.
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
 
-        // Deliberately no cancellation token on the read: the loop ends when the completed queue
-        // is empty, never by abandoning accepted jobs mid-queue.
-        await foreach (var queued in _transport.Reader.ReadAllAsync().ConfigureAwait(false))
-        {
-            // Counted as started under the pump gate — or held back for a simulated restart.
-            if (!_transport.TryStartJob(queued))
-                continue;
+        // Deliberately no cancellation token: the loop ends when the completed queue is empty, never by
+        // abandoning accepted jobs mid-queue. With several workers more of these may begin than there are jobs,
+        // because each looks for its job on a thread of its own: one that finds none ends.
+        var runNext = () => RunNextJobAsync(stoppingToken);
+        while (await _transport.WaitForJobAsync().ConfigureAwait(false))
+            await _transport.Slots.RunAsync(runNext).ConfigureAwait(false);
 
-            await RunJobAsync(queued, stoppingToken).ConfigureAwait(false);
-
-            // Follow-up work first: whatever the pump could not place in the queue is run here,
-            // BEFORE the next read — the read is what hands the freed slot to a parked external
-            // producer, and it would keep doing so for as long as one is waiting (see
-            // TryTakeOverflow). Each follow-up is an outstanding job in its own right and is
-            // finished through the same path as a queued one, pump included — so whenever the
-            // queue does have room, idle workers share a large fan-out instead of this worker
-            // running all of it serially.
-            //
-            // Bounded by the overflow present when the burst starts: a follow-up's own
-            // follow-up finds the queue just as full (nothing has read it), so an unbounded burst
-            // ran a whole chain — a sequential child orchestration, a job that re-enqueues
-            // itself — before any job already waiting in the queue, for as long as the chain
-            // kept going. What the burst adds waits for the next one, one queue read later:
-            // follow-ups still beat parked producers, and queued jobs still advance.
-            for (var burst = _transport.OverflowDepth; burst > 0 && _transport.TryTakeOverflow(out var followUp); burst--)
-                await RunJobAsync(followUp, stoppingToken).ConfigureAwait(false);
-        }
+        await _transport.Slots.WhenAllEndedAsync().ConfigureAwait(false);
     }
 
-    /// <summary>Runs a job the transport already counted as started (TryStartJob / TryTakeOverflow).</summary>
+    private async Task RunNextJobAsync(CancellationToken stoppingToken)
+    {
+        // The place first, then the job: a flow that comes back from a wait may have been quicker.
+        await DeliverySlot.TakeTurnAsync().ConfigureAwait(false);
+        if (_transport.TryStartNext(out var queued))
+            await RunJobAsync(queued, stoppingToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Runs a job the transport already counted as started (<see cref="InMemoryWorkerTransport.TryStartNext"/>).</summary>
     private async Task RunJobAsync(InMemoryWorkerTransport.QueuedJob queued, CancellationToken stoppingToken)
     {
         try
@@ -1269,8 +1530,8 @@ internal sealed class InMemoryWorkerHost(
         }
         finally
         {
-            // Before OnJobFinished: this job just freed a slot, and the overflow entries are
-            // still counted in the outstanding total that gates the drain's writer completion.
+            // Before OnJobFinished: the overflow entries are still counted in the outstanding total
+            // that gates the drain's writer completion.
             _transport.OnJobStopped();
             _transport.PumpOverflow();
             _transport.OnJobFinished();
@@ -1278,18 +1539,16 @@ internal sealed class InMemoryWorkerHost(
     }
 
     /// <summary>
-    /// The transport's stand-in for broker redelivery: a failing job is retried in place with
-    /// exponential backoff up to <see cref="InMemoryWorkerTransportOptions.MaxDeliveryAttempts"/>
-    /// (0 = unlimited) — durable-flow wake-ups ride this queue and rely on redelivery for crash
-    /// and contention recovery, so dropping a job on its first failure (the old behavior) could
-    /// strand a flow that a broker-backed transport would have recovered. Retries deliberately
-    /// run during the shutdown drain too: accepted jobs were promised in-process execution, and
-    /// the retry budget is bounded when attempts are. The backoff SLEEP is not: a stop request
-    /// ends it — a bounded job then retries at once, riding the drain's capped backoff from there,
-    /// while an unlimited one (<c>0</c>) is dropped (loudly) so the jobs queued behind it still
+    /// The transport's stand-in for broker redelivery: a failing job is retried in place with exponential backoff up to
+    /// <see cref="InMemoryWorkerTransportOptions.MaxDeliveryAttempts"/> (0 = unlimited). Durable-flow wake-ups ride
+    /// this queue and rely on redelivery for crash and contention recovery, so a job dropped on its first failure could
+    /// strand a flow that a broker-backed transport would recover. Retries deliberately run during the shutdown drain
+    /// too: accepted jobs were promised in-process execution, and the retry budget is bounded when attempts are. The
+    /// backoff SLEEP is not: a stop request ends it — a bounded job then retries at once, riding the drain's capped
+    /// backoff from there, while an unlimited one (<c>0</c>) is dropped (loudly) so the jobs queued behind it still
     /// drain; a simulated restart's stop drops a bounded one too
-    /// (<see cref="InMemoryWorkerTransport.DropsInterruptedBackoffs"/>). A delivery the flow engine hands back at host stop
-    /// (<see cref="DurableFlowInterruptedException"/>) is not a failure at all and is never retried.
+    /// (<see cref="InMemoryWorkerTransport.DropsInterruptedBackoffs"/>). A delivery the flow engine hands back at host
+    /// stop (<see cref="DurableFlowInterruptedException"/>) is not a failure at all and is never retried.
     /// </summary>
     private async Task ExecuteWithRedeliveryAsync(InMemoryWorkerTransport.QueuedJob queued, CancellationToken stoppingToken)
     {
@@ -1298,20 +1557,21 @@ internal sealed class InMemoryWorkerHost(
         {
             try
             {
-                await RunAsync(queued).ConfigureAwait(false);
+                await (attempt == 1 ? RunAsync(queued) : RunAgainAsync(queued)).ConfigureAwait(false);
                 return;
             }
             catch (DurableFlowInterruptedException ex)
             {
                 // Handed back by contract — raised on ApplicationStopping, possibly before this
                 // host's own stop has begun — and a broker would redeliver it after the restart.
-                // This queue cannot: the job dies with the process. Retrying only re-ran a flow
-                // that threw the same interruption at once (and then dropped it with an Error and
-                // a `dropped` outcome — every parked flow, every deploy), so the job is abandoned
-                // here: no retry, no failure outcome, and ONE warning naming the explicit resume
-                // the lost wake-up now needs. Only this type: any other cancellation — a job's own
-                // HttpClient timeout, say — is a failure like any other, even during the drain,
-                // and rides the ladder below (no job can observe this host's stopping token).
+                // This queue cannot: the job dies with the process. A retry would only re-run a
+                // flow that throws the same interruption at once, and in the end drop it with an
+                // Error and a `dropped` outcome — every parked flow, every deploy. So the job is
+                // abandoned here: no retry, no failure outcome, and ONE warning naming the explicit
+                // resume the lost wake-up now needs. Only this type: any other cancellation — a
+                // job's own HttpClient timeout, say — is a failure like any other, even during the
+                // drain, and rides the ladder below (no job can observe this host's stopping
+                // token).
                 SafeLog.Try((Logger: _logger, Error: ex, queued.Job.Call, Attempt: attempt), static state => state.Logger.LogWarning(state.Error,
                     "In-memory worker job {Target}.{Method} was interrupted by host shutdown on attempt {Attempt} and is abandoned without a retry; in-memory jobs do not survive the process. A durable flow waiting on this job must be resumed explicitly after restart.",
                     state.Call.ServiceInterfaceFullName, state.Call.MethodName, state.Attempt));
@@ -1336,13 +1596,13 @@ internal sealed class InMemoryWorkerHost(
                 {
                     // The shutdown drain IS this token's cancellation (BeginShutdownDrain is its
                     // registration), so every drain-time failure lands here with the token already
-                    // set — and binding the sleep below to it made MaxDeliveryAttempts effectively
-                    // 1 for the whole drain: the delay threw before it began, and one failure
-                    // dropped the job with its remaining attempts unspent, stranding the durable
-                    // flow behind it exactly when lease contention peaks. Accepted jobs were
-                    // promised in-process execution, so the bounded ladder still runs; each backoff
-                    // is capped at the base delay so a failing job cannot park the worker behind
-                    // the jobs queued after it.
+                    // set. A sleep bound to it would throw before it begins, and
+                    // MaxDeliveryAttempts would be 1 for the whole drain: one failure would drop
+                    // the job with its remaining attempts unspent, stranding the durable flow
+                    // behind it exactly when lease contention peaks. Accepted jobs were promised
+                    // in-process execution, so the bounded ladder still runs; each backoff is
+                    // capped at the base delay so a failing job does not hold the worker for long
+                    // in front of the jobs queued after it.
                     var drainDelay = delay < options.RetryBaseDelay ? delay : options.RetryBaseDelay;
                     SafeLog.Try((Logger: _logger, Error: ex, queued.Job.Call, Attempt: attempt, Delay: drainDelay), static state => state.Logger.LogWarning(state.Error,
                         "In-memory worker job {Target}.{Method} failed on attempt {Attempt} during the shutdown drain; retrying in {Delay}.",
@@ -1360,19 +1620,19 @@ internal sealed class InMemoryWorkerHost(
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    // Without the token this sleep parked the (single, by default) worker for up to
-                    // RetryMaxDelay per attempt through the whole shutdown drain, and every job
-                    // queued behind the failing one was lost when the bounded stop returned.
-                    // A simulated restart's stop models a crash and drops it like an unlimited
-                    // job (DropsInterruptedBackoffs).
+                    // Without the token this sleep would park the (single, by default) worker for
+                    // up to RetryMaxDelay per attempt through the whole shutdown drain, and every
+                    // job queued behind the failing one would be lost when the bounded stop
+                    // returns. A simulated restart's stop models a crash and drops it like an
+                    // unlimited job (DropsInterruptedBackoffs).
                     if (options.MaxDeliveryAttempts > 0 && !_transport.DropsInterruptedBackoffs)
                     {
                         // Bounded attempts keep what is left of their budget, exactly as a failure
                         // one moment later — during the drain — would: the next attempt runs now,
-                        // and a failure there takes the drain's capped backoff above. Dropping here
-                        // lost the remaining attempts of a job the drain promised to run, and
-                        // stranded the durable flow behind it, for a failure that merely happened
-                        // just before the stop instead of just after it.
+                        // and a failure there takes the drain's capped backoff above. Dropped here,
+                        // a job the drain promised to run would lose its remaining attempts, and
+                        // the durable flow behind it would be stranded, for a failure that merely
+                        // happened just before the stop instead of just after it.
                         SafeLog.Try((Logger: _logger, Error: ex, queued.Job.Call, Attempt: attempt), static state => state.Logger.LogWarning(state.Error,
                             "In-memory worker job {Target}.{Method} failed on attempt {Attempt} and host shutdown interrupted its retry backoff; retrying it now, during the shutdown drain.",
                             state.Call.ServiceInterfaceFullName, state.Call.MethodName, state.Attempt));
@@ -1403,12 +1663,27 @@ internal sealed class InMemoryWorkerHost(
         _transport.OnBackoffStarted(duringDrain);
         try
         {
-            await sleep.ConfigureAwait(false);
+            // The place stays with the job, unless the attempt has ended without one (RunAgainAsync).
+            await DeliverySlot.Current!.PauseAsync(sleep).ConfigureAwait(false);
         }
         finally
         {
             _transport.OnBackoffEnded(duringDrain);
         }
+    }
+
+    /// <summary>
+    /// Runs another attempt of a job that has started. It needs a place like the first one, and that one can have
+    /// ended without: it gave up while it waited for the lease of its run, or it had lost that lease when its wait
+    /// was over (see <see cref="DeliverySlot.ReturnAsync"/>).
+    /// </summary>
+    private async Task RunAgainAsync(InMemoryWorkerTransport.QueuedJob queued)
+    {
+        var slot = DeliverySlot.Current!;
+        if (slot.State is DeliverySlotState.Without)
+            slot.Leave(); // only then does it get one again
+        await slot.ReturnAsync(CancellationToken.None).ConfigureAwait(false);
+        await RunAsync(queued).ConfigureAwait(false);
     }
 
     private static TimeSpan RetryDelay(InMemoryWorkerTransportOptions options, int attempt)
@@ -1437,15 +1712,18 @@ internal sealed class InMemoryWorkerHost(
         // The in-job marker is raised INSIDE that Run: the restore replaces ambient AsyncLocal
         // state with the enqueue-time snapshot, so a marker raised around this call would be wiped
         // before the handler ever saw it — and a publish the handler makes would take the
-        // capacity-waiting path the marker exists to avoid.
+        // capacity-waiting path the marker exists to avoid. The job's place is set there too: a job that
+        // was enqueued by another one would otherwise find the place of that one, and give it away.
         //
         // The span is detached because this context holds the enqueuer's. A job that enqueues its
         // successor would otherwise keep the span of every job before it in memory.
+        var slot = DeliverySlot.Current;
         Task? task = null;
         ExecutionContext.Run(
             queued.Context,
             _ =>
             {
+                DeliverySlot.SetCurrent(slot);
                 InMemoryWorkerTransport.InJobScope.MarkActive();
                 task = _executor.ExecuteAsync(queued.Job, detachParentSpan: true);
             },

@@ -27,8 +27,10 @@ public static class NatsAsyncResponseChannelServiceCollectionExtensions
     /// example via <c>builder.Services.AddNatsClient(...)</c> from
     /// <c>NATS.Extensions.Microsoft.DependencyInjection</c>. Reuse the application's existing
     /// connection; don't create a second one (its serializer registry does not matter: this package
-    /// writes and reads plain UTF-8 text). The recovery store requires JetStream to be enabled on the
-    /// NATS server. Nothing but the channel's waiters may listen on its response subjects, see
+    /// writes and reads plain UTF-8 text). Leave its <c>NatsOpts.Echo</c> at <c>true</c>, or the host does not
+    /// start: a process has to hear the responses it publishes itself. Set <c>NatsOpts.IgnoreAuthErrorAbort</c>, or
+    /// two refused logins in a row end the connection for good. The recovery store requires JetStream to be enabled on
+    /// the NATS server. Nothing but the channel's waiters may listen on its response subjects, see
     /// <see cref="NatsAsyncResponseChannelOptions.SubjectPrefix"/>. Publisher/subscriber resolve to one
     /// shared instance: per-interface instances would split the channel's internal state.
     /// </para>
@@ -58,7 +60,8 @@ public static class NatsAsyncResponseChannelServiceCollectionExtensions
             new NatsRawRequester(
                 provider.GetRequiredService<INatsConnection>(),
                 provider.GetService<TimeProvider>(),
-                logger: provider.GetService<ILogger<NatsResponseChannelClient>>())));
+                logger: provider.GetService<ILogger<NatsResponseChannelClient>>()),
+            provider.GetService<TimeProvider>()));
 
         // NATS response channel: publisher + subscriber + the watchdog's liveness probe, all one shared instance.
         services.TryAddSingleton<NatsAsyncResponseChannel>();

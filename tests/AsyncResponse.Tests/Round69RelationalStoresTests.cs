@@ -141,8 +141,8 @@ public sealed class Round69RelationalStoresTests
         }
 
         Assert.All(ambient, Assert.Null);
-        // Pooling is off: every operation opened a connection of its own, the create one more for its prune.
-        Assert.Equal(9, ambient.Count);
+        // Pooling is off: every operation opened a connection of its own, and the create one more for its prune and for the look at the expiry index before that.
+        Assert.Equal(10, ambient.Count);
     }
 
     /// <summary>
@@ -188,7 +188,11 @@ public sealed class Round69RelationalStoresTests
     public async Task SqlServer_EveryStatement_RunsAtReadCommitted_WhateverThePoolHandedOut()
     {
         await using var server = new TdsServer { Respond = AnswerSqlServer };
-        var store = SqlServerStore(server, options => options.PruneInterval = TimeSpan.Zero);
+        var store = SqlServerStore(server, options =>
+        {
+            options.PruneInterval = TimeSpan.Zero;
+            options.AutoCreateSchema = false; // The look at the expiry index sets the level for its session instead.
+        });
         SetField(store, "_created", true);
 
         await RunEveryOperationAsync(store);
@@ -291,7 +295,7 @@ public sealed class Round69RelationalStoresTests
     public async Task SqlServer_TextParameters_AreDeclaredTheSame_WhateverTheirLength()
     {
         await using var server = new TdsServer { Respond = AnswerSqlServer };
-        var store = SqlServerStore(server);
+        var store = SqlServerStore(server, options => options.AutoCreateSchema = false);
         SetField(store, "_created", true);
         using var declared = new DeclaredParameters($"127.0.0.1,{server.Port}");
 
@@ -326,7 +330,7 @@ public sealed class Round69RelationalStoresTests
         await store.TryCreateAsync("flow", State("flow"), Ttl);
 
         var prune = Regex.Replace(Assert.Single(server.Statements, statement => statement.Contains("DELETE FROM")).Sql, @"\s+", " ");
-        Assert.Matches(@"^DELETE FROM (?<table>\S+) WHERE ctid IN \(SELECT ctid FROM \k<table> WHERE expires_at_utc <= now\(\) LIMIT 1000\) AND expires_at_utc <= now\(\)$", prune);
+        Assert.Matches(@"^DELETE FROM (?<table>\S+) WHERE ctid IN \(SELECT ctid FROM \k<table> WHERE expires_at_utc <= now\(\) LIMIT 1000 FOR UPDATE SKIP LOCKED\) AND expires_at_utc <= now\(\)$", prune);
     }
 
     // ------------------------------------------------------- PostgreSQL: which host, which table
@@ -950,7 +954,7 @@ public sealed class Round69RelationalStoresTests
         var store = EfStore<CollatedFlowDbContext>(provider, new EFCoreDurableFlowOptions());
 
         Assert.False(await store.TryUpdateAsync("flow", State("flow", revision: 1), 0, Ttl, "owner"));
-        Assert.DoesNotContain(server.Statements, statement => statement.Contains("SELECT"));
+        Assert.DoesNotContain(server.Statements, statement => statement.Contains("SELECT TOP(1)"));
     }
 
     /// <summary>A ledger that cannot outgrow its column is no reason to refuse the mapping.</summary>
@@ -1057,10 +1061,20 @@ public sealed class Round69RelationalStoresTests
         return new SqlServerFlowStateStore(Options.Create(options));
     }
 
-    private static Task<TdsServer.Reply> AnswerSqlServer(TdsServer.Statement statement) => Task.FromResult(
-        statement.Contains("SELECT state_json, revision") || statement.Contains("SELECT TOP(1) [a].[state_json]") ? TdsServer.Reply.Rows([("state_json", TdsServer.Type.NVarCharMax), ("revision", TdsServer.Type.BigInt)])
-        : statement.Contains("SELECT lease_id, lease_expires_at_utc") ? TdsServer.Reply.Rows([("lease_id", TdsServer.Type.NVarChar), ("lease_expires_at_utc", TdsServer.Type.DateTime2)])
-        : TdsServer.Reply.Affected(1));
+    private static Task<TdsServer.Reply> AnswerSqlServer(TdsServer.Statement statement)
+    {
+        List<TdsServer.Result> results =
+        [
+            statement.Contains("SELECT state_json, revision") || statement.Contains("SELECT TOP(1) [a].[state_json]") ? new([("state_json", TdsServer.Type.NVarCharMax), ("revision", TdsServer.Type.BigInt)], [], 0)
+            : statement.Contains("SELECT lease_id, lease_expires_at_utc") ? new([("lease_id", TdsServer.Type.NVarChar), ("lease_expires_at_utc", TdsServer.Type.DateTime2)], [], 0)
+            : new([], [], 1)
+        ];
+        if (statement.Contains("@@ROWCOUNT"))
+            results.Add(new([("", TdsServer.Type.Int)], [[1]], 1));
+        if (statement.Contains("Updateability"))
+            results.Add(new([("", TdsServer.Type.Bit)], [[false]], 1));
+        return Task.FromResult(new TdsServer.Reply(TdsServer.ReplyKind.Results) { Results = results });
+    }
 
     /// <summary>EF Core's SQL Server provider with nothing behind it: what it sends is recorded and answered.</summary>
     private static ServiceProvider InterceptedSqlServer(SentCommands sent)
@@ -1112,7 +1126,7 @@ public sealed class Round69RelationalStoresTests
             .Build();
 
     /// <summary>The flow table as PostgreSQL's catalog describes it; a CREATE brings it into being.</summary>
-    private sealed class PgTable
+    internal sealed class PgTable
     {
         private const string Table = "asyncresponse_flow_state";
         private const int TextArray = 1009;
@@ -1178,8 +1192,10 @@ public sealed class Round69RelationalStoresTests
                     Exists ? [["flow_id", FlowIdType], ["state_json", StateJsonType], ["lease_id", LeaseIdType]] : []);
             }
 
-            if (statement.Contains("SELECT EXISTS"))
-                return PgServer.Reply.Rows([("exists", PgServer.Bool)], [Exists]);
+            if (statement.Contains("FROM pg_catalog.pg_index i"))
+                return PgServer.Reply.Rows([("exists", PgServer.Bool)], [HasIndex]);
+            if (statement.Contains("pg_is_in_recovery()"))
+                return PgServer.Reply.Rows([("read_only", PgServer.Bool)], [false]);
 
             if (statement.Contains("SELECT state_json::text"))
                 return PgServer.Reply.Rows([("state_json", PgServer.Text), ("revision", PgServer.Int8)]);
@@ -1329,6 +1345,13 @@ public sealed class Round69RelationalStoresTests
             nothing.Columns.Add("first", typeof(string));
             nothing.Columns.Add("second", command.CommandText.Contains("revision", StringComparison.Ordinal) ? typeof(long) : typeof(DateTime));
             return ValueTask.FromResult(InterceptionResult<DbDataReader>.SuppressWithResult(nothing.CreateDataReader()));
+        }
+
+        public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<object> result, CancellationToken cancellationToken = default)
+        {
+            Commands.Enqueue(command.CommandText);
+            return ValueTask.FromResult(InterceptionResult<object>.SuppressWithResult(0));
         }
 
         private sealed class OpenInterceptor(ConcurrentQueue<Transaction?> ambient) : DbConnectionInterceptor

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace AsyncResponse.Sample;
 
 // HTTP response DTOs for the sample's endpoints. These were anonymous types before the sample
@@ -25,8 +27,10 @@ public sealed record AttachOutcomeResult(string CorrelationId, OperationStatus S
 /// <summary>Count of recovery registrations removed by the test-hygiene endpoints.</summary>
 public sealed record DeletedResult(int Deleted);
 
-/// <summary>JSON shape of the /healthz report (status plus per-check entries).</summary>
-public sealed record HealthReportResponse(string Status, IReadOnlyList<HealthCheckEntryResponse> Checks);
+/// <summary>JSON shape of the /healthz report: the status and, where the test endpoints are on, one entry per check.</summary>
+public sealed record HealthReportResponse(
+    string Status,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<HealthCheckEntryResponse>? Checks);
 
 /// <summary>One health-check entry inside <see cref="HealthReportResponse"/>.</summary>
 public sealed record HealthCheckEntryResponse(string Name, string Status, string? Description, IReadOnlyDictionary<string, object>? Data);

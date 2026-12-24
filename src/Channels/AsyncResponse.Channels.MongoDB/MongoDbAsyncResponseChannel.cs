@@ -5,6 +5,7 @@ global using DbChannelMessage = AsyncResponse.Channels.MongoDB.MongoDbChannelMes
 global using DbChannelOptions = AsyncResponse.Channels.MongoDB.MongoDbAsyncResponseChannelOptions;
 
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Diagnostics;
@@ -27,7 +28,8 @@ internal sealed class MongoDbAsyncResponseChannel : DbAsyncResponseChannelBase
         IOptions<MongoDbAsyncResponseChannelOptions> options,
         AsyncResponseContextPropagation propagation,
         ILogger<MongoDbAsyncResponseChannel> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IHostApplicationLifetime? hostLifetime = null)
         : base(
             scopeFactory,
             store,
@@ -40,7 +42,8 @@ internal sealed class MongoDbAsyncResponseChannel : DbAsyncResponseChannelBase
             activityTag: "mongodb",
             subscriberRecordNoun: "document",
             localDispatchRetryHint: "listener retry will pick it up",
-            timeProvider)
+            timeProvider,
+            hostLifetime)
     {
         // The poll tick is the only cross-process wake with UseChangeStreams off, on a standalone
         // (change streams unsupported), and while a stream is down or reconnecting — PostgreSQL's
@@ -69,13 +72,13 @@ internal sealed class MongoDbAsyncResponseChannel : DbAsyncResponseChannelBase
     /// <summary>
     /// The throttled sweep applies only while change streams carry normal delivery. With
     /// <see cref="MongoDbAsyncResponseChannelOptions.UseChangeStreams"/> off, once the server has
-    /// reported them unsupported, and while a stream is down (before it first opens, and across
-    /// every re-open after a transient failure) the sweep is the ONLY cross-process wake — and
-    /// the 5s default equalled <c>DeliveryConfirmationTimeout</c>, so the publisher gave up,
-    /// claimed the message for recovery and fired the lost-subscriber callback a beat before the
-    /// healthy waiter's sweep found it. Polling for good (the option off, a standalone server) it
-    /// sweeps on every tick, as the <c>UseChangeStreams</c> doc promises; with a stream only
-    /// down until it re-opens, at the wake-down interval (a quarter of the confirmation budget).
+    /// reported them unsupported, and while a stream is down (before it first opens, and across every
+    /// re-open after a transient failure) the sweep is the ONLY cross-process wake. The 5s default
+    /// equals <c>DeliveryConfirmationTimeout</c>: at that pace the publisher would give up, claim the
+    /// message for recovery and fire the lost-subscriber callback a beat before the healthy waiter's
+    /// sweep finds it. Polling for good (the option off, a standalone server) it sweeps on every tick,
+    /// as the <c>UseChangeStreams</c> doc promises; with a stream only down until it re-opens, at the
+    /// wake-down interval (a quarter of the confirmation budget).
     /// </summary>
     protected override TimeSpan? CurrentFullSweepInterval()
         => !_options.UseChangeStreams || _changeStreamsUnavailable ? null
@@ -159,8 +162,8 @@ internal sealed class MongoDbAsyncResponseChannel : DbAsyncResponseChannelBase
                     failures = 0;
                 failures++;
                 var delay = AsyncResponseRetry.Backoff(failures, TimeSpan.FromMilliseconds(100), WakeListenerMaxRetryDelay);
-                // Guarded: a throwing logging provider ended this loop for good, leaving the
-                // waiters on the throttled sweep alone.
+                // Guarded: a throwing logging provider would end this loop for good and leave the
+                // waiters on the sweep alone.
                 SafeLog.Try(() => _logger.LogWarning(ex, "MongoDB change-stream loop failed; retrying in {Delay}.", delay));
                 await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
             }

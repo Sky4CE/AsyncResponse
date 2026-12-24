@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
@@ -7,16 +8,26 @@ namespace AsyncResponse;
 /// <summary>
 /// Defensive JSON helpers for broker ingress payloads. All overloads resolve contract metadata
 /// through <see cref="AsyncResponseJson"/> (trim/AOT-safe) instead of the reflection-based
-/// serializer entry points; property matching stays case-insensitive as it always was here.
+/// serializer entry points; property matching is case-insensitive.
 /// <para>
 /// <b>No body in any message these throw.</b> These run at the ingress, where every inbound
 /// response and worker envelope passes through, and the exceptions they raise are logged
-/// (<c>AsyncResponseIngress</c>) and, on the response path, republished through
-/// <c>SetException</c> to the waiter. A payload prefix in the message therefore reached both the
-/// application log and a remote consumer, which is exactly what "the library never logs a message
-/// body" (docs/security.md) rules out — arguments, tenant/auth baggage, PII and proxy HTML all
-/// travel in that first 200 characters. What is left is size and JSON position, which locate the
-/// fault without disclosing it.
+/// (<c>AsyncResponseIngress</c>) and, on the response path, republished through <c>SetException</c>
+/// to the waiter. A payload prefix in the message would reach both the application log and a remote
+/// consumer, which is exactly what "the library never logs a message body" (docs/security.md) rules
+/// out — arguments, tenant/auth baggage, PII and proxy HTML all travel in that first 200
+/// characters. What is left is size and JSON position, which locate the fault without disclosing
+/// it.
+/// </para>
+/// <para>
+/// The same goes for what the type being read throws: a constructor, a setter or a converter that refuses
+/// a value usually quotes it. Such an exception is replaced as well, by one that names the types, the method
+/// that threw it and the size.
+/// </para>
+/// <para>
+/// What a getter or a converter throws while the library writes what the application publishes goes back to the
+/// application as it is. It is only marked (<see cref="MarkQuoting"/>), and the library's own logs and spans name
+/// the type and the method alone (<see cref="ForLog"/>).
 /// </para>
 /// </summary>
 internal static class JsonSafety
@@ -46,6 +57,10 @@ internal static class JsonSafety
         {
             throw Unsupported(notSupported, json.Length, "UTF-16 code units");
         }
+        catch (Exception refusal) when (MayQuoteTheBody(refusal))
+        {
+            throw Refused(refusal, json, typeInfo.Type);
+        }
     }
 
     /// <summary>
@@ -69,6 +84,10 @@ internal static class JsonSafety
         {
             throw Unsupported(notSupported, utf8Json.Length, "UTF-8 bytes");
         }
+        catch (Exception refusal) when (MayQuoteTheBody(refusal))
+        {
+            throw Refused(refusal, utf8Json.Length, "UTF-8 bytes", typeInfo.Type);
+        }
     }
 
     /// <summary>
@@ -91,6 +110,10 @@ internal static class JsonSafety
         catch (NotSupportedException notSupported)
         {
             throw Unsupported(notSupported, json.Length, "UTF-16 code units");
+        }
+        catch (Exception refusal) when (MayQuoteTheBody(refusal))
+        {
+            throw Refused(refusal, json, returnType);
         }
     }
 
@@ -118,7 +141,142 @@ internal static class JsonSafety
         {
             throw Unsupported(notSupported, element.GetRawText().Length, "UTF-16 code units");
         }
+        catch (Exception refusal) when (MayQuoteTheBody(refusal))
+        {
+            throw Refused(refusal, element.GetRawText().Length, "UTF-16 code units", returnType);
+        }
     }
+
+    /// <summary>
+    /// Whether something else that ended a read, or a write, may have the body in its message. Everything may that
+    /// the code of the type at hand had a hand in.
+    /// <para>
+    /// Not what is wrong with the type itself. The serializer names the type and its members then, and nothing
+    /// else tells a developer what to correct. It finds that out while it builds the contract
+    /// (<see cref="MarkBodyFree"/>) or only in the middle of a read, for a constructor parameter that matches no
+    /// property, say; such an exception is thrown in its own assembly, one of the type's code is not.
+    /// </para>
+    /// <para>
+    /// Nor what the deployment lacks (<see cref="SaysWhatIsMissing"/>). And not a shortage of memory, which says
+    /// nothing about the body: taken for a broken one, it would have a message acknowledged that can be read.
+    /// </para>
+    /// </summary>
+    private static bool MayQuoteTheBody(Exception exception)
+        => exception is not OutOfMemoryException
+           && !IsBodyFree(exception)
+           && !SaysWhatIsMissing(exception)
+           && !(exception.GetType() == typeof(InvalidOperationException) && exception.Source == SerializerAssembly);
+
+    private const string SerializerAssembly = "System.Text.Json";
+
+    /// <summary>
+    /// Whether the runtime names a type, a member or a library that a method uses and that is not there. The assembly
+    /// it should be in is missing, or older than the one the application was built with, and somebody who learns no more
+    /// than the exception's type looks for the fault in the payload.
+    /// <para>
+    /// The runtime raises it for the method that cannot run, which therefore comes first in the stack trace. One of the
+    /// runtime's own methods comes first where code has looked something up by a name, and that name can be from the body.
+    /// </para>
+    /// </summary>
+    private static bool SaysWhatIsMissing(Exception exception)
+        => exception is TypeLoadException or MissingMemberException or BadImageFormatException
+           && OriginOf(exception) is { InTheRuntime: false };
+
+    /// <summary>Where an exception was thrown.</summary>
+    /// <param name="Method">The innermost method that is not one of the runtime's own, or theirs when there is no other.</param>
+    /// <param name="InTheRuntime">Whether one of the runtime's own methods threw it.</param>
+    private readonly record struct Origin(string Method, bool InTheRuntime);
+
+    /// <summary>
+    /// Finds the place in the exception's stack trace. <c>null</c> when that does not tell, for one because the method was
+    /// inlined or trimmed away.
+    /// </summary>
+    private static Origin? OriginOf(Exception exception)
+    {
+        try
+        {
+            Origin? innermost = null;
+            foreach (var frame in new StackTrace(exception, fNeedFileInfo: false).GetFrames())
+            {
+                if (MethodOf(frame) is not { } method)
+                    continue;
+
+                // The library's reader or writer. What comes behind it is whoever called that.
+                if (method.Assembly == LibraryAssembly)
+                    break;
+
+                // A guard (ArgumentNullException.ThrowIfNull) or a parser says nothing about the place. Its caller does.
+                var isRuntimes = method.Assembly.StartsWith("System.", StringComparison.Ordinal);
+                innermost ??= new Origin(method.Name, isRuntimes);
+                if (!isRuntimes)
+                    return innermost.Value with { Method = method.Name };
+            }
+
+            return innermost;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static readonly string LibraryAssembly = typeof(JsonSafety).Assembly.GetName().Name!;
+
+    /// <summary>The full name of a frame's method and the simple name of its assembly.</summary>
+#if NET9_0_OR_GREATER
+    private static (string Name, string Assembly)? MethodOf(StackFrame frame)
+        => DiagnosticMethodInfo.Create(frame) is { } method
+            ? ($"{method.DeclaringTypeName}.{method.Name}", SimpleName(method.DeclaringAssemblyName))
+            : null;
+#else
+    [UnconditionalSuppressMessage("Trimming", "IL2026",
+        Justification = "A frame whose method was trimmed away is passed over; the name only helps to find the place.")]
+    private static (string Name, string Assembly)? MethodOf(StackFrame frame)
+    {
+        if (frame.GetMethod() is not { } method)
+            return null;
+
+        // Without the arguments of a generic type, whose full name spells out their assemblies.
+        var type = method.DeclaringType;
+        if (type is { IsConstructedGenericType: true })
+            type = type.GetGenericTypeDefinition();
+        return ($"{type?.FullName}.{method.Name}", SimpleName(method.Module.Assembly.FullName ?? string.Empty));
+    }
+#endif
+
+    private static string SimpleName(string assemblyName)
+        => assemblyName.IndexOf(',') is var end and >= 0 ? assemblyName[..end] : assemblyName;
+
+    /// <summary>
+    /// What can be said of an exception whose message can quote the payload: its type and place, and those of the cause
+    /// behind it. Types and methods come from the code, never from a value.
+    /// </summary>
+    private static string Outline(Exception exception)
+    {
+        var cause = exception;
+        while (cause.InnerException is { } inner)
+            cause = inner;
+
+        return ReferenceEquals(cause, exception) ? TypeAndPlace(exception) : $"{TypeAndPlace(exception)}, caused by {TypeAndPlace(cause)}";
+
+        static string TypeAndPlace(Exception exception)
+            => OriginOf(exception) is { } origin ? $"{exception.GetType()} in {origin.Method}" : exception.GetType().ToString();
+    }
+
+    /// <summary>For the readers of text: what is no valid Unicode fails before anything of it is read.</summary>
+    private static InvalidDataException Refused(Exception refusal, string json, Type type)
+        => PortableText.IndexOfIllFormedUtf16(json) < 0
+            ? Refused(refusal, json.Length, "UTF-16 code units", type)
+            : NotUnicode(json);
+
+    private static InvalidDataException Refused(Exception refusal, int length, string unit, Type type)
+        => new(
+            $"Cannot deserialize JSON payload ({length} {unit}) as '{type}': {Outline(refusal)}. " +
+            "The exception's message is omitted because it can quote the payload.");
+
+    /// <summary>Half a surrogate pair: the text has no UTF-8 form, so it cannot be JSON either.</summary>
+    private static InvalidDataException NotUnicode(string json)
+        => new($"The JSON payload ({json.Length} UTF-16 code units) contains text that is not valid Unicode.");
 
     // STJ appends body-derived paths to NotSupportedException too (for example a missing
     // polymorphic discriminator). Never chain it. Resolve metadata before the reader's try
@@ -134,9 +292,9 @@ internal static class JsonSafety
         => new($"Cannot deserialize JSON payload ({length} {unit}): an unsupported value or missing type discriminator was encountered. The reader's message and path are omitted.");
 
     /// <summary>
-    /// Key under which a <see cref="JsonException"/> the LIBRARY authored marks itself as
-    /// body-free, so <c>SafeDeserialize</c> preserves its message. Visible on
-    /// <see cref="Exception.Data"/>, harmlessly — the channels already carry
+    /// Key under which an exception is marked as body-free, so <c>SafeDeserialize</c> preserves it: a
+    /// <see cref="JsonException"/> the LIBRARY authored, and what a type's contract ran into while it was
+    /// built. Visible on <see cref="Exception.Data"/>, harmlessly — the channels already carry
     /// <c>RemoteStackTrace</c> there.
     /// </summary>
     private const string BodyFreeMessageKey = "AsyncResponse.BodyFreeMessage";
@@ -152,9 +310,9 @@ internal static class JsonSafety
     /// dropped; ours are the primary operator diagnosis for the commonest malformed-envelope cause
     /// in production — a foreign or mismatched producer writing to the response channel — and
     /// scrubbing them to "failed at line 0, byte position 2" costs the diagnosis while protecting
-    /// nothing. Marked rather than subtyped so the exception REMAINS a plain
-    /// <see cref="JsonException"/>: every classification (the ingress treats it as permanent, no
-    /// retry burn), every <c>catch</c>, and every exact-type assertion keeps working unchanged.
+    /// nothing. Marked rather than subtyped, so the exception REMAINS a plain
+    /// <see cref="JsonException"/> to every classification (the ingress treats it as permanent, no
+    /// retry burn), every <c>catch</c>, and every exact-type assertion.
     /// </para>
     /// </summary>
     public static JsonException WireContractFailure(string message)
@@ -164,8 +322,73 @@ internal static class JsonSafety
         return failure;
     }
 
-    /// <summary>Whether <paramref name="jsonException"/> carries a message the library authored (see <see cref="WireContractFailure"/>).</summary>
-    private static bool IsBodyFree(JsonException jsonException) => jsonException.Data.Contains(BodyFreeMessageKey);
+    /// <summary>
+    /// Marks an exception that came up before any of the body was looked at, and returns <c>false</c>, so it
+    /// can end an exception filter that marks what passes by and catches nothing. Building a type's contract
+    /// throws such exceptions, also in the middle of a read (the response envelope asks for its payload's
+    /// contract there). They say what is wrong with the type, and nothing else does.
+    /// </summary>
+    public static bool MarkBodyFree(Exception exception)
+    {
+        Mark(exception, BodyFreeMessageKey);
+        return false;
+    }
+
+    /// <summary>Whether <paramref name="exception"/> is marked (see <see cref="WireContractFailure"/> and <see cref="MarkBodyFree"/>).</summary>
+    private static bool IsBodyFree(Exception exception) => IsMarked(exception, BodyFreeMessageKey);
+
+    /// <summary>Key under which an exception is marked that ended the writing of the application's data.</summary>
+    private const string QuotingMessageKey = "AsyncResponse.MessageMayQuotePayload";
+
+    /// <summary>
+    /// Marks an exception that ends the writing of the application's data, unless its message is known to be free of
+    /// that data. Returns <c>false</c>, for an exception filter that catches nothing: the application gets its own
+    /// exception, as it is. Every place of the library that logs it or puts it into a span asks <see cref="ForLog"/> or
+    /// <see cref="DescriptionForLog"/> first.
+    /// </summary>
+    public static bool MarkQuoting(Exception exception)
+    {
+        if (MayQuoteTheBody(exception))
+            Mark(exception, QuotingMessageKey);
+        return false;
+    }
+
+    /// <summary>What to log for <paramref name="exception"/>: itself, or for a marked one a stand-in without the payload.</summary>
+    public static Exception ForLog(Exception exception)
+        => !IsMarked(exception, QuotingMessageKey)
+            ? exception
+            : (Exception?)AsyncResponseJson.FindRegistrationGuidance(exception) ?? new InvalidDataException(DescriptionForLog(exception));
+
+    /// <summary>The text that stands for the message of a marked exception; <c>null</c> for any other, whose message can be shown.</summary>
+    public static string? DescriptionForLog(Exception exception)
+        => !IsMarked(exception, QuotingMessageKey)
+            ? null
+            : AsyncResponseJson.FindRegistrationGuidance(exception)?.Message
+              ?? $"The payload cannot be written: {Outline(exception)}. The exception's message is omitted because it can quote the payload.";
+
+    /// <summary>An exception type that refuses the mark is treated like one without.</summary>
+    private static void Mark(Exception exception, string key)
+    {
+        try
+        {
+            exception.Data[key] = true;
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool IsMarked(Exception exception, string key)
+    {
+        try
+        {
+            return exception.Data.Contains(key);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// Builds the body-free parse failure: size plus the JSON coordinates the reader stopped at.
@@ -209,8 +432,7 @@ internal static class JsonSafety
         }
         catch (ArgumentException)
         {
-            // Half a surrogate pair: the text has no UTF-8 form, so it cannot be JSON either.
-            throw new InvalidDataException($"The JSON payload ({json.Length} UTF-16 code units) contains text that is not valid Unicode.");
+            throw NotUnicode(json);
         }
     }
 
@@ -219,11 +441,11 @@ internal static class JsonSafety
 
     /// <summary>
     /// Defaults to the library's case-insensitive chain options. Caller-supplied options are
-    /// honored exactly as the reflection-based overloads honored them: an instance with no
-    /// resolver gets the runtime's default reflection resolver bound (that is what
-    /// <c>JsonSerializer.Deserialize(json, options)</c> used to do on first use), which throws at
-    /// runtime when the app disabled reflection-based serialization — same as before, but without
-    /// carrying IL2026/IL3050.
+    /// honored as the reflection-based overloads honor them: an instance with no resolver gets the
+    /// runtime's default reflection resolver bound, as
+    /// <c>JsonSerializer.Deserialize(json, options)</c> does on first use, but without carrying
+    /// IL2026/IL3050. In an app that disabled reflection-based serialization it gets none, and the
+    /// metadata lookup throws.
     /// </summary>
     private static JsonSerializerOptions WithResolver(JsonSerializerOptions? options)
     {

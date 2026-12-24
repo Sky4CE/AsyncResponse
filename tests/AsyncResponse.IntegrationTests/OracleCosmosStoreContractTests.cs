@@ -739,7 +739,7 @@ public sealed class OracleCosmosStoreContractTests(OracleCosmosBatchFixture fixt
         }
     }
 
-    private static async Task WaitForOracleAsync(string connectionString)
+    internal static async Task WaitForOracleAsync(string connectionString)
         // Oracle creates its database on first boot and needs far longer than the 30s default.
         => await EventuallyAsync(async () =>
         {
@@ -750,10 +750,10 @@ public sealed class OracleCosmosStoreContractTests(OracleCosmosBatchFixture fixt
     // The emulator answers on its gateway well before it can serve requests — it replies 503
     // "pgcosmos extension is still starting" for a while after that. On a cold CI runner this ran past
     // the 30s default and failed the whole test, so it gets the same budget Oracle does.
-    private static async Task WaitForCosmosAsync(CosmosClient client)
+    internal static async Task WaitForCosmosAsync(CosmosClient client)
         => await EventuallyAsync(async () => _ = await client.ReadAccountAsync(), StoreReadyBudget);
 
-    private static CosmosClientOptions GetCosmosClientOptions(string connectionString)
+    internal static CosmosClientOptions GetCosmosClientOptions(string connectionString)
     {
         var options = new CosmosClientOptions();
         if (!IsLocalCosmosEndpoint(connectionString))

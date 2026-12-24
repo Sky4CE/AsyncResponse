@@ -106,8 +106,8 @@ public sealed class Round69RabbitMqIntegrationTests(BrokersBatchFixture fixture)
 
     [Theory]
     [InlineData(2, false)] // as two deploys do: at its cap by the queue's count, and yet it may never have run
-    [InlineData(10, true)] // nobody deploys ten times in a row: the first job kills its process
-    public async Task JobsWhoseProcessDied_RunAgain_UntilTheQueueHasReturnedThemTenTimes(int deaths, bool firstIsGivenUp)
+    [InlineData(18, true)] // two more than the prefetch count: the first job kills its process
+    public async Task JobsWhoseProcessDied_RunAgain_UntilTheirPrefetchWindowExplainsItNoMore(int deaths, bool firstIsGivenUp)
     {
         // A process that dies throws nothing: the broker only sees its connection close. A quorum queue counts
         // that delivery, and with it those of the jobs the process had received and never started.

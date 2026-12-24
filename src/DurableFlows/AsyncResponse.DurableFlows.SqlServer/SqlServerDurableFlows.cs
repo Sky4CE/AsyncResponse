@@ -1,4 +1,7 @@
+using System.Buffers;
 using System.Data;
+using System.Runtime.ExceptionServices;
+using System.Text;
 using AsyncResponse;
 using AsyncResponse.DurableFlows.Internal;
 using AsyncResponse.DurableFlows.SqlServer;
@@ -41,26 +44,29 @@ public sealed class SqlServerDurableFlowOptions : DurableFlowOptions, IFlowState
     /// <summary>Table storing one durable-flow ledger row per flow id.</summary>
     public string TableName { get; set; } = "asyncresponse_flow_state";
 
-    /// <summary>Creates the schema, table, and expiry index on first use.</summary>
+    /// <summary>
+    /// Creates the schema and the table, with its expiry index, on first use. A table that is there already gets a
+    /// missing expiry index ahead of a prune; that it cannot be created is a warning.
+    /// </summary>
     public bool AutoCreateSchema { get; set; } = true;
 
     /// <summary>
     /// How often <see cref="SqlServerFlowStateStore.TryCreateAsync"/> opportunistically runs a
     /// budgeted prune of expired rows: batches of 1000 until one comes back short or
     /// <see cref="PruneBudget"/> lapses (loads already treat expired state as absent; pruning
-    /// bounds table growth). Zero or negative prunes on every save. Default: 5 minutes.
+    /// bounds table growth). Zero or negative prunes on every create. Default: 5 minutes.
     /// </summary>
     public TimeSpan PruneInterval { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// Wall-clock budget one opportunistic prune may spend draining expired rows in batches of
-    /// 1000 after its first batch (the first always runs). A single batch per interval capped
-    /// cleanup at ~3 rows/second, which any busier instance outgrew forever; the prune now drains
-    /// batches until one comes back short or this budget lapses, and reports the outcome on the
-    /// <c>AsyncResponse</c> meter (<c>asyncresponse.flow_state.pruned_rows</c>,
-    /// <c>prune_failures</c>, <c>prune_budget_exhausted</c>) and the store's logger. The create
-    /// that triggers the prune waits for it, so this bounds that create's added latency. Zero
-    /// keeps the historical single batch. Default: 2 seconds.
+    /// Wall-clock budget of one opportunistic prune. The prune deletes expired rows in batches of
+    /// 1000 until one comes back short or this budget lapses; the first batch always runs, and
+    /// zero means that batch alone. One batch per default interval is about 3 rows per second,
+    /// and the table of an instance that creates flows faster than that grows without end. The
+    /// create that triggers the prune waits for it, so the budget also bounds that create's added
+    /// latency. The outcome is reported on the <c>AsyncResponse</c> meter
+    /// (<c>asyncresponse.flow_state.pruned_rows</c>, <c>prune_failures</c>,
+    /// <c>prune_budget_exhausted</c>) and the store's logger. Default: 2 seconds.
     /// </summary>
     public TimeSpan PruneBudget { get; set; } = DurableFlowStoreShared.DefaultPruneBudget;
 
@@ -75,6 +81,8 @@ public sealed class SqlServerDurableFlowOptions : DurableFlowOptions, IFlowState
     public void Validate()
     {
         DurableFlowStoreShared.ValidateConnectionString(ConnectionString, nameof(SqlServerDurableFlowOptions));
+        _ = DurableFlowStoreShared.ParseConnectionString(
+            ConnectionString!, nameof(SqlServerDurableFlowOptions), "Microsoft.Data.SqlClient", static text => new SqlConnectionStringBuilder(text));
         DurableFlowStoreShared.ValidateIdentifier(SchemaName, $"{nameof(SqlServerDurableFlowOptions)}.{nameof(SchemaName)}", "SQL Server", identifierCap: 128);
         DurableFlowStoreShared.ValidateIdentifier(TableName, $"{nameof(SqlServerDurableFlowOptions)}.{nameof(TableName)}", "SQL Server", identifierCap: 128);
         DurableFlowStoreShared.ValidateMaxStateBytes(MaxStateBytes, nameof(SqlServerDurableFlowOptions));
@@ -89,6 +97,9 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
     private readonly ILogger<SqlServerFlowStateStore>? _logger;
 
     private readonly SqlServerDurableFlowOptions _options;
+    private readonly SqlServerFormerPrimary _formerPrimary;
+    private readonly CommandBehavior _ledgerRead;
+    private readonly ExpiryIndexUpkeep _expiryIndex;
     private readonly FirstUseGate _ensureGate = new();
     private long _lastPruneTicks;
     private volatile bool _created;
@@ -98,32 +109,120 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         _options = options.Value;
         _options.Validate();
         _logger = logger;
+        _formerPrimary = new SqlServerFormerPrimary(_options.ConnectionString!);
+
+        // SqlClient decrypts a column (Always Encrypted) only for a reader that takes it as a whole, and throws for one
+        // that streams it.
+        _ledgerRead = new SqlConnectionStringBuilder(_options.ConnectionString).ColumnEncryptionSetting == SqlConnectionColumnEncryptionSetting.Enabled
+            ? CommandBehavior.Default
+            : CommandBehavior.SequentialAccess;
+        _expiryIndex = new ExpiryIndexUpkeep("SQL Server", $"{_options.SchemaName}.{_options.TableName}", IndexName, logger);
     }
 
-    public async Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
+    /// <summary>The clock of the pause between two attempts at a missing expiry index (test seam).</summary>
+    internal TimeProvider Clock
+    {
+        get => _expiryIndex.Clock;
+        set => _expiryIndex.Clock = value;
+    }
+
+    public Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
+        => LoadRunAsync(flowId, mustBeCurrent: false, cancellationToken);
+
+    /// <summary>
+    /// <see cref="LoadAsync"/>, but a run that is there counts only from a server that takes
+    /// writes, too: a standby may have an older copy of it.
+    /// </summary>
+    Task<FlowState?> IFlowStateStore.LoadCurrentAsync(string flowId, CancellationToken cancellationToken)
+        => LoadRunAsync(flowId, mustBeCurrent: true, cancellationToken);
+
+    private async Task<FlowState?> LoadRunAsync(string flowId, bool mustBeCurrent, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return null;
+
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
         // All expiry/lease time math in this store runs on the database clock (SYSUTCDATETIME()),
         // never an app-computed timestamp: with multiple workers, app clock skew beyond the lease
         // window would let two nodes both consider a lease expired and double-run a flow.
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = ReadCommitted + $"SELECT state_json, revision FROM {Table} WHERE flow_id = @flow_id AND expires_at_utc > SYSUTCDATETIME();";
-        AddText(command, "@flow_id", flowId);
+        return await RunAsync(async (connection, token) =>
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = LoadSql;
+            AddText(command, "@flow_id", flowId);
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            return null;
+            await using var reader = await command.ExecuteReaderAsync(_ledgerRead, token).ConfigureAwait(false);
+            string? stateJson = null;
+            var revision = 0L;
+            if (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                stateJson = await ReadLedgerAsync(reader, command, token).ConfigureAwait(false);
+                revision = await reader.GetFieldValueAsync<long>(1, token).ConfigureAwait(false);
+            }
 
-        return DurableFlowStoreShared.ReadState(flowId, reader.GetString(0), reader.GetInt64(1));
+            if ((stateJson is null || mustBeCurrent) && await RefusesWritesAsync(reader, token).ConfigureAwait(false))
+                throw _formerPrimary.Refuse($"The state of durable flow {DurableFlowStoreShared.Quoted(flowId)}");
+
+            return stateJson is null ? null : DurableFlowStoreShared.ReadState(flowId, stateJson, revision);
+        }, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Reads the ledger of the current row, its first column, as a stream. Asked for the value at once, SqlClient
+    /// starts over with every packet of it that arrives, and the time grows with the square of the ledger's size.
+    /// </summary>
+    internal static async Task<string> ReadLedgerAsync(SqlDataReader reader, SqlCommand command, CancellationToken cancellationToken)
+    {
+        // The stream does not take the token. What the client does for a value it reads as a whole, and as quietly.
+        await using var stop = cancellationToken.UnsafeRegister(
+            static state =>
+            {
+                try
+                {
+                    ((SqlCommand)state!).Cancel();
+                }
+                catch (Exception)
+                {
+                    // The command has ended meanwhile, or its connection has.
+                }
+            },
+            command);
+        using var text = reader.GetTextReader(0);
+        var ledger = new StringBuilder();
+        var buffer = ArrayPool<char>.Shared.Rent(8 * 1024);
+        try
+        {
+            int read;
+            while ((read = await text.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
+                ledger.Append(buffer, 0, read);
+        }
+        catch (IOException ex) when (ex.InnerException is SqlException failure)
+        {
+            // Without the stream's wrapping, as every other statement of the store fails.
+            ExceptionDispatchInfo.Throw(failure);
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(buffer);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return ledger.ToString();
+    }
+
+    /// <summary>Goes on to the answer of <see cref="SqlServerFormerPrimary.IsReadOnlySql"/>, the next result set.</summary>
+    private static async Task<bool> RefusesWritesAsync(SqlDataReader reader, CancellationToken cancellationToken)
+        => await reader.NextResultAsync(cancellationToken).ConfigureAwait(false)
+            && await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            && reader.GetBoolean(0);
 
     /// <inheritdoc />
     public void ValidateCreate(string flowId, FlowState state, TimeSpan ttl)
     {
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
+        DurableFlowStoreShared.RefuseIgnoredSpace(flowId, "SQL Server");
         if (_options.MaxStateBytes is not null)
             _ = DurableFlowStoreShared.PreflightBounded(flowId, state, _options.MaxStateBytes, "SQL Server");
     }
@@ -131,19 +230,23 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
     public async Task<bool> TryCreateAsync(string flowId, FlowState state, TimeSpan ttl, CancellationToken cancellationToken = default)
     {
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
+        DurableFlowStoreShared.RefuseIgnoredSpace(flowId, "SQL Server");
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "SQL Server");
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         if (DurableFlowStoreShared.ShouldPrune(ref _lastPruneTicks, _options.PruneInterval))
+        {
+            if (_options.AutoCreateSchema)
+                await _expiryIndex.EnsureAsync(EnsureExpiryIndexAsync, cancellationToken).ConfigureAwait(false);
             await DurableFlowStoreShared.PruneQuietlyAsync(() => PruneExpiredAsync(cancellationToken), _options.PruneBudget, "SQL Server", _logger, cancellationToken).ConfigureAwait(false);
+        }
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = CreateSql;
-        AddText(command, "@flow_id", flowId);
-        AddLedger(command, stateJson);
-        command.Parameters.AddWithValue("@ttl_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(ttl));
-        command.Parameters.AddWithValue("@revision", state.Revision);
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+        var revision = state.Revision;
+        return await ChangeRowAsync(flowId, CreateSql, command =>
+        {
+            AddLedger(command, stateJson);
+            command.Parameters.AddWithValue("@ttl_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(ttl));
+            command.Parameters.AddWithValue("@revision", revision);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> TryUpdateAsync(
@@ -155,19 +258,21 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         CancellationToken cancellationToken = default)
     {
         DurableFlowStoreShared.ValidateUpdate(flowId, state, expectedRevision, ttl);
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return false;
+
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "SQL Server");
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = UpdateSql;
-        AddText(command, "@flow_id", flowId);
-        AddLedger(command, stateJson);
-        command.Parameters.AddWithValue("@ttl_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(ttl));
-        command.Parameters.AddWithValue("@expected_revision", expectedRevision);
-        command.Parameters.AddWithValue("@new_revision", state.Revision);
-        AddText(command, "@lease_id", leaseId);
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+        var newRevision = state.Revision;
+        return await ChangeRowAsync(flowId, UpdateSql, command =>
+        {
+            AddLedger(command, stateJson);
+            command.Parameters.AddWithValue("@ttl_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(ttl));
+            command.Parameters.AddWithValue("@expected_revision", expectedRevision);
+            command.Parameters.AddWithValue("@new_revision", newRevision);
+            AddText(command, "@lease_id", leaseId);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
@@ -178,19 +283,23 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
 
     public async Task ReleaseLeaseAsync(string flowId, string leaseId, CancellationToken cancellationToken = default)
     {
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return;
+
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = ReadCommitted + $"UPDATE {Table} SET lease_id = NULL, lease_expires_at_utc = NULL WHERE flow_id = @flow_id AND lease_id = @lease_id;";
-        AddText(command, "@flow_id", flowId);
-        AddText(command, "@lease_id", leaseId);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+        // A lease that is somebody else's by now is no failure. One that a former primary does not know is: the
+        // run's next wake-up would wait for its end.
+        await ChangeRowAsync(flowId, ReleaseSql, command => AddText(command, "@lease_id", leaseId), cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task<FlowLeaseObservation?> ObserveLeaseAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return FlowLeaseObservation.Unheld;
+
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
         // The two lease columns exactly as stored — deliberately no SYSUTCDATETIME() predicate,
@@ -199,45 +308,95 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         // observations DIFFER. Whether it has lapsed stays UpdateLeaseAsync's call, on the
         // database clock. datetime2 carries no zone and reads back Unspecified; the value is
         // SYSUTCDATETIME() arithmetic, and the shared shaper stamps it UTC at full datetime2(7)
-        // precision.
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = ReadCommitted + $"SELECT lease_id, lease_expires_at_utc FROM {Table} WHERE flow_id = @flow_id;";
-        AddText(command, "@flow_id", flowId);
+        // precision. For the same reason only a server that takes writes may answer: an older
+        // answer from a standby, followed by one from the primary, differs without any holder.
+        return await RunAsync(async (connection, token) =>
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = ReadCommitted + $"SELECT lease_id, lease_expires_at_utc FROM {Table} WHERE flow_id = @flow_id;\n" + SqlServerFormerPrimary.IsReadOnlySql;
+            AddText(command, "@flow_id", flowId);
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            return FlowLeaseObservation.Unheld;
-
-        return DurableFlowStoreShared.LeaseObservation(
-            reader.IsDBNull(0) ? null : reader.GetString(0),
-            reader.IsDBNull(1) ? null : reader.GetDateTime(1));
+            await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            var observed = await reader.ReadAsync(token).ConfigureAwait(false)
+                ? DurableFlowStoreShared.LeaseObservation(
+                    reader.IsDBNull(0) ? null : reader.GetString(0),
+                    reader.IsDBNull(1) ? null : reader.GetDateTime(1))
+                : FlowLeaseObservation.Unheld;
+            return await RefusesWritesAsync(reader, token).ConfigureAwait(false)
+                ? throw _formerPrimary.Refuse($"The lease of durable flow {DurableFlowStoreShared.Quoted(flowId)}")
+                : observed;
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return false;
+
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = DeleteSql;
-        AddText(command, "@flow_id", flowId);
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+        return await ChangeRowAsync(flowId, DeleteSql, static _ => { }, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<int> PruneExpiredAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs a statement that ends in <see cref="Outcome"/> on the run's row, and says whether it changed it. "No"
+    /// counts only from a server that takes writes. SQL Server refuses a write to a read-only database when it comes
+    /// to a row, so one that came to none may pass there without an error, and "no" to a renewal gives a healthy lease up.
+    /// </summary>
+    private Task<bool> ChangeRowAsync(string flowId, string sql, Action<SqlCommand> addParameters, CancellationToken cancellationToken)
+        => RunAsync(async (connection, token) =>
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            AddText(command, "@flow_id", flowId);
+            addParameters(command);
+            var (changed, refusesWrites) = await ExecuteChangeAsync(command, token).ConfigureAwait(false);
+            if (changed == 0 && refusesWrites)
+                throw _formerPrimary.Refuse($"A change of durable flow {DurableFlowStoreShared.Quoted(flowId)}");
+            return changed > 0;
+        }, cancellationToken);
+
+    /// <summary>Runs a statement that ends in <see cref="Outcome"/> and reads what that says.</summary>
+    private static async Task<(int Changed, bool RefusesWrites)> ExecuteChangeAsync(SqlCommand command, CancellationToken cancellationToken)
     {
-        // One bounded batch per call; DurableFlowStoreShared.PruneQuietlyAsync repeats it under
-        // the PruneBudget while batches come back full (policy shared by all relational stores): an
-        // unbatched DELETE over a large expired backlog holds row locks and bloats one
-        // transaction for the unlucky create that triggered the prune. Loads already filter on
-        // expiry, so any backlog beyond the batch just waits for the next interval.
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = PruneSql;
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        int? changed = null;
+        var refusesWrites = false;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        do
+        {
+            // The store's own answers come last. A trigger on the table may send result sets of its own before them.
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                continue;
+
+            switch (reader.GetValue(0))
+            {
+                case int count:
+                    changed = count;
+                    break;
+                case bool answer:
+                    refusesWrites = answer;
+                    break;
+            }
+        }
+        while (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false));
+
+        return changed is { } rows
+            ? (rows, refusesWrites)
+            : throw new InvalidOperationException("The SQL Server durable-flow store was not told how many rows its statement has changed, so it does not know whether the change was made.");
     }
+
+    // One bounded batch per call; DurableFlowStoreShared.PruneQuietlyAsync repeats it under
+    // the PruneBudget while batches come back full (policy shared by all relational stores): an
+    // unbatched DELETE over a large expired backlog holds row locks and bloats one
+    // transaction for the unlucky create that triggered the prune. Loads already filter on
+    // expiry, so any backlog beyond the budget just waits for the next interval.
+    private Task<int> PruneExpiredAsync(CancellationToken cancellationToken)
+        => RunAsync(async (connection, token) =>
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = PruneSql;
+            return (await ExecuteChangeAsync(command, token).ConfigureAwait(false)).Changed;
+        }, cancellationToken);
 
     /// <summary>
     /// The table's shape while the host starts (see <see cref="IFlowStateStoreStartupProbe"/>): what the
@@ -259,7 +418,7 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         var connectionString = new SqlConnectionStringBuilder(_options.ConnectionString) { Pooling = false }.ConnectionString;
         await using var connection = await DurableFlowStoreShared.OpenConnectionAsync<SqlConnection>(connectionString, cancellationToken).ConfigureAwait(false);
         await SetReadCommittedAsync(connection, cancellationToken).ConfigureAwait(false);
-        if (await VerifyExistingTableAsync(connection, cancellationToken).ConfigureAwait(false) && !_options.AutoCreateSchema)
+        if (await VerifyExistingTableAsync(connection, cancellationToken).ConfigureAwait(false))
             _created = true;
     }
 
@@ -267,23 +426,28 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         => _created ? Task.CompletedTask : _ensureGate.RunAsync(() => _created, EnsureCreatedCoreAsync, cancellationToken);
 
     private async Task EnsureCreatedCoreAsync(CancellationToken cancellationToken)
-    {
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await SetReadCommittedAsync(connection, cancellationToken).ConfigureAwait(false);
-
-        if (!_options.AutoCreateSchema)
+        => _created = await OnConnectionAsync(async (connection, token) =>
         {
-            // Operator-managed schema: no DDL and no DDL lock, but the SAME catalog
-            // verification the DDL path runs — an operator-provisioned table with the wrong
-            // shape (a case-insensitive flow_id collation above all) fails silently at
-            // runtime, which is exactly what verification exists to catch. An absent object is
-            // fine: the migration has not run yet, the first query surfaces a clear SQL Server
-            // error (the documented "create it yourself, later" workflow), and _created stays
-            // unlatched so a later operation re-verifies once the migration lands.
-            _created = await VerifyExistingTableAsync(connection, cancellationToken).ConfigureAwait(false);
-            return;
-        }
+            await SetReadCommittedAsync(connection, token).ConfigureAwait(false);
 
+            // Look first: a finished table needs neither the right to create nor the schema's lock, which
+            // every host of a fleet that starts together would queue for.
+            if (await VerifyExistingTableAsync(connection, token).ConfigureAwait(false))
+                return true;
+
+            // Operator-managed schema and the migration has not run yet: the first query surfaces a clear
+            // SQL Server error (the documented "create it yourself, later" workflow), and _created stays
+            // unlatched so a later operation re-verifies once the migration lands.
+            if (!_options.AutoCreateSchema)
+                return false;
+
+            await CreateTableAsync(connection, token).ConfigureAwait(false);
+            return true;
+        }, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Creates the schema and the table, with its index, where they are still missing, and verifies what is there then.</summary>
+    private async Task CreateTableAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
         // Serialize schema creation across processes. The IF-NOT-EXISTS guards are not atomic
@@ -291,24 +455,11 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         // transaction-scoped application lock (keyed by schema, shared with the channel/transport
         // packages) lets one instance build the schema while the rest wait and then find it
         // already present.
-        await using (var lockCommand = connection.CreateCommand())
-        {
-            lockCommand.Transaction = transaction;
-            lockCommand.CommandText =
-                """
-                DECLARE @lock_result int;
-                EXEC @lock_result = sp_getapplock
-                    @Resource = @lock_resource,
-                    @LockMode = 'Exclusive',
-                    @LockOwner = 'Transaction',
-                    @LockTimeout = 60000;
-                IF @lock_result < 0
-                    THROW 51000, N'Failed to acquire the AsyncResponse DDL application lock.', 1;
-                """;
-            lockCommand.Parameters.AddWithValue("@lock_resource", DurableFlowStoreShared.SchemaLockResource(_options.SchemaName));
+        await using (var lockCommand = ApplicationLockCommand(connection, transaction, DurableFlowStoreShared.SchemaLockResource(_options.SchemaName), lockTimeoutMilliseconds: 60_000))
             await lockCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
 
+        // The index is created with the table only, while that is empty and nobody else has seen it. On a table
+        // that exists the build waits for its writers and takes as long as the table is large (see EnsureExpiryIndexAsync).
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText =
@@ -317,23 +468,19 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
                 EXEC(N'CREATE SCHEMA {Quote(_options.SchemaName)}');
 
             IF OBJECT_ID(N'{_options.SchemaName}.{_options.TableName}', N'U') IS NULL
-            CREATE TABLE {Table} (
-                flow_id nvarchar(400) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
-                state_json nvarchar(max) NOT NULL,
-                expires_at_utc datetime2 NOT NULL,
-                updated_at_utc datetime2 NOT NULL,
-                -- Unnamed DEFAULT deliberately: the previous derived name prefixed "DF_" and
-                -- suffixed "_revision" onto the full table name, so a table name this store
-                -- otherwise accepts (117 characters) produced a 129-character constraint name
-                -- and the CREATE failed with error 103 — SQL Server's identifier cap is 128.
-                -- Nothing reads the constraint by name; the store never drops or alters it.
-                revision bigint NOT NULL DEFAULT 0,
-                lease_id nvarchar(64) NULL,
-                lease_expires_at_utc datetime2 NULL
-            );
-
-            IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'{IndexName}' AND object_id = OBJECT_ID(N'{_options.SchemaName}.{_options.TableName}'))
-                CREATE INDEX {Quote(IndexName)} ON {Table} (expires_at_utc);
+            BEGIN
+                CREATE TABLE {Table} (
+                    flow_id nvarchar(400) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,
+                    state_json nvarchar(max) NOT NULL,
+                    expires_at_utc datetime2 NOT NULL,
+                    updated_at_utc datetime2 NOT NULL,
+                    -- The DEFAULT has no name of its own: one derived from the table's could pass SQL Server's 128 characters.
+                    revision bigint NOT NULL DEFAULT 0,
+                    lease_id nvarchar(64) NULL,
+                    lease_expires_at_utc datetime2 NULL
+                );
+                {CreateExpiryIndexSql}
+            END;
             """;
         try
         {
@@ -341,12 +488,10 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         }
         catch (SqlException ex)
         {
-            // The batch can break BEFORE the verification below runs: a name held by another
-            // component's table suppresses the guarded CREATE and the index that follows hits
-            // the wrong table, and a name held by a view fails outright with error 2714. Run
-            // the same catalog checks now, on a fresh connection (the objects in question are
-            // somebody else's and already committed) after rolling this transaction back, so
-            // the operator gets the precise reason.
+            // The batch can break BEFORE the verification below runs: a name held by a view fails the CREATE
+            // outright with error 2714. Run the same catalog checks now, on a fresh connection (the objects in
+            // question are somebody else's and already committed) after rolling this transaction back, so the
+            // operator gets the precise reason.
             await SqlServerRelationVerifier.ThrowDiagnosedCollisionAsync(
                 OpenConnectionAsync,
                 ex,
@@ -358,10 +503,6 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
             throw;
         }
 
-        // Post-DDL catalog verification inside the DDL transaction (and therefore under the
-        // shared application lock): the existence guard above only asks "is there a user table
-        // with this name", so another component's table silently suppresses creation and a
-        // view or synonym makes the CREATE fail with raw error 2714.
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         // Verified AFTER the commit, on the same connection but outside the transaction. The
@@ -372,7 +513,85 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         // lock serialized the DDL, and what these checks look for is somebody ELSE'S committed
         // object occupying a name, never our own uncommitted work.
         await VerifyRelationsAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false);
-        _created = true;
+    }
+
+    /// <summary>
+    /// Builds the expiry index of a table that is there without one (see <see cref="ExpiryIndexUpkeep"/>): in a
+    /// transaction of its own, under a lock scoped to this table, so that nothing else on the schema waits for it.
+    /// Any index led by the expiry serves the prune, whatever its name.
+    /// </summary>
+    private Task EnsureExpiryIndexAsync()
+        => OnConnectionAsync(async (connection, token) =>
+        {
+            await SetReadCommittedAsync(connection, token).ConfigureAwait(false);
+            if (await ExpiryIndexExistsAsync(connection, transaction: null, token).ConfigureAwait(false))
+                return true;
+
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(token).ConfigureAwait(false);
+            await using (var lockCommand = ApplicationLockCommand(connection, transaction, $"{DurableFlowStoreShared.SchemaLockResource(_options.SchemaName)}.{_options.TableName}", IndexLockTimeoutMilliseconds))
+                await lockCommand.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+
+            // Again under the lock: another host may have built it meanwhile.
+            if (!await ExpiryIndexExistsAsync(connection, transaction, token).ConfigureAwait(false))
+            {
+                await using var build = connection.CreateCommand();
+                build.Transaction = transaction;
+                build.CommandTimeout = ExpiryIndexUpkeep.BuildTimeoutSeconds;
+                build.CommandText = $"SET LOCK_TIMEOUT {IndexLockTimeoutMilliseconds};\n{CreateExpiryIndexSql}\nSET LOCK_TIMEOUT -1;";
+                await build.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(token).ConfigureAwait(false);
+            return true;
+        }, CancellationToken.None);
+
+    /// <summary>
+    /// How long the build of the expiry index waits for its lock, in milliseconds: long enough for the store's own
+    /// single statements to pass, and well under a lease's renewal, which waits behind it like every other write.
+    /// </summary>
+    private const int IndexLockTimeoutMilliseconds = 5000;
+
+    private string CreateExpiryIndexSql => $"CREATE INDEX {Quote(IndexName)} ON {Table} (expires_at_utc);";
+
+    private async Task<bool> ExpiryIndexExistsAsync(SqlConnection connection, SqlTransaction? transaction, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        // The catalog rows of an index that another host is building are locked until its transaction ends.
+        command.CommandText =
+            $"""
+            SET LOCK_TIMEOUT {IndexLockTimeoutMilliseconds};
+            SELECT CASE WHEN EXISTS (
+                SELECT 1
+                FROM sys.indexes i
+                JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal = 1
+                JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                WHERE i.object_id = OBJECT_ID(@table) AND i.type IN (1, 2)
+                  AND i.is_disabled = 0 AND i.is_hypothetical = 0 AND i.has_filter = 0
+                  AND c.name = N'expires_at_utc') THEN 1 ELSE 0 END;
+            """;
+        command.Parameters.AddWithValue("@table", Table);
+        return (int)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! == 1;
+    }
+
+    /// <summary><c>sp_getapplock</c> on <paramref name="resource"/>, held until <paramref name="transaction"/> ends.</summary>
+    private static SqlCommand ApplicationLockCommand(SqlConnection connection, SqlTransaction transaction, string resource, int lockTimeoutMilliseconds)
+    {
+        var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
+            $"""
+            DECLARE @lock_result int;
+            EXEC @lock_result = sp_getapplock
+                @Resource = @lock_resource,
+                @LockMode = 'Exclusive',
+                @LockOwner = 'Transaction',
+                @LockTimeout = {lockTimeoutMilliseconds};
+            IF @lock_result < 0
+                THROW 51000, N'Failed to acquire the AsyncResponse DDL application lock.', 1;
+            """;
+        command.Parameters.AddWithValue("@lock_resource", resource);
+        return command;
     }
 
     /// <summary>Verifies whatever occupies the configured name; <c>false</c> when nothing does.</summary>
@@ -418,13 +637,13 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
 
     /// <summary>The catalog shape this store's DDL intends — the single source for both the
     /// post-DDL verification and the failed-batch diagnosis.</summary>
-    /// <remarks>A bare <c>datetime2</c> declaration is <c>datetime2(7)</c>; the expected types
-    /// state the scale, because a reduced-scale <c>lease_expires_at_utc</c> rounds the fence on
-    /// store — two nodes can then both read the lease as expired and run one flow at once. That
-    /// scale stays exact (7 is already the maximum). The two <c>nvarchar</c> widths are minimums,
-    /// as in the MySQL and Oracle siblings: an operator-provisioned <c>flow_id nvarchar(450)</c> or
-    /// <c>lease_id nvarchar(100)</c> holds every value this store writes, and refusing it was a false
-    /// alarm; the ordinal (binary) collation is still required.</remarks>
+    /// <remarks>A bare <c>datetime2</c> declaration is <c>datetime2(7)</c>; the expected types state
+    /// the scale, because a reduced-scale <c>lease_expires_at_utc</c> rounds the fence on store — two
+    /// nodes can then both read the lease as expired and run one flow at once. That scale stays exact
+    /// (7 is already the maximum). The two <c>nvarchar</c> widths are minimums, as in the MySQL and
+    /// Oracle siblings: an operator-provisioned <c>flow_id nvarchar(450)</c> or
+    /// <c>lease_id nvarchar(100)</c> holds every value this store writes, and refusing it would be a
+    /// false alarm; the ordinal (binary) collation is still required.</remarks>
     internal SqlServerRelationVerifier.ExpectedObject[] ExpectedObjects() =>
             [
                 new(_options.TableName, SqlServerObjectKind.Table,
@@ -449,40 +668,40 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         CancellationToken cancellationToken)
     {
         DurableFlowStoreShared.ValidateLeaseArgs(flowId, leaseId, leaseDuration);
+        if (DurableFlowStoreShared.EndsInIgnoredSpace(flowId))
+            return false;
 
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = LeaseSql(acquire);
-        AddText(command, "@flow_id", flowId);
-        AddText(command, "@lease_id", leaseId);
-        command.Parameters.AddWithValue("@lease_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(leaseDuration));
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+        return await ChangeRowAsync(flowId, LeaseSql(acquire), command =>
+        {
+            AddText(command, "@lease_id", leaseId);
+            command.Parameters.AddWithValue("@lease_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(leaseDuration));
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Opens every statement whose row count this store decides on. A server whose sessions start
-    /// with NOCOUNT on (<c>sp_configure 'user options', 512</c>, which <c>sp_reset_connection</c>
-    /// re-applies to every pooled connection) makes <c>ExecuteNonQuery</c> return -1: every create
-    /// then read as "exists", every checkpoint as a lost revision race, and every lease acquire as
-    /// contended although it took the lease — no flow ever ran. The MySQL sibling refuses its
-    /// equivalent setting (<c>UseAffectedRows</c>) for the same reason; here the statement simply
-    /// turns the count back on for itself, at no extra round trip.
+    /// Ends every statement whose outcome the store decides on: how many rows it changed, and whether the server
+    /// takes writes. The number that <c>ExecuteNonQuery</c> returns is no answer. It includes the rows that a trigger
+    /// on the table changed, so that a refused lease or checkpoint reads as granted, and it is -1 where a session
+    /// does not count (<c>sp_configure 'user options', 512</c>), so that every change reads as refused.
     /// </summary>
-    internal const string RowCountOn = "SET NOCOUNT OFF;\n";
+    internal const string Outcome = "\nSELECT @@ROWCOUNT;\n" + SqlServerFormerPrimary.IsReadOnlySql;
 
     /// <summary>
-    /// Opens every statement of the store, reads included. A pooled session keeps the isolation level
-    /// its last user set, and the store shares the application's pool. At SNAPSHOT a checkpoint that
-    /// meets the run's own lease renewal fails with an update conflict (error 3960), which cost the run
-    /// its lease and ran the finished step again; at READ UNCOMMITTED a load can answer with a checkpoint
-    /// that never commits; at SERIALIZABLE every statement adds range locks that the others wait for. Sent
-    /// in the statement's own batch it costs no round trip.
+    /// Opens every statement of the store, reads included. A pooled session keeps the isolation level its
+    /// last user set, and the store shares the application's pool. At SNAPSHOT a checkpoint that meets the
+    /// run's own lease renewal fails with an update conflict (error 3960), which costs the run its lease
+    /// and runs the finished step again; at READ UNCOMMITTED a load can answer with a checkpoint that
+    /// never commits; at SERIALIZABLE every statement adds range locks that the others wait for. Sent in
+    /// the statement's own batch it costs no round trip.
     /// </summary>
     internal const string ReadCommitted = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;\n";
 
+    internal string LoadSql =>
+        ReadCommitted + $"SELECT state_json, revision FROM {Table} WHERE flow_id = @flow_id AND expires_at_utc > SYSUTCDATETIME();\n" + SqlServerFormerPrimary.IsReadOnlySql;
+
     internal string CreateSql =>
-        RowCountOn + ReadCommitted +
+        ReadCommitted +
         $"""
         MERGE {Table} WITH (HOLDLOCK) AS target
         USING (SELECT @flow_id AS flow_id) AS source ON target.flow_id = source.flow_id
@@ -496,10 +715,10 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         WHEN NOT MATCHED THEN
             INSERT (flow_id, state_json, expires_at_utc, updated_at_utc, revision)
             VALUES (@flow_id, @state_json, {AddMilliseconds("@ttl_ms")}, SYSUTCDATETIME(), @revision);
-        """;
+        """ + Outcome;
 
     internal string UpdateSql =>
-        RowCountOn + ReadCommitted +
+        ReadCommitted +
         $"""
         UPDATE {Table}
         SET state_json = @state_json,
@@ -510,26 +729,74 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
           AND revision = @expected_revision
           AND expires_at_utc > SYSUTCDATETIME()
           AND (@lease_id IS NULL OR (lease_id = @lease_id AND lease_expires_at_utc > SYSUTCDATETIME()));
+        """ + Outcome;
+
+    internal string DeleteSql => ReadCommitted + $"DELETE FROM {Table} WHERE flow_id = @flow_id;" + Outcome;
+
+    internal string ReleaseSql =>
+        ReadCommitted + $"UPDATE {Table} SET lease_id = NULL, lease_expires_at_utc = NULL WHERE flow_id = @flow_id AND lease_id = @lease_id;" + Outcome;
+
+    /// <summary>
+    /// One batch of the prune. It leaves out the rows that another session holds: waiting for one would keep the create
+    /// it rides on waiting too, up to the command timeout. The hint covers finding the rows, and the index on the
+    /// expiry finds one without looking at the row itself; the delete would then wait for it. So the expired rows are
+    /// looked up by their key once more, and the hint meets the lock there. Index entries that a delete takes with it,
+    /// and a lock on the whole table, are not covered: for those the wait is cut short, and a batch that runs into it
+    /// (error 1222) is one skipped prune.
+    /// </summary>
+    internal string PruneSql =>
+        ReadCommitted +
+        $"""
+        SET LOCK_TIMEOUT 500;
+        DELETE TOP ({DurableFlowStoreShared.PruneBatchSize}) flow
+        FROM (SELECT flow_id FROM {Table} WITH (READPAST) WHERE expires_at_utc <= SYSUTCDATETIME()) AS expired
+        INNER LOOP JOIN {Table} AS flow WITH (UPDLOCK, ROWLOCK, READPAST) ON flow.flow_id = expired.flow_id
+        WHERE flow.expires_at_utc <= SYSUTCDATETIME();
+        SELECT @@ROWCOUNT;
+        SET LOCK_TIMEOUT -1;
         """;
-
-    internal string DeleteSql => RowCountOn + ReadCommitted + $"DELETE FROM {Table} WHERE flow_id = @flow_id;";
-
-    // The prune's count only ends its batch loop, but a -1 there silently stopped every drain
-    // after one batch.
-    internal string PruneSql => RowCountOn + ReadCommitted + $"DELETE TOP ({DurableFlowStoreShared.PruneBatchSize}) FROM {Table} WHERE expires_at_utc <= SYSUTCDATETIME();";
 
     // Lease fencing runs entirely on the database clock: acquire steals only leases the database
     // considers expired, and renew/extend stays relative to SYSUTCDATETIME(), so worker clock skew
     // can never make two nodes hold the same lease.
     internal string LeaseSql(bool acquire) =>
-        RowCountOn + ReadCommitted +
+        ReadCommitted +
         $"""
         UPDATE {Table}
         SET lease_id = @lease_id, lease_expires_at_utc = {AddMilliseconds("@lease_ms")}
         WHERE flow_id = @flow_id
           AND expires_at_utc > SYSUTCDATETIME()
           AND {(acquire ? "(lease_id IS NULL OR lease_expires_at_utc <= SYSUTCDATETIME() OR lease_id = @lease_id)" : "lease_id = @lease_id AND lease_expires_at_utc > SYSUTCDATETIME()")};
-        """;
+        """ + Outcome;
+
+    /// <summary>
+    /// Runs one operation on a run, and again when the server has chosen it as the victim of a deadlock (see
+    /// <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>).
+    /// </summary>
+    private Task<T> RunAsync<T>(Func<SqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+        => DurableFlowStoreShared.RepeatRolledBackAsync(
+            token => OnConnectionAsync(operation, token),
+            static failure => failure is SqlException { Number: DeadlockVictim },
+            cancellationToken);
+
+    private const int DeadlockVictim = 1205;
+
+    /// <summary>
+    /// Opens a connection and runs <paramref name="operation"/> on it. Every statement of the store goes through here:
+    /// one that a former primary refuses has to empty the pool (see <see cref="SqlServerFormerPrimary"/>).
+    /// </summary>
+    private async Task<T> OnConnectionAsync<T>(Func<SqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            return await operation(connection, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
+        {
+            throw;
+        }
+    }
 
     private Task<SqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
         => DurableFlowStoreShared.OpenConnectionAsync<SqlConnection>(_options.ConnectionString, cancellationToken);

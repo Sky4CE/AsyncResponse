@@ -20,7 +20,7 @@ internal enum PostgreSqlSubscriberRole
 /// <c>RenewAsync</c> extends the claim's lease (<c>locked_until</c>) by the original lock timeout,
 /// fenced on the claim's <c>lock_id</c>, abandoning the attempt when its token fires (the heartbeat
 /// bounds every attempt so a hung one is retried inside the lease); it returns <c>false</c> when the fence no longer matches
-/// (the lease lapsed and another subscriber re-claimed the row).
+/// (the lease lapsed and another subscriber re-claimed the row). It and <c>NakAsync</c> write what <see cref="Count"/> says.
 /// </remarks>
 internal sealed record PostgreSqlTransportDelivery(
     Guid Id,
@@ -31,7 +31,17 @@ internal sealed record PostgreSqlTransportDelivery(
     Func<ValueTask> AckAsync,
     Func<TimeSpan, ValueTask> NakAsync,
     Func<Exception, bool, CancellationToken, ValueTask<bool>> DeadLetterAsync,
-    Func<CancellationToken, ValueTask<bool>> RenewAsync);
+    Func<CancellationToken, ValueTask<bool>> RenewAsync)
+{
+    /// <summary>How old the lease was when the claim was handed out (see <see cref="DbLateClaim"/>).</summary>
+    public TimeSpan LeaseAge { get; init; }
+
+    /// <summary>What the row is to say of how often the job was attempted.</summary>
+    public DbAttemptCount Count { get; init; } = new(Attempt);
+
+    /// <summary>A response's correlation id, once somebody has asked for it.</summary>
+    public DbCorrelationId? CorrelationId { get; set; }
+}
 
 /// <summary>Small SQL adapter for the PostgreSQL transport queue table.</summary>
 internal sealed class PostgreSqlTransportStore : IDisposable
@@ -43,6 +53,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private readonly CancellationToken _lifetimeToken;
     private readonly PostgreSqlDdlGuard _ddl;
+    private readonly PostgreSqlFormerPrimary _formerPrimary;
     private bool _created;
     private Task? _ensureAttempt;
     private readonly long _schemaLockKey;
@@ -57,6 +68,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         // Every statement here writes, or listens for a write, and with several hosts Npgsql otherwise takes
         // the first that answers: after a failover that can be the old primary, now a standby.
         _dataSource = dataSource is NpgsqlMultiHostDataSource hosts ? hosts.WithTargetSession(TargetSessionAttributes.Primary) : dataSource;
+        _formerPrimary = new PostgreSqlFormerPrimary(_dataSource);
         _options = options.Value;
         _logger = logger;
         PostgreSqlTransportOptionsValidator.ValidateCommon(_options);
@@ -72,8 +84,8 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     public string MessageTable { get; }
 
     /// <summary>
-    /// The clock of the startup-DDL retry-after window (see <see cref="DdlLockTimeoutBackoff"/>) and of the
-    /// time limits on a settlement (test seam).
+    /// The clock of the startup-DDL retry-after window (see <see cref="DdlLockTimeoutBackoff"/>), of the age of a
+    /// claim and of the time limits on a settlement (test seam).
     /// </summary>
     internal TimeProvider Clock
     {
@@ -85,11 +97,11 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     /// Ensures the queue table exists — and, when this store owns the schema, is converted and
     /// indexed — before the first statement that needs it. One attempt runs at a time, shared by
     /// every caller that arrives while it runs, and it runs under the store's own lifetime, not a
-    /// caller's token: the attempt can be the hour-bounded jsonb rewrite or first index build, and a
-    /// publish whose request token fired partway — after a retry-after window it is as often a
-    /// request as the subscriber that reaches the gate first — cancelled and rolled it back after the
-    /// table had been locked all that time, for the next caller to start from scratch. A caller's
-    /// token bounds only its own wait; the attempt is bounded by its command timeouts and the store's
+    /// caller's token. The attempt can be the hour-bounded jsonb rewrite or first index build. After
+    /// a retry-after window a publish reaches the gate first as often as the subscriber does, and its
+    /// request token could fire partway: that would cancel and roll the attempt back after the table
+    /// had been locked all that time, for the next caller to start from scratch. A caller's token
+    /// bounds only its own wait; the attempt is bounded by its command timeouts and the store's
     /// disposal.
     /// </summary>
     public async Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
@@ -135,9 +147,10 @@ internal sealed class PostgreSqlTransportStore : IDisposable
 
     private async Task RunEnsureAttemptAsync()
     {
+        using var driver = new DbDriverToken(_lifetimeToken);
         try
         {
-            await EnsureCreatedCoreAsync(_lifetimeToken).ConfigureAwait(false);
+            await OnPrimaryAsync(EnsureCreatedCoreAsync(driver.Token)).ConfigureAwait(false);
         }
         finally
         {
@@ -165,6 +178,9 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
             if (!await RelationExistsAsync(connection, transaction, _options.MessageTable, cancellationToken).ConfigureAwait(false))
             {
+                if (await IsReadOnlyAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+                    throw _formerPrimary.Refuse($"Whether the queue table '{_options.SchemaName}.{_options.MessageTable}' exists");
+
                 // Operator-managed schema and the migration has not run yet: the first query
                 // surfaces a clear PostgreSQL error (the documented "create it yourself, later"
                 // workflow), and _created stays unlatched so a later operation re-verifies once
@@ -199,16 +215,15 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             }
         }
 
-        // The dequeue index is (queue, available_at, created_at) and the claim orders by
-        // exactly that tail, so a claim is one ordered index descent that stops at the
-        // first unleased row. The previous pair — an index over (queue, available_at,
-        // locked_until, created_at) behind ORDER BY created_at — could not serve its own
-        // ordering past the available_at range: the planner either walked the created_at
-        // index through every older row of the OTHER logical queues (dead letters kept for
-        // retention, delayed jobs) or sorted the whole ready set, on every claim, so
-        // draining a burst cost its square. A table created by an older build keeps its
-        // "<table>_claim_idx"; nothing reads it any more and nothing here drops it (DROP
-        // INDEX needs an ACCESS EXCLUSIVE lock on a live queue) — see docs/postgresql.md.
+        // The dequeue index is (queue, available_at, created_at) and the claim orders by exactly
+        // that tail, so a claim is one ordered index descent that stops at the first unleased row.
+        // Keep the two alike. With another column between available_at and created_at, or an ORDER
+        // BY created_at, the index cannot serve the ordering past the available_at range: on every
+        // claim the planner would sort the whole ready set, or walk the created_at index through
+        // every older row of the OTHER logical queues (dead letters kept for retention, delayed
+        // jobs), and draining a burst would cost its square. An older table can still have a
+        // "<table>_claim_idx": nothing reads it, and nothing here drops it, because DROP INDEX
+        // needs an ACCESS EXCLUSIVE lock on a live queue (see docs/postgresql.md).
         //
         // Every DDL transaction runs under a lock_timeout (see PostgreSqlDdlGuard.DdlLockTimeout):
         // the startup DDL is otherwise bounded only by the command timeout, and while its ACCESS
@@ -265,14 +280,13 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             {
                 var work = await ReadTableWorkAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
 
-                // jsonb REJECTS the \u0000 escape that System.Text.Json emits for U+0000 (SQLSTATE
-                // 22P05), so any job or response whose payload, context value, or callback argument
-                // carried a NUL was unpublishable on PostgreSQL alone (SQL Server and MongoDB store
-                // it), and jsonb's key re-sorting moved a "$type" discriminator behind other keys.
-                // Nothing here ever queries INSIDE the documents — both are read back with ::text —
-                // so text costs nothing (round-29 channel / flow-store parity). A table an older
-                // build created is converted once, in ONE statement: it rewrites the table under
-                // ACCESS EXCLUSIVE (see docs/postgresql.md).
+                // jsonb REJECTS the \u0000 escape that System.Text.Json emits for U+0000
+                // (SQLSTATE 22P05), so a job or response whose payload, context value, or callback
+                // argument carries a NUL could not be published, and jsonb's key re-sorting would
+                // move a "$type" discriminator behind other keys. Nothing here ever queries INSIDE
+                // the documents — both are read back with ::text — so text costs nothing. A table
+                // that an older version created with jsonb columns is converted once, in ONE
+                // statement: it rewrites the table under ACCESS EXCLUSIVE (see docs/postgresql.md).
                 if (work.PayloadJsonb || work.HeadersJsonb)
                 {
                     await _ddl.ExecuteLongRunningAsync(
@@ -280,9 +294,10 @@ internal sealed class PostgreSqlTransportStore : IDisposable
                 }
 
                 // Only an ABSENT index is created. CREATE INDEX IF NOT EXISTS takes its SHARE lock
-                // on the table BEFORE it finds the name taken, so on every start it queued behind
-                // an operator's CREATE INDEX CONCURRENTLY for the whole build (docs/postgresql.md
-                // recommends one on large tables), with every writer queued behind it in turn.
+                // on the table BEFORE it finds the name taken, so on every start it would queue
+                // behind an operator's CREATE INDEX CONCURRENTLY for the whole build
+                // (docs/postgresql.md recommends one on large tables), with every writer queued
+                // behind it in turn.
                 var readyIndexState = work.ReadyIndex;
                 if (readyIndexState is PostgreSqlDdlGuard.IndexState.Absent || work.CreatedIndexAbsent)
                 {
@@ -319,8 +334,8 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     }
 
     /// <summary>
-    /// The one-time table work the auto-create path still owes: which document columns still carry
-    /// the pre-text <c>jsonb</c> type, and the state of the two indexes (only an absent one is built).
+    /// The one-time table work the auto-create path still owes: which document columns are still
+    /// <c>jsonb</c>, and the state of the two indexes (only an absent one is built).
     /// </summary>
     private readonly record struct TableWork(bool PayloadJsonb, bool HeadersJsonb, PostgreSqlDdlGuard.IndexState ReadyIndex, bool CreatedIndexAbsent)
     {
@@ -349,15 +364,15 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     /// <remarks>
     /// The dequeue index is REQUIRED only where this build's DDL just guaranteed it. On an
     /// operator-managed schema it is verified when present and only warned about when absent: it is
-    /// claim performance, not correctness, and a migration written for an older build (which
-    /// carried "&lt;table&gt;_claim_idx" instead) must not fail startup over it.
+    /// claim performance, not correctness, and a table without it (an older migration creates
+    /// "&lt;table&gt;_claim_idx" instead) must not fail startup over it.
     /// <para>
     /// "Present" means valid and ready, too, on BOTH paths. docs/postgresql.md has operators build
     /// the index with CREATE INDEX CONCURRENTLY — on a large auto-created table too, ahead of the
     /// rollout — and its catalog row exists (indisvalid / indisready false) for the whole build, and
     /// stays, invalid, after a build that failed, which the DDL then leaves alone on every rerun.
-    /// Verified as present, that index failed EnsureCreated (and so every publish) on every host that
-    /// started during the build, and forever after a failed one. An unusable index is claim
+    /// Verified as present, that index would fail EnsureCreated (and so every publish) on every host
+    /// that starts during the build, and forever after a failed one. An unusable index is claim
     /// performance lost, exactly like an absent one: warn and carry on.
     /// </para>
     /// </remarks>
@@ -453,9 +468,18 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
 
+    private static async Task<bool> IsReadOnlyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = PostgreSqlFormerPrimary.IsReadOnlySql;
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+    }
+
     /// <summary>
-    /// Operator-managed schema still carrying the pre-text column types: fail with the migration
-    /// itself rather than the generic shape mismatch (whose guidance is about name collisions).
+    /// Operator-managed schema whose document columns are still <c>jsonb</c>: fail with the
+    /// migration itself rather than the generic shape mismatch (whose guidance is about name
+    /// collisions).
     /// </summary>
     private async Task ThrowIfJsonbColumnsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
     {
@@ -470,7 +494,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             $"under an ACCESS EXCLUSIVE lock): {JsonbToTextMigrationSql(MessageTable, payloadJsonb, headersJsonb)} — see docs/postgresql.md.");
     }
 
-    /// <summary>Which of the two document columns still carry the pre-text <c>jsonb</c> type.</summary>
+    /// <summary>Which of the two document columns are still <c>jsonb</c>.</summary>
     private async Task<(bool PayloadJson, bool HeadersJson)> GetJsonbColumnsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
@@ -492,7 +516,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     /// <summary>
     /// The jsonb → text conversion of whichever columns still need it, as ONE <c>ALTER TABLE</c>:
     /// every <c>ALTER COLUMN … TYPE</c> statement rewrites the whole table and rebuilds each of its
-    /// indexes under ACCESS EXCLUSIVE, so a statement per column did all of it twice. The
+    /// indexes under ACCESS EXCLUSIVE, so a statement per column would do all of it twice. The
     /// <c>headers_json</c> default is dropped and re-set around its conversion, or the jsonb default
     /// would be carried over as <c>('{}'::jsonb)::text</c>.
     /// </summary>
@@ -544,19 +568,20 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     {
         // Read here, before the first await (see DbAmbientTransaction.Current).
         var ambient = DbAmbientTransaction.Current;
-        await InsertAsync(id, queue, payload, headers, deadLetterReason: null, notify: WakesSubscribers(delay), cancellationToken, delay, IfJoined(ambient)).ConfigureAwait(false);
+        await OnPrimaryAsync(InsertAsync(
+            id, queue, payload, headers, deadLetterReason: null, notify: _options.NotifyOnPublish && WakesSubscribers(delay), cancellationToken, delay, IfJoined(ambient))).ConfigureAwait(false);
 
-        // The row is committed: nothing after this line may fail the publish. A prune that threw
-        // (a lock timeout, a dropped connection, the caller's token firing mid-DELETE) reported a
-        // FAILED publish for a job that is already claimable, and the caller's retry inserts it
-        // again once a subscriber has consumed and deleted the first copy — one job, run twice.
-        // The prune is opportunistic housekeeping and swallows its own failures; the next throttle
+        // The row is committed: nothing after this line may fail the publish. A prune that throws (a
+        // lock timeout, a dropped connection, the caller's token firing mid-DELETE) would report a
+        // FAILED publish for a job that is already claimable, and the caller's retry would insert it
+        // again once a subscriber has consumed and deleted the first copy — one job, run twice. The
+        // prune is opportunistic housekeeping and swallows its own failures; the next throttle
         // window retries it. Inside the caller's transaction, where the row is not committed yet, it
         // is not awaited: it starts once that transaction has ended (see DbDeadLetterPrune).
         await DbDeadLetterPrune.RunIfDueAsync(
             ref _lastDeadLetterPruneStamp,
             _options.DeadLetterRetention,
-            PruneDeadLetterBatchAsync,
+            PruneOnPrimaryAsync,
             _logger,
             "PostgreSQL",
             ambient,
@@ -576,26 +601,49 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         => ambient.Exists && new NpgsqlConnectionStringBuilder(_dataSource.ConnectionString).Enlist ? ambient : default;
 
     /// <summary>
-    /// Whether a publish NOTIFYs the queue's subscribers: only when its row is claimable at once.
-    /// A delayed row is not claimable until its delay has passed (the NAK's reasoning), so a wake
-    /// sent at publish sent every idle subscriber of the queue, in every process, into a claim that
-    /// found nothing — on every durable-flow timer park and redelay hop and every delayed enqueue.
-    /// The row is picked up by the first poll tick after it falls due.
+    /// Whether a publish has anything to NOTIFY the queue's subscribers of: only when its row is claimable at once.
+    /// A delayed row is not claimable until its delay has passed, so a wake sent at publish would send every idle
+    /// subscriber of the queue, in every process, into a claim that finds nothing — on every durable-flow timer
+    /// park and redelay hop and every delayed enqueue. The row is picked up by the first poll tick after it falls
+    /// due.
     /// </summary>
     internal static bool WakesSubscribers(TimeSpan? delay) => delay is null;
 
-    public async Task<PostgreSqlTransportDelivery?> TryClaimAsync(string queue, TimeSpan lockTimeout, CancellationToken cancellationToken)
+    /// <summary>Claims the next row, or answers <c>null</c> when none is due.</summary>
+    /// <param name="queue">The queue to claim from.</param>
+    /// <param name="lockTimeout">The lease.</param>
+    /// <param name="cancellationToken">The claim loop's stop. What a claim takes after that goes back (see <see cref="DbLateClaim"/>).</param>
+    /// <param name="exceptFor">
+    /// Names the rows to leave alone (see <see cref="DbMessageDispatcherBase.RowsInDoubt"/>). It is asked at the last
+    /// moment, once the claim has its connection: in an outage that can take so long that leases end meanwhile.
+    /// </param>
+    public async Task<PostgreSqlTransportDelivery?> TryClaimAsync(
+        string queue,
+        TimeSpan lockTimeout,
+        CancellationToken cancellationToken,
+        Func<IReadOnlyCollection<Guid>?>? exceptFor = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        return await DbLateClaim.HandOutAsync(
+            () => OnPrimaryAsync(ClaimAsync(queue, lockTimeout, exceptFor)), lockTimeout, "PostgreSQL", Clock, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<PostgreSqlTransportDelivery?> ClaimAsync(string queue, TimeSpan lockTimeout, Func<IReadOnlyCollection<Guid>?>? exceptFor)
+    {
         var lockId = Guid.NewGuid();
 
-        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var connection = await _dataSource.OpenConnectionAsync().ConfigureAwait(false);
+        var rowsInHand = exceptFor?.Invoke();
         await using var command = connection.CreateCommand();
         // Ready order is AVAILABILITY order — (available_at, created_at), the dequeue index's own
         // key order behind the queue equality — so the scan returns its first unleased row without
         // sorting. It equals publish order for every row that was neither delayed nor NAKed (both
         // columns default to the same now()); a delayed or redelivered row queues by when it became
         // due instead of jumping ahead of everything published while it waited.
+        //
+        // Whoever may insert rows chooses their attempt count. The largest one stays what it is, since an overflow
+        // would fail every claim of the queue on that row, and a negative one counts as none, or it would never
+        // reach its cap.
         command.CommandText =
             $"""
             WITH next AS (
@@ -603,13 +651,13 @@ internal sealed class PostgreSqlTransportStore : IDisposable
                 FROM {MessageTable}
                 WHERE queue = @queue
                   AND available_at <= now()
-                  AND (locked_until IS NULL OR locked_until <= now())
+                  AND (locked_until IS NULL OR locked_until <= now()){(rowsInHand is null ? "" : " AND id <> ALL(@except_for)")}
                 ORDER BY available_at, created_at
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
             UPDATE {MessageTable} AS message
-            SET attempts = message.attempts + 1,
+            SET attempts = LEAST(GREATEST(message.attempts, 0), 2147483646) + 1,
                 locked_until = now() + @lock_timeout,
                 lock_id = @lock_id
             FROM next
@@ -619,9 +667,13 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         command.Parameters.AddWithValue("queue", queue);
         command.Parameters.AddWithValue("lock_timeout", lockTimeout);
         command.Parameters.AddWithValue("lock_id", lockId);
+        if (rowsInHand is not null)
+            command.Parameters.AddWithValue("except_for", rowsInHand.ToArray());
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        // The lease counts from now(), the start of the statement, whatever the statement then has to wait for.
+        var sent = Clock.GetTimestamp();
+        await using var reader = await command.ExecuteReaderAsync().ConfigureAwait(false);
+        if (!await reader.ReadAsync().ConfigureAwait(false))
             return null;
 
         var id = reader.GetGuid(0);
@@ -631,6 +683,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         var headers = DeserializeHeaders(headerJson);
 
         var limits = new DbSettlementLimits(lockTimeout);
+        var count = new DbAttemptCount(attempt);
         return new PostgreSqlTransportDelivery(
             id,
             reader.GetString(1),
@@ -638,20 +691,54 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             headers,
             attempt,
             () => SettleAsync(token => AckAsync(id, lockId, token), limits.Next(), "The PostgreSQL transport's ACK"),
-            delay => SettleAsync(token => NakAsync(id, lockId, delay, token), limits.Next(), "The PostgreSQL transport's release of a claim"),
+            delay => SettleAsync(token => NakAsync(id, lockId, delay, count.OnceReleased, token), limits.Next(), "The PostgreSQL transport's release of a claim"),
             (exception, deleteOriginal, token) => DeadLetterAsync(id, lockId, queue, payload, headers, exception, deleteOriginal, token),
-            token => RenewLeaseAsync(id, lockId, lockTimeout, token));
+            token => new ValueTask<bool>(OnPrimaryAsync(RenewLeaseAsync(id, lockId, lockTimeout, count.WhileHeld, count.OnlyWaits, token).AsTask())))
+        {
+            LeaseAge = Clock.GetElapsedTime(sent),
+            Count = count
+        };
+    }
+
+    /// <summary>
+    /// Every statement of this store runs in here (the burial, which contains its failures, asks by itself). One that
+    /// is refused because the server is read-only empties the pool: the next one gets a connection to wherever the
+    /// address leads by then.
+    /// </summary>
+    private async Task<T> OnPrimaryAsync<T>(Task<T> statement)
+    {
+        try
+        {
+            return await statement.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
+        {
+            throw;
+        }
+    }
+
+    private async Task OnPrimaryAsync(Task statement)
+    {
+        try
+        {
+            await statement.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
+        {
+            throw;
+        }
     }
 
     public async IAsyncEnumerable<PostgreSqlTransportDelivery> ClaimBatchAsync(
         string queue,
         int batchSize,
         TimeSpan lockTimeout,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        Func<IReadOnlyCollection<Guid>?>? exceptFor = null)
     {
         for (var i = 0; i < batchSize; i++)
         {
-            var delivery = await TryClaimAsync(queue, lockTimeout, cancellationToken).ConfigureAwait(false);
+            var delivery = await TryClaimAsync(queue, lockTimeout, cancellationToken, exceptFor).ConfigureAwait(false);
             if (delivery is null)
                 yield break;
             yield return delivery;
@@ -711,7 +798,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     // On a connection that has died without a word a statement takes until Npgsql's command timeout, 30 s, and
     // by then the lease is over (see DbSettlementLimits).
     private async ValueTask SettleAsync(Func<CancellationToken, Task> call, TimeSpan limit, string what)
-        => await BoundedCall.RunAsync(call, limit, what, CancellationToken.None, Clock).ConfigureAwait(false);
+        => await BoundedCall.RunAsync(token => OnPrimaryAsync(call(token)), limit, what, CancellationToken.None, Clock).ConfigureAwait(false);
 
     private async Task AckAsync(Guid id, Guid lockId, CancellationToken cancellationToken)
     {
@@ -723,45 +810,52 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    // The token is the heartbeat's per-attempt bound: a renew hung on a black-holed pooled
-    // connection or a failover inherited Npgsql's 30 s command timeout, which outlasted the 20 s of
-    // lease left after the beat — the lease lapsed before the short-backoff retry ever ran.
-    private async ValueTask<bool> RenewLeaseAsync(Guid id, Guid lockId, TimeSpan lockTimeout, CancellationToken cancellationToken)
+    // The heartbeat waits for one attempt only for a third of the lease, whatever becomes of the statement (see
+    // BoundedCall), so that another one fits in.
+    //
+    // Only the row of a flow that waits gets a new place in the index: the columns that every renewal writes are in
+    // none, so the other renewals leave the indexes alone.
+    private async ValueTask<bool> RenewLeaseAsync(Guid id, Guid lockId, TimeSpan lockTimeout, int attempts, bool onlyWaits, CancellationToken cancellationToken)
     {
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
+        command.CommandTimeout = DbSettlementLimits.RenewalSeconds(lockTimeout);
         command.CommandText =
             $"""
             UPDATE {MessageTable}
-            SET locked_until = now() + @lock_timeout
+            SET locked_until = now() + @lock_timeout,
+                attempts = @attempts{(onlyWaits ? ", available_at = now() + @lock_timeout" : "")}
             WHERE id = @id AND lock_id = @lock_id;
             """;
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("lock_id", lockId);
         command.Parameters.AddWithValue("lock_timeout", lockTimeout);
+        command.Parameters.AddWithValue("attempts", attempts);
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
     }
 
-    private async Task NakAsync(Guid id, Guid lockId, TimeSpan delay, CancellationToken cancellationToken)
+    private async Task NakAsync(Guid id, Guid lockId, TimeSpan delay, int attempts, CancellationToken cancellationToken)
     {
         await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         // No NOTIFY: after a handler failure the released row only becomes claimable once
-        // RedeliveryDelay (validated positive) has passed, so a wake sent now made every idle
-        // subscriber of every queue, in every process, poll for a row none of them could claim yet.
-        // The first poll tick after the row falls due picks it up. A stopping host releases with no
-        // delay (WorkerIntakeGate): that row is claimable at once, and a peer finds it by polling too.
+        // RedeliveryDelay (validated positive) has passed, so a wake sent now would make every idle
+        // subscriber of the queue, in every process, poll for a row none of them can claim yet. The
+        // first poll tick after the row falls due picks it up. A stopping host releases with no delay
+        // (WorkerIntakeGate): that row is claimable at once, and a peer finds it by polling too.
         command.CommandText =
             $"""
             UPDATE {MessageTable}
             SET available_at = now() + @delay,
                 locked_until = NULL,
-                lock_id = NULL
+                lock_id = NULL,
+                attempts = @attempts
             WHERE id = @id AND lock_id = @lock_id;
             """;
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("lock_id", lockId);
         command.Parameters.AddWithValue("delay", delay);
+        command.Parameters.AddWithValue("attempts", attempts);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -778,7 +872,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         if (!_options.DeadLetterEnabled)
         {
             if (deleteOriginal)
-                await AckAsync(id, lockId, CancellationToken.None).ConfigureAwait(false);
+                await OnPrimaryAsync(AckAsync(id, lockId, CancellationToken.None)).ConfigureAwait(false);
             return true;
         }
 
@@ -793,20 +887,23 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         {
             if (!deleteOriginal)
             {
-                // The early ACK already deleted the row, so this copy is the job's only record and
-                // nothing comes back to write it later: a transient fault is retried like a publish.
-                // One id for every attempt, so a retry after a lost reply cannot write a second copy.
                 var copyId = Guid.NewGuid();
-                return await PostgreSqlTransportRetry.ExecuteAsync(
-                    async token =>
-                    {
-                        await InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, notify: false, token).ConfigureAwait(false);
-                        return true;
-                    },
-                    _options.PublishMaxAttempts,
-                    _options.PublishRetryBaseDelay,
-                    _options.PublishRetryMaxDelay,
-                    cancellationToken).ConfigureAwait(false);
+                var limits = new DbSettlementLimits(_options.LockTimeout);
+                await DbDeadLetterCopy.WriteAsync(
+                    () => SettleAsync(
+                        token => InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, notify: false, token),
+                        limits.Next(),
+                        "The PostgreSQL transport's dead-letter write").AsTask(),
+                    PostgreSqlTransientFaults.IsTransient,
+                    _options.LockTimeout,
+                    _options,
+                    sourceQueue,
+                    id,
+                    "PostgreSQL",
+                    _logger,
+                    Clock,
+                    stopping: cancellationToken).ConfigureAwait(false);
+                return true;
             }
 
             // The DLQ insert and the original-row delete must commit atomically: split across two
@@ -819,9 +916,10 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             command.Transaction = transaction;
             // The DLQ row is written ONLY if the fenced delete matched. A stale claim (the lease
             // lapsed and a peer re-claimed the row) must no-op here exactly as the fenced ack and
-            // NAK do; writing the row unconditionally buried a full copy of a message that is still
-            // live and may yet succeed under its new owner, so the DLQ showed a poison entry for
-            // work that completed — and an operator replaying it duplicated its side effects.
+            // NAK do. Written unconditionally, the row would bury a full copy of a message that is
+            // still live and may yet succeed under its new owner: the DLQ would show a poison entry
+            // for work that completed, and an operator replaying it would duplicate its side
+            // effects.
             command.CommandText =
                 $"""
                 WITH removed AS (
@@ -857,6 +955,8 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         }
         catch (Exception ex)
         {
+            _formerPrimary.LeaveOn(ex);
+
             // Callers decide the redelivery consequence from the false return; log the cause here so
             // a failing dead-letter write is never silent.
             _logger?.LogError(
@@ -876,11 +976,15 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     /// into a claim that finds nothing. <paramref name="onListening"/> runs once the LISTEN is
     /// established: a NOTIFY sent before that point never arrives.
     /// </summary>
-    public async Task ExecuteListenAsync(Func<Task> onNotification, CancellationToken cancellationToken, string? queue = null, Action? onListening = null)
+    public Task ExecuteListenAsync(Func<Task> onNotification, CancellationToken cancellationToken, string? queue = null, Action? onListening = null)
+        => OnPrimaryAsync(ListenAsync(onNotification, cancellationToken, queue, onListening));
+
+    private async Task ListenAsync(Func<Task> onNotification, CancellationToken cancellationToken, string? queue, Action? onListening)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        using var driver = new DbDriverToken(cancellationToken);
         // Not `await using`: the release below owns disposal, and may finish it after this returns.
-        var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        var connection = await _dataSource.OpenConnectionAsync(driver.Token).ConfigureAwait(false);
         connection.Notification += (_, e) =>
         {
             if (IsWakeFor(queue, e.Payload))
@@ -892,21 +996,21 @@ internal sealed class PostgreSqlTransportStore : IDisposable
             await using (var command = connection.CreateCommand())
             {
                 command.CommandText = $"LISTEN {Quote(_options.NotificationChannel)};";
-                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                await command.ExecuteNonQueryAsync(driver.Token).ConfigureAwait(false);
             }
 
             listening = true;
             onListening?.Invoke();
 
             while (!cancellationToken.IsCancellationRequested)
-                await connection.WaitAsync(cancellationToken).ConfigureAwait(false);
+                await connection.WaitAsync(driver.Token).ConfigureAwait(false);
         }
         finally
         {
             // Every supervised-attempt restart cancels this wait, and Npgsql keeps the connector
             // usable after a cancelled WaitAsync: with No Reset On Close=true (which
-            // docs/postgresql.md recommends) nothing ever DISCARDs the LISTEN, so each restart
-            // returned one more still-listening connection to the pool, every one of them
+            // docs/postgresql.md recommends) nothing else DISCARDs the LISTEN, so each restart
+            // would return one more still-listening connection to the pool, every one of them
             // receiving every transport NOTIFY. Bounded, so a half-open socket cannot hold the
             // restart (see PostgreSqlListenConnection); never replaces an unwinding fault.
             await PostgreSqlListenConnection.ReleaseAsync(_dataSource, connection, listening, _logger).ConfigureAwait(false);
@@ -925,10 +1029,10 @@ internal sealed class PostgreSqlTransportStore : IDisposable
 
     /// <summary>
     /// One bounded batch of the dead-letter retention prune (<see cref="DbDeadLetterPrune"/> throttles,
-    /// drains, and guards it). Bounded like every other relational prune: one unbounded DELETE over
-    /// the backlog an operator faces the first time they enable <c>DeadLetterRetention</c> (dead
-    /// letters are kept forever by default) outran the command timeout, rolled back, and was retried
-    /// every minute without ever shrinking it — holding one publish for the whole timeout each time.
+    /// drains, and guards it). Bounded like every other relational prune: dead letters are kept forever
+    /// by default, so the first time an operator enables <c>DeadLetterRetention</c>, one unbounded
+    /// DELETE over the backlog could outrun the command timeout, roll back, and be retried every minute
+    /// without ever shrinking it — holding one publish for the whole timeout each time.
     /// </summary>
     private async Task<int> PruneDeadLetterBatchAsync(TimeSpan retention, CancellationToken cancellationToken)
     {
@@ -939,6 +1043,9 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         command.Parameters.AddWithValue("retention", retention);
         return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    private Task<int> PruneOnPrimaryAsync(TimeSpan retention, CancellationToken cancellationToken)
+        => OnPrimaryAsync(PruneDeadLetterBatchAsync(retention, cancellationToken));
 
     /// <summary>
     /// The bounded dead-letter prune statement (durable-flow-store <c>ctid … LIMIT</c> shape). It
@@ -968,7 +1075,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     /// The failure text (see <see cref="DbDeadLetterReason"/>) bound into the <c>text</c> column
     /// <c>dead_letter_reason</c>, with any U+0000 replaced by U+FFFD: PostgreSQL <c>text</c> rejects a
     /// NUL character outright (SQLSTATE 22021) whatever the JSON columns' type, so a failure whose
-    /// message carried one could never be dead-lettered — and after an early ACK the job was lost
+    /// message carries one could never be dead-lettered — and after an early ACK the job would be lost
     /// with only an Error log.
     /// </summary>
     internal static string DeadLetterReason(string message) => message.Replace('\0', '\uFFFD');

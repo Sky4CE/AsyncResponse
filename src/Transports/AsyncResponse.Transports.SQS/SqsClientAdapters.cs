@@ -189,8 +189,33 @@ internal sealed class SqsClientAdapter(
 
 internal static class SqsClientFactory
 {
+    /// <summary>
+    /// How long one try of a call may wait for its answer. The longest healthy one is a receive, which SQS
+    /// holds for up to 20 seconds.
+    /// </summary>
+    private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>How long making a connection may take.</summary>
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
+
     /// <summary>Builds an SQS client from the transport options (endpoint, region, credentials).</summary>
     public static ISqsClient Create(SqsAsyncResponseOptions options)
+    {
+        var config = CreateConfig(options);
+        var client = !string.IsNullOrWhiteSpace(options.AccessKey) && !string.IsNullOrWhiteSpace(options.SecretKey)
+            ? new AmazonSQSClient(new BasicAWSCredentials(options.AccessKey, options.SecretKey), config)
+            : new AmazonSQSClient(config);
+        return new SqsClientAdapter(client, ownsClient: true);
+    }
+
+    /// <summary>
+    /// The configuration of the client, with a time limit on every call. Nothing else notices a connection
+    /// that died without a word, behind a firewall that has forgotten it for example, and the SDK by itself
+    /// waits 100 seconds for an answer on it. Most callers have no limit of their own: a publish has only its
+    /// caller's token, and a receive, or a delete after its handler, is waited for until the subscriber stops.
+    /// The SDK repeats a try that ran into the limit, on another connection.
+    /// </summary>
+    internal static AmazonSQSConfig CreateConfig(SqsAsyncResponseOptions options)
     {
         var config = new AmazonSQSConfig();
         if (!string.IsNullOrWhiteSpace(options.ServiceUrl))
@@ -204,10 +229,9 @@ internal static class SqsClientFactory
             config.RegionEndpoint = RegionEndpoint.GetBySystemName(options.Region);
         }
 
-        var client = !string.IsNullOrWhiteSpace(options.AccessKey) && !string.IsNullOrWhiteSpace(options.SecretKey)
-            ? new AmazonSQSClient(new BasicAWSCredentials(options.AccessKey, options.SecretKey), config)
-            : new AmazonSQSClient(config);
-        return new SqsClientAdapter(client, ownsClient: true);
+        config.Timeout ??= CallTimeout;
+        config.ConnectTimeout ??= ConnectTimeout;
+        return config;
     }
 }
 
@@ -247,4 +271,11 @@ internal sealed record SqsTransportDelivery(
     int ReceiveCount,
     IReadOnlyDictionary<string, string> MessageAttributes,
     Func<ValueTask> DeleteAsync,
-    Func<TimeSpan, CancellationToken, ValueTask> ChangeVisibilityAsync);
+    Func<TimeSpan, CancellationToken, ValueTask> ChangeVisibilityAsync)
+{
+    /// <summary>
+    /// The correlation id of a response, once the subscriber has read it to keep the response in its order:
+    /// the body it may come from is not parsed a second time.
+    /// </summary>
+    public string? ResponseId { get; init; }
+}

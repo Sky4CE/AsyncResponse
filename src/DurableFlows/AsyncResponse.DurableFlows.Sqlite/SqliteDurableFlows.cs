@@ -30,7 +30,10 @@ namespace AsyncResponse.DurableFlows.Sqlite
 /// <summary>Options for the SQLite durable-flow state store.</summary>
 public sealed class SqliteDurableFlowOptions : DurableFlowOptions, IFlowStateSizeCap
 {
-    /// <summary>SQLite connection string. Default: <c>Data Source=asyncresponse-flow-state.db</c>.</summary>
+    /// <summary>
+    /// SQLite connection string. Default: <c>Data Source=asyncresponse-flow-state.db</c>. It has to name a database that
+    /// two connections can share: the store opens one per operation, so <c>:memory:</c> is refused.
+    /// </summary>
     public string ConnectionString { get; set; } = "Data Source=asyncresponse-flow-state.db";
 
     /// <summary>Table storing one durable-flow ledger row per flow id.</summary>
@@ -43,19 +46,19 @@ public sealed class SqliteDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     /// How often <see cref="SqliteFlowStateStore.TryCreateAsync"/> opportunistically runs a
     /// budgeted prune of expired rows: batches of 1000 until one comes back short or
     /// <see cref="PruneBudget"/> lapses (loads already treat expired state as absent; pruning
-    /// bounds table growth). Zero or negative prunes on every save. Default: 5 minutes.
+    /// bounds table growth). Zero or negative prunes on every create. Default: 5 minutes.
     /// </summary>
     public TimeSpan PruneInterval { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
-    /// Wall-clock budget one opportunistic prune may spend draining expired rows in batches of
-    /// 1000 after its first batch (the first always runs). A single batch per interval capped
-    /// cleanup at ~3 rows/second, which any busier instance outgrew forever; the prune now drains
-    /// batches until one comes back short or this budget lapses, and reports the outcome on the
-    /// <c>AsyncResponse</c> meter (<c>asyncresponse.flow_state.pruned_rows</c>,
-    /// <c>prune_failures</c>, <c>prune_budget_exhausted</c>) and the store's logger. The create
-    /// that triggers the prune waits for it, so this bounds that create's added latency. Zero
-    /// keeps the historical single batch. Default: 2 seconds.
+    /// Wall-clock budget of one opportunistic prune. The prune deletes expired rows in batches of
+    /// 1000 until one comes back short or this budget lapses; the first batch always runs, and
+    /// zero means that batch alone. One batch per default interval is about 3 rows per second,
+    /// and the table of an instance that creates flows faster than that grows without end. The
+    /// create that triggers the prune waits for it, so the budget also bounds that create's added
+    /// latency. The outcome is reported on the <c>AsyncResponse</c> meter
+    /// (<c>asyncresponse.flow_state.pruned_rows</c>, <c>prune_failures</c>,
+    /// <c>prune_budget_exhausted</c>) and the store's logger. Default: 2 seconds.
     /// </summary>
     public TimeSpan PruneBudget { get; set; } = DurableFlowStoreShared.DefaultPruneBudget;
 
@@ -70,10 +73,49 @@ public sealed class SqliteDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     public void Validate()
     {
         DurableFlowStoreShared.ValidateConnectionString(ConnectionString, nameof(SqliteDurableFlowOptions));
+        RejectPrivateDatabase(DurableFlowStoreShared.ParseConnectionString(
+            ConnectionString, nameof(SqliteDurableFlowOptions), "Microsoft.Data.Sqlite", static text => new SqliteConnectionStringBuilder(text)));
         DurableFlowStoreShared.ValidateIdentifier(TableName, $"{nameof(SqliteDurableFlowOptions)}.{nameof(TableName)}", "SQLite");
         DurableFlowStoreShared.ValidateMaxStateBytes(MaxStateBytes, nameof(SqliteDurableFlowOptions));
         DurableFlowStoreShared.ValidateLedgerWarningBelowCap(this, MaxStateBytes, nameof(SqliteDurableFlowOptions));
         DurableFlowStoreShared.ValidatePruneBudget(PruneBudget, nameof(SqliteDurableFlowOptions));
+    }
+
+    /// <summary>
+    /// Refuses a database that belongs to the connection that opens it: one in memory without a shared cache, and the
+    /// temporary one behind an empty name. The store opens a connection per operation, so the table would be created
+    /// in one such database, and every operation after it would find an empty one.
+    /// </summary>
+    /// <remarks>
+    /// The name may be a URI, whose own <c>mode</c> and <c>cache</c> go before the keywords. SQLite shares a database in
+    /// memory only where its name is a URI, which Microsoft.Data.Sqlite makes of any name for <c>Mode=Memory</c>, and
+    /// never a plain <c>:memory:</c>.
+    /// </remarks>
+    private static void RejectPrivateDatabase(SqliteConnectionStringBuilder connection)
+    {
+        const string scheme = "file:";
+        var name = connection.DataSource;
+        var isUri = name.StartsWith(scheme, StringComparison.Ordinal);
+        var parameters = "";
+        if (isUri)
+        {
+            name = name[scheme.Length..];
+            if (name.IndexOf('?', StringComparison.Ordinal) is >= 0 and var query)
+                (name, parameters) = (name[..query], name[(query + 1)..]);
+        }
+
+        string? Parameter(string key) => parameters.Split('&', '#').LastOrDefault(pair => pair.StartsWith(key + "=", StringComparison.Ordinal))?[(key.Length + 1)..];
+
+        var isInMemory = connection.Mode is SqliteOpenMode.Memory || name == ":memory:" || Parameter("mode") == "memory";
+        var isShared = (isUri || connection.Mode is SqliteOpenMode.Memory)
+            && (Parameter("cache") ?? (connection.Cache is SqliteCacheMode.Shared ? "shared" : "private")) == "shared";
+        if (name.Length > 0 && (!isInMemory || isShared))
+            return;
+
+        throw new InvalidOperationException(
+            $"{nameof(SqliteDurableFlowOptions)}.{nameof(ConnectionString)} names a database in memory, or a temporary one, that belongs to the connection that opens it. " +
+            "The store opens a connection per operation, so each would see an empty database of its own. Name a file; or, in a test, use " +
+            "'Data Source=a-name;Mode=Memory;Cache=Shared' and keep one connection to it open for as long as the runs are needed.");
     }
 }
 
@@ -94,11 +136,10 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
 
     // SQLite allows exactly one writer at a time, and its cross-connection busy handler is a
     // poll loop, not a queue: under heavy concurrency on a slow machine an unlucky writer can
-    // lose every poll until the busy timeout expires ('database is locked' storms on 2-core CI
-    // runners). Serializing this process's writers through a real FIFO gate costs no throughput
-    // (they would serialize inside SQLite anyway) and makes in-process contention
-    // starvation-free; the busy timeout then only covers cross-process writers. Reads stay
-    // concurrent (WAL).
+    // lose every poll until the busy timeout expires ('database is locked'). Serializing this
+    // process's writers through a real FIFO gate costs no throughput (they would serialize
+    // inside SQLite anyway) and makes in-process contention starvation-free; the busy timeout
+    // then only covers cross-process writers. Reads stay concurrent (WAL).
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private long _lastPruneTicks;
     private volatile bool _created;
@@ -276,8 +317,8 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         // One bounded batch per call; DurableFlowStoreShared.PruneQuietlyAsync repeats it under
         // the PruneBudget while batches come back full (policy shared by all relational stores): an
         // unbatched DELETE over a large expired backlog holds the single SQLite write lock for
-        // the whole sweep. Loads already filter on expiry, so any backlog beyond the batch just
-        // waits for the next interval. Id-subquery form because DELETE ... LIMIT needs a
+        // the whole sweep. Loads already filter on expiry, so any backlog beyond the budget
+        // just waits for the next interval. Id-subquery form because DELETE ... LIMIT needs a
         // non-default SQLite compile flag.
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
@@ -362,12 +403,12 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             await ExecuteWriteAsync(command, cancellationToken).ConfigureAwait(false);
 
             // Fall THROUGH to verification instead of latching here. CREATE TABLE IF NOT EXISTS
-            // is a no-op against a table an earlier build or a hand-run migration left behind,
-            // so latching on the DDL trusted its shape for the process lifetime — none of the
-            // load-bearing checks below (a single-column NOT NULL primary key, ISO-8601 text
-            // affinity on the expiry and lease columns, no extra NOT NULL column, a BINARY
-            // flow_id collation) ever ran on the DEFAULT path. MySQL, PostgreSQL and SQL Server
-            // all verify after their DDL for exactly this reason.
+            // does nothing when the table exists, whatever its shape, and another build or a
+            // hand-run migration may have left it behind. Latched on the DDL alone, the store
+            // would trust that shape for the process lifetime: none of the load-bearing checks
+            // below (a single-column NOT NULL primary key, ISO-8601 text affinity on the expiry
+            // and lease columns, no extra NOT NULL column, a BINARY flow_id collation) would
+            // ever run on the DEFAULT path.
             _created = await VerifyFlowTableAsync(connection, cancellationToken).ConfigureAwait(false);
             return;
         }
@@ -381,7 +422,7 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     }
 
     /// <summary>
-    /// Checks the operator-provisioned table against the shape this store reads and writes.
+    /// Checks the table against the shape this store reads and writes, whoever created it.
     /// Declared types are compared by SQLite AFFINITY, not spelling, so any declaration that
     /// behaves like the documented DDL passes. Two properties are load-bearing and misfire
     /// SILENTLY or at the first flow — the wrong end of the deployment — when absent:
@@ -389,8 +430,8 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// <item><description>
     /// A single-column PRIMARY KEY on flow_id. <see cref="TryCreateAsync"/>'s upsert targets
     /// <c>ON CONFLICT(flow_id)</c>, which requires a uniqueness constraint on exactly that
-    /// column; and SQLite's historical quirk admits NULL keys when the PRIMARY KEY column is
-    /// not also declared NOT NULL.
+    /// column; and SQLite admits NULL keys when the PRIMARY KEY column is not also declared NOT
+    /// NULL.
     /// </description></item>
     /// <item><description>
     /// TEXT affinity on the timestamp columns. Expiry and lease fencing compare ISO-8601
@@ -465,8 +506,8 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
 
         // Columns this store never names in an INSERT. One that the database cannot fill in for
         // itself makes EVERY create fail — the shape is otherwise perfect, so the failure arrives
-        // at the first flow rather than at startup. Generated columns never reach this loop; so
-        // is anything nullable or defaulted.
+        // at the first flow rather than at startup. Generated columns never reach this loop, and
+        // one that is nullable or has a default does no harm.
         foreach (var (name, actual) in columns)
         {
             if (ExpectedColumns.Any(expected => string.Equals(expected.Name, name, StringComparison.OrdinalIgnoreCase))
@@ -488,21 +529,18 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     }
 
     /// <summary>
-    /// flow_id must compare ordinally. PRAGMA table_info does not report a column's collation, so
-    /// the declaration is read from sqlite_master instead — the one property of this table that a
-    /// shape check cannot see and that fails SILENTLY: under COLLATE NOCASE the primary key and
-    /// every <c>WHERE flow_id = $flow_id</c> fold case, so "Order-A1" and "order-a1" become one
-    /// key. The second flow's insert-if-absent then reports "already running" and a load for one
-    /// id returns the other run's ledger. SQLite is the only one of the six relational stores that
-    /// was not checking this; MySQL, PostgreSQL, SQL Server, Oracle and EF Core all do.
+    /// flow_id must compare ordinally. Under COLLATE NOCASE the primary key and every
+    /// <c>WHERE flow_id = $flow_id</c> fold case, so "Order-A1" and "order-a1" become one key: the
+    /// second flow's insert-if-absent reports "already running", and a load for one id returns the
+    /// other run's ledger. Nothing fails, so it has to be looked for, and in sqlite_master,
+    /// because PRAGMA table_info does not report a column's collation.
     /// <para>
-    /// The lookup matches the stored table name case-insensitively — <c>sqlite_master.name</c>
-    /// compares BINARY while SQLite resolves identifiers case-insensitively everywhere else, so a
-    /// case-variant table silently no-opped this whole check. And EVERY identifier-boundary
-    /// occurrence of <c>flow_id</c> is inspected, not the first substring hit: an earlier column
-    /// ending in flow_id (<c>parent_flow_id</c>) captured the match and hid the real column's
-    /// collation, and a table-level <c>PRIMARY KEY (flow_id COLLATE NOCASE)</c> — which the docs
-    /// promise is caught — was never reached.
+    /// The lookup matches the stored table name case-insensitively: SQLite resolves identifiers
+    /// that way, but <c>sqlite_master.name</c> compares BINARY, and a table whose name differs
+    /// only in case would escape the check. EVERY identifier-boundary occurrence of <c>flow_id</c>
+    /// is inspected, not the first substring hit. That may be the end of an earlier column's name
+    /// (<c>parent_flow_id</c>), and a table-level <c>PRIMARY KEY (flow_id COLLATE NOCASE)</c>,
+    /// which the docs promise is caught, comes last.
     /// </para>
     /// </summary>
     private async Task VerifyFlowIdCollationAsync(SqliteConnection connection, CancellationToken cancellationToken)

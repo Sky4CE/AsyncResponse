@@ -46,7 +46,9 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// <summary>
     /// Consumer group used by the hosted worker subscriber. A fixed default, not derived from
     /// <see cref="TopicPrefix"/>: give each deployment sharing a cluster its own group, or a member
-    /// change in any of them rebalances the consumers of all.
+    /// change in any of them rebalances the consumers of all. Choose it before the first start: a group that has
+    /// committed nothing yet reads the topic from its beginning, so changing the name later runs every job again
+    /// that the topic still holds, unless the old group's offsets are copied to the new one first.
     /// </summary>
     public string WorkerConsumerGroup { get; set; } = "asyncresponse-workers";
 
@@ -63,7 +65,8 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// <summary>
     /// Consumer group used by the hosted response-ingress subscriber. A fixed default, not derived
     /// from <see cref="TopicPrefix"/>: give each deployment sharing a cluster its own group, or a
-    /// member change in any of them rebalances the consumers of all.
+    /// member change in any of them rebalances the consumers of all. Changing the name later handles every
+    /// response again that the topic still holds (see <see cref="WorkerConsumerGroup"/>).
     /// </summary>
     public string ResponseConsumerGroup { get; set; } = "asyncresponse-responses";
 
@@ -179,8 +182,10 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// The hosting shutdown budget that must contain the
     /// <see cref="KafkaSubscriberOptions.BackgroundDrainTimeout"/> of a subscriber that uses
     /// <see cref="KafkaAckMode.AckAfterEnqueue"/> — of both subscribers together when both do,
-    /// because the host stops them one after the other. The response subscriber is stopped first, and
-    /// waits for its running handlers only as long as the worker subscriber's drain leaves of it.
+    /// because the host stops them one after the other. The response subscriber is stopped first, and waits
+    /// for its running handlers, and for its consumer to leave the group, only as long as the drain of an
+    /// early-ACK worker subscriber leaves of it, counted from its own stop. Set to null when the budget is
+    /// checked elsewhere: nothing is then checked at startup, and nothing kept for that drain.
     /// </summary>
     public TimeSpan? HostShutdownTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -194,7 +199,8 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// <see cref="DeadLetterEnabled"/>, a worker job whose record plus the burial headers its copy
     /// would carry exceeds it is refused at publish, since a failed run of it could never be buried.
     /// Settings that switch the brokers' confirmation off (<c>EnableDeliveryReports = false</c>,
-    /// <c>EnableBackgroundPoll = false</c>, <c>Acks = None</c>) are refused at startup.
+    /// <c>EnableBackgroundPoll = false</c>, <c>Acks = None</c>) are refused at startup. The package also sets
+    /// <c>MessageTimeoutMs</c> to 30 seconds, the time a publish waits for the brokers before it fails.
     /// </summary>
     public Action<ProducerConfig>? ConfigureProducer { get; set; }
 
@@ -202,8 +208,10 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// Optional last-chance hook over each subscriber's consumer configuration (fetch sizes,
     /// <c>max.poll.interval.ms</c>, security settings, …) after the package applies its defaults.
     /// The package relies on <c>enable.auto.commit=true</c>, a positive <c>auto.commit.interval.ms</c> and
-    /// <c>enable.auto.offset.store=false</c> for its manual offset management; startup refuses to run
-    /// without them. A <c>max.poll.interval.ms</c> set here replaces
+    /// <c>enable.auto.offset.store=false</c> for its manual offset management, on
+    /// <c>auto.offset.reset=earliest</c>, on the consumer group from <see cref="WorkerConsumerGroup"/> and
+    /// <see cref="ResponseConsumerGroup"/>, and on the topic and the headers of what it receives; startup
+    /// refuses to run without them. A <c>max.poll.interval.ms</c> set here replaces
     /// <see cref="KafkaSubscriberOptions.MaxPollInterval"/> for the poll-gap validation and the
     /// dead-letter budget too.
     /// </summary>

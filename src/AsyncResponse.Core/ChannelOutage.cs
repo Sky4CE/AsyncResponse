@@ -33,7 +33,8 @@ internal static class ChannelOutage
         }
         catch
         {
-            // An exception type that refuses the mark (Data overridden, or read-only) keeps the old ending.
+            // An exception type that refuses the mark (Data overridden, or read-only) is treated as an
+            // unmarked one.
         }
 
         return false;

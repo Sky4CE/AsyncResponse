@@ -53,16 +53,17 @@ internal abstract class AzureServiceBusMessageDispatcher : IAsyncDisposable
     /// <summary>
     /// Service Bus rejects a dead-letter reason or description longer than 4096 characters with
     /// ArgumentOutOfRangeException, thrown client-side before any network call. The surrounding
-    /// catch could not tell that apart from a lost lock, so a handler whose exception message ran
-    /// long could never be dead-lettered at all: the library's MaxDeliveryAttempts cap went
-    /// silently inoperative and the handler re-ran until the ENTITY's own MaxDeliveryCount.
+    /// catch cannot tell that apart from a lost lock, so a handler whose exception message runs
+    /// long could never be dead-lettered at all: the library's MaxDeliveryAttempts cap would
+    /// silently have no effect, and the handler would re-run until the ENTITY's own
+    /// MaxDeliveryCount.
     /// </summary>
     protected const int MaxDeadLetterDescriptionLength = 4096;
 
     protected static string TruncateDeadLetterDescription(string? description)
         // Surrogate-aware cut: an exception message is arbitrary text, and a fixed-index slice
-        // through a non-BMP character left a lone high surrogate that the AMQP encoder replaces
-        // with U+FFFD — corrupting the forensic text exactly where it was cut.
+        // through a non-BMP character leaves a lone high surrogate that the AMQP encoder
+        // replaces with U+FFFD — corrupting the forensic text exactly where it was cut.
         => string.IsNullOrEmpty(description)
             ? string.Empty
             : PortableText.TruncateWellFormed(description, MaxDeadLetterDescriptionLength);
@@ -168,7 +169,7 @@ internal abstract class AzureServiceBusMessageDispatcher : IAsyncDisposable
             if (logFailures)
             {
                 SafeLog.Try(
-                    (Logger, ex, delivery.MessageId),
+                    (Logger, ex, MessageId: delivery.LogId),
                     static state => state.Logger.LogError(state.ex, "Azure Service Bus message handling failed for message {MessageId}.", state.MessageId));
             }
 
@@ -181,15 +182,22 @@ internal abstract class AzureServiceBusMessageDispatcher : IAsyncDisposable
     /// cancellation once the subscriber's own token has fired, or the durable-flow engine's
     /// <see cref="DurableFlowInterruptedException"/>. The engine throws the latter on
     /// <c>ApplicationStopping</c>, which fires BEFORE any hosted service stops — so the worker
-    /// subscriber's token is usually still live when it arrives, and keying on the token alone
-    /// abandoned the flow's only wake-up, which this still-running receiver then pulled straight
-    /// back, until the delivery-count cap dead-lettered it and stranded the run.
+    /// subscriber's token is usually still live when it arrives. Judged by the token alone, the
+    /// flow's only wake-up would be abandoned, and this still-running receiver would pull it
+    /// straight back, until the delivery-count cap dead-letters it and strands the run.
     /// </summary>
     protected static bool IsHostStop(Exception exception, CancellationToken subscriberCancellationToken)
         => exception is OperationCanceledException
             && (subscriberCancellationToken.IsCancellationRequested || exception is DurableFlowInterruptedException);
 
-    protected async ValueTask NotifyBackgroundFailureAsync(
+    /// <summary>Whether the application wants to hear of a job that is lost after its ACK.</summary>
+    protected bool ReportsBackgroundFailures => _subscriberOptions.OnBackgroundFailure is not null;
+
+    /// <summary>
+    /// Reports a lost job to <c>OnBackgroundFailure</c>. <c>true</c> when the callback ran to its end;
+    /// <c>false</c> when none is set, or it threw (logged). Never throws.
+    /// </summary>
+    protected async ValueTask<bool> NotifyBackgroundFailureAsync(
         AzureServiceBusTransportDelivery delivery,
         Exception exception,
         string queue,
@@ -197,7 +205,7 @@ internal abstract class AzureServiceBusMessageDispatcher : IAsyncDisposable
     {
         var callback = _subscriberOptions.OnBackgroundFailure;
         if (callback is null)
-            return;
+            return false;
 
         try
         {
@@ -211,16 +219,18 @@ internal abstract class AzureServiceBusMessageDispatcher : IAsyncDisposable
                 delivery.ApplicationProperties,
                 exception);
             await callback(context).ConfigureAwait(false);
+            return true;
         }
         catch (Exception callbackException)
         {
             SafeLog.Try(
-                (Logger, callbackException, delivery.MessageId, queue),
+                (Logger, callbackException, MessageId: delivery.LogId, queue),
                 static state => state.Logger.LogError(
                     state.callbackException,
                     "Azure Service Bus background failure callback failed for already-completed message {MessageId} on {Queue}.",
                     state.MessageId,
                     state.queue));
+            return false;
         }
     }
 
@@ -273,7 +283,7 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
             // live receive loop out of the supervisor's failure path; the outcome tells it to stop
             // receiving.
             SafeLog.Try(
-                (Logger, delivery.MessageId),
+                (Logger, MessageId: delivery.LogId),
                 static state => state.Logger.LogInformation(
                     "Azure Service Bus message {MessageId} was interrupted by the host stopping; leaving it unsettled for redelivery after its lock lapses.",
                     state.MessageId));
@@ -283,9 +293,9 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
         {
             // Failure-path settlement is guarded like the Complete below: a slow handler that
             // outlived its peek lock makes DeadLetter/Abandon throw MessageLockLost, and an
-            // escaping settlement would tear down the whole receiver — dropping the rest of the
-            // already-received batch un-settled. On a lost settle the lock lapses on its own and
-            // at-least-once redelivery applies (DeliveryCount still advances broker-side).
+            // escaping settlement would restart the receive loop. On a lost settle the lock lapses
+            // on its own and at-least-once redelivery applies (DeliveryCount still advances
+            // broker-side).
             if (MaxDeliveryAttempts > 0 && delivery.DeliveryCount >= MaxDeliveryAttempts)
             {
                 try
@@ -300,7 +310,7 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
                 catch (Exception settleEx)
                 {
                     SafeLog.Try(
-                        (Logger, settleEx, delivery.MessageId),
+                        (Logger, settleEx, MessageId: delivery.LogId),
                         static state => state.Logger.LogWarning(
                             state.settleEx,
                             "Failed to dead-letter Azure Service Bus message {MessageId} after a failed handler; the lock will lapse and the message will be redelivered.",
@@ -319,7 +329,7 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
             catch (Exception settleEx)
             {
                 SafeLog.Try(
-                    (Logger, settleEx, delivery.MessageId),
+                    (Logger, settleEx, MessageId: delivery.LogId),
                     static state => state.Logger.LogWarning(
                         state.settleEx,
                         "Failed to abandon Azure Service Bus message {MessageId} after a failed handler; the lock will lapse and the message will be redelivered.",
@@ -341,7 +351,7 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
         catch (Exception ex)
         {
             SafeLog.Try(
-                (Logger, ex, delivery.MessageId),
+                (Logger, ex, MessageId: delivery.LogId),
                 static state => state.Logger.LogWarning(
                     state.ex,
                     "Failed to complete Azure Service Bus message {MessageId} after a successful handler; the lock will lapse and the message may be redelivered.",
@@ -443,7 +453,7 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
                 // Guarded like every other settlement: an escaping MessageLockLost would tear down
                 // the receiver, and the lock lapsing redelivers the message on its own anyway.
                 SafeLog.Try(
-                    (Logger, ex, delivery.MessageId, _queueName),
+                    (Logger, ex, MessageId: delivery.LogId, _queueName),
                     static state => state.Logger.LogWarning(
                         state.ex,
                         "Azure Service Bus background queue rejected message {MessageId} for {Queue}, and abandoning it failed; the lock will lapse and the message will be redelivered.",
@@ -453,7 +463,7 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
             }
 
             SafeLog.Try(
-                (Logger, delivery.MessageId, _queueName, PendingCount, RunningCount),
+                (Logger, MessageId: delivery.LogId, _queueName, PendingCount, RunningCount),
                 static state => state.Logger.LogWarning(
                     "Azure Service Bus background queue rejected message {MessageId} for {Queue}; abandoned for redelivery. Pending={PendingCount}, Running={RunningCount}.",
                     state.MessageId,
@@ -473,7 +483,7 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
         catch (Exception ex)
         {
             SafeLog.Try(
-                (Logger, ex, delivery.MessageId, _queueName),
+                (Logger, ex, MessageId: delivery.LogId, _queueName),
                 static state => state.Logger.LogError(
                     state.ex,
                     "Failed to complete Azure Service Bus message {MessageId} for {Queue} after enqueue; it is being processed, and Service Bus redelivers it after the lock expires unless the call took effect after all.",
@@ -521,10 +531,9 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
                     state.PendingCount,
                     state.RunningCount));
 
-            // The workers surface a lapsed entry only once one of them frees up — and with every
-            // worker still inside a handler that ignores the token, none does before this returns,
-            // the host finishes stopping and the process exits: the entries still queued vanished
-            // with no OnBackgroundFailure call at all. So the dispose surfaces them itself.
+            // A worker reports a lapsed entry only once it comes free. With every worker still inside a
+            // handler that ignores the token, none does before this returns and the process ends, so the
+            // dispose reports what is still queued itself.
             await SurfaceUndrainedAsync(surfacingReserve).ConfigureAwait(false);
 
             _ = Task.WhenAll(_workers).ContinueWith(
@@ -546,57 +555,55 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
     }
 
     /// <summary>
-    /// Surfaces every entry still queued after the drain budget lapsed through
-    /// <c>OnBackgroundFailure</c>, within <paramref name="reserve"/>, and logs the loss at Error
-    /// with its count. The callback runs on the thread pool, not on the stop path: one that works
-    /// synchronously, or blocks for good, is cut off at the reserve like one that is slow
-    /// asynchronously. Entries left then are counted as lost.
+    /// Reports every entry still queued after the drain budget lapsed through <c>OnBackgroundFailure</c>,
+    /// and logs the loss at Error with its count. Waits for the reports for as long as
+    /// <paramref name="reserve"/> lasts (<see cref="UndrainedReports"/>).
     /// </summary>
     private async Task SurfaceUndrainedAsync(TimeSpan reserve)
     {
-        var started = Stopwatch.GetTimestamp();
-        var surfaced = 0;
-        while (true)
+        // All of them before the first report: a worker that comes free would take its turn with the rest.
+        var undrained = new List<AzureServiceBusTransportDelivery>();
+        while (_queue.Reader.TryRead(out var delivery))
         {
-            var remaining = reserve - Stopwatch.GetElapsedTime(started);
-            if (remaining <= TimeSpan.Zero || !_queue.Reader.TryRead(out var delivery))
-                break;
-
             Interlocked.Decrement(ref _pendingCount);
-            surfaced++;
-            try
-            {
-                await Task.Run(() => SurfaceLapsedAsync(delivery).AsTask()).WaitAsync(remaining).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                break;
-            }
+            undrained.Add(delivery);
         }
 
-        var lost = _queue.Reader.Count;
-        if (surfaced == 0 && lost == 0)
+        if (undrained.Count == 0)
             return;
 
+        var finished = await UndrainedReports.RunAsync(undrained, delivery => SurfaceLapsedAsync(delivery).AsTask(), reserve).ConfigureAwait(false);
         SafeLog.Try(
-            (Logger, _queueName, surfaced, lost, reserve),
-            static state => state.Logger.LogError(
-                "The Azure Service Bus ACK-after-enqueue drain budget for {Queue} lapsed with {Count} already-completed message(s) never handled — Service Bus cannot redeliver them. Surfaced {Surfaced} via OnBackgroundFailure within the reserved {Reserve}; {Lost} could not be surfaced before shutdown.",
-                state._queueName,
-                state.surfaced + state.lost,
-                state.surfaced,
-                state.reserve,
-                state.lost));
+            (Logger, _queueName, undrained.Count, finished, reserve, Reports: ReportsBackgroundFailures),
+            static state =>
+            {
+                if (state.Reports)
+                {
+                    state.Logger.LogError(
+                        "The Azure Service Bus ACK-after-enqueue drain budget for {Queue} lapsed with {Count} already-completed message(s) never handled — Service Bus cannot redeliver them. Each goes to OnBackgroundFailure: {Finished} of the reports had finished within the reserved {Reserve}, and the end of the process cuts off the others.",
+                        state._queueName,
+                        state.Count,
+                        state.finished,
+                        state.reserve);
+                }
+                else
+                {
+                    state.Logger.LogError(
+                        "The Azure Service Bus ACK-after-enqueue drain budget for {Queue} lapsed with {Count} already-completed message(s) never handled — Service Bus cannot redeliver them. OnBackgroundFailure is not set, so they are lost; the warnings before this one name them.",
+                        state._queueName,
+                        state.Count);
+                }
+            });
     }
 
-    private ValueTask SurfaceLapsedAsync(AzureServiceBusTransportDelivery delivery)
+    private ValueTask<bool> SurfaceLapsedAsync(AzureServiceBusTransportDelivery delivery)
     {
         var lapsed = new OperationCanceledException(
             "The ACK-after-enqueue drain budget lapsed before this already-completed message was handled.");
         SafeLog.Try(
-            (Logger, delivery.MessageId, _queueName),
+            (Logger, MessageId: delivery.LogId, _queueName),
             static state => state.Logger.LogWarning(
-                "Azure Service Bus background handler for already-completed message {MessageId} on {Queue} was not started: the drain budget had lapsed. Surfacing via OnBackgroundFailure.",
+                "Azure Service Bus background handler for already-completed message {MessageId} on {Queue} was not started: the drain budget had lapsed.",
                 state.MessageId,
                 state._queueName));
         return NotifyBackgroundFailureAsync(delivery, lapsed, _queueName, _role);
@@ -611,10 +618,10 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
             // Once the drain budget has lapsed, STOP executing (DB/Redis/Pub-Sub parity). The
             // token below cannot stop the real handler — it is
             // `_ingress.HandleWorkerMessageAsync(payload)`, whose target takes no
-            // CancellationToken — so past the budget the loop kept starting fresh work beyond the
-            // host's shutdown budget, and every entry still queued at process exit vanished with
-            // no record (completed at enqueue, so the broker never redelivers it). The settled
-            // lock rules out a DLQ write; OnBackgroundFailure is the record.
+            // CancellationToken — so without this check the loop would keep starting fresh work
+            // beyond the host's shutdown budget, and every entry still queued at process exit
+            // would vanish with no record (completed at enqueue, so the broker never redelivers
+            // it). The settled lock rules out a DLQ write; OnBackgroundFailure is the record.
             if (_drainCancellation.IsCancellationRequested)
             {
                 await SurfaceLapsedAsync(delivery).ConfigureAwait(false);
@@ -626,7 +633,7 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
             try
             {
                 SafeLog.Try(
-                    (Logger, workerIndex, delivery.MessageId, _queueName, PendingCount, RunningCount),
+                    (Logger, workerIndex, MessageId: delivery.LogId, _queueName, PendingCount, RunningCount),
                     static state => state.Logger.LogDebug(
                         "Azure Service Bus background worker {WorkerIndex} handling message {MessageId} for {Queue}. Pending={PendingCount}, Running={RunningCount}.",
                         state.workerIndex,
@@ -647,7 +654,7 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
                 // so the wake-up is lost unless the report records it: an Error, as on every
                 // sibling transport that cannot write a copy.
                 SafeLog.Try(
-                    (Logger, delivery.MessageId, _queueName),
+                    (Logger, MessageId: delivery.LogId, _queueName),
                     static state => state.Logger.LogError(
                         "Azure Service Bus background handler for already-completed message {MessageId} on {Queue} was handed back by the flow engine because the host is stopping; Service Bus will not redeliver it, and a completed message cannot be dead-lettered, so the wake-up is lost unless OnBackgroundFailure records it (resume the flow explicitly).",
                         state.MessageId,
@@ -663,7 +670,7 @@ internal sealed class QueuedAzureServiceBusMessageDispatcher : AzureServiceBusMe
                 // A throwing logger must not end this loop: the workers are the only thing that
                 // runs the already-completed jobs queued behind this one.
                 SafeLog.Try(
-                    (Logger, ex, delivery.MessageId, _queueName),
+                    (Logger, ex, MessageId: delivery.LogId, _queueName),
                     static state => state.Logger.LogError(
                         state.ex,
                         "Azure Service Bus background handler failed for already-completed message {MessageId} on {Queue}.",

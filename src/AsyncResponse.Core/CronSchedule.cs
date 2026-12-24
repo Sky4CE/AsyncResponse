@@ -363,10 +363,10 @@ public sealed class CronSchedule
         }
 
         // Continue the stride into the wrapped segment so 50-10/4 keeps its cadence across the
-        // wrap: fold back by one full cycle of the field's VALUES. For every field but
-        // day-of-week that equals the slot span; day-of-week has 8 slots for 7 values (0 and 7
-        // are both Sunday), and folding by the span would credit the duplicate slot as a real
-        // day — "SAT-MON/2" fired Saturday+Sunday instead of Saturday+Monday.
+        // wrap: fold back by one full cycle of the field's VALUES. For every field but day-of-week
+        // that equals the slot span. Day-of-week has 8 slots for 7 values (0 and 7 are both
+        // Sunday), and folding by the span would credit the duplicate slot as a real day:
+        // "SAT-MON/2" would fire Saturday+Sunday instead of Saturday+Monday.
         position -= cycle;
         while (position <= high)
         {

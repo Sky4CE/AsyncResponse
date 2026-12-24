@@ -200,12 +200,15 @@ public sealed class Round69KafkaIntegrationTests(BrokersBatchFixture fixture) : 
             await StartAsync(newOwner);
 
             await PollUntilAsync(
-                () => !deadLetters.IsEmpty || newOwnersLog.Count("wake-up is a redelivery of the job its live lease holder is still executing") >= 2,
+                () => !deadLetters.IsEmpty || newOwnersLog.Count("is still running on another replica, on this same message") >= 1,
                 "the new owner of the partition never looked at the running flow");
             Assert.Empty(deadLetters);
 
             GatedFlow.Gates[token].SetResult();
-            await PollUntilAsync(() => CommittedOffset(prefix, topic) == 1, "the wake-up was never settled once the flow had ended");
+            await PollUntilAsync(
+                () => CommittedOffset(prefix, topic) == 1,
+                "the wake-up was never settled once the flow had ended",
+                KafkaMessageDispatcher.RunningFlowPause + HangGuard); // it is looked at again after that pause
             Assert.Equal(FlowRunStatus.Succeeded, (await store.LoadAsync(flowId))!.Status);
             Assert.Equal(1, GatedFlow.Runs.GetValueOrDefault(token));
             Assert.Empty(deadLetters);
@@ -399,7 +402,9 @@ public sealed class Round69KafkaIntegrationTests(BrokersBatchFixture fixture) : 
         }
 
         var copies = ReadPartition(topic, partition).Where(record => record.Message.Headers.TryGetLastBytes("asyncResponsePutBack", out _)).ToList();
-        var copiesPerGroup = copies.CountBy(copy => Encoding.UTF8.GetString(copy.Message.Headers.GetLastBytes("asyncResponsePutBack")).Split(';')[^1]).ToDictionary();
+        var copiesPerGroup = copies
+            .GroupBy(copy => Encoding.UTF8.GetString(copy.Message.Headers.GetLastBytes("asyncResponsePutBack")).Split(';')[^1])
+            .ToDictionary(group => group.Key, group => group.Count());
         Assert.Equal(options.Select(deployment => deployment.ResponseConsumerGroup).Order(), copiesPerGroup.Keys.Order());
         Assert.All(copiesPerGroup.Values, count => Assert.InRange(count, 1, 2)); // every ten seconds at most, in 25
         Assert.All(copies, copy =>
@@ -473,7 +478,8 @@ public sealed class Round69KafkaIntegrationTests(BrokersBatchFixture fixture) : 
     private ServiceProvider NewFlowReplica(string prefix, string clientId, InMemoryFlowStateStore store, RecordingLoggerProvider log)
     {
         var services = new ServiceCollection();
-        services.AddLogging(logging => logging.AddProvider(log));
+        // Debug: what a replica has reported about a running flow once, it repeats there only.
+        services.AddLogging(logging => logging.AddProvider(log).SetMinimumLevel(LogLevel.Debug));
         services.AddSingleton(store);
         services.AddAsyncResponse()
             .WithInMemoryChannel()
@@ -514,9 +520,9 @@ public sealed class Round69KafkaIntegrationTests(BrokersBatchFixture fixture) : 
             await service.StopAsync(CancellationToken.None).WaitAsync(HangGuard);
     }
 
-    private static async Task PollUntilAsync(Func<bool> condition, string failure)
+    private static async Task PollUntilAsync(Func<bool> condition, string failure, TimeSpan? timeout = null)
     {
-        var reached = await PollAsync(() => Task.FromResult(condition()), done => done, HangGuard);
+        var reached = await PollAsync(() => Task.FromResult(condition()), done => done, timeout ?? HangGuard);
         Assert.True(reached, failure);
     }
 

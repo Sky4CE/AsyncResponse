@@ -599,6 +599,7 @@ public sealed class Round69ServiceBusTests
         var logger = new CollectingLogger();
         var queue = new ServiceBusQueue
         {
+            CorrelationId = "one-wait",
             OnComplete = _ =>
             {
                 settling.TrySetResult();
@@ -614,7 +615,7 @@ public sealed class Round69ServiceBusTests
             clock,
             _ => Task.CompletedTask,
             logger,
-            worker: false, // the response subscriber takes both messages in one receive
+            worker: false, // the response subscriber takes both messages in one receive, and handles them in their order
             configure: options =>
             {
                 shutdownTimeout = options.ShutdownTimeout;
@@ -763,6 +764,9 @@ public sealed class Round69ServiceBusTests
         /// <summary>When a message's lock ends; not told by default.</summary>
         public Func<DateTimeOffset>? LockedUntil { get; init; }
 
+        /// <summary>The correlation id of every message, if they are to have one.</summary>
+        public string? CorrelationId { get; init; }
+
         public Func<string, Task> OnComplete { get; init; } = _ => Task.CompletedTask;
 
         public Func<string, Task> OnAbandon { get; init; } = _ => Task.CompletedTask;
@@ -834,7 +838,7 @@ public sealed class Round69ServiceBusTests
                     "workers",
                     body,
                     MessageId: body,
-                    CorrelationId: null,
+                    queue.CorrelationId,
                     SequenceNumber: 1,
                     deliveryCount,
                     new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase),

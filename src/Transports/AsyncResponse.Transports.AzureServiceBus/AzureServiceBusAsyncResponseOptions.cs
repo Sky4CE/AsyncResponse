@@ -22,7 +22,7 @@ public sealed class AzureServiceBusAsyncResponseOptions
     public string ResponseQueue { get; set; } = "asyncresponse-response";
 
     /// <summary>Response queue handling options.</summary>
-    public AzureServiceBusSubscriberOptions ResponseSubscriber { get; } = new();
+    public AzureServiceBusSubscriberOptions ResponseSubscriber { get; } = new() { MaxConcurrency = 16 };
 
     /// <summary>The logical reply target name used by <c>WithReplyTarget()</c>. Default: <c>default</c>.</summary>
     public string DefaultReplyTargetName { get; set; } = "default";
@@ -34,7 +34,7 @@ public sealed class AzureServiceBusAsyncResponseOptions
     public Dictionary<string, AzureServiceBusReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Application property used to carry the AsyncResponse correlation id. The transport also sets the
+    /// Application property that carries the AsyncResponse correlation id. The transport also sets the
     /// Service Bus system <c>CorrelationId</c> property for interoperability.
     /// </summary>
     public string CorrelationIdProperty { get; set; } = "correlationId";
@@ -59,13 +59,13 @@ public sealed class AzureServiceBusAsyncResponseOptions
     /// <see cref="AzureServiceBusAckMode.AckAfterEnqueue"/> still capped by the background queue's
     /// free capacity). The worker subscriber in
     /// <see cref="AzureServiceBusAckMode.AckAfterHandlerCompletes"/> receives one message at a time:
-    /// it runs handlers serially, and every message a receive hands over is locked — and counted
-    /// when its lock lapses — whether or not its handler ever starts. The response subscriber keeps
-    /// the batch in both modes, although its handler is not always short: a response whose waiter
-    /// is gone runs that correlation's recovery callbacks inline, retries included, so keep
+    /// every message a receive hands over is locked — and counted when its lock lapses — whether or
+    /// not its handler ever starts. The response subscriber asks there for no more than it has free
+    /// places (<see cref="AzureServiceBusSubscriberOptions.MaxConcurrency"/>). A response whose waiter
+    /// is gone runs that correlation's recovery callbacks, retries included, so keep
     /// <see cref="AzureServiceBusSubscriberOptions.LockRenewalInterval"/> set on
-    /// <see cref="ResponseSubscriber"/> (the default) where callbacks can be slow, or the locks of
-    /// the batch-mates queued behind them lapse and a peer runs them as well. Default: <c>16</c>.
+    /// <see cref="ResponseSubscriber"/> (the default) where callbacks can be slow, or the lock lapses
+    /// under one and a peer runs it as well. Default: <c>16</c>.
     /// </summary>
     public int MaxMessagesPerReceive { get; set; } = 16;
 
@@ -94,8 +94,9 @@ public sealed class AzureServiceBusAsyncResponseOptions
     public TimeSpan SubscriberRetryMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Bounds the calls a stopping subscriber still waits for. One <c>ShutdownTimeout</c> covers settling
-    /// the message in hand, handing the rest of its batch back and joining the lock renewal; another one
+    /// Bounds the calls a stopping subscriber still waits for. From the return of its last handler, one
+    /// <c>ShutdownTimeout</c> covers settling what was in hand, handing back what never started and joining
+    /// the lock renewals; another one
     /// covers abandoning the messages that wait for their
     /// <see cref="AzureServiceBusSubscriberOptions.RedeliveryDelay"/> and closing the receiver. Without
     /// lock renewal all of them share one. It also bounds the receiver close before a failed subscriber
@@ -237,7 +238,8 @@ public sealed class AzureServiceBusSubscriberOptions
     /// subscriber abandons its waiting messages at once. Once 250 messages wait, the subscriber
     /// receives nothing until one of them is due. With <see cref="PrefetchCount"/> set, a waiting message
     /// keeps its place in the prefetch window, so at most a third of the window (rounded up, and none with
-    /// a window of 1) may wait; any other failed message is abandoned at once.
+    /// a window of 1) may wait, those of waiting durable flows included; any other failed message is
+    /// abandoned at once.
     /// </para>
     /// </summary>
     public TimeSpan RedeliveryDelay { get; set; } = TimeSpan.FromSeconds(5);
@@ -247,7 +249,7 @@ public sealed class AzureServiceBusSubscriberOptions
     /// Service Bus locks a prefetched message from the moment it is buffered, but the lock-renewal
     /// heartbeat covers only messages a receive has returned: a buffered message's lock ticks away
     /// in the client and is never renewed. In <see cref="AzureServiceBusAckMode.AckAfterHandlerCompletes"/>
-    /// handlers run one at a time, so a buffered message waits behind every handler ahead of it —
+    /// a buffered message waits behind every handler ahead of it —
     /// keep <c>PrefetchCount × handler latency</c> well under the queue's <c>LockDuration</c>, or
     /// leave this at <c>0</c>; otherwise buffered messages are handed out after their locks
     /// expired, run a second time on a peer, and inflate <c>DeliveryCount</c> toward
@@ -256,16 +258,18 @@ public sealed class AzureServiceBusSubscriberOptions
     /// <c>LockDuration</c>: the receive loop waits for capacity while the buffer keeps its
     /// messages locked, so keep this at <c>0</c>, or well under what the background workers drain
     /// within one <c>LockDuration</c>. Startup logs a warning when it is positive in either mode.
-    /// Failed messages that wait for their <see cref="RedeliveryDelay"/> keep their places in the window,
-    /// so at most a third of it may wait, and with <c>1</c> no failed message waits at all.
+    /// A message that waits, for its <see cref="RedeliveryDelay"/> or with its durable flow, keeps its
+    /// place in the window. So at most a third of it may wait, and with <c>1</c> none: any other failed
+    /// message is retried at once, and any other flow that waits holds up the queue, whatever
+    /// <see cref="MaxWaitingJobs"/> says.
     /// </summary>
     public int PrefetchCount { get; set; }
 
     /// <summary>
-    /// Heartbeat cadence for renewing the peek lock of a received message while its
-    /// <see cref="AzureServiceBusAckMode.AckAfterHandlerCompletes"/> handler runs (the worker
-    /// subscriber receives one message at a time in that mode). Each beat calls <c>RenewMessageLockAsync</c>
-    /// for every received message not settled yet, so a slow handler does not let its lock expire
+    /// Heartbeat cadence for renewing the peek lock of a received message in
+    /// <see cref="AzureServiceBusAckMode.AckAfterHandlerCompletes"/>, from its receive until it is settled:
+    /// while its handler runs, and while its durable flow waits in process. Each beat calls
+    /// <c>RenewMessageLockAsync</c>, so neither a slow handler nor a long wait lets the lock expire
     /// and cause duplicate processing. The heartbeat is not ended by the host stop: it ends when the
     /// handler has returned and its message is settled, or as soon as its handler has failed. A renewal
     /// that fails, or gets no answer within one interval, is logged and repeated after about a second, a
@@ -279,6 +283,37 @@ public sealed class AzureServiceBusSubscriberOptions
     /// Default: <c>10 seconds</c>.
     /// </summary>
     public TimeSpan? LockRenewalInterval { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// How many messages this subscriber works on at once in
+    /// <see cref="AzureServiceBusAckMode.AckAfterHandlerCompletes"/>. At least <c>1</c>. Default:
+    /// <c>1</c>, and <c>16</c> on <see cref="AzureServiceBusAsyncResponseOptions.ResponseSubscriber"/>.
+    /// <para>
+    /// On the worker subscriber: raise it only when jobs may run beside each other in one process. A
+    /// durable flow that only waits does not count (<see cref="MaxWaitingJobs"/>). On the response
+    /// subscriber: each response waits until its waiter has confirmed it, so this bounds how many
+    /// responses per second one replica delivers to waiters elsewhere. Within one replica, responses
+    /// with the same correlation id keep their order. Ignored in
+    /// <see cref="AzureServiceBusAckMode.AckAfterEnqueue"/>, where <see cref="BackgroundWorkerCount"/>
+    /// decides.
+    /// </para>
+    /// </summary>
+    public int MaxConcurrency { get; set; } = 1;
+
+    /// <summary>
+    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the
+    /// lease of their run) without keeping the worker subscriber from its next job, in
+    /// <see cref="AzureServiceBusAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every
+    /// wait holds up the queue. Default: <c>256</c>. The response subscriber does not use it.
+    /// <para>
+    /// A waiting flow keeps its message locked, because that is what wakes the run up again when the
+    /// process dies, and its lock is renewed every <see cref="LockRenewalInterval"/>. Past the limit the
+    /// next waiting flow holds up the jobs behind it, and a warning says so. A waiting message keeps its
+    /// place in the prefetch window, so with a <see cref="PrefetchCount"/> at most a third of the window
+    /// may wait, flows and failed messages together (rounded up, and none with a window of 1).
+    /// </para>
+    /// </summary>
+    public int MaxWaitingJobs { get; set; } = 256;
 
     /// <summary>Number of background workers used by <see cref="AzureServiceBusAckMode.AckAfterEnqueue"/>.</summary>
     public int BackgroundWorkerCount { get; set; }

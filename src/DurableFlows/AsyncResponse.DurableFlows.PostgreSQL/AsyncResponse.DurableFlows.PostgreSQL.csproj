@@ -12,6 +12,8 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\DurableFlowStoreShared.cs" Link="DurableFlowStoreShared.cs" />
+    <Compile Include="..\Shared\ExpiryIndexUpkeep.cs" Link="ExpiryIndexUpkeep.cs" />
+    <Compile Include="..\..\Shared\PostgreSqlFormerPrimary.cs" Link="PostgreSqlFormerPrimary.cs" />
   </ItemGroup>
 
   <ItemGroup>

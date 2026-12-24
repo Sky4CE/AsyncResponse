@@ -544,11 +544,13 @@ public sealed class EFCoreDurableFlowStateStoreTests
     }
 
     [Fact]
-    public async Task Prune_OnSqlServer_ReChecksExpiryOnTheRowItDeletes_InExpiryOrder()
+    public async Task Prune_OnSqlServer_DeletesByTheExpiryOfTheRowItself()
     {
-        // The same pin against the SQL Server provider's own rendering — the provider on which the
-        // lost run was reported (RCSI, the Azure SQL default). No server is contacted: the connection
-        // open and every command are intercepted, so only the SQL EF Core renders is observed.
+        // The same promise on SQL Server — the provider on which the lost run was reported (RCSI, the
+        // Azure SQL default). The store writes that statement itself there, to leave locked rows out. It finds
+        // the rows by their expiry and then once more by their key, and what decides is the expiry of the row it
+        // deletes, read under the row's update lock. No server is contacted: the connection open and every
+        // command are intercepted.
         var capture = new CapturingCommandInterceptor { SuppressWith = sql => sql.StartsWith("DELETE", StringComparison.OrdinalIgnoreCase) ? 0 : 1 };
         var services = new ServiceCollection();
         services.AddDbContextFactory<CollatedFlowDbContext>(options => options
@@ -561,7 +563,9 @@ public sealed class EFCoreDurableFlowStateStoreTests
 
         Assert.True(await store.TryCreateAsync("flow-a", CreateState("flow-a"), TimeSpan.FromMinutes(5)));
 
-        AssertPruneDeleteReChecksExpiry(Assert.Single(capture.Commands, c => c.StartsWith("DELETE", StringComparison.OrdinalIgnoreCase)));
+        var prune = Assert.Single(capture.Commands, c => c.Contains("DELETE", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(
+            "[asyncresponse_flow_state] AS flow WITH (UPDLOCK, ROWLOCK, READPAST) ON flow.[flow_id] = expired.[flow_id] WHERE flow.[expires_at_utc] <= @now;", prune, StringComparison.Ordinal);
     }
 
     private static void AssertPruneDeleteReChecksExpiry(string sql)

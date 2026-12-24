@@ -3,6 +3,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using NATS.Client.Core;
 using NATS.Net;
+using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 
 namespace AsyncResponse.Transports.NATS;
 
@@ -36,6 +38,10 @@ internal abstract class NatsSubscriberService : BackgroundService
 
     private readonly INatsJetStreamTransport _jetStream;
     private readonly TimeProvider _timeProvider;
+
+    // One line for all messages whose heartbeat fails at the moment: an outage meets every waiting flow.
+    private readonly Throttle _failingHeartbeats = new(TimeSpan.FromMinutes(1));
+    private bool _comparedPendingLimit;
 
     /// <summary>Runs the NatsSubscriberService operation.</summary>
     protected NatsSubscriberService(
@@ -94,13 +100,15 @@ internal abstract class NatsSubscriberService : BackgroundService
     /// <summary>Handles the delivered message.</summary>
     protected abstract Task HandleMessageAsync(NatsJobDelivery delivery, CancellationToken cancellationToken);
 
-    /// <summary>Runs this background operation until cancellation is requested.</summary>
+    /// <summary>Messages with the same key are handled one after the other; <c>null</c> for no such order.</summary>
+    protected virtual string? OrderKeyOf(NatsJobDelivery delivery) => null;
+
     /// <summary>
-    /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>: since
-    /// Microsoft.Extensions.Hosting.Abstractions 10.0.0, <c>BackgroundService.StartAsync</c> no
-    /// longer runs <c>ExecuteAsync</c> inline, so a throw there surfaces only through the host's
-    /// background-exception handling — or never, when a fast stop discards the queued work —
-    /// instead of failing host startup synchronously.
+    /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>.
+    /// <c>BackgroundService.StartAsync</c> does not run <c>ExecuteAsync</c> inline
+    /// (Microsoft.Extensions.Hosting.Abstractions 10.0.0 and later), so a throw there would not
+    /// fail host startup: it surfaces only through the host's background-exception handling — or
+    /// never, when a fast stop discards the queued work.
     /// </summary>
     public override Task StartAsync(CancellationToken cancellationToken)
     {
@@ -112,14 +120,14 @@ internal abstract class NatsSubscriberService : BackgroundService
     {
         // The dispatcher — and with it the ACK-after-enqueue queue and its workers — belongs to
         // the hosted service, not to one supervised attempt. Disposing it IS the stop-time drain
-        // (wait BackgroundDrainTimeout, then cancel and dead-letter whatever is still queued), so
-        // owning it per attempt ran that drain on every fetch-loop failure of a host that was NOT
-        // stopping: a NATS blip or a JetStream leader election paused consumption for the drain
-        // budget and then buried queued, already-ACKed work as "drain budget lapsed" — or lost it
-        // outright when the dead-letter publish rode the same failing connection. Nothing in it
-        // is per attempt (the JetStream adapter wraps the host's reconnecting connection, and each
-        // delivery carries its own settlement handles), so every rebuilt attempt feeds this one
-        // instance and only the host stop drains it.
+        // (wait BackgroundDrainTimeout, then cancel and dead-letter whatever is still queued). If
+        // an attempt owned it, that drain would run on every fetch-loop failure of a host that is
+        // NOT stopping: a NATS blip or a JetStream leader election would pause consumption for the
+        // drain budget and then bury queued, already-ACKed work as "drain budget lapsed" — or lose
+        // it outright when the dead-letter publish rides the same failing connection. Nothing in
+        // it is per attempt (the JetStream adapter wraps the host's reconnecting connection, and
+        // each delivery carries its own settlement handles), so every rebuilt attempt feeds this
+        // one instance and only the host stop drains it.
         await using var dispatcher = new NatsMessageDispatcher(
             HandleMessageAsync,
             _jetStream,
@@ -132,15 +140,76 @@ internal abstract class NatsSubscriberService : BackgroundService
             IntakeGate,
             _timeProvider);
 
-        await SubscriberSupervisor.RunAsync(
-            attemptToken => RunSubscriberAsync(dispatcher, attemptToken),
-            stoppingToken,
-            failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
-            (ex, retryDelay) => Logger.LogWarning(ex, "NATS subscriber failed for subject {Subject} ({Role}); retrying in {RetryDelay}.", Subject, Role, retryDelay),
-            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+        // Like the dispatcher, the places outlive an attempt: flows go on waiting while the consumer is set up
+        // again. In early ACK the dispatcher's own workers run the handlers.
+        var places = SubscriberOptions.AckMode is NatsAckMode.AckAfterEnqueue ? null : CreatePlaces();
+        using var intake = NewIntakeSignal(dispatcher, stoppingToken);
+        try
+        {
+            await SubscriberSupervisor.RunAsync(
+                attemptToken => RunSubscriberAsync(dispatcher, places, intake.Token, attemptToken),
+                stoppingToken,
+                failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
+                (ex, retryDelay) =>
+                {
+                    _jetStream.ReportGivenUpConnection();
+                    Logger.LogWarning(ex, "NATS subscriber failed for subject {Subject} ({Role}); retrying in {RetryDelay}.", Subject, Role, retryDelay);
+                },
+                healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Their messages are settled through the dispatcher.
+            if (places is not null)
+                await places.WhenAllEndedAsync().ConfigureAwait(false);
+        }
     }
 
-    private async Task RunSubscriberAsync(NatsMessageDispatcher dispatcher, CancellationToken stoppingToken)
+    /// <summary>
+    /// Trips when no message may be fetched or started any more: at this subscriber's stop, for the worker already
+    /// when the host's stop begins, and when the flow engine has handed a message back.
+    /// </summary>
+    private CancellationTokenSource NewIntakeSignal(NatsMessageDispatcher dispatcher, CancellationToken stoppingToken, CancellationToken alsoWhen = default)
+        => CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, IntakeGate?.HostStopping ?? CancellationToken.None, dispatcher.HandedBack, alsoWhen);
+
+    private DeliverySlots CreatePlaces()
+        => Role is NatsSubscriberRole.Worker
+            ? new DeliverySlots(SubscriberOptions.MaxConcurrency, SubscriberOptions.MaxWaitingJobs, SubscriberOptions.MaxWaitingJobs > 0 ? WarnQueueHeldUp : null)
+            : new DeliverySlots(SubscriberOptions.MaxConcurrency, waitingLimit: 0);
+
+    private void WarnQueueHeldUp(int limit)
+        => SafeLog.Try(() => Logger.LogWarning(
+            "{Limit} durable flows wait in this process without holding up the NATS worker queue, as many as WorkerSubscriber.MaxWaitingJobs allows. " +
+            "The next one that waits holds up the jobs behind it until another one goes on. Raise MaxWaitingJobs, or add replicas.",
+            limit));
+
+    /// <summary>
+    /// Says once when an existing consumer hands out so few unacknowledged messages that waiting flows can use
+    /// them all up: each keeps its message, and no job is delivered then. The limit is for all hosts together, and
+    /// how many there are is not known here, so it has to be enough for four.
+    /// </summary>
+    private void ComparePendingLimit()
+    {
+        if (_comparedPendingLimit || Role is not NatsSubscriberRole.Worker || SubscriberOptions.AckMode is NatsAckMode.AckAfterEnqueue)
+            return;
+
+        _comparedPendingLimit = true;
+        var held = (long)SubscriberOptions.MaxWaitingJobs + SubscriberOptions.MaxConcurrency;
+        var limit = _jetStream.MaxAckPending(Stream, Consumer);
+        if (limit is null or <= 0 || limit / held >= 4)
+            return;
+
+        SafeLog.Try(() => Logger.LogWarning(
+            "NATS consumer {Consumer} on stream {Stream} has max_ack_pending {MaxAckPending}, for all hosts together. A durable flow that waits keeps its message unacknowledged, up to {MaxWaitingJobs} on each host, " +
+            "so this is enough for {Hosts} host(s): with more, waiting flows can keep every job from being delivered. An existing consumer is never modified by this transport. Raise the limit on it (-1 for none), or lower MaxWaitingJobs.",
+            Consumer,
+            Stream,
+            limit,
+            SubscriberOptions.MaxWaitingJobs,
+            limit / held));
+    }
+
+    private async Task RunSubscriberAsync(NatsMessageDispatcher dispatcher, DeliverySlots? places, CancellationToken intakeStopping, CancellationToken stoppingToken)
     {
         if (Options.CreateStreams)
         {
@@ -156,99 +225,239 @@ internal abstract class NatsSubscriberService : BackgroundService
 
         // The heartbeat must land inside the window the server actually enforces: the consumer is
         // never modified, so after AckWait is raised (or on an operator-provisioned durable) the
-        // live consumer's ack wait can be the shorter one — renewing from the options alone let it
+        // live consumer's ack wait can be the shorter one. Renewed by the options alone, it would
         // lapse between renewals and redeliver messages under live handlers.
         var renewalInterval = RenewalIntervalFor(liveAckWait < Options.AckWait ? liveAckWait : Options.AckWait);
+        ComparePendingLimit();
 
         SafeLog.Try(() => Logger.LogInformation(
             "NATS subscriber started. Subject: {Subject}. Stream: {Stream}. Consumer: {Consumer}. Role: {Role}. AckMode: {AckMode}.",
             Subject, Stream, Consumer, Role, SubscriberOptions.AckMode));
 
-        // JetStream counts a delivery when it hands the message over, not when a handler starts.
-        // ACK-after-handler runs its batch serially, so every message prefetched behind a handler
-        // that kills the process (stack overflow, OOM, FailFast) came back with its count bumped
-        // without ever having run — and MaxDeliveryAttempts crashes later the pre-execution cap
-        // dead-lettered up to BatchSize-1 healthy batch-mates along with the poison one. One
-        // message per fetch leaves the rest on the stream, where nothing is counted and any peer
-        // can take it. ACK-after-enqueue settles each message as it is accepted, so it keeps the
-        // batch.
-        var fetchSize = SubscriberOptions.AckMode is NatsAckMode.AckAfterEnqueue ? SubscriberOptions.BatchSize : 1;
-        var batch = new List<NatsJobDelivery>(fetchSize);
         var fastEmptyPolls = 0;
-
-        // Fetching (the long poll, its backoff) also ends the moment host stop closes the worker's
-        // intake, rather than up to a whole long poll later; a handler is never handed this token.
-        using var intake = IntakeGate is { } gate
-            ? CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, gate.HostStopping)
-            : null;
-        var fetchToken = intake?.Token ?? stoppingToken;
         while (!stoppingToken.IsCancellationRequested)
         {
             // The flow engine handed a delivery back, or host stop closed the worker's intake:
             // the host IS stopping — both fire on ApplicationStopping, before this subscriber's
-            // token — so fetch nothing more; wait for the stop. Ending only the delivery kept the
-            // loop fetching through the whole stop window, and every flow wake-up fetched there
-            // was handed back too: an attempt spent on a stopping host (a live peer would have
-            // taken it at once) — or, in early ACK, already ACKed, so each one became a
-            // dead-letter copy.
+            // token — so fetch nothing more; wait for the stop. If only the delivery ended, the
+            // loop would go on fetching through the whole stop window, and every flow wake-up
+            // fetched there would be handed back too: an attempt spent on a stopping host (a live
+            // peer would take it at once) — or, in early ACK, a message already ACKed, which
+            // becomes a dead-letter copy.
             if (dispatcher.IntakeClosed)
             {
                 await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken).ConfigureAwait(false);
                 break;
             }
 
-            batch.Clear();
+            // JetStream counts a delivery when it hands the message over, not when a handler starts, and a
+            // handler that kills the process takes the count of all it was handed with it. So ACK-after-handler
+            // asks for no more than can start at once and leaves the rest on the stream, where nothing is counted
+            // and any host can take it. ACK-after-enqueue settles each message as it is accepted.
+            var fetchSize = SubscriberOptions.BatchSize;
+            if (places is not null)
+            {
+                await places.WaitForRoomAsync(intakeStopping).ConfigureAwait(false);
+                fetchSize = places.Room;
+                if (fetchSize == 0 || intakeStopping.IsCancellationRequested)
+                    continue; // a flow has come back from its wait and has taken the place, or the stop has begun
+            }
+
+            // A signal of its own for each fetch. What is registered last is told first: a fetch that began after a
+            // flow had started to wait is ended before that flow hears of the host's stop, so the wake-up the flow
+            // then publishes for another host is not delivered to this one.
+            var unneeded = new CancellationTokenSource();
+            Volatile.Write(ref _fetchUnneeded, unneeded);
+            using var fetching = NewIntakeSignal(dispatcher, stoppingToken, unneeded.Token);
+
+            // ACK-after-handler starts every message as it comes, if only to wait for its turn: its heartbeat begins
+            // with it. (The client can keep a fetch open for half a minute, waiting for a full batch: after a
+            // reconnect it repeats a no-wait fetch as one that waits.)
+            //
+            // ACK-after-enqueue works through its messages one after the other, so it takes them all out of the client's
+            // buffer first, for its heartbeat to reach every one: the server starts each message's ack wait when it
+            // hands it over.
+            var batch = new List<NatsJobDelivery>();
+            var started = new List<Task>();
+            void Take(NatsJobDelivery delivery)
+            {
+                if (places is null)
+                    batch.Add(delivery);
+                else
+                    started.Add(StartAsync(dispatcher, places, delivery, renewalInterval, intakeStopping, stoppingToken));
+            }
+
+            Exception? failure = null;
             try
             {
-                // Drain whatever is already available, up to the fetch size. The batch is
-                // materialized out of the client buffer BEFORE dispatch so the in-progress
-                // heartbeat below can reach every waiting message: the server starts each
-                // message's AckWait clock at delivery, and an open-ended consume buffered the
-                // whole prefetch client-side — a serial batch whose handlers together outlast
-                // AckWait had its tail redelivered to a competing consumer (and NumDelivered
-                // climbed toward the Term cap) while it was still queued here.
-                await foreach (var delivery in _jetStream.FetchNoWaitAsync(Stream, Consumer, fetchSize, fetchToken).ConfigureAwait(false))
-                    batch.Add(delivery);
+                // Whatever is there already, up to the fetch size.
+                await foreach (var delivery in _jetStream.FetchNoWaitAsync(Stream, Consumer, fetchSize, fetching.Token).ConfigureAwait(false))
+                    Take(delivery);
 
-                if (batch.Count == 0)
+                if (batch.Count + started.Count == 0)
                 {
                     // Nothing waiting: long-poll for a single message so idle delivery latency
                     // stays push-like. Siblings arriving behind the long-polled message stay ON
                     // the stream — where AckWait has not started — until the next no-wait drain.
                     var pollStarted = _timeProvider.GetTimestamp();
-                    await foreach (var delivery in _jetStream.FetchAsync(Stream, Consumer, maxMessages: 1, LongPollExpires, fetchToken).ConfigureAwait(false))
-                        batch.Add(delivery);
+                    await foreach (var delivery in _jetStream.FetchAsync(Stream, Consumer, maxMessages: 1, LongPollExpires, fetching.Token).ConfigureAwait(false))
+                        Take(delivery);
 
-                    if (batch.Count == 0)
+                    if (batch.Count + started.Count == 0)
                     {
-                        fastEmptyPolls = await BackOffAfterEmptyLongPollAsync(_timeProvider.GetElapsedTime(pollStarted), fastEmptyPolls, fetchToken).ConfigureAwait(false);
+                        fastEmptyPolls = await BackOffAfterEmptyLongPollAsync(_timeProvider.GetElapsedTime(pollStarted), fastEmptyPolls, fetching.Token).ConfigureAwait(false);
                         continue;
                     }
                 }
             }
-            catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested && dispatcher.IntakeClosed)
+            catch (Exception ex)
             {
-                // Host stop closed the intake mid-fetch: hand back what the fetch had already
-                // delivered, unstarted, then park at the top of the loop.
-                foreach (var delivery in batch)
-                    await ReleaseUnstartedAsync(delivery).ConfigureAwait(false);
-                continue;
+                failure = ex;
+            }
+
+            // They have started, whatever became of the fetch. This throws what an earlier delivery ended with.
+            await Task.WhenAll(started).ConfigureAwait(false);
+            if (failure is not null)
+            {
+                // Hand back what early ACK had already been given. When the fetch was ended from here, the top of
+                // the loop sees to the rest.
+                await dispatcher.HandBackUnstartedAsync(batch, stoppingToken).ConfigureAwait(false);
+                if (failure is OperationCanceledException && fetching.IsCancellationRequested)
+                    continue;
+
+                ExceptionDispatchInfo.Throw(failure);
             }
 
             fastEmptyPolls = 0;
-            await DispatchBatchAsync(dispatcher, batch, renewalInterval, stoppingToken).ConfigureAwait(false);
+            if (places is null)
+                await DispatchBatchAsync(dispatcher, batch, renewalInterval, intakeStopping, stoppingToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>A message that this process works on, in ACK-after-handler.</summary>
+    private sealed class InHand
+    {
+        public DeliverySlot? Slot { get; set; }
+    }
+
+    // By the message's place in the stream, which is what the server knows it by.
+    private readonly ConcurrentDictionary<(ulong Sequence, DateTimeOffset StoredAt), InHand> _inHand = new();
+
+    // Ends the fetch under way because no place is left for what it would bring.
+    private CancellationTokenSource? _fetchUnneeded;
+
+    // For a start that is not to wait for the next free place.
+    private static readonly CancellationToken DoNotWait = new(canceled: true);
+
+    /// <summary>
+    /// Starts one message, on the thread pool, so that a handler that works synchronously does not hold up the loop. The
+    /// loop waits for room before it fetches again. One that this process has in hand already is not started a second time.
+    /// </summary>
+    private Task StartAsync(
+        NatsMessageDispatcher dispatcher,
+        DeliverySlots places,
+        NatsJobDelivery delivery,
+        TimeSpan renewalInterval,
+        CancellationToken intakeStopping,
+        CancellationToken stoppingToken)
+    {
+        var inHand = new InHand();
+        if (delivery.StoredAs is { } message)
+        {
+            while (!_inHand.TryAdd(message, inHand))
+            {
+                if (_inHand.TryGetValue(message, out var other))
+                    return LeaveToOneInHandAsync(dispatcher, delivery, other, stoppingToken);
+            }
+
+            // Once it has been given back it can come again, and sooner than the rest of this delivery is over.
+            var giveBack = delivery.NakAsync;
+            delivery = delivery with
+            {
+                NakAsync = delay =>
+                {
+                    LetGo();
+                    return giveBack(delay);
+                }
+            };
+        }
+
+        return places.RunAsync(
+            () => Task.Run(async () =>
+            {
+                try
+                {
+                    if (DeliverySlot.Current is { } slot)
+                    {
+                        inHand.Slot = slot;
+                        slot.IsRedelivery = Role is NatsSubscriberRole.Worker && delivery.NumDelivered > 1;
+                        slot.BeforeGoingOn = () =>
+                        {
+                            _ = EndFetchWhenFullAsync(places);
+                            return Task.CompletedTask;
+                        };
+                    }
+
+                    await DispatchBatchAsync(dispatcher, [delivery], renewalInterval, intakeStopping, stoppingToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    LetGo();
+                }
+            }),
+            OrderKeyOf(delivery),
+            DoNotWait);
+
+        void LetGo()
+        {
+            if (delivery.StoredAs is { } message)
+                _inHand.TryRemove(KeyValuePair.Create(message, inHand));
+        }
+    }
+
+    /// <summary>
+    /// For a message that has come once more while this process still works on it: its ack wait had lapsed at the server,
+    /// during an outage, say. The server knows a message by its sequence only, so the in-progress signals of the delivery
+    /// in hand hold it again, and that delivery's settlement settles it. There is nothing to do, but for the count.
+    /// </summary>
+    private async Task LeaveToOneInHandAsync(NatsMessageDispatcher dispatcher, NatsJobDelivery again, InHand inHand, CancellationToken stoppingToken)
+    {
+        SafeLog.Try((Logger, again.Subject, Role, again.NumDelivered), static state => state.Logger.LogDebug(
+            "A message on subject {Subject} ({Role}) has come again (delivery {NumDelivered}) while this process still works on it. It is left to the delivery in hand.",
+            state.Subject,
+            state.Role,
+            state.NumDelivered));
+
+        // Only a flow's wake-up. A second message for any other job would run beside the first.
+        if (inHand.Slot is { ExecutesRun: true })
+            await dispatcher.RenewBeforeCapAsync(again, stoppingToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A run that had only waited goes on, in a place of its own again. If that was the last one and it is still taken a
+    /// second later, the fetch under way is ended: a job that it brought would be held here for as long as the run's own
+    /// code takes, and another host may be idle. Not at once, because a fetch that is cut off can lose a message that is
+    /// on its way, and that costs the message an ack wait and an attempt.
+    /// </summary>
+    private async Task EndFetchWhenFullAsync(DeliverySlots places)
+    {
+        if (places.Room > 0)
+            return;
+
+        await Task.Delay(TimeSpan.FromSeconds(1), _timeProvider).ConfigureAwait(false);
+        if (places.Room == 0 && Volatile.Read(ref _fetchUnneeded) is { } unneeded)
+            await unneeded.CancelAsync().ConfigureAwait(false);
     }
 
     /// <summary>
     /// Tells an expired long poll (re-arm at once) from one the server never held. A pull request
     /// that reaches no live consumer — the durable or its stream was deleted, or JetStream has no
     /// leader for it — is answered "503 no responders", which the client ends WITHOUT an
-    /// exception: exactly what an expiry looks like, only in a millisecond. Re-arming on that spun
-    /// the loop thousands of times a second against a cluster that was already in trouble, and
-    /// since nothing ever threw, the supervisor never reran the provisioning that would have
-    /// recreated the consumer — the subscriber stayed dead until the process restarted. (A poll
-    /// in flight when the consumer is deleted does throw; the silent case is the replica that was
+    /// exception: exactly what an expiry looks like, only in a millisecond. Re-armed on that, the
+    /// loop would spin thousands of times a second against a cluster that is already in trouble.
+    /// And since nothing ever throws, the supervisor would never rerun the provisioning that
+    /// recreates the consumer: the subscriber would stay dead until the process restarts. (A poll
+    /// in flight when the consumer is deleted does throw; the silent case is the replica that is
     /// inside a handler at that moment.) Returns the updated consecutive fast-empty count.
     /// </summary>
     private async Task<int> BackOffAfterEmptyLongPollAsync(TimeSpan pollDuration, int fastEmptyPolls, CancellationToken stoppingToken)
@@ -262,7 +471,7 @@ internal abstract class NatsSubscriberService : BackgroundService
             throw new InvalidOperationException(
                 $"NATS consumer '{Consumer}' on stream '{Stream}' answered {fastEmptyPolls} consecutive long polls empty without holding them " +
                 $"(the last one returned after {pollDuration.TotalMilliseconds:F0} ms of a {LongPollExpires.TotalSeconds:F0} s wait): " +
-                "the pull requests are not reaching a live consumer — it or its stream was deleted, or JetStream has no leader for it. Rebuilding the subscriber.");
+                "the pull requests are not reaching a live consumer — it or its stream was deleted, or JetStream has no leader for it — or the connection has as many subscriptions as the server's max_subscriptions allows and cannot hear the answers. Rebuilding the subscriber.");
         }
 
         var delay = AsyncResponseRetry.Backoff(fastEmptyPolls, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay);
@@ -281,15 +490,16 @@ internal abstract class NatsSubscriberService : BackgroundService
         NatsMessageDispatcher dispatcher,
         List<NatsJobDelivery> batch,
         TimeSpan renewalInterval,
+        CancellationToken intakeStopping,
         CancellationToken stoppingToken)
     {
         // The batch is dispatched serially, so a slow handler lets the server-side AckWait of the
         // later (still unsettled) messages lapse into redelivery. While the batch is in flight, a
         // heartbeat signals in-progress for every unsettled message to reset its AckWait window.
         // The heartbeat is NOT tied to the stop token: a handler takes no token, so it outlives
-        // the stop signal, and cancelling its renewal there let AckWait lapse under the live
-        // handler on every rolling deploy — the job was redelivered to a peer and ran twice. It
-        // ends only when this loop has let go of every message.
+        // the stop signal. With its renewal cancelled there, AckWait would lapse under the live
+        // handler on every rolling deploy, and the job would be redelivered to a peer and run
+        // twice. It ends only when this loop has let go of every message.
         var progress = new BatchProgress();
         using var renewalCancellation = new CancellationTokenSource();
         var renewalTask = RenewInProgressLoopAsync(batch, progress, renewalInterval, renewalCancellation.Token);
@@ -298,11 +508,15 @@ internal abstract class NatsSubscriberService : BackgroundService
         {
             for (; next < batch.Count; next++)
             {
-                // Stopping: do not start what has not started. The rest of the batch used to run
-                // on, handler after handler, past the stop signal. A hand-back from the flow
-                // engine (inline, or in an early-ACK worker) and host stop closing the worker's
-                // intake are the same signal, arriving before the token — and from them on
-                // nothing is settled first (early ACK) either.
+                // Behind another response for the same waiter, or a flow that has come back from its wait. That
+                // can take long, so a stop ends it.
+                var turn = DeliverySlot.TakeTurnAsync();
+                if (!turn.IsCompleted)
+                    await turn.WaitAsync(intakeStopping).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+                // Stopping: do not start what has not started. A hand-back from the flow engine (inline, or in
+                // an early-ACK worker) and host stop closing the worker's intake are the same signal, arriving
+                // before the token, and from them on nothing is settled first (early ACK) either.
                 if (stoppingToken.IsCancellationRequested || dispatcher.IntakeClosed)
                     break;
 
@@ -320,8 +534,7 @@ internal abstract class NatsSubscriberService : BackgroundService
         {
             // Hand back whatever never started (a stop, or a handler cancelled by it, cut the
             // batch short) while the heartbeat still covers it.
-            for (var i = Math.Max(next, progress.SettledCount); i < batch.Count; i++)
-                await ReleaseUnstartedAsync(batch[i]).ConfigureAwait(false);
+            await dispatcher.HandBackUnstartedAsync(batch.Skip(Math.Max(next, progress.SettledCount)), stoppingToken).ConfigureAwait(false);
 
             renewalCancellation.Cancel();
             try
@@ -329,10 +542,11 @@ internal abstract class NatsSubscriberService : BackgroundService
                 // Cancellation exits the sweep between messages and aborts the in-flight
                 // heartbeat (the token reaches the SDK call), so this normally completes at once.
                 // The bound is the hard backstop for a heartbeat the client cannot abort — a
-                // write wedged on a dead socket: an unbounded join here held the loop after every
-                // message in the batch had settled, so no further batch was fetched and a stop
-                // never completed, with nothing for the supervisor to restart. Past one heartbeat
-                // interval the loop is abandoned; the server's AckWait settles whatever it left.
+                // write wedged on a dead socket: an unbounded join here would hold the loop after
+                // every message in the batch has settled, so no further batch would be fetched
+                // and a stop would never complete, with nothing for the supervisor to restart.
+                // Past one heartbeat interval the loop is abandoned; the server's AckWait settles
+                // whatever it left.
                 await renewalTask.WaitAsync(renewalInterval, _timeProvider).ConfigureAwait(false);
             }
             catch (TimeoutException)
@@ -349,31 +563,6 @@ internal abstract class NatsSubscriberService : BackgroundService
                     TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
             }
-        }
-    }
-
-    /// <summary>
-    /// Hands a prefetched message that never started back to the server, with no redelivery delay
-    /// so an idle peer can take it at once. Leaving it unsettled instead would pin it for the rest
-    /// of its AckWait window — the stop that cut the batch short is usually a rolling deploy, and
-    /// the messages behind the handler are exactly the work the surviving replicas should pick up.
-    /// A failure here is not worth failing the stop over: the window lapses and the server
-    /// redelivers anyway, which is the same outcome one AckWait later.
-    /// </summary>
-    private async Task ReleaseUnstartedAsync(NatsJobDelivery delivery)
-    {
-        try
-        {
-            await delivery.NakAsync(TimeSpan.Zero).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            // SafeLog: a throwing provider must not skip the rest of the release loop or the heartbeat cancel.
-            SafeLog.Try(() => Logger.LogDebug(
-                ex,
-                "Failed to hand back an unstarted NATS message on subject {Subject} ({Role}); it redelivers when its AckWait lapses.",
-                delivery.Subject,
-                Role));
         }
     }
 
@@ -420,12 +609,16 @@ internal abstract class NatsSubscriberService : BackgroundService
                     {
                         // Only THIS loop's token ends it. The SDK raises cancellations of its own
                         // — a publish waiting out a disconnect under PublishTimeoutOnDisconnected
-                        // is cancelled by the connection's CommandTimeout — and treating any of
-                        // them as the batch ending stopped every renewal for the rest of the
-                        // batch, so AckWait lapsed under a live handler and redelivered to a peer.
+                        // is cancelled by the connection's CommandTimeout. If one of them counted
+                        // as the batch ending, it would stop every renewal for the rest of the
+                        // batch, so AckWait would lapse under a live handler and redeliver to a
+                        // peer.
+                        if (!_failingHeartbeats.TryPass())
+                            continue;
+
                         SafeLog.Try(() => Logger.LogWarning(
                             ex,
-                            "Failed to signal in-progress for NATS message on subject {Subject} ({Role}); its AckWait may lapse and it may redeliver while still queued (at-least-once preserved).",
+                            "Failed to signal in-progress for NATS message on subject {Subject} ({Role}); its AckWait may lapse and it may redeliver while still queued (at-least-once preserved). Reported once a minute, for all messages.",
                             delivery.Subject,
                             Role));
                     }
@@ -524,8 +717,8 @@ internal sealed class NatsResponseIngressSubscriber : NatsSubscriberService
 
     /// <summary>
     /// The named reply targets' subjects. An operator may add one to the response stream, and this
-    /// subscriber then serves it: it has always taken whatever that stream holds. Nobody can publish
-    /// to a pattern, and the server would refuse one that overlaps <see cref="Subject"/>.
+    /// subscriber then serves it. Nobody can publish to a pattern, and the server would refuse one
+    /// that overlaps <see cref="Subject"/>.
     /// </summary>
     protected override IReadOnlyCollection<string> FurtherSubjects
         => Options.ReplyTargets.Values
@@ -540,10 +733,21 @@ internal sealed class NatsResponseIngressSubscriber : NatsSubscriberService
 
     /// <summary>Handles the delivered message.</summary>
     protected override Task HandleMessageAsync(NatsJobDelivery delivery, CancellationToken cancellationToken)
+        => _ingress.HandleResponseMessageAsync(delivery.Payload, CorrelationIdOf(delivery));
+
+    /// <summary>The responses of one waiter keep their order.</summary>
+    protected override string? OrderKeyOf(NatsJobDelivery delivery)
     {
-        var correlationId = !_ingress.IsOverInboundBudget(delivery.Payload)
-            ? NatsCorrelationIdExtractor.Extract(delivery.Headers, delivery.Payload, Options)
-            : null;
-        return _ingress.HandleResponseMessageAsync(delivery.Payload, correlationId);
+        try
+        {
+            return delivery.DecodeError is null ? CorrelationIdOf(delivery) : null;
+        }
+        catch (Exception)
+        {
+            return null; // the handler meets the same error, and there it is this message's failure
+        }
     }
+
+    private string? CorrelationIdOf(NatsJobDelivery delivery)
+        => _ingress.IsOverInboundBudget(delivery.Payload) ? null : NatsCorrelationIdExtractor.Extract(delivery.Headers, delivery.Payload, Options);
 }

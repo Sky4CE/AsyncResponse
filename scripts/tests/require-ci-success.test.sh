@@ -81,6 +81,15 @@ else
   echo "ok   query-shape"
 fi
 
+# publish.yml asks a second time, for the CodeQL run.
+expect another-workflow 0 "codeql.yml passed for $sha on main (attempt 1)" CI_WORKFLOW_FILE=codeql.yml -- \
+  "$(runs "$(run "$sha" push main 10 completed success)")"
+if ! grep -q "repos/o/r/actions/workflows/codeql.yml/runs?head_sha=$sha&event=push&branch=main&per_page=100" "$LAST_DIR/args"; then
+  echo "FAIL another-workflow-query: gh was called with '$(cat "$LAST_DIR/args")'"; failures=$((failures + 1))
+else
+  echo "ok   another-workflow-query"
+fi
+
 expect red-run 1 "::error::The ci.yml run for $sha on main concluded 'failure'" -- \
   "$(runs "$(run "$sha" push main 10 completed failure 2)")"
 expect cancelled-run 1 "::error::The ci.yml run for $sha on main concluded 'cancelled'" -- \

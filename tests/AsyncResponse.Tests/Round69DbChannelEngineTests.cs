@@ -182,14 +182,14 @@ public sealed partial class DbChannelSharedCoverageTests
 
         /// <summary>
         /// The waiter lives in another process, and its row lapsed during the outage. The publisher's
-        /// connection is back before the waiter's heartbeat. Before: its recovery callback ran while its
-        /// caller was still waiting, and its registration was gone.
+        /// connection is back before the waiter's heartbeat. Its recovery callback does not run while its caller is
+        /// still waiting: the delivery that finds no row counts again until the row is back.
         /// </summary>
         [Theory]
         [InlineData(Provider.MongoDb)]
         [InlineData(Provider.PostgreSql)]
         [InlineData(Provider.SqlServer)]
-        public async Task RightAfterAnOutage_ALiveWaitersCallbackIsNotRun_AndTheNextDeliveryReachesIt(Provider provider)
+        public async Task RightAfterAnOutage_ALiveWaitersCallbackIsNotRun_AndTheResponseReachesIt(Provider provider)
         {
             await using var fixture = GapFixture.Create(provider, LongPoll);
             var harness = fixture.Harness;
@@ -201,7 +201,7 @@ public sealed partial class DbChannelSharedCoverageTests
             SubscribersCounted(fixture, () => Interlocked.Increment(ref counts) switch
             {
                 1 => null, // Still away.
-                2 or 3 => 0L, // Back, and the row has lapsed: the count, and the second look.
+                2 or 3 => 0L, // Back, and the row has lapsed: the count, and the next one a second later.
                 _ => 1L // The waiter's heartbeat has renewed it.
             });
 
@@ -212,8 +212,8 @@ public sealed partial class DbChannelSharedCoverageTests
         }
 
         /// <summary>
-        /// The waiter is really gone. Its callback waits until a live one would have renewed its row, and
-        /// then runs; the responses refused meanwhile change nothing.
+        /// The waiter is really gone. The publish waits until a live one would have renewed its row, and then
+        /// runs the callback.
         /// </summary>
         [Theory]
         [InlineData(Provider.MongoDb, false)]
@@ -236,14 +236,14 @@ public sealed partial class DbChannelSharedCoverageTests
                 ? ((IAsyncResponsePublisher)harness.Channel).SetException(new InvalidOperationException("the job failed"), "corr")
                 : ((IAsyncResponsePublisher)harness.Channel).SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr")).WaitAsync(HangGuard);
 
-            var refused = await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(PublishAsync);
-            Assert.Equal("corr", refused.CorrelationId);
+            var publish = PublishAsync();
+            await HeldAsync(store, publish);
             store.Passes(19);
-            await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(PublishAsync);
+            await HeldAsync(store, publish);
             Assert.Equal(0, recoveries.Resumed + recoveries.Failed);
 
             store.Passes(1);
-            await PublishAsync();
+            await publish;
 
             Assert.Equal(1, failed ? recoveries.Failed : recoveries.Resumed);
             Assert.Empty(table.Envelopes);
@@ -276,8 +276,7 @@ public sealed partial class DbChannelSharedCoverageTests
             }
 
             counted = 0;
-            await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => ((IAsyncResponsePublisher)harness.Channel)
-                .SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr").WaitAsync(HangGuard));
+            await AssertHeldAsync(harness, store);
 
             Assert.Equal(0, recoveries.Resumed);
         }
@@ -313,11 +312,12 @@ public sealed partial class DbChannelSharedCoverageTests
 
             store.Passes(42);
             counted = 0;
-            await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(PublishAsync);
+            var publish = PublishAsync();
+            await HeldAsync(store, publish);
             Assert.Equal(0, recoveries.Resumed);
 
             store.Passes(20);
-            await PublishAsync();
+            await publish;
             Assert.Equal(1, recoveries.Resumed);
         }
 
@@ -445,7 +445,7 @@ public sealed partial class DbChannelSharedCoverageTests
             }
 
             listener.TakesNoOtherCalls = false;
-            await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(PublishAsync);
+            await AssertHeldAsync(harness, store);
 
             Assert.Equal(0, recoveries.Resumed);
         }
@@ -486,12 +486,13 @@ public sealed partial class DbChannelSharedCoverageTests
 
             // It takes writes again. The waiter's next heartbeat may still be on its way.
             table.TakesNoWrites = false;
-            await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(PublishAsync);
+            var publish = PublishAsync();
+            await HeldAsync(store, publish);
             Assert.Equal(0, recoveries.Resumed);
 
-            store.Passes(20);
             var heartbeats = table.Heartbeats;
-            await PublishAsync();
+            store.Passes(20);
+            await publish;
             Assert.Equal(1, recoveries.Resumed); // Nobody has renewed the row, so this waiter is gone.
             Assert.Equal(heartbeats, table.Heartbeats); // Nothing has failed since, so nothing had to be tried.
         }
@@ -565,9 +566,11 @@ public sealed partial class DbChannelSharedCoverageTests
             table.TakesNoWrites = false;
             fixture.Store!.SubscriberWrite = _ => throw new ScriptedRelationalStore.Fault(transient: false, "permission denied for table asyncresponse_channel_subscribers");
             counted = 0;
-            await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(PublishAsync);
+            var publish = PublishAsync();
+            await HeldAsync(store, publish);
+            Assert.Equal(0, recoveries.Resumed);
             store.Passes(20);
-            await PublishAsync();
+            await publish;
 
             Assert.Equal(1, recoveries.Resumed);
         }
@@ -1324,6 +1327,23 @@ public sealed partial class DbChannelSharedCoverageTests
                 await Task.Delay(5, guard.Token);
         }
 
+        /// <summary>Waits until the publish waits for the time after an outage to pass, and fails when it has ended instead.</summary>
+        private static async Task HeldAsync(Round69DbChannelOutageTests.WatchedStore store, Task publish)
+        {
+            await UntilAsync(() => publish.IsCompleted || store.IsWaitedOn);
+            Assert.False(publish.IsCompleted, $"The publish has ended: {publish.Exception?.InnerException?.Message ?? "it was accepted"}");
+        }
+
+        /// <summary>A publish for "corr" waits for that time to pass. It is cancelled again.</summary>
+        private static async Task AssertHeldAsync(Harness harness, Round69DbChannelOutageTests.WatchedStore store)
+        {
+            using var caller = new CancellationTokenSource();
+            var publish = ((IAsyncResponsePublisher)harness.Channel).SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr", caller.Token);
+            await HeldAsync(store, publish);
+            await caller.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publish.WaitAsync(HangGuard));
+        }
+
         /// <summary>One targeted pass, as a wake for the id starts it.</summary>
         private static Task PassOverAsync(Harness harness, string correlationId)
             => harness.InvokeAsync("DispatchPendingMessagesAsync", new HashSet<string>(StringComparer.Ordinal) { correlationId }, CancellationToken.None);
@@ -1825,10 +1845,14 @@ public sealed partial class DbChannelSharedCoverageTests
             public int OtherCalls => Volatile.Read(ref _otherCalls);
 
             /// <summary>Waits until the listener has had <paramref name="count"/> answers that were given from now on, and has dealt with them.</summary>
-            public Task AnswersAsync(int count = 1)
+            public async Task AnswersAsync(int count = 1)
             {
-                var enough = Volatile.Read(ref _answers) + count + 2; // One may be on its way; the last one follows what the one before it led to.
-                return UntilAsync(() => Volatile.Read(ref _answers) >= enough);
+                var enough = Volatile.Read(ref _answers) + 2; // One may be on its way; the last one follows what the one before it led to.
+                for (var answer = 0; answer < count; answer++)
+                {
+                    enough++;
+                    await UntilAsync(() => Volatile.Read(ref _answers) >= enough);
+                }
             }
 
             public async ValueTask DisposeAsync()

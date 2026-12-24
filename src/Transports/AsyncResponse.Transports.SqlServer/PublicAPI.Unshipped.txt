@@ -50,6 +50,8 @@ AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext
 AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext.Attempt.get -> int
 AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext.CorrelationId.get -> string?
 AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext.Exception.get -> System.Exception!
+AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext.Headers.get -> System.Collections.Generic.IReadOnlyDictionary<string!, string!>!
+AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext.Payload.get -> string!
 AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext.Queue.get -> string!
 AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext.SubscriberRole.get -> string!
 AsyncResponse.Transports.SqlServer.SqlServerReplyTargetOptions
@@ -70,8 +72,12 @@ AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.BatchSize.get -> i
 AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.BatchSize.set -> void
 AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.EmptyPollDelay.get -> System.TimeSpan
 AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.EmptyPollDelay.set -> void
+AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.MaxConcurrency.get -> int
+AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.MaxConcurrency.set -> void
 AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.MaxDeliveryAttempts.get -> int
 AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.MaxDeliveryAttempts.set -> void
+AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.MaxWaitingJobs.get -> int
+AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.MaxWaitingJobs.set -> void
 AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.OnBackgroundFailure.get -> System.Func<AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext!, System.Threading.Tasks.ValueTask>?
 AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.OnBackgroundFailure.set -> void
 AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions.RedeliveryDelay.get -> System.TimeSpan

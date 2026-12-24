@@ -9,15 +9,16 @@ namespace AsyncResponse.Transports.RabbitMQ;
 /// Publishes <see cref="WorkerJobEnvelope"/> messages to a RabbitMQ exchange.
 /// </summary>
 /// <remarks>
-/// The publish connection and its channel are created lazily and re-created on demand: a transient broker
-/// outage when the first job is published no longer permanently breaks the transport (a faulted connect
-/// attempt is not cached). The channel is opened with publisher confirmations so <see cref="PublishAsync"/>
-/// only completes once the broker has accepted the message, and fails with a <see cref="TimeoutException"/>
-/// when that takes longer than <see cref="RabbitMqAsyncResponseOptions.PublishTimeout"/>. A single channel is
-/// shared across concurrent publishers; RabbitMQ.Client v7 tracks each in-flight confirmation independently,
-/// so concurrent publishing is safe.
+/// The publish connection and its channel are created lazily and re-created on demand. A failed connect
+/// attempt is not cached, so a broker outage while the first job is published does not break the transport:
+/// the next publish connects again. The channel is opened with publisher confirmations so
+/// <see cref="PublishAsync"/> only completes once the broker has accepted the message, and fails with a
+/// <see cref="TimeoutException"/> when that takes longer than
+/// <see cref="RabbitMqAsyncResponseOptions.PublishTimeout"/>. A single channel is shared across concurrent
+/// publishers; RabbitMQ.Client v7 tracks each in-flight confirmation independently, so concurrent publishing
+/// is safe.
 /// </remarks>
-public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransportInFlightLimit, IAsyncDisposable
+public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransportInFlightLimit, ILooksAfterWaitingFlows, IAsyncDisposable
 {
     private readonly RabbitMqAsyncResponseOptions _options;
     private readonly RabbitMqPublisher _publisher;
@@ -65,27 +66,24 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
     /// <summary>
     /// The least <see cref="MaxInFlightDuration"/> ever advertises however many prefetched deliveries
     /// share the consumer timeout — or the whole timeout, when that is shorter. The flow engine hops
-    /// an in-process timer at half the advertised ceiling, so an unfloored share turned a large
-    /// <see cref="RabbitMqSubscriberOptions.PrefetchCount"/> into a republish storm (1,000 → a 0.9 s
-    /// hop; a few thousand → a zero hop, handed over on every delivery until the timer was due). One
-    /// minute keeps every hop at 30 s or more (at most two hand-overs a minute per sleeping flow) and
-    /// leaves the default share (30 min / 16 ≈ 112 s) alone; the worker subscriber warns at startup
+    /// an in-process timer at half the advertised ceiling, so without a floor many shares would make
+    /// a stream of wake-ups out of every sleeping flow. One minute keeps every hop at 30 s or more
+    /// (at most two hand-overs a minute per sleeping flow); the worker subscriber warns at startup
     /// when the share falls below it, since the last buffered delivery can then outlive the timeout.
     /// </summary>
     internal static readonly TimeSpan MinInFlightDuration = TimeSpan.FromMinutes(1);
 
     /// <summary>
-    /// The broker's <c>consumer_timeout</c> as mirrored by
-    /// <see cref="RabbitMqAsyncResponseOptions.BrokerConsumerTimeout"/>, divided by the worker
-    /// subscriber's <see cref="RabbitMqSubscriberOptions.PrefetchCount"/>: past the timeout RabbitMQ
-    /// ends the consumer and requeues the delivery for another one, under the running handler. The broker
-    /// starts that clock when it SENDS a delivery, not when its handler starts, and the subscriber
-    /// runs its prefetched deliveries one at a time — so up to <c>PrefetchCount</c> handlers age
-    /// against one timeout, and a per-handler ceiling of timeout / prefetch is what keeps the last
-    /// buffered one inside it. Never less than one minute (<see cref="MinInFlightDuration"/>), nor
-    /// more than the undivided timeout; a <c>PrefetchCount</c> of 0 (AMQP's "unlimited", which the
-    /// worker subscriber rejects at startup) advertises that floor. Lower <c>PrefetchCount</c> (1
-    /// gives the full timeout) for workers whose durable-flow timers should wait in process for longer.
+    /// How long one delivery may take from the start of its handler before the broker's <c>consumer_timeout</c>, as
+    /// mirrored by <see cref="RabbitMqAsyncResponseOptions.BrokerConsumerTimeout"/>, can reach it: past that timeout
+    /// RabbitMQ ends the consumer and requeues the delivery for another one, under the running handler. The broker
+    /// starts that clock when it SENDS a delivery, so what a prefetched one has waited for its turn is gone from it:
+    /// half of the timeout is advertised, and the other half is left for the jobs in front. With a
+    /// <see cref="RabbitMqSubscriberOptions.PrefetchCount"/> of 1 there are none, and it is all of the timeout. Durable
+    /// flows that wait hold up nobody, as far as <see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/> allows; where it
+    /// allows fewer than are prefetched, the rest wait one after the other, and the timeout is divided among them. Never
+    /// less than one minute (<see cref="MinInFlightDuration"/>), nor more than the timeout; a <c>PrefetchCount</c> of 0
+    /// (AMQP's "unlimited", which the worker subscriber rejects at startup) advertises that floor.
     /// <c>null</c> when that option is <c>null</c>, and when the worker subscriber uses
     /// <see cref="RabbitMqAckMode.AckAfterEnqueue"/> — the delivery is acknowledged before its handler
     /// starts, so no handler run is ever in flight at the broker.
@@ -100,11 +98,33 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
 
         var floor = consumerTimeout < MinInFlightDuration ? consumerTimeout : MinInFlightDuration;
         var prefetch = options.WorkerSubscriber.PrefetchCount;
-        if (prefetch == 0)
-            return floor;
+        if (prefetch <= 1)
+            return prefetch == 0 ? floor : consumerTimeout;
 
-        var share = consumerTimeout / prefetch;
+        var share = consumerTimeout / Math.Max(2, WaitsOneAfterTheOther(options.WorkerSubscriber));
         return share < floor ? floor : share;
+    }
+
+    /// <summary>
+    /// Whether the worker subscriber replaces the wake-up of a durable flow that takes longer than
+    /// <see cref="MaxInFlightDuration"/>, before the broker takes it back. Then a step may wait for longer than that. Not under a
+    /// cap of 1, which allows no second wake-up.
+    /// </summary>
+    internal bool LooksAfterWaitingFlows
+        => _options.WorkerSubscriber is { AckMode: RabbitMqAckMode.AckAfterHandlerCompletes, MaxDeliveryAttempts: not 1 };
+
+    bool ILooksAfterWaitingFlows.LooksAfterWaitingFlows => LooksAfterWaitingFlows;
+
+    /// <summary>
+    /// How many of a subscriber's prefetched deliveries can wait one after the other, should all of them be flows that wait:
+    /// one, unless <see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/> is the lower limit. Then those above it hold their
+    /// places, <see cref="RabbitMqSubscriberOptions.MaxConcurrency"/> at a time. Also asked before the options are validated.
+    /// </summary>
+    internal static int WaitsOneAfterTheOther(RabbitMqSubscriberOptions options)
+    {
+        var places = Math.Max(1, options.MaxConcurrency);
+        var inPlace = options.PrefetchCount - Math.Max(0, options.MaxWaitingJobs);
+        return inPlace <= places ? 1 : (inPlace + places - 1) / places;
     }
 
     /// <summary>Publishes the supplied message.</summary>

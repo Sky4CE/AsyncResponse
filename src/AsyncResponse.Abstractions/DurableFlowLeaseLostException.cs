@@ -5,7 +5,7 @@ namespace AsyncResponse;
 /// a flow no longer owns the run: its execution lease lapsed or was taken over by another worker,
 /// a checkpoint was refused because someone else wrote the ledger first (a lost-subscriber
 /// recovery, a failure signal, an operator suspending the run), or the attempt had already
-/// released its lease (it parked, or ended). Every checkpoint up to the last committed one is
+/// parked or ended, which a call that flow code has left running finds. Every checkpoint up to the last committed one is
 /// intact, and the work is about to be replayed — by the worker that took the run over, or by
 /// the redelivery of this attempt's wake-up.
 /// <para>
@@ -13,20 +13,22 @@ namespace AsyncResponse;
 /// that compensates on it runs the compensation on a deposed worker — directly, outside any step,
 /// nothing fences it — while the run carries on elsewhere as if the work had succeeded. Exclude it
 /// from compensation filters alongside the interruptions:
-/// <c>catch (Exception ex) when (ex is not (OperationCanceledException or DurableFlowLeaseLostException))</c>.
+/// <c>catch (Exception ex) when (ex is not (DurableFlowInterruptedException or DurableFlowLeaseLostException)
+/// &amp;&amp; !token.IsCancellationRequested)</c> (see <see cref="DurableFlowInterruptedException"/> for the token).
 /// Context calls made after it keep throwing it, so a swallowed one cannot checkpoint anything.
 /// </para>
 /// <para>
 /// Two kinds of failure pass that filter although no step failed: a checkpoint the store could not
-/// write (a timeout, a dropped connection), and a failed call the engine made on its own account, on a
-/// child's or a parent's ledger. Both surface as the store's own exception, and either way this
-/// attempt is over. So run compensation inside <c>StepAsync</c>: that call then throws (this exception,
-/// or the store's once more) instead of running its body. A direct call would undo work the replay
+/// write (a timeout, a dropped connection), and a failed call the engine made on its own account: on a
+/// child's or a parent's ledger, or to register a wait with the channel. Both surface as the driver's own
+/// exception, and either way this attempt is over. So compensate through the context, first of all by storing the
+/// decision (<see cref="IDurableFlowContext.SetValueAsync{TValue}"/>): that call then throws (this exception,
+/// or the driver's once more) instead of doing its work. A direct call would undo work the replay
 /// then carries on from.
 /// </para>
 /// <para>
-/// It derives from <see cref="InvalidOperationException"/>, which lease loss surfaced as before
-/// this type existed, so existing handlers keep catching it.
+/// It derives from <see cref="InvalidOperationException"/>, so a handler that catches that type
+/// catches it too.
 /// </para>
 /// </summary>
 public sealed class DurableFlowLeaseLostException : InvalidOperationException

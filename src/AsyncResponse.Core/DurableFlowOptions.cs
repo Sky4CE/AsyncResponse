@@ -38,11 +38,11 @@ public class DurableFlowOptions
     /// <summary>
     /// How long persisted flow state lives; the TTL is refreshed on every checkpoint, so it bounds
     /// the *idle* time of a run, not its total duration. Must comfortably exceed the longest gap
-    /// between checkpoints (typically the longest awaited step) — the default is deliberately
-    /// double the 7-day default step-timeout chain (<see cref="DefaultStepTimeout"/> →
-    /// channel <c>DefaultTimeout</c> → <c>RecoveryStateExpiry</c>), so a step that waits out the
-    /// full default timeout still faults and checkpoints before its ledger can expire, instead of
-    /// racing it. Default: 14 days.
+    /// between checkpoints. An awaited step or a timer is no such gap: its ledger is kept for the
+    /// whole wait plus this value. A wait made through <c>IAsyncResponseBuilder</c> inside a local
+    /// step's body does count: such a step can outlast the ledger, and the run is then lost. The
+    /// default is double the 7-day default step-timeout chain (<see cref="DefaultStepTimeout"/> →
+    /// channel <c>DefaultTimeout</c> → <c>RecoveryStateExpiry</c>). Default: 14 days.
     /// </summary>
     public TimeSpan StateExpiry { get; set; } = TimeSpan.FromDays(14);
 
@@ -60,7 +60,9 @@ public class DurableFlowOptions
 
     /// <summary>
     /// How often an active execution renews its lease. Must be shorter than
-    /// <see cref="ExecutionLeaseDuration"/>. Default: 20 seconds.
+    /// <see cref="ExecutionLeaseDuration"/>. A renewal that gets no answer counts as failed after a third of the
+    /// lease, or half of what is left of it if that is less (but not under a second), and is repeated like any other
+    /// that fails. Default: 20 seconds.
     /// </summary>
     public TimeSpan ExecutionLeaseRenewInterval { get; set; } = TimeSpan.FromSeconds(20);
 
@@ -70,8 +72,8 @@ public class DurableFlowOptions
     /// holder's <em>persisted</em> expiry out (so a deployment that shortened
     /// <see cref="ExecutionLeaseDuration"/> still takes over a crashed owner's longer lease), and
     /// that expiry is data the waiting host does not control: a store clock hours ahead of this
-    /// host, or an expiry column that reads back shifted, would otherwise park the delivery — and
-    /// its worker slot — for as long as the bad value says, polling the store the whole time.
+    /// host, or an expiry column that reads back shifted, would otherwise park the delivery for as
+    /// long as the bad value says, polling the store the whole time.
     /// Past this budget the wake-up fails with <c>DurableFlowLeaseContendedException</c> and the
     /// worker transport redelivers it, exactly as when the lease outlives its persisted expiry.
     /// This host's own lease window (<see cref="ExecutionLeaseDuration"/> +
@@ -95,7 +97,8 @@ public class DurableFlowOptions
     /// two-second sleep costs more than it frees. Longer remainders suspend when the registered
     /// transport supports native delayed delivery (<see cref="IDelayedWorkerTransport"/>); on
     /// transports without it every timer waits in process regardless of this value. Zero always
-    /// prefers suspension. Default: 10 seconds.
+    /// prefers suspension. On every transport this is also the longest timer that may run inside the
+    /// trigger of an awaited step, where a run cannot be suspended. Default: 10 seconds.
     /// </summary>
     public TimeSpan TimerInProcessThreshold { get; set; } = TimeSpan.FromSeconds(10);
 
@@ -168,9 +171,9 @@ public class DurableFlowOptions
     /// <summary>
     /// The threshold the ledger-growth warning uses: <see cref="LedgerSizeWarningBytes"/>, except
     /// that a default at or above the store's <see cref="IFlowStateSizeCap.MaxStateBytes"/> is
-    /// lowered to three quarters of the cap. The 512 KiB default sat above the DynamoDB store's
-    /// 350 000-byte cap, and above any smaller cap an application configured on another store, so
-    /// a growing ledger was refused before it was ever warned about.
+    /// lowered to three quarters of the cap. Left above it, the default would never fire, and a
+    /// growing ledger would be refused before it is ever warned about: an application may configure
+    /// any cap, also one below 512 KiB.
     /// </summary>
     internal long? EffectiveLedgerSizeWarningBytes
         => _ledgerSizeWarningBytes is { } warning
@@ -206,11 +209,11 @@ public class DurableFlowOptions
     public bool AllowEarlyAckWorkerSubscriber { get; set; }
 
     /// <summary>
-    /// Validation of <see cref="MaxInProcessParkDuration"/>, part of every durable-flow option
-    /// check (<c>FlowStateConcurrency.ValidateOptions</c>: host startup, the executor, the starter):
-    /// the hop arms a BCL timer, so an over-ceiling value would pass registration and throw only
-    /// when the first timer parks — inside a delivery, as a retriable failure that dead-letters the
-    /// run — and a non-positive one turned every in-process timer into a hot hand-over loop.
+    /// Validation of <see cref="MaxInProcessParkDuration"/>, part of every durable-flow option check
+    /// (<c>FlowStateConcurrency.ValidateOptions</c>: host startup, the executor, the starter): the
+    /// hop arms a BCL timer, so an over-ceiling value would pass registration and throw only when
+    /// the first timer parks — inside a delivery, as a retriable failure that dead-letters the run —
+    /// and a non-positive one would turn every in-process timer into a hot hand-over loop.
     /// </summary>
     internal void ValidateInProcessPark()
     {

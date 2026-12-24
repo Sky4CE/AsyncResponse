@@ -78,7 +78,7 @@ if (useNats || useNatsTransport)
 {
     // One shared NATS connection backs both the NATS channel and the NATS transport.
     var natsUrl = builder.Configuration["Nats:Url"] ?? "nats://localhost:4222";
-    builder.Services.AddSingleton<INatsConnection>(_ => new NatsConnection(new NatsOpts { Url = natsUrl }));
+    builder.Services.AddSingleton<INatsConnection>(_ => new NatsConnection(new NatsOpts { Url = natsUrl, IgnoreAuthErrorAbort = true })); // otherwise two refused logins in a row end the connection for good
 }
 
 if (usePostgreSql || usePostgreSqlTransport)
@@ -685,7 +685,7 @@ app.MapGet("/", () => Results.Text(
       POST /lost-subscriber-flow?outcome=Completed|Failed|Exception  composed recovery flow (Redis/PostgreSQL)
       GET  /reply-target                                         provider-resolved reply target (broker transports)
       GET  /config                                               resolved channel/transport/ACK mode
-      GET  /healthz                                              health report incl. the recovery watchdog
+      GET  /healthz                                              health status (with the test endpoints on: every check's findings)
     """)).ExcludeFromDescription();
 
 // Liveness probe (used by the AppHost health check) — always 200 while the process is up,
@@ -2622,9 +2622,11 @@ app.MapPost("/test/reset", async (IRecoveryStateScanner scanner, IRecoveryStateS
 .WithTags("Observability");
 }
 
-// Health endpoint with full JSON details, including the recovery check's data payload.
-// Typed metadata + an explicit camelCase policy reproduce the previous anonymous-type health
-// JSON byte-for-byte while staying Native AOT-safe.
+// Anybody can reach this route, so it says how the application is and nothing else. The checks' descriptions
+// and data are for operators: the recovery check names correlation ids, payload types and the message of a
+// store's exception. They are added only where the test endpoints are on. A service that wants them on a route
+// puts authorization in front of it.
+// Typed metadata and a camelCase policy of its own keep the JSON Native AOT-safe.
 var healthJsonOptions = new JsonSerializerOptions
 {
     WriteIndented = true,
@@ -2639,11 +2641,13 @@ app.MapHealthChecks("/healthz", new HealthCheckOptions
         await context.Response.WriteAsync(JsonSerializer.Serialize(
             new HealthReportResponse(
                 report.Status.ToString(),
-                [.. report.Entries.Select(entry => new HealthCheckEntryResponse(
-                    entry.Key,
-                    entry.Value.Status.ToString(),
-                    entry.Value.Description,
-                    entry.Value.Data))]),
+                enableTestEndpoints
+                    ? [.. report.Entries.Select(entry => new HealthCheckEntryResponse(
+                        entry.Key,
+                        entry.Value.Status.ToString(),
+                        entry.Value.Description,
+                        entry.Value.Data))]
+                    : null),
             healthJsonOptions.GetTypeInfo(typeof(HealthReportResponse))));
     }
 }).WithTags("Health");

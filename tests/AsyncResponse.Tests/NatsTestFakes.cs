@@ -592,6 +592,17 @@ internal sealed class FakeNatsJetStreamTransport : INatsJetStreamTransport
     /// <summary>Returns an exception to throw for a given (1-based) publish attempt, or null to succeed.</summary>
     public Func<int, Exception?>? PublishFailureForAttempt { get; set; }
 
+    /// <summary>When set, every publish runs this first (one that gets no answer, …).</summary>
+    public Func<CancellationToken, Task>? OnPublish { get; set; }
+
+    /// <summary>When set, asked at every fetch; an exception it returns is thrown instead of fetching.</summary>
+    public Func<Exception?>? FetchFailure { get; set; }
+
+    /// <summary>What the "live" consumer says of how many unacknowledged messages it may have; null for a server that does not say.</summary>
+    public long? LiveMaxAckPending { get; set; }
+
+    public long? MaxAckPending(string stream, string durable) => LiveMaxAckPending;
+
     /// <summary>Returns an exception to throw for a given (1-based) EnsureConsumer attempt, or null to succeed.</summary>
     public Func<int, Exception?>? EnsureConsumerFailureForAttempt { get; set; }
 
@@ -642,7 +653,7 @@ internal sealed class FakeNatsJetStreamTransport : INatsJetStreamTransport
         return Task.FromResult(LiveAckWait ?? ackWait);
     }
 
-    public Task<string> PublishAsync(string subject, string payload, IReadOnlyDictionary<string, string>? headers, CancellationToken cancellationToken)
+    public async Task<string> PublishAsync(string subject, string payload, IReadOnlyDictionary<string, string>? headers, CancellationToken cancellationToken)
     {
         // Mirrors the real adapter, which forwards the token verbatim to the SDK: a cancelled
         // token aborts the publish instead of sending it.
@@ -653,14 +664,20 @@ internal sealed class FakeNatsJetStreamTransport : INatsJetStreamTransport
         if (failure is not null)
             throw failure;
 
+        if (OnPublish is { } publish)
+            await publish(cancellationToken);
+
         Published.Add((subject, payload, headers));
-        return Task.FromResult(_publishAttempts.ToString());
+        return _publishAttempts.ToString();
     }
 
     /// <summary>Immediate drain: yields only what is already queued, like a JetStream no-wait fetch.</summary>
     public async IAsyncEnumerable<NatsJobDelivery> FetchNoWaitAsync(string stream, string durable, int maxMessages, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         FetchSizes.Enqueue(maxMessages);
+        if (FetchFailure?.Invoke() is { } failure)
+            throw failure;
+
         for (var i = 0; i < maxMessages && _deliveries.Reader.TryRead(out var delivery); i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -676,6 +693,9 @@ internal sealed class FakeNatsJetStreamTransport : INatsJetStreamTransport
     public async IAsyncEnumerable<NatsJobDelivery> FetchAsync(string stream, string durable, int maxMessages, TimeSpan expires, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         FetchSizes.Enqueue(maxMessages);
+        if (FetchFailure?.Invoke() is { } failure)
+            throw failure;
+
         using var expiry = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         expiry.CancelAfter(expires);
         for (var i = 0; i < maxMessages; i++)

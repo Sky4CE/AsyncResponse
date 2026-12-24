@@ -260,15 +260,16 @@ public sealed class Round68DbChannelSqlTests
 
     /// <summary>
     /// A server whose sessions start with NOCOUNT on (<c>sp_configure 'user options', 512</c>)
-    /// reports a row count only to a batch that turns it back on. Before: the delete did not, so a
-    /// registration it had deleted was reported as not there.
+    /// tells the driver no row count, so a registration that has been deleted would be reported as not
+    /// there. <c>@@ROWCOUNT</c> is not affected by the option, and the delete asks for that.
     /// </summary>
     [Fact]
     public async Task SqlServer_DeletingARecoveryRegistration_IsReportedAsDeleted_UnderAServerWideNoCount()
     {
         await using var server = new SqlServer();
-        server.Respond = statement => Task.FromResult(SqlServer.Reply.Affected(
-            statement.Sql.StartsWith("SET NOCOUNT OFF;", StringComparison.Ordinal) ? 1 : 0));
+        server.Respond = statement => Task.FromResult(statement.Contains("SELECT @@ROWCOUNT;")
+            ? SqlServer.Reply.Rows([("", SqlServer.Type.Int)], [1])
+            : SqlServer.Reply.Affected(-1));
         var sql = Created(new SqlServerChannelSql(Options.Create(new SqlServerAsyncResponseChannelOptions { ConnectionString = server.ConnectionString(), AutoCreateSchema = false })));
 
         Assert.True(await sql.DeleteRecoveryStateAsync("corr", Guid.NewGuid(), CancellationToken.None));

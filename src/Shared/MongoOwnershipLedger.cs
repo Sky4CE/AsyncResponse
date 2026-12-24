@@ -33,8 +33,8 @@ internal static class MongoOwnershipLedger
     {
         // The bounded majority every store handle pins (see MongoWriteConcerns): under an
         // inherited w=1 a failover could roll back an acknowledged claim, and a component
-        // misconfigured onto the same collection on another host then claimed it without error.
-        // Primary reads for the replication-timeout read-back below.
+        // misconfigured onto the same collection on another host would then claim it without an
+        // error. Primary reads for the replication-timeout read-back below.
         var ledger = database.GetCollection<BsonDocument>(CollectionName)
             .WithReadPreference(ReadPreference.Primary)
             .WithWriteConcern(MongoWriteConcerns.BoundedMajority(database));

@@ -77,9 +77,9 @@ public sealed class SqsWorkerTransport : IWorkerTransport, IDelayedWorkerTranspo
 
     private async Task<string> GetQueueUrlAsync(CancellationToken cancellationToken)
     {
-        // The lock-free fast path checks disposal too: dispose leaves the cached URL in place, so
-        // every publish after the first one skipped the gated check below — and with a shared,
-        // DI-owned SQS client it even went through, after the transport was disposed.
+        // The lock-free fast path checks disposal too: dispose leaves the cached URL in place, so a
+        // later publish would skip the gated check below, and with a shared, DI-owned SQS client it
+        // would even go through after the transport was disposed.
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         var queueUrl = Volatile.Read(ref _queueUrl);
         if (queueUrl is not null)
@@ -130,9 +130,9 @@ public sealed class SqsWorkerTransport : IWorkerTransport, IDelayedWorkerTranspo
     /// is itself the ceiling and is reported as such; when that is unset too, the queue's own
     /// visibility timeout governs — a value this transport never reads — so only the 12-hour
     /// upper bound can be reported: set <c>VisibilityTimeout</c> to advertise the real one (the
-    /// worker subscriber warns at startup while durable flows run in that configuration).
-    /// <c>null</c> in <see cref="SqsAckMode.AckAfterEnqueue"/>, where the message is deleted before
-    /// its handler runs and nothing stays in flight at the broker.
+    /// worker subscriber warns about that configuration at startup). <c>null</c> in
+    /// <see cref="SqsAckMode.AckAfterEnqueue"/>, where the message is deleted before its handler
+    /// runs and nothing stays in flight at the broker.
     /// </remarks>
     public TimeSpan? MaxInFlightDuration
         => _options.WorkerSubscriber switch
@@ -208,11 +208,11 @@ public sealed class SqsWorkerTransport : IWorkerTransport, IDelayedWorkerTranspo
 
     /// <summary>
     /// Maps a correlation id onto a <c>MessageGroupId</c> SQS accepts. A correlation id is portable
-    /// text — spaces, non-ASCII, up to 400 characters — while SQS allows at most 128 characters of
+    /// text (spaces, non-ASCII, up to 400 characters), while SQS allows at most 128 characters of
     /// ASCII letters, digits and punctuation there and rejects the whole <c>SendMessage</c>
-    /// otherwise, so every FIFO publish for such an id failed. Conforming ids pass through
-    /// unchanged (existing groups keep their ordering); the rest become a stable SHA-256 of the id,
-    /// so one id still always lands in one group.
+    /// otherwise: sent as it is, such an id would fail every FIFO publish that carries it.
+    /// Conforming ids pass through unchanged (existing groups keep their ordering); the rest become
+    /// a stable SHA-256 of the id, so one id still always lands in one group.
     /// </summary>
     internal static string ToMessageGroupId(string correlationId)
         => IsValidMessageGroupId(correlationId)
@@ -222,11 +222,11 @@ public sealed class SqsWorkerTransport : IWorkerTransport, IDelayedWorkerTranspo
 
     /// <summary>
     /// Whether SQS accepts the value in a <c>String</c> message attribute. SQS restricts message
-    /// text to the XML character set (#x9, #xA, #xD, #x20–#xD7FF, #xE000–#xFFFD, #x10000+), and a
-    /// portable correlation id — which rules out control characters and unpaired surrogates, but
-    /// not U+FFFE/U+FFFF — can still fall outside it; SQS then rejected the whole
-    /// <c>SendMessage</c>, so every publish for that id failed. The worker path reads the id from
-    /// the body, so such an id simply travels without the (diagnostic) attribute.
+    /// text to the XML character set (#x9, #xA, #xD, #x20–#xD7FF, #xE000–#xFFFD, #x10000+) and
+    /// rejects the whole <c>SendMessage</c> otherwise. A portable correlation id rules out control
+    /// characters and unpaired surrogates, but not U+FFFE/U+FFFF, so it can still fall outside that
+    /// set. The worker path reads the id from the body, so such an id simply travels without the
+    /// (diagnostic) attribute.
     /// </summary>
     internal static bool IsValidAttributeValue(string value)
     {
@@ -311,8 +311,8 @@ public sealed class SqsWorkerTransport : IWorkerTransport, IDelayedWorkerTranspo
     /// or by the KMS key of an encrypted queue), a 5xx, and a connection that was refused, reset or
     /// could not be resolved — which the SDK hands over as the raw network exception once its own
     /// tries, only milliseconds apart, are spent. A <see cref="TimeoutException"/> is left out: the
-    /// SDK has then waited out its request timeout (100 s) on every try, and each further round
-    /// would hold the publisher for minutes.
+    /// SDK has then waited out its time limit on every try (<see cref="SqsClientFactory.CreateConfig"/>),
+    /// and each further round would hold the publisher for as long again.
     /// </summary>
     internal static bool IsTransient(Exception exception)
         => exception is HttpRequestException or IOException or System.Net.Sockets.SocketException

@@ -851,6 +851,13 @@ public sealed class DurableFlowStateStorePackageIntegrationTests(DataBatchFixtur
             await using (var connection = new MySqlConnection(Fixture.MySqlConnectionString))
             {
                 await connection.OpenAsync();
+                // ASYNCRESPONSE_ITEST_MYSQL_IMAGE can put a MariaDB here.
+                if (extraColumn.EndsWith("STORED NOT NULL", StringComparison.Ordinal)
+                    && connection.ServerVersion.Contains("MariaDB", StringComparison.OrdinalIgnoreCase))
+                {
+                    Assert.Skip("MariaDB's grammar has no NOT NULL for a generated column.");
+                }
+
                 await using var command = connection.CreateCommand();
                 command.CommandText =
                     $"""

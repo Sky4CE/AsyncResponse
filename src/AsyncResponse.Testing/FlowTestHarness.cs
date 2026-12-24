@@ -70,8 +70,8 @@ public sealed class FlowTestHarness : IAsyncDisposable
 
     /// <summary>
     /// Drops what the probe recorded under <paramref name="flowId"/> when that run's ledger is gone:
-    /// the recorded finish of the old run answered <see cref="FlowRunHandle.WaitForFinishedAsync"/>
-    /// for the new one, before it had even started.
+    /// the recorded finish of the old run would answer
+    /// <see cref="FlowRunHandle.WaitForFinishedAsync"/> for the new one, before it has even started.
     /// </summary>
     private async Task ForgetEarlierRunAsync(string flowId)
     {
@@ -198,7 +198,7 @@ public sealed class FlowRunHandle
     public async Task ExecuteDirectAsync()
     {
         var engine = _harness.Engine;
-        var attempt = AttemptAsync();
+        var attempt = engine.FlowExecutor.ExecuteAsync(FlowId);
         while (true)
         {
             var progress = Progress();
@@ -232,22 +232,6 @@ public sealed class FlowRunHandle
                         ? "It waits for the run's execution lease: the worker is executing this run, as it does with every run StartFlowAsync starts. " +
                           "Use ExecuteDirectAsync once the worker has let go of the run, after SimulateRestartAsync for example."
                         : "If it waits for a reply or for the virtual clock, do not await it before replying or advancing.");
-            }
-        }
-
-        async Task AttemptAsync()
-        {
-            // Counted so AdvanceAsync's settle treats this attempt like a worker job: it holds no
-            // worker slot, so a step it parks would otherwise tip ParkedCount past OutstandingJobs
-            // and let the clock advance mid-attempt.
-            var directRun = engine.OnDirectRunStarted();
-            try
-            {
-                await engine.FlowExecutor.ExecuteAsync(FlowId).ConfigureAwait(false);
-            }
-            finally
-            {
-                engine.OnDirectRunFinished(directRun);
             }
         }
 
@@ -352,9 +336,9 @@ public sealed class FlowRunHandle
         await _harness.Engine.PublishExceptionAsync(exception, correlationId).ConfigureAwait(false);
     }
 
-    // One call resolves the live un-answered wait or parks for the NEXT one — replaying history
-    // here (as the old fallback did) handed back an already-answered or abandoned correlation id,
-    // and the reply published to it was silently dropped.
+    // One call resolves the live un-answered wait or parks for the NEXT one. History replayed here
+    // would hand back an already-answered or abandoned correlation id, and the reply published to
+    // it would be silently dropped.
     private Task<string> NextReplyTargetAsync(string? stepName)
         => _harness.Probe.WaitForNextAwaitedAsync(
             FlowId,
@@ -400,11 +384,11 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
     /// <summary>
     /// The engine incarnation events are recorded in, bumped by each simulated restart (under
     /// <c>_gate</c>). The history keeps every incarnation — counts and the event timeline span
-    /// restarts — but a barrier skips an IN-PROCESS park an earlier incarnation recorded: that
-    /// park died with its process, and handing it back let a test answer a correlation id the
-    /// re-executed step had already replaced. Everything else stays visible across a restart —
-    /// a completion checkpoint, a suspended timer whose wake-up the restart carried over — because
-    /// it describes durable state that is still true.
+    /// restarts — but a barrier skips an IN-PROCESS park an earlier incarnation recorded: that park
+    /// died with its process, and a test it is handed back to could answer a correlation id the
+    /// re-executed step has already replaced. Everything else stays visible across a restart — a
+    /// completion checkpoint, a suspended timer whose wake-up the restart carried over — because it
+    /// describes durable state that is still true.
     /// </summary>
     private int _incarnation;
 
@@ -670,10 +654,10 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
     /// <summary>
     /// Marks a timer step's latest Waiting event as a park held IN PROCESS, which dies with its
     /// incarnation. A timer that suspends instead ends its job, and its wake-up is a scheduled job a
-    /// restart carries over. The engine chooses only after that event, so this takes its own report:
-    /// predicted from the remainder at the event, the choice came out wrong when the clock moved in
-    /// between, and for a skewed wake-up that waits out a remainder above the threshold — and a restart
-    /// then hid a wait that had survived it, or offered one that had not.
+    /// restart carries over. The engine chooses only after that event, so this takes its own report.
+    /// Predicted from the remainder at the event, the choice would come out wrong when the clock moves
+    /// in between, and for a skewed wake-up that waits out a remainder above the threshold: a restart
+    /// would then hide a wait that has survived it, or offer one that has not.
     /// </summary>
     private void RecordInProcessPark(string flowId, string stepName, int incarnation)
     {
@@ -726,18 +710,18 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
     {
 
         // Walking backwards, remember the correlation ids of already-answered awaited steps: a
-        // Waiting event whose step has a LATER Completed event is consumed — a reply published
-        // to that dead correlation id is silently dropped by the channel, and the caller's
+        // Waiting event whose step has a LATER Completed event is consumed — a reply published to
+        // that dead correlation id is silently dropped by the channel, and the caller's
         // null-fallback (wait for the run's NEXT awaited step to park) is the correct path.
-        // Progress-aware steps stay un-completed across non-terminal replies, so repeated
-        // replies to the same live correlation id still resolve here. Only the NEWEST Waiting
-        // of each step is considered live at all: a faulted attempt leaves no Completed event
-        // behind, and returning its abandoned correlation id (an older Waiting of a step the
-        // run has since restarted with a fresh id) would park the caller's reply forever. Nor is
-        // a Waiting the run's latest failed attempt released, before any retry has parked again,
-        // or one whose wait has ended while its attempt went on: the reply went to a correlation
-        // id whose waiter and registration are gone, and was silently dropped (see
-        // IsDeadAwaitedPark and Recorded.WaitEnded).
+        // Progress-aware steps stay un-completed across non-terminal replies, so repeated replies
+        // to the same live correlation id still resolve here. Only the NEWEST Waiting of each step
+        // is considered live at all: a faulted attempt leaves no Completed event behind, and
+        // returning its abandoned correlation id (an older Waiting of a step the run has since
+        // restarted with a fresh id) would park the caller's reply forever. Nor is a Waiting the
+        // run's latest failed attempt released, before any retry has parked again, or one whose
+        // wait has ended while its attempt went on: a reply would go to a correlation id whose
+        // waiter and registration are gone, and be silently dropped (see IsDeadAwaitedPark and
+        // Recorded.WaitEnded).
         //
         // Across a simulated restart: once the run has recorded anything in the new incarnation,
         // only that incarnation counts (its wait may carry a fresh id). Before that — nothing has
@@ -867,15 +851,16 @@ public sealed class FlowProbe : IDurableFlowExecutionObserver
             {
                 // Replay NEWEST match first: a faulted attempt leaves an older Waiting event for a
                 // step the run has since restarted with a fresh correlation id (nothing ever
-                // Completes the abandoned one), so front-to-back replay handed back the abandoned
-                // event — a reply to its correlation id was silently dropped and the live wait
-                // never resolved. An in-process park an earlier incarnation recorded is skipped:
-                // after a simulated restart it came straight back, before the new incarnation had
-                // parked at all (and with the old id, when the re-executed step arms a fresh one).
-                // Only the park: a checkpoint or a suspended timer recorded before the restart is
-                // still true, and the replay records neither again. Nor is an awaited park the
-                // run's latest failed attempt released: the retry parks again, possibly under a
-                // fresh correlation id. Nor one whose failure flow code caught and went on from.
+                // Completes the abandoned one). Replayed front to back, the abandoned event would
+                // be handed back: a reply to its correlation id is silently dropped, and the live
+                // wait never resolves. An in-process park an earlier incarnation recorded is
+                // skipped: after a simulated restart it would come straight back, before the new
+                // incarnation has parked at all (and with the old id, when the re-executed step
+                // arms a fresh one). Only the park: a checkpoint or a suspended timer recorded
+                // before the restart is still true, and the replay records neither again. Nor is an
+                // awaited park the run's latest failed attempt released: the retry parks again,
+                // possibly under a fresh correlation id. Nor one whose failure flow code caught and
+                // went on from.
                 for (var index = list.Count - 1; index >= 0; index--)
                 {
                     if ((list[index].InProcessPark && list[index].Incarnation != _incarnation)

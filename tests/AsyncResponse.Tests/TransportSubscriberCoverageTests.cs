@@ -194,7 +194,7 @@ public sealed class TransportSubscriberCoverageTests
             OnBackgroundFailure = null
         };
 
-        var dispatcher = new AwaitingRedisMessageDispatcher(
+        var dispatcher = RedisMessageDispatcher.Create(
             (_, _) => Task.CompletedTask,
             database,
             transportOptions,
@@ -284,8 +284,8 @@ public sealed class TransportSubscriberCoverageTests
             _ => ValueTask.CompletedTask);
 
         var method = typeof(AzureServiceBusMessageDispatcher).GetMethod("NotifyBackgroundFailureAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var task = (ValueTask)method.Invoke(dispatcher, [delivery, new Exception("boom"), "queue", AzureServiceBusSubscriberRole.Worker])!;
-        await task;
+        var reported = await (ValueTask<bool>)method.Invoke(dispatcher, [delivery, new Exception("boom"), "queue", AzureServiceBusSubscriberRole.Worker])!;
+        Assert.False(reported);
     }
 
     [Fact]

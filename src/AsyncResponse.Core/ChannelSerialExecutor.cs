@@ -8,10 +8,10 @@ namespace AsyncResponse;
 /// <see cref="Channel{T}"/> drained by a single reader loop guarantees per-channel ordering, so
 /// progress messages for one correlation id are never processed concurrently or out of order.
 /// <para>
-/// This is a deliberately lean replacement for an earlier <c>ActionBlock&lt;Func&lt;Task&gt;&gt;</c>:
-/// the rest of the hot path is hand-tuned to avoid allocations, and a single reader over a
+/// Deliberately not an <c>ActionBlock&lt;Func&lt;Task&gt;&gt;</c>: a single reader over a
 /// <see cref="System.Threading.Channels"/> queue gives the same strict serial, in-order, one-at-a-time
-/// semantics without TPL Dataflow's per-item task/scheduler overhead or the dependency it pulls in.
+/// semantics without TPL Dataflow's per-item task/scheduler overhead or the dependency it pulls in,
+/// and this is a hot path that is hand-tuned to avoid allocations.
 /// </para>
 /// </summary>
 internal sealed class ChannelSerialExecutor : IAsyncDisposable
@@ -50,11 +50,11 @@ internal sealed class ChannelSerialExecutor : IAsyncDisposable
 
         // The drain loop outlives whoever happened to create the executor — a waiter, a
         // same-process publisher, or a channel's dispatch loop — and serves every later item for
-        // the key, so it must not run inside that creator's ExecutionContext: it used to keep the
+        // the key, so it must not run inside that creator's ExecutionContext. It would keep the
         // creator's Activity, log scope and async-flow TransactionScope as ambient state for every
-        // item it ran, parenting later deliveries' database spans to an unrelated request and
-        // enlisting their store calls (delivery claims) in a transaction that could roll back
-        // after the response had been handed to its waiter. Items that need a caller's context
+        // item it runs: later deliveries' database spans would be parented to an unrelated request,
+        // and their store calls (delivery claims) enlisted in a transaction that can roll back
+        // after the response has been handed to its waiter. Items that need a caller's context
         // carry it themselves (the channels' captured-context dispatch). SuppressFlow throws when
         // flow is already suppressed — then there is nothing to suppress.
         if (ExecutionContext.IsFlowSuppressed())
@@ -70,11 +70,10 @@ internal sealed class ChannelSerialExecutor : IAsyncDisposable
 
     /// <summary>
     /// The single consumer: pulls work items in FIFO order and runs them one at a time. A work item
-    /// that throws is logged and swallowed so the loop stays alive for the rest of the queue —
-    /// exactly the resilience the old ActionBlock body provided. The loop's own log lines go
-    /// through <see cref="SafeLog"/>: a throwing logging provider escaping here ended the loop,
-    /// and every item queued behind it — the correlation id's later deliveries and its waiter's
-    /// drain marker — sat accepted in a queue nothing read again.
+    /// that throws is logged and swallowed so the loop stays alive for the rest of the queue. The
+    /// loop's own log lines go through <see cref="SafeLog"/>: an exception of the logging provider
+    /// would end the loop, and every item queued behind it — the correlation id's later deliveries
+    /// and its waiter's drain marker — would sit accepted in a queue that nothing reads.
     /// </summary>
     private async Task DrainAsync()
     {
