@@ -144,7 +144,7 @@ public sealed class MongoDbSubscriberServiceTests
             .Setup(collection => collection.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("mongo offline"));
 
@@ -298,22 +298,6 @@ public sealed class MongoDbSubscriberServiceTests
     }
 
     /// <summary>
-    /// A claim already in flight when the host stops throws <see cref="OperationCanceledException"/>
-    /// from the driver; that is a shutdown, not a fault, so it exits without arming the retry.
-    /// </summary>
-    [Fact]
-    public async Task Subscriber_TreatsACancelledClaimAsShutdownRatherThanFailure()
-    {
-        var fixture = new Fixture(honourClaimCancellation: true);
-        var subscriber = fixture.WorkerSubscriber();
-        await subscriber.StartAsync(CancellationToken.None);
-        await fixture.ClaimAttempted.Task.WaitAsync(TimeSpan.FromSeconds(30));
-        await subscriber.StopAsync(CancellationToken.None);
-
-        Assert.DoesNotContain(fixture.Logger.Messages, message => message.Contains("subscriber failed", StringComparison.Ordinal));
-    }
-
-    /// <summary>
     /// A wake loop that will not come back stops being waited on after
     /// <see cref="MongoDbAsyncResponseTransportOptions.ShutdownTimeout"/>, so shutdown cannot hang on it.
     /// Its wait for the stream ends with the stop; what can still take long is closing the cursor, for which
@@ -388,8 +372,7 @@ public sealed class MongoDbSubscriberServiceTests
 
         public Fixture(
             bool useChangeStreamWake = false,
-            TimeSpan? emptyPollDelay = null,
-            bool honourClaimCancellation = false)
+            TimeSpan? emptyPollDelay = null)
         {
             _options = Options.Create(new MongoDbAsyncResponseTransportOptions
             {
@@ -411,37 +394,14 @@ public sealed class MongoDbSubscriberServiceTests
                 .Returns(Messages.Object);
 
             // The claim (through the store's untyped handle): hand back the next queued document,
-            // or null for "queue empty". With honourClaimCancellation it also throws on a cancelled
-            // token, as the real driver does.
-            RawMessages
-                .Setup(collection => collection.FindOneAndUpdateAsync(
-                    It.IsAny<FilterDefinition<BsonDocument>>(),
-                    It.IsAny<UpdateDefinition<BsonDocument>>(),
-                    It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
-                    It.IsAny<CancellationToken>()))
-                .Returns((
-                    FilterDefinition<BsonDocument> _,
-                    UpdateDefinition<BsonDocument> __,
-                    FindOneAndUpdateOptions<BsonDocument, BsonDocument> ___,
-                    CancellationToken cancellationToken) =>
-                {
-                    Interlocked.Increment(ref _claims);
-                    ClaimAttempted.TrySetResult();
-                    if (honourClaimCancellation)
-                    {
-                        // Park until shutdown so the cancellation lands mid-claim.
-                        cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(30));
-                        cancellationToken.ThrowIfCancellationRequested();
-                    }
-
-                    lock (_gate)
-                    {
-                        // The driver's FindOneAndUpdateAsync return is non-null-annotated, but a
-                        // null document IS the real empty-queue result — forgive it deliberately
-                        // instead of widening the mock signature (which trips CS8619).
-                        return Task.FromResult(_pending.Count > 0 ? _pending.Dequeue().ToBsonDocument() : null!);
-                    }
-                });
+            // or null for "queue empty".
+            RawMessages.AnswersClaims((_, _) =>
+            {
+                Interlocked.Increment(ref _claims);
+                ClaimAttempted.TrySetResult();
+                lock (_gate)
+                    return Task.FromResult(_pending.Count > 0 ? _pending.Dequeue().ToBson() : null);
+            });
 
             // Acks delete the document; nothing else in these tests inspects the result.
             Messages

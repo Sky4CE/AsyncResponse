@@ -24,6 +24,10 @@ public interface IDurableFlows
     /// before anything is published when the existing ledger can be read up front.
     /// </para>
     /// <para>
+    /// All runs share one namespace. Put a prefix of the application's own in front of an id that comes from
+    /// outside, or its sender can name the runs of others.
+    /// </para>
+    /// <para>
     /// The publish of the start job is the start's commit point. Once it succeeded, a cancelled
     /// <paramref name="cancellationToken"/> no longer interrupts the method, and a store failure
     /// while creating or reading the ledger is logged, not thrown — the job creates and runs the
@@ -51,7 +55,9 @@ public interface IDurableFlows
     /// record with named properties. Or
     /// <paramref name="flowId"/> is empty or whitespace, or not portable across the stores: longer
     /// than 400 UTF-16 code units or the portable UTF-8 byte budget, ill-formed UTF-16, containing
-    /// <c>/</c>, <c>\</c>, <c>?</c>, <c>#</c> or control characters, or beginning or ending with a space.
+    /// <c>/</c>, <c>\</c>, <c>?</c>, <c>#</c>, control characters, line or paragraph separators (U+2028, U+2029) or
+    /// controls of the writing direction (such as U+200E), or beginning or ending with a space. Or it
+    /// begins with <c>sched:</c>, which is reserved for the occurrences of scheduled flows.
     /// Rejected before anything is published.
     /// </exception>
     /// <exception cref="InvalidOperationException"><paramref name="flowId"/> already belongs to different work.</exception>
@@ -100,8 +106,12 @@ public interface IDurableFlows
 
     /// <summary>
     /// Re-enqueues execution of an existing run — completed steps are skipped and the in-flight
-    /// awaited step re-attaches. No-op for runs that already succeeded or failed, and for runs
-    /// that are suspended (set a suspended run back to running first).
+    /// awaited step re-attaches — and lifts its suspension first, if it has one
+    /// (<see cref="SuspendAsync"/>). No-op for runs that already succeeded or failed.
+    /// <para>
+    /// The status is written before the wake-up is published. When this throws for a suspended run, or the process
+    /// ends in between, the run may read <see cref="FlowRunStatus.Running"/> with nothing queued for it: call it again.
+    /// </para>
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// No ledger exists for <paramref name="flowId"/> (unknown or expired id). A ledger that exists but
@@ -109,6 +119,37 @@ public interface IDurableFlows
     /// <see cref="InvalidOperationException"/>): the run is still there, so do not treat it as gone.
     /// </exception>
     Task ResumeAsync(string flowId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sets a run aside until <see cref="ResumeAsync"/>: its status becomes <see cref="FlowRunStatus.Suspended"/>, and
+    /// nothing goes on with it. Wake-ups and failure signals are ignored meanwhile; the answer to a step that is
+    /// waiting is stored in the ledger, and the run goes on from it once it is resumed.
+    /// <para>
+    /// An execution that is under way is not interrupted. One that waits for an answer gives up when it next looks
+    /// at its ledger, within 15 minutes. One that is at work does so at its next checkpoint, which is refused: what it
+    /// has done since its last one is done again after the resume.
+    /// </para>
+    /// <para>
+    /// The ledger of a suspended run expires like that of an idle one, <c>DurableFlowOptions.StateExpiry</c> after its last
+    /// write or later, where the wait it was in needs that.
+    /// </para>
+    /// <para>
+    /// The write is never part of an ambient transaction. The default of this interface member throws
+    /// <see cref="NotSupportedException"/>, for implementations of the application's that do not forward it.
+    /// </para>
+    /// </summary>
+    /// <returns>
+    /// Whether the run is suspended now, by this call or an earlier one. <c>false</c> when there is no such run, or it has
+    /// succeeded or failed.
+    /// </returns>
+    /// <exception cref="FlowStateUnreadableException">
+    /// A ledger exists for <paramref name="flowId"/> but cannot be read by this build: the run is not suspended.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// The run wrote its own checkpoints between each read and write of this call, several times in a row: call it again.
+    /// </exception>
+    Task<bool> SuspendAsync(string flowId, CancellationToken cancellationToken = default)
+        => Task.FromException<bool>(new NotSupportedException($"This {nameof(IDurableFlows)} does not implement {nameof(SuspendAsync)}."));
 
     /// <summary>Loads a snapshot of the flow run's state, or <c>null</c> when unknown or expired.</summary>
     /// <exception cref="FlowStateUnreadableException">

@@ -303,7 +303,7 @@ public class DurableFlowTimerTests
 
         // The first delivery crashed at the timer; the in-memory transport's redelivery (retry
         // backoff runs on the virtual clock) re-executes from the checkpoint.
-        await harness.AdvanceAsync(TimeSpan.FromSeconds(2));
+        await harness.AdvanceAsync(TimeSpan.FromSeconds(5));
         await run.WaitForTimerStepAsync("cool-down");
 
         await harness.AdvanceAsync(ReminderFlow.CoolDown);

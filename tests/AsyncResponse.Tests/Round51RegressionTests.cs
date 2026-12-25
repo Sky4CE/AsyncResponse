@@ -351,7 +351,10 @@ public sealed class Round51RegressionTests
         Assert.Equal(0, harness.Spy.Resumed);
         Assert.Equal(0, harness.Deletes);
         Assert.False(harness.PersistedAResponse);
-        Assert.Equal(new[] { "barrier" }, harness.Operations);
+
+        // The store may try the barrier again. Without it, nothing is read.
+        Assert.NotEmpty(harness.Operations);
+        Assert.All(harness.Operations, static operation => Assert.Equal("barrier", operation));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -864,7 +867,8 @@ public sealed class Round51RegressionTests
         var store = redis.CreateStore(time);
         var readScanBatch = typeof(RedisRecoveryStateStore).GetMethod("ReadScanBatchAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
 
-        var (states, unreadable) = await (Task<(List<RecoveryState>, int)>)readScanBatch.Invoke(store, [new List<string> { "ar:recovery:r51-redis-scan" }, CancellationToken.None])!;
+        using var log = new RecoveryScanLog(NullLogger.Instance);
+        var (states, unreadable) = await (Task<(List<RecoveryState>, int)>)readScanBatch.Invoke(store, [new List<string> { "ar:recovery:r51-redis-scan" }, log, CancellationToken.None])!;
 
         Assert.Equal(live.RegistrationId, Assert.Single(states).RegistrationId);
         Assert.Equal(1, unreadable);

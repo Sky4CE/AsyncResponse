@@ -3,9 +3,12 @@ using AsyncResponse.Transports.MongoDB;
 using AsyncResponse.Transports.PostgreSQL;
 using AsyncResponse.Transports.SqlServer;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MongoDB.Bson;
+using MongoDB.Bson.IO;
 using MongoDB.Bson.Serialization;
 using MongoDB.Driver;
 using MongoDB.Driver.Core.Clusters;
@@ -356,9 +359,9 @@ public sealed class Round70DbTransportHoldTests
         await table.EventuallyAsync(() => host.EmptyClaimsInARow >= 3, "nothing more is due for it");
         Assert.Equal(["old", "new"], host.Started);
 
-        // And then the row is held again, or gone.
-        await table.PassAsync(TimeSpan.FromSeconds(12));
-        await table.EventuallyAsync(
+        // And then the row is held again, or gone. In small steps: on a busy machine a renewal is still on its way when the
+        // clock has gone past its limit, and then its next try is due only after the last step.
+        await table.PassUntilAsync(
             () => inHand == "is finished" ? table["old"] is null : table["old"]!.LockedUntil > table.Clock.GetUtcNow(), "the row is held, or gone");
         Assert.Equal(["old", "new"], host.Started);
     }
@@ -417,9 +420,8 @@ public sealed class Round70DbTransportHoldTests
         await table.PassUntilAsync(() => table["flow"]!.LockedUntil <= table.Clock.GetUtcNow(), "the lease is over");
         table.LetAPeerHave("flow");
         host.FindTheDatabase();
-        await table.PassAsync(TimeSpan.FromSeconds(12));
 
-        await table.EventuallyAsync(() => host.Started.Length == 2, "the row that came back is claimed");
+        await table.PassUntilAsync(() => host.Started.Length == 2, "the row that came back is claimed");
     }
 
     /// <summary>
@@ -497,6 +499,7 @@ public sealed class Round70DbTransportHoldTests
     /// <summary>
     /// A stop ends the wait for the claim that is on its way, but the server carries it out all the same. The row goes
     /// back as soon as the answer is there: a peer has it at once, and not only when a lease ends that nobody uses.
+    /// And a claim that ends like that is no failure, so no line speaks of one.
     /// </summary>
     [Theory]
     [InlineData(Provider.PostgreSql, true)]
@@ -513,11 +516,13 @@ public sealed class Round70DbTransportHoldTests
         table.Publish("late");
 
         await host.StopAsync().WaitAsync(DbQueueRig.HangGuard);
+        Assert.Equal(0, host.Failures);
         answer.SetResult();
 
         await table.EventuallyAsync(() => table.Events.Contains("release late after 00:00:00"), "the row has gone back");
         Assert.Empty(host.Started);
         Assert.Equal(0, table["late"]!.Attempts);
+        Assert.Equal(0, host.Failures);
     }
 
     /// <summary>
@@ -559,13 +564,32 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
     private readonly List<Row> _rows = [];
     private readonly ConcurrentQueue<string> _events = new();
     private readonly ConcurrentQueue<string> _buried = new();
+    private readonly ConcurrentQueue<string> _payloadsSent = new();
     private readonly ConcurrentDictionary<string, string> _byPayload = new();
+    private readonly ConcurrentDictionary<string, int> _claims = new();
+    private readonly List<(string Queue, DateTimeOffset AvailableAt)> _finished = [];
     private readonly List<Host> _hosts = [];
     private int _published;
     private int _renewals;
+    private int _finishedRowsRead;
+    private int _frontLooks;
 
     internal sealed record Row(Guid Id, string Name, string Queue, string Payload, int Order)
     {
+        public string Headers { get; init; } = "{}";
+
+        /// <summary>PostgreSQL: the server cannot put a text of the row into the client's encoding, and refuses every statement that would.</summary>
+        public bool CannotBeSent { get; init; }
+
+        /// <summary>MongoDB: the payload was cut in the middle of a character, so it is no text.</summary>
+        public bool IsCut { get; init; }
+
+        /// <summary>MongoDB: what a foreign writer has put in the place of the payload.</summary>
+        public BsonValue? PayloadAs { get; init; }
+
+        /// <summary>MongoDB: the document is so large that a claim's fields do not fit into it: as it is, or even once it is emptied.</summary>
+        public Room Room { get; init; }
+
         public int Attempts { get; set; }
         public Guid? LockId { get; set; }
         public DateTimeOffset? LockedUntil { get; set; }
@@ -577,6 +601,18 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
         public bool Responses { get; init; }
         public int MaxConcurrency { get; init; } = 1;
         public int MaxDeliveryAttempts { get; init; } = 5;
+
+        /// <summary>
+        /// Runs the subscribers in a whole application: a real host with the container's own wiring and whatever this adds.
+        /// Without it there is one subscriber, and nobody starts or stops around it.
+        /// </summary>
+        public Action<IServiceCollection>? Application { get; init; }
+
+        /// <summary>In an application: the messages go to the library's ingress, and the handler of the test gets none.</summary>
+        public bool WithTheLibrarysIngress { get; init; }
+
+        /// <summary>In an application: <see cref="AsyncResponseOptions.MaxInboundMessageChars"/>.</summary>
+        public int? MaxInboundMessageChars { get; init; } = 8 * 1024 * 1024;
     }
 
     /// <summary>The clock of the server and of every host.</summary>
@@ -588,6 +624,46 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
     /// <summary>Whether a renewal, numbered from 1, is refused with an error that passes.</summary>
     public Func<int, bool> RefusesRenewal { get; set; } = static _ => false;
 
+    internal enum Room
+    {
+        Enough,
+        OnceEmptied,
+        None
+    }
+
+    /// <summary>The error a claim is refused with: an SQLSTATE or the number of SQL Server; <c>null</c> to let it pass.</summary>
+    public Func<string?> RefusesClaim { get; set; } = static () => null;
+
+    /// <summary>What a claim that begins at the front of the queue takes longer than any other.</summary>
+    public TimeSpan FrontTakes { get; set; }
+
+    /// <summary>A claim that begins there takes longer than it may, and is ended for that.</summary>
+    public bool FrontTakesTooLong { get; set; }
+
+    /// <summary>How many claims have begun there.</summary>
+    public int FrontLooks => Volatile.Read(ref _frontLooks);
+
+    /// <summary>A claim has come that begins at the front.</summary>
+    /// <returns>Whether it is ended.</returns>
+    private bool LooksFromTheFront()
+    {
+        Interlocked.Increment(ref _frontLooks);
+        var takes = FrontTakesTooLong ? DbQueueRig.HangGuard : FrontTakes;
+        if (takes > TimeSpan.Zero)
+            Clock.Advance(takes);
+        return FrontTakesTooLong;
+    }
+
+    /// <summary>Other hosts have run jobs that this test does not follow, just now. Their rows are gone, and still in the index.</summary>
+    public void PeersFinish(int jobs)
+    {
+        lock (_gate)
+            _finished.AddRange(Enumerable.Repeat(("worker", Clock.GetUtcNow()), jobs));
+    }
+
+    /// <summary>MongoDB: the error a dead letter of the store is refused with, if it is.</summary>
+    public Func<BsonDocument, Exception?> RefusesCopy { get; set; } = static _ => null;
+
     /// <summary>What was done to the rows, in order: "claim x #1", "renew x #0", "release x after 00:00:05", "ack x", "bury x".</summary>
     public string[] Events => [.. _events];
 
@@ -596,6 +672,24 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
     /// <summary>The jobs in the dead-letter queue.</summary>
     public string[] Buried => [.. _buried];
+
+    /// <summary>MongoDB: what the burials have written, each into its document or as one of its own.</summary>
+    public ConcurrentQueue<BsonDocument> Copies { get; } = new();
+
+    /// <summary>PostgreSQL and SQL Server: the headers that the burials have given their rows, as JSON.</summary>
+    public ConcurrentQueue<string> BuriedHeaders { get; } = new();
+
+    /// <summary>The jobs whose payload has left the server, once for each time.</summary>
+    public string[] PayloadsSent => [.. _payloadsSent];
+
+    /// <summary>
+    /// How many rows of finished jobs the claims have had to pass over. They are gone for every statement, but as long as an
+    /// old transaction is open they are still in the index, and a claim reads them on its way.
+    /// </summary>
+    public int FinishedRowsRead => Volatile.Read(ref _finishedRowsRead);
+
+    /// <summary>How often a queue has been asked for its next row.</summary>
+    public int ClaimsOf(string queue) => _claims.GetValueOrDefault(queue);
 
     /// <summary>How many rows have a lease that holds.</summary>
     public int Leased
@@ -617,14 +711,20 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
         }
     }
 
-    public void Publish(string name, string correlationId = "")
+    public void Publish(string name, string correlationId = "") => Publish(name, correlationId, static row => row);
+
+    /// <param name="name">What the test calls the job.</param>
+    /// <param name="correlationId">Of a response; empty for a job.</param>
+    /// <param name="as">Makes the row what the test needs it to be.</param>
+    public void Publish(string name, string correlationId, Func<Row, Row> @as)
     {
         lock (_gate)
         {
             var payload = $$"""{"CorrelationId":"{{(correlationId.Length > 0 ? correlationId : name)}}","Name":"{{name}}"}""";
-            _byPayload[payload] = name;
             var queue = correlationId.Length > 0 || _hosts.Exists(static host => host.Settings.Responses) ? "response" : "worker";
-            _rows.Add(new Row(Guid.NewGuid(), name, queue, payload, _published++) { AvailableAt = Clock.GetUtcNow() });
+            var row = @as(new Row(Guid.NewGuid(), name, queue, payload, _published++) { AvailableAt = Clock.GetUtcNow() });
+            _byPayload[row.Payload] = name;
+            _rows.Add(row);
         }
     }
 
@@ -641,11 +741,23 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
     public async Task<Host> StartHostAsync(Func<Host, string, Task> handler, HostSettings? settings = null)
     {
-        var host = new Host(this, handler, settings ?? new HostSettings());
-        _hosts.Add(host);
+        var host = NewHost(handler, settings);
         await host.StartAsync();
         return host;
     }
+
+    public Host NewHost(Func<Host, string, Task> handler, HostSettings? settings = null)
+    {
+        var host = new Host(this, handler, settings ?? new HostSettings());
+        _hosts.Add(host);
+        return host;
+    }
+
+    /// <summary>Claims a job with a store of its own, without a subscriber, so that the test decides what becomes of the claim.</summary>
+    public async Task<StoreClaim> ClaimWithAStoreAsync() => await NewHost(static (_, _) => Task.CompletedTask).ClaimAsync() ?? throw new InvalidOperationException("Nothing is due.");
+
+    /// <summary>What the holder of a claim can do with it.</summary>
+    internal sealed record StoreClaim(Func<Task> AckAsync, Func<Task> ReleaseAsync, Func<Task<bool>> RenewAsync, Func<Task<bool>> BuryAsync);
 
     /// <summary>Lets the time go by in small steps, so that what falls due in between is done in between.</summary>
     public async Task PassAsync(TimeSpan time)
@@ -679,7 +791,7 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
         {
             Assert.True(
                 DateTime.UtcNow < deadline,
-                $"Not in time: {what}. Events: [{string.Join(", ", Events)}]. Started by the last host: [{string.Join(", ", _hosts.LastOrDefault()?.Started ?? [])}]. Its log: {string.Join(" | ", _hosts.LastOrDefault()?.Log.Messages.TakeLast(3) ?? [])}");
+                $"Not in time: {what}. Events: [{string.Join(", ", Events)}]. Started by the last host: [{string.Join(", ", _hosts.LastOrDefault()?.Started ?? [])}]. Its log: {string.Join(" | ", _hosts.LastOrDefault()?.Log.Entries.TakeLast(3).Select(static entry => $"{entry.Message} {entry.Exception}") ?? [])}");
             await Task.Delay(5);
         }
     }
@@ -690,15 +802,26 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
             await host.DisposeAsync();
     }
 
-    private Row? Claim(string queue, Guid lockId, TimeSpan lease, IReadOnlyCollection<Guid> except)
+    /// <param name="queue">Where to look.</param>
+    /// <param name="lockId">The claim's name.</param>
+    /// <param name="lease">How long it holds.</param>
+    /// <param name="except">Rows to leave alone.</param>
+    /// <param name="from">Where in the order of the claims to begin; the front without it.</param>
+    /// <param name="mayTake">Whether the server can answer with this row; the claim takes nothing otherwise.</param>
+    private Row? Claim(string queue, Guid lockId, TimeSpan lease, IReadOnlyCollection<Guid> except, DateTimeOffset? from, Func<Row, bool> mayTake)
     {
         Row? taken;
+        _claims.AddOrUpdate(queue, 1, static (_, count) => count + 1);
         lock (_gate)
         {
             var now = Clock.GetUtcNow();
             var due = _rows
-                .Where(row => row.Queue == queue && row.AvailableAt <= now && (row.LockedUntil is null || row.LockedUntil <= now) && !except.Contains(row.Id))
+                .Where(row => row.Queue == queue && row.AvailableAt <= now && (from is null || row.AvailableAt >= from) && (row.LockedUntil is null || row.LockedUntil <= now) && !except.Contains(row.Id))
                 .OrderBy(static row => row.AvailableAt).ThenBy(static row => row.Order).FirstOrDefault();
+            var passed = _finished.Count(row => row.Queue == queue && (from is null || row.AvailableAt >= from) && row.AvailableAt <= (due?.AvailableAt ?? now));
+            Interlocked.Add(ref _finishedRowsRead, passed);
+            if (due is not null && !mayTake(due))
+                return due with { };
             if (due is not null)
             {
                 (due.Attempts, due.LockId, due.LockedUntil) = (due.Attempts + 1, lockId, now + lease);
@@ -712,7 +835,19 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
         return taken;
     }
 
-    private int Renew(Guid id, Guid lockId, TimeSpan lease, int? attempts, bool movesInTheOrder)
+    private Row? ById(Guid id)
+    {
+        lock (_gate)
+            return _rows.Find(row => row.Id == id);
+    }
+
+    private Guid HeldBy(Guid lockId)
+    {
+        lock (_gate)
+            return _rows.Find(row => row.LockId == lockId)?.Id ?? Guid.Empty;
+    }
+
+    private int Renew(Guid id, Guid? lockId, TimeSpan lease, int? attempts, bool movesInTheOrder)
         => Change(id, lockId, row =>
         {
             row.LockedUntil = Clock.GetUtcNow() + lease;
@@ -722,27 +857,31 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
             _events.Enqueue($"renew {row.Name} #{row.Attempts}");
         });
 
-    private int Release(Guid id, Guid lockId, TimeSpan delay, int? attempts)
+    private int Release(Guid id, Guid? lockId, TimeSpan delay, int? attempts)
         => Change(id, lockId, row =>
         {
             (row.LockId, row.LockedUntil, row.AvailableAt, row.Attempts) = (null, null, Clock.GetUtcNow() + delay, attempts ?? row.Attempts);
             _events.Enqueue($"release {row.Name} after {delay}");
         });
 
-    private int Remove(Guid id, Guid lockId, bool buries)
+    private int Remove(Guid id, Guid? lockId, bool buries)
         => Change(id, lockId, row =>
         {
             _rows.Remove(row);
+            _finished.Add((row.Queue, row.AvailableAt));
             _events.Enqueue($"{(buries ? "bury" : "ack")} {row.Name}");
             if (buries)
                 _buried.Enqueue(row.Name);
         });
 
-    private int Change(Guid id, Guid lockId, Action<Row> change)
+    /// <param name="id">The row.</param>
+    /// <param name="lockId">The claim that it has to belong to; <c>null</c> for a statement that does not ask.</param>
+    /// <param name="change">What is done to it.</param>
+    private int Change(Guid id, Guid? lockId, Action<Row> change)
     {
         lock (_gate)
         {
-            if (_rows.Find(row => row.Id == id && row.LockId == lockId) is not { } row)
+            if (_rows.Find(row => row.Id == id && (lockId is null || row.LockId == lockId)) is not { } row)
                 return 0;
             change(row);
             return 1;
@@ -753,11 +892,14 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
     {
         private readonly DbQueueTable _table;
         private readonly Func<Host, string, Task> _handler;
-        private readonly ConcurrentQueue<string> _started = new();
+        private readonly ConcurrentQueue<string> _handled = new();
         private readonly List<Func<ValueTask>> _resources = [];
         private readonly TaskCompletionSource _over = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _revived = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly BackgroundService _subscriber;
+        private readonly BackgroundService? _subscriber;
+        private readonly IHost? _application;
+        private Func<Task<StoreClaim?>> _claim = null!;
+        private bool _started;
         private Action _dropIdleConnections = static () => { };
         private TaskCompletionSource? _connectionIsHeld;
         private TaskCompletionSource? _connects;
@@ -772,7 +914,7 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
         public Host(DbQueueTable table, Func<Host, string, Task> handler, HostSettings settings)
         {
             (_table, _handler, Settings) = (table, handler, settings);
-            _subscriber = table.Provider switch
+            (_subscriber, _application) = table.Provider switch
             {
                 Provider.PostgreSql => OnPostgreSql(),
                 Provider.SqlServer => OnSqlServer(),
@@ -782,10 +924,22 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
         public HostSettings Settings { get; }
 
+        /// <summary>The container of an application.</summary>
+        public IServiceProvider Services => _application!.Services;
+
         public CollectingLogger Log { get; } = new();
 
+        /// <summary>The lines of <see cref="Log"/> with their levels.</summary>
+        public DbLeveledLog Lines { get; } = new();
+
+        /// <summary>How often the subscriber has failed, by its log.</summary>
+        public int Failures => Log.Messages.Count(static line => line.Contains("subscriber failed for queue", StringComparison.Ordinal));
+
+        /// <summary>Claims the next job with the store alone.</summary>
+        public Task<StoreClaim?> ClaimAsync() => _claim();
+
         /// <summary>The jobs whose handler has started, in order.</summary>
-        public string[] Started => [.. _started];
+        public string[] Started => [.. _handled];
 
         /// <summary>Completes when the test is over: for a handler that has nothing more to do.</summary>
         public Task Over => _over.Task;
@@ -795,7 +949,11 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
         /// <summary>How many claims in a row have found nothing up to now.</summary>
         public int EmptyClaimsInARow => Volatile.Read(ref _emptyClaims);
 
-        public Task StartAsync() => _subscriber.StartAsync(CancellationToken.None);
+        public Task StartAsync()
+        {
+            _started = true;
+            return _application is null ? _subscriber!.StartAsync(CancellationToken.None) : _application.StartAsync();
+        }
 
         /// <summary>Ends the process: from now on the table hears nothing from this host.</summary>
         public void Kill() => _dead = true;
@@ -857,7 +1015,16 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
         private async Task StopCoreAsync()
         {
-            await _subscriber.StopAsync(CancellationToken.None);
+            if (!_started)
+                return;
+
+            if (_application is not null)
+            {
+                await _application.StopAsync();
+                return;
+            }
+
+            await _subscriber!.StopAsync(CancellationToken.None);
             await _subscriber.ExecuteTask!.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
@@ -870,9 +1037,39 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
             _answersTheClaim?.TrySetResult();
             _revived.TrySetResult();
             await StopAsync().WaitAsync(DbQueueRig.HangGuard);
-            _subscriber.Dispose();
+            _subscriber?.Dispose();
+            if (_application is IAsyncDisposable application)
+                await application.DisposeAsync();
             foreach (var dispose in _resources)
                 await dispose();
+        }
+
+        /// <summary>A real host around the provider's own registration, with the store as the test needs it.</summary>
+        private (BackgroundService?, IHost?) Application(
+            Action<IServiceCollection> database, Action<AsyncResponseRegistrationBuilder> transport, Action<IServiceProvider> prepare)
+        {
+            var builder = Microsoft.Extensions.Hosting.Host.CreateEmptyApplicationBuilder(settings: null);
+            builder.Logging.AddProvider(Lines).AddProvider(new Collected(Log)).SetMinimumLevel(LogLevel.Trace);
+            database(builder.Services);
+            transport(builder.Services
+                .AddAsyncResponse(options => options.MaxInboundMessageChars = Settings.MaxInboundMessageChars)
+                .WithInMemoryChannel()
+                .WithInMemoryDurableFlows());
+            if (!Settings.WithTheLibrarysIngress)
+                builder.Services.AddSingleton<IAsyncResponseIngress>(new Ingress(this));
+            Settings.Application!(builder.Services);
+            var application = builder.Build();
+            prepare(application.Services);
+            return (null, application);
+        }
+
+        private sealed class Collected(ILogger all) : ILoggerProvider
+        {
+            public ILogger CreateLogger(string categoryName) => all;
+
+            public void Dispose()
+            {
+            }
         }
 
         /// <summary>Whether a statement reaches the table; otherwise the database is away.</summary>
@@ -883,7 +1080,8 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
             return !_databaseIsAway;
         }
 
-        private async Task<Row?> ClaimAsync(string queue, Guid lockId, TimeSpan lease, IReadOnlyCollection<Guid> except)
+        private async Task<Row?> ClaimAsync(
+            string queue, Guid lockId, TimeSpan lease, IReadOnlyCollection<Guid> except, DateTimeOffset? from = null, Func<Row, bool>? mayTake = null)
         {
             if (Interlocked.Exchange(ref _answersTheClaim, null) is { } answers)
             {
@@ -892,7 +1090,7 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
             }
 
             Interlocked.Exchange(ref _duringTheNextClaim, null)?.Invoke();
-            var taken = _dead ? null : _table.Claim(queue, lockId, lease, except);
+            var taken = _dead ? null : _table.Claim(queue, lockId, lease, except, from, mayTake ?? (static _ => true));
             if (taken is null)
                 Interlocked.Increment(ref _emptyClaims);
             else
@@ -903,7 +1101,7 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
         private Task HandleAsync(string payload)
         {
             var name = _table._byPayload[payload];
-            _started.Enqueue(name);
+            _handled.Enqueue(name);
             return _handler(this, name);
         }
 
@@ -911,26 +1109,49 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
         // ------------------------------------------------------------ PostgreSQL
 
-        private BackgroundService OnPostgreSql()
+        private (BackgroundService?, IHost?) OnPostgreSql()
         {
             var server = new PgServer { Respond = AnswerAsync, Admit = ConnectAsync };
             var dataSource = NpgsqlDataSource.Create(server.ConnectionString());
             _dropIdleConnections = dataSource.Clear;
-            var options = Options.Create(new PostgreSqlAsyncResponseTransportOptions
-            {
-                LockTimeout = Lease,
-                SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(10),
-                SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(20),
-                WorkerSubscriber = { EmptyPollDelay = Poll, MaxConcurrency = Settings.MaxConcurrency, MaxDeliveryAttempts = Settings.MaxDeliveryAttempts },
-                ResponseSubscriber = { EmptyPollDelay = Poll }
-            });
-            var store = new PostgreSqlTransportStore(dataSource, options, Log.For<PostgreSqlTransportStore>()) { Clock = _table.Clock };
-            DbQueueRig.Prelatch(store);
             _resources.AddRange([server.DisposeAsync, dataSource.DisposeAsync]);
+            if (Settings.Application is not null)
+            {
+                return Application(
+                    services => services.AddSingleton(dataSource),
+                    builder => builder.WithPostgreSqlTransport(Configure),
+                    services => Prepare(services.GetRequiredService<PostgreSqlTransportStore>()));
+            }
+
+            var options = Options.Create(new PostgreSqlAsyncResponseTransportOptions());
+            Configure(options.Value);
+            var store = new PostgreSqlTransportStore(dataSource, options, Log.For<PostgreSqlTransportStore>());
+            Prepare(store);
+            _claim = async () => await store.TryClaimAsync("worker", Lease, CancellationToken.None) is { } taken
+                ? new(
+                    () => taken.AckAsync().AsTask(), () => taken.NakAsync(TimeSpan.Zero).AsTask(), () => taken.RenewAsync(CancellationToken.None).AsTask(),
+                    () => taken.DeadLetterAsync(new InvalidOperationException("the job failed"), true, CancellationToken.None).AsTask())
+                : null;
             var ingress = new Ingress(this);
-            return Settings.Responses
+            return (Settings.Responses
                 ? new PostgreSqlResponseIngressSubscriber(options, store, ingress, Log.For<PostgreSqlResponseIngressSubscriber>())
-                : new PostgreSqlWorkerSubscriber(options, store, ingress, Log.For<PostgreSqlWorkerSubscriber>());
+                : new PostgreSqlWorkerSubscriber(options, store, ingress, Log.For<PostgreSqlWorkerSubscriber>()), null);
+
+            void Configure(PostgreSqlAsyncResponseTransportOptions options)
+            {
+                options.LockTimeout = Lease;
+                options.SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(10);
+                options.SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(20);
+                options.WorkerSubscriber.EmptyPollDelay = options.ResponseSubscriber.EmptyPollDelay = Poll;
+                options.WorkerSubscriber.MaxConcurrency = Settings.MaxConcurrency;
+                options.WorkerSubscriber.MaxDeliveryAttempts = Settings.MaxDeliveryAttempts;
+            }
+
+            void Prepare(PostgreSqlTransportStore store)
+            {
+                store.Clock = _table.Clock;
+                DbQueueRig.Prelatch(store);
+            }
 
             async Task<PgServer.Reply> AnswerAsync(PgServer.Statement statement)
             {
@@ -941,19 +1162,54 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
                 if (statement.Contains("FOR UPDATE SKIP LOCKED"))
                 {
+                    if (_table.RefusesClaim() is { } refusal)
+                        return PgServer.Reply.Error(refusal, "could not serialize access due to concurrent update");
+                    var lookBack = Interval(@"available_at >= now\(\) - \$(\d+)");
+                    if (lookBack is null && _table.LooksFromTheFront())
+                        return PgServer.Reply.Error("57014", "canceling statement due to user request");
                     var taken = await ClaimAsync(
                         statement.Text(At(@"queue = \$(\d+)")!.Value)!, statement.Uuid(At(@"lock_id = \$(\d+)")!.Value), Interval(@"locked_until = now\(\) \+ \$(\d+)")!.Value,
-                        At(@"<> ALL\(\$(\d+)\)") is { } list ? Uuids(statement.Parameters[list]!) : []);
-                    (string, int)[] columns = [("id", PgServer.Uuid), ("queue", PgServer.Text), ("payload_json", PgServer.Text), ("headers_json", PgServer.Text), ("attempts", PgServer.Int4)];
-                    return taken is null ? PgServer.Reply.Rows(columns) : PgServer.Reply.Rows(columns, [taken.Id, taken.Queue, taken.Payload, "{}", taken.Attempts]);
+                        At(@"<> ALL\(\$(\d+)\)") is { } list ? Uuids(statement.Parameters[list]!) : [],
+                        _table.Clock.GetUtcNow() - lookBack,
+                        CanSend);
+                    var reply = DbClaimReply.PostgreSql(statement, taken is null ? null : AsClaimed(taken), out var sendsThePayload);
+                    if (taken is not null && !CanSend(taken))
+                        return PgServer.Reply.Error("22P05", "character with byte sequence 0x81 in encoding \"WIN1252\" has no equivalent in encoding \"UTF8\"");
+                    if (sendsThePayload)
+                        _table._payloadsSent.Enqueue(taken!.Name);
+                    return reply;
+
+                    bool CanSend(Row row)
+                    {
+                        DbClaimReply.PostgreSql(statement, AsClaimed(row), out var sends);
+                        return !row.CannotBeSent || !sends;
+                    }
+                }
+
+                if (Regex.Match(statement.Sql, @"SELECT (headers|payload)_json") is { Success: true } document)
+                {
+                    // One document of a claimed row.
+                    var (asked, isPayload) = (_table.ById(statement.Uuid(At(@"WHERE id = \$(\d+)")!.Value)), document.Groups[1].Value == "payload");
+                    if (isPayload && asked?.CannotBeSent == true)
+                        return PgServer.Reply.Error("22P05", "character with byte sequence 0x81 in encoding \"WIN1252\" has no equivalent in encoding \"UTF8\"");
+                    if (isPayload && asked is not null)
+                        _table._payloadsSent.Enqueue(asked.Name);
+                    return PgServer.Reply.Rows([("document", PgServer.Text)], [.. asked is null ? (object?[][])[] : [[isPayload ? asked.Payload : asked.Headers]]]);
                 }
 
                 if (!statement.Contains("lock_id"))
                     return PgServer.Reply.Command(statement.Sql);
-                var (id, lockId) = (statement.Uuid(At(@"WHERE id = \$(\d+)")!.Value), statement.Uuid(At(@"lock_id = \$(\d+)")!.Value));
+                var id = statement.Uuid(At(@"WHERE id = \$(\d+)")!.Value);
+                Guid? lockId = At(@"AND lock_id = \$(\d+)") is { } fence ? statement.Uuid(fence) : null;
                 int? attempts = At(@"attempts = \$(\d+)") is { } count ? BinaryPrimitives.ReadInt32BigEndian(statement.Parameters[count]) : null;
                 if (statement.Contains("WITH removed AS"))
                     return Tagged($"INSERT 0 {IfAlive(() => _table.Remove(id, lockId, buries: true))}");
+                if (statement.Contains("SET queue ="))
+                {
+                    _table.BuriedHeaders.Enqueue(statement.Text(At(@"headers_json = \$(\d+)")!.Value)!);
+                    return Tagged($"UPDATE {IfAlive(() => _table.Remove(id, lockId, buries: true))}");
+                }
+
                 if (statement.Contains("DELETE FROM"))
                     return Tagged($"DELETE {IfAlive(() => _table.Remove(id, lockId, buries: false))}");
                 if (statement.Contains("SET available_at"))
@@ -972,6 +1228,8 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
                     : null;
             }
 
+            ClaimedRow AsClaimed(Row row) => new(row.Id, row.Payload, row.Headers, row.Attempts, row.AvailableAt, _table.Clock.GetUtcNow());
+
             // The binary form of uuid[]: dimensions, flags and element type, the length and lower bound, then each with its size.
             static Guid[] Uuids(byte[] array)
                 => BinaryPrimitives.ReadInt32BigEndian(array) == 0
@@ -981,26 +1239,11 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
         // ------------------------------------------------------------ SQL Server
 
-        private BackgroundService OnSqlServer()
+        private (BackgroundService?, IHost?) OnSqlServer()
         {
             var server = new TdsServer { Respond = AnswerAsync, Admit = ConnectAsync };
             var connectionString = new SqlConnectionStringBuilder(server.ConnectionString()) { Pooling = true, ApplicationName = $"round70-{Guid.NewGuid():N}" }.ConnectionString;
-            var options = Options.Create(new SqlServerAsyncResponseTransportOptions
-            {
-                ConnectionString = connectionString,
-                LockTimeout = Lease,
-                SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(10),
-                SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(20),
-                WorkerSubscriber = { EmptyPollDelay = Poll, MaxConcurrency = Settings.MaxConcurrency, MaxDeliveryAttempts = Settings.MaxDeliveryAttempts },
-                ResponseSubscriber = { EmptyPollDelay = Poll }
-            });
-            var store = new SqlServerTransportStore(options, Log.For<SqlServerTransportStore>()) { Clock = _table.Clock };
-            DbQueueRig.Prelatch(store);
-            _dropIdleConnections = () =>
-            {
-                using var anyOfThePool = new SqlConnection(connectionString);
-                SqlConnection.ClearPool(anyOfThePool);
-            };
+            _dropIdleConnections = () => DbQueueRig.ClearPools(connectionString);
             _resources.AddRange(
             [
                 server.DisposeAsync,
@@ -1010,10 +1253,44 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
                     return ValueTask.CompletedTask;
                 }
             ]);
+            if (Settings.Application is not null)
+            {
+                return Application(
+                    static _ => { },
+                    builder => builder.WithSqlServerTransport(Configure),
+                    services => Prepare(services.GetRequiredService<SqlServerTransportStore>()));
+            }
+
+            var options = Options.Create(new SqlServerAsyncResponseTransportOptions());
+            Configure(options.Value);
+            var store = new SqlServerTransportStore(options, Log.For<SqlServerTransportStore>());
+            Prepare(store);
+            _claim = async () => await store.TryClaimAsync("worker", Lease, CancellationToken.None) is { } taken
+                ? new(
+                    () => taken.AckAsync().AsTask(), () => taken.NakAsync(TimeSpan.Zero).AsTask(), () => taken.RenewAsync(CancellationToken.None).AsTask(),
+                    () => taken.DeadLetterAsync(new InvalidOperationException("the job failed"), true, CancellationToken.None).AsTask())
+                : null;
             var ingress = new Ingress(this);
-            return Settings.Responses
+            return (Settings.Responses
                 ? new SqlServerResponseIngressSubscriber(options, store, ingress, Log.For<SqlServerResponseIngressSubscriber>())
-                : new SqlServerWorkerSubscriber(options, store, ingress, Log.For<SqlServerWorkerSubscriber>());
+                : new SqlServerWorkerSubscriber(options, store, ingress, Log.For<SqlServerWorkerSubscriber>()), null);
+
+            void Configure(SqlServerAsyncResponseTransportOptions options)
+            {
+                options.ConnectionString = connectionString;
+                options.LockTimeout = Lease;
+                options.SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(10);
+                options.SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(20);
+                options.WorkerSubscriber.EmptyPollDelay = options.ResponseSubscriber.EmptyPollDelay = Poll;
+                options.WorkerSubscriber.MaxConcurrency = Settings.MaxConcurrency;
+                options.WorkerSubscriber.MaxDeliveryAttempts = Settings.MaxDeliveryAttempts;
+            }
+
+            void Prepare(SqlServerTransportStore store)
+            {
+                store.Clock = _table.Clock;
+                DbQueueRig.Prelatch(store);
+            }
 
             async Task<TdsServer.Reply> AnswerAsync(TdsServer.Statement statement)
             {
@@ -1023,18 +1300,39 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
                 if (statement.Contains("WITH next AS"))
                 {
+                    if (_table.RefusesClaim() is { } refusal)
+                        return TdsServer.Reply.Error(int.Parse(refusal, CultureInfo.InvariantCulture), "chosen as the deadlock victim");
+                    var lookBack = statement.Contains("AND available_at >= DATEADD(") ? TimeSpan.FromMilliseconds(-(long)statement["negative_reach_ms"]!) : (TimeSpan?)null;
+                    if (lookBack is null && _table.LooksFromTheFront())
+                        return TdsServer.Reply.Error(3617, "the statement took too long");
                     var taken = await ClaimAsync(
                         (string)statement["queue"]!, (Guid)statement["lock_id"]!, TimeSpan.FromMilliseconds((long)statement["lock_timeout_ms"]!),
-                        statement["except_for"] is string list ? [.. list.Split(',').Select(static id => Guid.Parse(id))] : []);
-                    (string, TdsServer.Type)[] columns = [("id", TdsServer.Type.Guid), ("payload_json", TdsServer.Type.NVarCharMax), ("headers_json", TdsServer.Type.NVarCharMax), ("attempts", TdsServer.Type.Int)];
-                    return taken is null ? TdsServer.Reply.Rows(columns) : TdsServer.Reply.Rows(columns, [taken.Id, taken.Payload, "{}", taken.Attempts]);
+                        statement["except_for"] is string list ? [.. list.Split(',').Select(static id => Guid.Parse(id))] : [],
+                        _table.Clock.GetUtcNow() - lookBack);
+                    var reply = DbClaimReply.SqlServer(
+                        statement,
+                        taken is null ? null : new(taken.Id, taken.Payload, taken.Headers, taken.Attempts, taken.AvailableAt, _table.Clock.GetUtcNow()),
+                        out var sendsThePayload);
+                    if (sendsThePayload)
+                        _table._payloadsSent.Enqueue(taken!.Name);
+                    return reply;
                 }
 
                 if (!statement.Contains("lock_id"))
                     return TdsServer.Reply.Affected(1);
-                var (id, lockId, attempts) = ((Guid)(statement["source_id"] ?? statement["id"])!, (Guid)statement["lock_id"]!, statement["attempts"] is { } count ? Convert.ToInt32(count, CultureInfo.InvariantCulture) : (int?)null);
-                if (statement.Contains("@source_id"))
+
+                // By what the statement asks for, not by the parameters that come with it.
+                var fence = Regex.Match(statement.Sql, @"WHERE id = @(\w+) AND lock_id = @lock_id;");
+                var (id, lockId, attempts) = (
+                    (Guid)(statement[fence.Success ? fence.Groups[1].Value : "id"] ?? statement["source_id"])!,
+                    fence.Success ? (Guid)statement["lock_id"]! : (Guid?)null,
+                    statement["attempts"] is { } count ? Convert.ToInt32(count, CultureInfo.InvariantCulture) : (int?)null);
+                if (statement.Contains("@source_id") || statement.Contains("SET queue ="))
+                {
+                    _table.BuriedHeaders.Enqueue((string)statement["headers_json"]!);
                     return Changed(IfAlive(() => _table.Remove(id, lockId, buries: true)));
+                }
+
                 if (statement.Contains("DELETE FROM"))
                     return Changed(IfAlive(() => _table.Remove(id, lockId, buries: false)));
                 if (statement.Contains("SET available_at"))
@@ -1057,7 +1355,7 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
 
         // ------------------------------------------------------------ MongoDB
 
-        private BackgroundService OnMongoDb()
+        private (BackgroundService?, IHost?) OnMongoDb()
         {
             var arguments = new RenderArgs<MongoTransportMessageDocument>(BsonSerializer.LookupSerializer<MongoTransportMessageDocument>(), BsonSerializer.SerializerRegistry);
             var rawArguments = new RenderArgs<BsonDocument>(BsonSerializer.LookupSerializer<BsonDocument>(), BsonSerializer.SerializerRegistry);
@@ -1070,7 +1368,7 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
                     await ArriveAsync();
                     var claimedBy = filter.Render(arguments);
                     var id = claimedBy["_id"].AsGuid;
-                    return new DeleteResult.Acknowledged(IfAlive(() => _table.Remove(id, claimedBy["lock_id"].AsGuid, buries: buried.ContainsKey(id))));
+                    return new DeleteResult.Acknowledged(IfAlive(() => _table.Remove(id, LockOf(claimedBy), buries: buried.ContainsKey(id))));
                 });
             messages
                 .Setup(collection => collection.UpdateOneAsync(
@@ -1082,8 +1380,19 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
                 {
                     await ArriveAsync();
                     var (claimedBy, set) = (filter.Render(arguments), update.Render(arguments).AsBsonArray[0]["$set"].AsBsonDocument);
-                    var (id, lockId) = (claimedBy["_id"].AsGuid, claimedBy["lock_id"].AsGuid);
+                    var (id, lockId) = (claimedBy["_id"].AsGuid, LockOf(claimedBy));
                     int? attempts = set.TryGetValue("attempts", out var count) ? count.AsInt32 : null;
+                    if (set.Contains("dead_letter_reason"))
+                    {
+                        if (_table.RefusesCopy(set) is { } refusal)
+                            throw refusal;
+                        return Updated(IfAlive(() =>
+                        {
+                            _table.Copies.Enqueue(set);
+                            return _table.Remove(id, lockId, buries: true);
+                        }));
+                    }
+
                     if (set.Contains("lock_id"))
                         return Updated(IfAlive(() => _table.Release(id, lockId, FromNow(set["available_at"]), attempts)));
                     if (_table.RefusesRenewal(Interlocked.Increment(ref _table._renewals)))
@@ -1096,14 +1405,18 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
                     It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
                     It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                     It.IsAny<CancellationToken>()))
-                .Returns(async (FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> _, FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument> _, CancellationToken _) =>
+                .Returns(async (FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update, FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument> _, CancellationToken _) =>
                 {
                     // The dead-letter copy, which goes ahead of the removal of its source.
                     await ArriveAsync();
                     var copy = filter.Render(arguments)["_id"].AsGuid;
+                    var written = update.Render(arguments).AsBsonArray[0]["$set"].AsBsonDocument;
+                    if (_table.RefusesCopy(written) is { } refusal)
+                        throw refusal;
+                    _table.Copies.Enqueue(written);
                     lock (_table._gate)
                     {
-                        foreach (var row in _table._rows.Where(row => MongoDbTransportStore.DeadLetterId(row.Id) == copy))
+                        foreach (var row in _table._rows.Where(row => MongoDbTransportStore.UnreadableDeadLetterId(new BsonBinaryData(row.Id, GuidRepresentation.Standard)) == copy))
                             buried[row.Id] = 0;
                     }
 
@@ -1119,6 +1432,7 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
             cluster.SetupGet(servers => servers.Description).Returns(() => Servers(Volatile.Read(ref _connects) is null ? ServerType.ReplicaSetPrimary : ServerType.ReplicaSetSecondary));
             var client = new Mock<IMongoClient>();
             client.SetupGet(driver => driver.Cluster).Returns(cluster.Object);
+            client.SetupGet(instance => instance.Settings).Returns(new MongoClientSettings());
             database.SetupGet(db => db.Client).Returns(client.Object);
             database
                 .Setup(db => db.RunCommandAsync(It.IsAny<Command<BsonDocument>>(), ReadPreference.Primary, It.IsAny<CancellationToken>()))
@@ -1127,46 +1441,109 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
                     await ConnectAsync();
                     return new BsonDocument("ok", 1);
                 });
-            database.WithRawTransportMessages()
-                .Setup(collection => collection.FindOneAndUpdateAsync(
-                    It.IsAny<FilterDefinition<BsonDocument>>(),
-                    It.IsAny<UpdateDefinition<BsonDocument>>(),
-                    It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
-                    It.IsAny<CancellationToken>()))
-                .Returns(async (FilterDefinition<BsonDocument> filter, UpdateDefinition<BsonDocument> update, FindOneAndUpdateOptions<BsonDocument, BsonDocument> _, CancellationToken _) =>
+            var raw = database.WithRawTransportMessages();
+            raw.AnswersClaims(async (filter, update) =>
+            {
+                await ConnectAsync();
+                await ArriveAsync();
+                var (which, stage) = (filter.Render(rawArguments), update.Render(rawArguments).AsBsonArray[0].AsBsonDocument);
+                var empties = stage.Contains("$replaceWith");
+                var set = stage[empties ? "$replaceWith" : "$set"].AsBsonDocument;
+                var taken = await ClaimAsync(
+                    which["queue"].AsString, set["lock_id"].AsGuid, FromNow(set["locked_until"]),
+                    which.TryGetValue("_id", out var ids) ? [.. ids["$nin"].AsBsonArray.Select(static id => id.AsGuid)] : [],
+                    mayTake: row => row.Room == (empties ? Room.OnceEmptied : Room.Enough));
+                if (taken is null || (empties && taken.Room is Room.Enough))
+                    return null;
+                if (taken.Room is Room.None || (taken.Room is Room.OnceEmptied && !empties))
                 {
-                    await ConnectAsync();
+                    throw new MongoCommandException(
+                        MongoReplicationTimeouts.Connection, "Command findAndModify failed: Resulting document after update is larger than 16777216.", new BsonDocument(),
+                        new BsonDocument { ["ok"] = 0, ["code"] = 17419, ["errmsg"] = "Resulting document after update is larger than 16777216" });
+                }
+
+                return Stored(empties ? taken with { PayloadAs = BsonNull.Value } : taken);
+            });
+            raw
+                .Setup(collection => collection.FindOneAndDeleteAsync(
+                    It.IsAny<FilterDefinition<BsonDocument>>(), It.IsAny<FindOneAndDeleteOptions<BsonDocument, RawBsonDocument>>(), It.IsAny<CancellationToken>()))
+                .Returns(async (FilterDefinition<BsonDocument> filter, FindOneAndDeleteOptions<BsonDocument, RawBsonDocument> _, CancellationToken _) =>
+                {
                     await ArriveAsync();
-                    var (which, set) = (filter.Render(rawArguments), update.Render(rawArguments).AsBsonArray[0]["$set"].AsBsonDocument);
-                    var taken = await ClaimAsync(
-                        which["queue"].AsString, set["lock_id"].AsGuid, FromNow(set["locked_until"]),
-                        which.TryGetValue("_id", out var ids) ? [.. ids["$nin"].AsBsonArray.Select(static id => id.AsGuid)] : []);
-                    return taken is null
-                        ? null!
-                        : new MongoTransportMessageDocument { Id = taken.Id, Queue = taken.Queue, Payload = taken.Payload, Attempts = taken.Attempts }.ToBsonDocument();
+                    Assert.Contains("$bsonSize", filter.Render(rawArguments).ToJson(), StringComparison.Ordinal);
+                    lock (_table._gate)
+                        return _table._rows.RemoveAll(static row => row.Room is Room.None) > 0 ? new RawBsonDocument(new BsonDocument("created_at", 1).ToBson()) : null!;
+                });
+            raw
+                .Setup(collection => collection.DeleteOneAsync(It.IsAny<FilterDefinition<BsonDocument>>(), It.IsAny<CancellationToken>()))
+                .Returns(async (FilterDefinition<BsonDocument> filter, CancellationToken _) =>
+                {
+                    await ArriveAsync();
+                    var claimedBy = filter.Render(rawArguments);
+                    var id = claimedBy.TryGetValue("_id", out var named) ? named.AsGuid : _table.HeldBy(claimedBy["lock_id"].AsGuid);
+                    return new DeleteResult.Acknowledged(IfAlive(() => _table.Remove(id, LockOf(claimedBy), buries: buried.ContainsKey(id))));
                 });
 
-            var options = Options.Create(new MongoDbAsyncResponseTransportOptions
+            if (Settings.Application is not null)
             {
-                AutoCreateIndexes = false,
-                UseChangeStreamWake = false,
-                LockTimeout = Lease,
-                SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(10),
-                SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(20),
-                WorkerSubscriber = { EmptyPollDelay = Poll, MaxConcurrency = Settings.MaxConcurrency, MaxDeliveryAttempts = Settings.MaxDeliveryAttempts },
-                ResponseSubscriber = { EmptyPollDelay = Poll }
-            });
-            var store = new MongoDbTransportStore(database.Object, options, logger: Log.For<MongoDbTransportStore>()) { Clock = _table.Clock };
-            DbQueueRig.Prelatch(store);
+                return Application(
+                    services => services.AddSingleton(database.Object),
+                    builder => builder.WithMongoDbTransport(Configure),
+                    services => Prepare(services.GetRequiredService<MongoDbTransportStore>()));
+            }
+
+            var options = Options.Create(new MongoDbAsyncResponseTransportOptions());
+            Configure(options.Value);
+            var store = new MongoDbTransportStore(database.Object, options, logger: Log.For<MongoDbTransportStore>());
+            Prepare(store);
+            _claim = async () => await store.TryClaimAsync("worker", Lease, CancellationToken.None) is { } taken
+                ? new(
+                    () => taken.AckAsync().AsTask(), () => taken.NakAsync(TimeSpan.Zero).AsTask(), () => taken.RenewAsync(CancellationToken.None).AsTask(),
+                    () => taken.DeadLetterAsync(new InvalidOperationException("the job failed"), true, CancellationToken.None).AsTask())
+                : null;
             _resources.Add(() =>
             {
                 store.Dispose();
                 return ValueTask.CompletedTask;
             });
             var ingress = new Ingress(this);
-            return Settings.Responses
+            return (Settings.Responses
                 ? new MongoDbResponseIngressSubscriber(options, store, ingress, Log.For<MongoDbResponseIngressSubscriber>())
-                : new MongoDbWorkerSubscriber(options, store, ingress, Log.For<MongoDbWorkerSubscriber>());
+                : new MongoDbWorkerSubscriber(options, store, ingress, Log.For<MongoDbWorkerSubscriber>()), null);
+
+            void Configure(MongoDbAsyncResponseTransportOptions options)
+            {
+                options.AutoCreateIndexes = false;
+                options.UseChangeStreamWake = false;
+                options.LockTimeout = Lease;
+                options.SubscriberRetryBaseDelay = TimeSpan.FromMilliseconds(10);
+                options.SubscriberRetryMaxDelay = TimeSpan.FromMilliseconds(20);
+                options.WorkerSubscriber.EmptyPollDelay = options.ResponseSubscriber.EmptyPollDelay = Poll;
+                options.WorkerSubscriber.MaxConcurrency = Settings.MaxConcurrency;
+                options.WorkerSubscriber.MaxDeliveryAttempts = Settings.MaxDeliveryAttempts;
+            }
+
+            void Prepare(MongoDbTransportStore store)
+            {
+                store.Clock = _table.Clock;
+                DbQueueRig.Prelatch(store);
+            }
+
+            // The claim that a statement about one document names, or null for one that does not ask.
+            static Guid? LockOf(BsonDocument filter) => filter.TryGetValue("lock_id", out var lockId) ? lockId.AsGuid : null;
+
+            // The document as the server has it.
+            static byte[] Stored(Row row)
+            {
+                var document = new MongoTransportMessageDocument { Id = row.Id, Queue = row.Queue, Attempts = row.Attempts, Payload = row.Payload }.ToBsonDocument();
+                document["payload"] = row.PayloadAs ?? document["payload"];
+                document["headers"] = new BsonArray(System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(row.Headers)!
+                    .Select(static header => new BsonDocument { ["k"] = header.Key, ["v"] = header.Value }));
+                var bytes = document.ToBson(writerSettings: new BsonBinaryWriterSettings { MaxSerializationDepth = 1_000 });
+                if (row.IsCut)
+                    bytes[bytes.AsSpan().IndexOf("\"Name\""u8) + 1] = 0xC3; // the first byte of a two-byte character, and nothing after it
+                return bytes;
+            }
 
             // On another thread, as a driver does it: the caller goes on meanwhile.
             async Task ArriveAsync()
@@ -1201,4 +1578,28 @@ internal sealed class DbQueueTable(Provider provider) : IAsyncDisposable
     }
 
     private Provider Provider => provider;
+}
+
+/// <summary>Collects log lines with their levels and categories.</summary>
+internal sealed class DbLeveledLog : ILoggerProvider
+{
+    private readonly ConcurrentQueue<(LogLevel Level, string Category, string Message)> _lines = new();
+
+    public (LogLevel Level, string Category, string Message)[] All => [.. _lines];
+
+    public ILogger CreateLogger(string categoryName) => new Category(this, categoryName);
+
+    public void Dispose()
+    {
+    }
+
+    private sealed class Category(DbLeveledLog owner, string name) : ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => owner._lines.Enqueue((logLevel, name, formatter(state, exception)));
+    }
 }

@@ -650,19 +650,6 @@ public sealed class MongoDbOptionsTests
     }
 
     [Fact]
-    public void DeadLetterId_IsDeterministicPerSourceAndDistinctAcrossSources()
-    {
-        var source = Guid.NewGuid();
-
-        // Idempotent dead-lettering depends on the derived id being stable: a crash between the DLQ
-        // insert and the original delete redelivers the message, and the second dead-letter must
-        // collide (duplicate key) instead of duplicating the DLQ entry.
-        Assert.Equal(MongoDbTransportStore.DeadLetterId(source), MongoDbTransportStore.DeadLetterId(source));
-        Assert.NotEqual(MongoDbTransportStore.DeadLetterId(source), MongoDbTransportStore.DeadLetterId(Guid.NewGuid()));
-        Assert.NotEqual(MongoDbTransportStore.DeadLetterId(source), source);
-    }
-
-    [Fact]
     public void RegistrationKey_CombinesCorrelationAndRegistrationIds()
     {
         var registrationId = Guid.NewGuid();

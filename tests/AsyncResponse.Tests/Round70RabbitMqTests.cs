@@ -171,7 +171,7 @@ public sealed class Round70RabbitMqTests
     }
 
     [Fact]
-    public async Task AJobThatWaitsForItsNextAttempt_IsLeftToTheBroker_WhenItsChannelIsLost()
+    public async Task AJobThatWaitsForItsNextAttempt_WaitsForItOnTheNextChannelToo_WhenItsOwnIsLost()
     {
         var clock = new VirtualTimeProvider();
         var broker = new WorkQueueBroker();
@@ -189,9 +189,13 @@ public sealed class Round70RabbitMqTests
         await broker.WaitForAsync("ack:next");
 
         broker.DropConnections();
-        await broker.WaitForAsync("ack:fails"); // on the next channel, and not after a delay
+        broker.Send("after");
+        await broker.WaitForAsync("ack:after"); // on the next channel, which has given the failed one out before it
+        Assert.Equal(1, Volatile.Read(ref runs));
+        clock.Advance(DefaultDelay);
+        await broker.WaitForAsync("ack:fails");
 
-        Assert.Equal(["ack:next", "ack:fails"], broker.Events);
+        Assert.Equal(["ack:next", "ack:after", "ack:fails"], broker.Events);
         Assert.Empty(broker.Errors);
         Assert.DoesNotContain(logger.Entries, entry => entry.Message.Contains("Skipping NACK", StringComparison.Ordinal));
     }
@@ -225,9 +229,13 @@ public sealed class Round70RabbitMqTests
         await KafkaTestData.WaitUntilAsync(
             () => broker.Published.Any(copy => copy is { Exchange: "dlx", Body: "fails" }) || logger.Entries.Any(IsLoss),
             HangGuard);
+        await host.StopAsync().WaitAsync(HangGuard);
         Assert.Equal(hasDeadLetterExchange, broker.Published.Any(copy => copy is { Exchange: "dlx", Body: "fails" }));
         Assert.Equal(!hasDeadLetterExchange, logger.Entries.Any(IsLoss));
         Assert.DoesNotContain("requeue:fails", broker.Events);
+
+        // Its failure was a Warning: it was to run again.
+        Assert.Contains("message id fails", Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Error).Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -767,10 +775,9 @@ public sealed class Round70RabbitMqTests
     }
 
     [Theory]
-    [InlineData(4, 256, 1, "PrefetchCount")]
-    [InlineData(4, 256, 2, "PrefetchCount")] // the last ones begin to wait after the last delivery
-    [InlineData(16, 2, 1, "MaxWaitingJobs")]
-    public async Task WhenNoMoreFlowsMayWait_TheWarningNamesTheOptionThatIsInTheWay(ushort prefetchCount, int maxWaitingJobs, int maxConcurrency, string option)
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task WhenEveryWaitHoldsUpTheQueue_TheWarningNamesTheOptionThatIsInTheWay(int maxConcurrency)
     {
         var clock = new VirtualTimeProvider();
         var broker = new WorkQueueBroker();
@@ -779,8 +786,7 @@ public sealed class Round70RabbitMqTests
             broker,
             options =>
             {
-                options.WorkerSubscriber.PrefetchCount = prefetchCount;
-                options.WorkerSubscriber.MaxWaitingJobs = maxWaitingJobs;
+                options.WorkerSubscriber.MaxWaitingJobs = 0;
                 options.WorkerSubscriber.MaxConcurrency = maxConcurrency;
                 options.WorkerSubscriber.BackgroundDrainTimeout = TimeSpan.FromMilliseconds(50); // the flows still wait at the end
             },
@@ -791,7 +797,8 @@ public sealed class Round70RabbitMqTests
 
         await AdvanceUntilAsync(clock, () => logger.Entries.Any(IsStandstill), TimeSpan.FromMinutes(1));
 
-        Assert.Contains($"WorkerSubscriber.{option}", Assert.Single(logger.Entries, IsStandstill).Message, StringComparison.Ordinal);
+        Assert.Contains("WorkerSubscriber.MaxWaitingJobs", Assert.Single(logger.Entries, IsStandstill).Message, StringComparison.Ordinal);
+        Assert.InRange(host.Requests, maxConcurrency, 2 * maxConcurrency - 1); // one can be taken while the one beside it does not wait yet
 
         static bool IsStandstill((LogLevel Level, string Message, Exception? Exception) entry)
             => entry.Level == LogLevel.Warning && entry.Message.Contains("nothing more", StringComparison.Ordinal);
@@ -937,9 +944,9 @@ public sealed class Round70RabbitMqTests
     }
 
     [Theory]
-    [InlineData(16, 5, 16, "requeue:wake-up")]
+    [InlineData(16, 5, 16, "ack:wake-up")] // it goes back as another copy, which says that it has failed
     [InlineData(16, 5, 17, "reject:wake-up")]
-    [InlineData(1, 40, 38, "requeue:wake-up")]
+    [InlineData(1, 40, 38, "ack:wake-up")]
     [InlineData(1, 40, 39, "reject:wake-up")]
     public async Task AFlowWhoseRunsFailAfterALongWaitEachTime_IsGivenUpAtLast(ushort prefetchCount, int cap, int earlierRuns, string expected)
     {
@@ -960,6 +967,7 @@ public sealed class Round70RabbitMqTests
         await AdvanceUntilAsync(clock, () => !broker.Events.IsEmpty);
 
         Assert.Equal(expected, broker.Events.First());
+        Assert.Equal(expected == "ack:wake-up" ? 1L : null, broker.Published.FirstOrDefault().Properties?.Headers!["AR-Earlier-Deliveries"]);
     }
 
     [Fact]
@@ -1112,7 +1120,7 @@ public sealed class Round70RabbitMqTests
             if (job != "wake-up")
                 return;
             var run = Interlocked.Increment(ref runs);
-            await WaitLikeAFlowAsync(WaitForItsCopyAsync(broker, $"next-{run}", () => broker.Published.Count == run / 4));
+            await WaitLikeAFlowAsync(WaitForItsCopyAsync(broker, $"next-{run}", () => run != 4 || broker.Published.Count == 1));
             throw new TimeoutException("nobody has answered");
         });
         broker.Send("wake-up");
@@ -1596,8 +1604,8 @@ public sealed class Round70RabbitMqTests
 
         await KafkaTestData.WaitUntilAsync(() => broker.Left == 0, HangGuard);
 
-        // With 17 that failure would have been the last.
-        Assert.Equal((2, 1, 0), (Count(broker, "ack"), Count(broker, "requeue"), Count(broker, "reject")));
+        // With 17 that failure would have been the last. The one that has failed went back as another copy.
+        Assert.Equal((3, 0, 0), (Count(broker, "ack"), Count(broker, "requeue"), Count(broker, "reject")));
         Assert.Equal(3, looks);
     }
 
@@ -1783,7 +1791,7 @@ public sealed class Round70RabbitMqTests
     [InlineData("RedeliveryDelay", 100 * 24 * 3600)] // no timer runs that long
     [InlineData("RedeliveryDelay", 1800)] // the broker would take the message back first
     [InlineData("MaxConcurrency", 0)]
-    [InlineData("MaxConcurrency", 17)] // more than are ever delivered at once
+    [InlineData("MaxConcurrency", 65)] // more than are ever delivered at once
     [InlineData("MaxWaitingJobs", -1)]
     public void AValueThatCannotWork_IsRefusedAtStart(string option, int value)
     {
@@ -1830,7 +1838,7 @@ public sealed class Round70RabbitMqTests
     [InlineData(16, 1, 256, 15)]
     [InlineData(200, 1, 256, 15)] // a large window for flows that wait must not turn timers into a stream of wake-ups
     [InlineData(16, 1, 0, 1.875)] // every wait holds up the next: one after the other
-    [InlineData(16, 1, 8, 3.75)]
+    [InlineData(16, 1, 8, 15)] // however many wait
     [InlineData(16, 4, 0, 7.5)]
     [InlineData(200, 1, 0, 1)] // never less than a minute
     public void TheInFlightCeiling_SharesTheConsumerTimeout_OnlyAmongWaitsThatHoldEachOtherUp(ushort prefetchCount, int maxConcurrency, int maxWaitingJobs, double minutes)
@@ -2170,9 +2178,11 @@ public sealed class Round70RabbitMqTests
         private readonly object _gate = new();
         private readonly List<Message> _ready = [];
         private readonly List<Channel> _channels = [];
+        private readonly ConcurrentDictionary<string, bool> _read = new(StringComparer.Ordinal);
         private bool _queueExists = true;
         private long _numbers;
         private int _consumers;
+        private int _windows;
         private int _declares;
 
         /// <summary>A quorum queue; a classic one only marks a message it has handed out before.</summary>
@@ -2180,6 +2190,18 @@ public sealed class Round70RabbitMqTests
 
         /// <summary>After how many returns the broker drops a message.</summary>
         public int? DeliveryLimit { get; init; }
+
+        /// <summary>
+        /// Whether a message that is rejected comes back, as through a dead-letter exchange and a queue with a TTL, and says in
+        /// <c>x-death</c> how often that has happened.
+        /// </summary>
+        public bool BringsBackWhatIsRejected { get; init; }
+
+        /// <summary>
+        /// Whether the broker goes on counting from an <c>x-death</c> that a publisher has sent. RabbitMQ 3.13 does so; 4.0 and later
+        /// begin a new list.
+        /// </summary>
+        public bool ReadsDeathsOfPublishers { get; init; }
 
         /// <summary>Another queue bound to the same exchange with the same key: it gets a copy of every publish.</summary>
         public string? SecondQueue { get; init; }
@@ -2204,6 +2226,9 @@ public sealed class Round70RabbitMqTests
 
         /// <summary>How many consumers there have been.</summary>
         public int Consumers => Volatile.Read(ref _consumers);
+
+        /// <summary>How often a consumer has begun a new prefetch window beside the deliveries it holds.</summary>
+        public int Windows => Volatile.Read(ref _windows);
 
         /// <summary>How often the work queue has been declared.</summary>
         public int Declares => Volatile.Read(ref _declares);
@@ -2233,7 +2258,6 @@ public sealed class Round70RabbitMqTests
         public void Send(string name, string? correlationId = null, int returns = 0, Dictionary<string, object?>? headers = null)
             => Add(name, new BasicProperties { MessageId = name, CorrelationId = correlationId, Headers = headers }, Encoding.UTF8.GetBytes(name), returns);
 
-        /// <summary>Messages in one of two queues, handed out or not.</summary>
         /// <summary>What the messages are called that are left.</summary>
         public string[] NamesLeft
         {
@@ -2244,6 +2268,7 @@ public sealed class Round70RabbitMqTests
             }
         }
 
+        /// <summary>Messages in one of two queues, handed out or not.</summary>
         public int LeftIn(string queue)
         {
             lock (_gate)
@@ -2329,9 +2354,22 @@ public sealed class Round70RabbitMqTests
             _ready.Insert(place < 0 ? _ready.Count : place, message);
         }
 
+        /// <summary>Under the lock.</summary>
+        private void BringBack(Message message, string queue)
+        {
+            var headers = new Dictionary<string, object?>(message.Properties.Headers ?? new Dictionary<string, object?>());
+            var sent = ReadsDeathsOfPublishers && headers.TryGetValue("x-death", out var list) ? ((List<object?>)list!).Cast<Dictionary<string, object?>>().Sum(entry => (long)entry["count"]!) : 0;
+            var deaths = (message.Deaths ?? sent) + 1;
+            headers["x-death"] = new List<object?> { new Dictionary<string, object?> { ["queue"] = Encoding.UTF8.GetBytes(queue), ["reason"] = "rejected"u8.ToArray(), ["count"] = deaths } };
+            _ready.Add(new Message(message.Queue, ++_numbers, message.Name, new BasicProperties(message.Properties) { Headers = headers }, message.Body) { Deaths = deaths });
+        }
+
         private sealed record Message(string? Queue, long Number, string Name, BasicProperties Properties, byte[] Body)
         {
             public int Returns { get; set; }
+
+            /// <summary>How often the broker has brought it back by itself.</summary>
+            public long? Deaths { get; init; }
             public bool Queueless { get; set; }
         }
 
@@ -2370,7 +2408,9 @@ public sealed class Round70RabbitMqTests
         private sealed class Channel(WorkQueueBroker broker, Connection connection) : IRabbitMqChannel
         {
             private readonly TaskCompletionSource<string> _terminated = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly HashSet<ulong> _window = []; // the unsettled deliveries that count against the prefetch count
             private RabbitMqDeliveryPump? _pump;
+            private string _consumerTag = "tag";
             private ulong _tags;
             private int _prefetchCount;
             private bool _canceled;
@@ -2379,17 +2419,18 @@ public sealed class Round70RabbitMqTests
             public Connection Connection => connection;
             public Dictionary<ulong, Message> Unsettled { get; } = [];
             public bool IsOpen => _open;
-            public bool HasRoom => _open && !_canceled && Unsettled.Count < _prefetchCount;
+            public bool HasRoom => _open && !_canceled && _window.Count < _prefetchCount;
             public string? Queue { get; private set; }
 
             /// <summary>Under the broker's lock.</summary>
             public void Take(Message message)
             {
                 Unsettled[++_tags] = message;
+                _window.Add(_tags);
                 var properties = new BasicProperties(message.Properties);
                 if (broker.CountsReturns && message.Returns > 0)
                     properties.Headers = new Dictionary<string, object?>(message.Properties.Headers ?? new Dictionary<string, object?>()) { ["x-delivery-count"] = (long)message.Returns };
-                _pump!.Enqueue(new RabbitMqDelivery("tag", _tags, message.Returns > 0, "worker.ex", "worker.rk", properties, message.Body, _pump.Revoked)
+                _pump!.Enqueue(new RabbitMqDelivery(_consumerTag, _tags, message.Returns > 0, "worker.ex", "worker.rk", properties, message.Body, _pump.Revoked)
                 {
                     Source = _pump
                 });
@@ -2405,6 +2446,7 @@ public sealed class Round70RabbitMqTests
             {
                 _pump = new RabbitMqDeliveryPump(handler);
                 Queue = queue;
+                broker._read[queue] = true;
                 lock (broker._gate)
                 {
                     Interlocked.Increment(ref broker._consumers);
@@ -2413,6 +2455,23 @@ public sealed class Round70RabbitMqTests
                 }
 
                 return Task.FromResult(new RabbitMqConsumer("tag", _terminated.Task) { HandlersDone = _pump.Completion });
+            }
+
+            /// <summary>As the real adapter does it: the consumer is registered once more, and what it holds counts no longer.</summary>
+            public Task<bool> RenewWindowAsync(ushort prefetchCount, CancellationToken cancellationToken = default)
+            {
+                lock (broker._gate)
+                {
+                    if (!_open || _canceled)
+                        return Task.FromResult(false);
+
+                    _consumerTag = $"tag-{Interlocked.Increment(ref broker._windows)}";
+                    _pump!.Window = new RabbitMqWindow(_consumerTag, _prefetchCount = prefetchCount);
+                    _window.Clear();
+                    broker.HandOut();
+                }
+
+                return Task.FromResult(true);
             }
 
             public Task BasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default)
@@ -2448,9 +2507,12 @@ public sealed class Round70RabbitMqTests
                         return ValueTask.CompletedTask;
                     if (Unsettled.Remove(deliveryTag, out var message))
                     {
+                        _window.Remove(deliveryTag);
                         broker.Events.Enqueue($"{verb}:{message.Name}");
                         if (verb == "requeue")
                             broker.Return(message);
+                        else if (verb == "reject" && broker.BringsBackWhatIsRejected)
+                            broker.BringBack(message, Queue!);
                         broker.HandOut();
                         return ValueTask.CompletedTask;
                     }
@@ -2502,6 +2564,10 @@ public sealed class Round70RabbitMqTests
                 }
 
                 broker.Published.Enqueue((exchange, routingKey, properties, Encoding.UTF8.GetString(body.Span)));
+
+                // The default exchange leads to the queue with that name: here the one that is read, or one for dead messages.
+                if (exchange.Length == 0 && broker._read.ContainsKey(routingKey))
+                    broker.Add(properties.MessageId!, properties, body.ToArray(), queue: broker.SecondQueue is null ? null : routingKey);
                 if (exchange == "worker.ex")
                 {
                     broker.Add(properties.MessageId!, properties, body.ToArray(), queue: broker.SecondQueue is null ? null : "worker.q");

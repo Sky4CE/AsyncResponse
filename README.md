@@ -51,14 +51,14 @@ around them.
   replay-determinism rules or a generated workflow DSL.
 - **Time is a first-class citizen.** Flows sleep durably for minutes or months
   (`flow.DelayAsync`), worker jobs can be scheduled with native broker delays, and flows start on
-  replica-safe cron schedules with one run per occurrence — then all of it runs instantly in
+  replica-safe cron schedules with at most one run per occurrence — then all of it runs instantly in
   tests on the `AsyncResponse.Testing` virtual clock.
 - **Duplicate work is fenced across replicas.** Built-in flow stores combine atomic idempotent
   start, optimistic revisions, and renewable execution leases, so duplicate worker deliveries do
   not run the same flow concurrently.
-- **It is built to be operated.** OpenTelemetry-compatible traces and metrics, readiness health
-  checks, recovery scans, bounded early-ACK queues, dead-letter support, and callback authorization
-  are first-class features.
+- **It is built to be operated.** OpenTelemetry-compatible traces and metrics, health checks for stuck
+  flows and for subscribers that no longer receive, recovery scans, bounded early-ACK queues, dead-letter
+  support, and callback authorization are first-class features.
 - **The local hot path is small.** The checked-in BenchmarkDotNet suite measures the complete
   subscribe → publish → complete cycle, while the stress harness checks isolation, cleanup,
   fan-out, timeouts, context propagation, transport dispatch, and durable flows.
@@ -76,13 +76,16 @@ each:
 |---|---|---|---|
 | Local development, tests, or one process | In-memory | In-memory | In-memory |
 | Waiter recovery across restarts | Redis, NATS, PostgreSQL, SQL Server, or MongoDB | Any | In-memory, unless flow ledgers must also survive |
-| Jobs on an existing broker or cloud queue | Any | Redis, RabbitMQ, Azure Service Bus, Google Pub/Sub, SQS, Kafka, NATS, PostgreSQL, SQL Server, or MongoDB | In-memory or a provider-backed store |
-| Checkpointed multi-step orchestration | Prefer a durable channel | Any | SQL Server, PostgreSQL, MySQL, SQLite, Oracle, MongoDB, Cosmos DB, DynamoDB, EF Core, or custom |
+| Jobs on an existing broker or cloud queue | Any for one process; for several replicas Redis, NATS, PostgreSQL, SQL Server, or MongoDB | Redis, RabbitMQ, Azure Service Bus, Google Pub/Sub, SQS, Kafka, NATS, PostgreSQL, SQL Server, or MongoDB | In-memory or a provider-backed store |
+| Checkpointed multi-step orchestration | Prefer a durable channel | Any but in-memory | SQL Server, PostgreSQL, MySQL, SQLite, Oracle, MongoDB, Cosmos DB, DynamoDB, EF Core, or custom |
 
 Use in-memory for the shortest path. Add a durable channel when waiter recovery state must outlive
-the process, and choose a provider-backed flow store when flow ledgers must outlive it. Selecting a
-store completes registration; no ledger or flow execution is created until the application calls
-`IDurableFlows`.
+the process, or when more than one process reads the responses: an in-memory channel knows only the
+waits of its own process, and a response that another replica takes is lost. Choose a provider-backed
+flow store **and** a broker or database transport when flows must outlive the process: the store keeps
+the ledgers, and the transport keeps the jobs that wake the runs. With the in-memory transport, every run
+in flight at a deploy stands still afterwards until `ResumeAsync(flowId)`. Selecting a store completes
+registration; no ledger or flow execution is created until the application calls `IDurableFlows`.
 
 ## Install and run
 
@@ -95,7 +98,7 @@ dotnet add package AsyncResponse.Channels.Redis
 # Add exactly one transport when jobs use a broker or queue:
 dotnet add package AsyncResponse.Transports.RabbitMQ
 
-# Add exactly one provider-backed flow store when ledgers must survive restarts:
+# Add exactly one provider-backed flow store, next to one of the transports above, when flows must survive restarts:
 dotnet add package AsyncResponse.DurableFlows.PostgreSQL
 
 # In test projects: the deterministic engine harness + virtual clock:
@@ -156,7 +159,7 @@ Three layers, one decision each, made exactly where its deciding fact is knowabl
 
 | Layer | Knowable fact | Decision |
 |---|---|---|
-| **Ingress** (`IAsyncResponseIngress`) | "Does the message parse?" | Parses → deliver as payload, untyped and uninterpreted. Doesn't parse → report as exception. Unusable correlation id or over the size budget → acknowledge without dispatch, log, and count. |
+| **Ingress** (`IAsyncResponseIngress`) | "Does the message parse?" | Parses → deliver as payload, untyped and uninterpreted. Doesn't parse → report as exception. Unusable correlation id → acknowledge without dispatch, log, and count. Over the size budget → the same, and report it to the waiter. |
 | **Response channel** (`SetResponse`/`SetException`) | "Did any subscriber receive it?" | Delivered → the active waiter's `Until` and flow code interpret it. Nobody listening → hand to the dispatcher. |
 | **Lost-subscriber dispatcher** | "What should this late response do to the flow?" | `OnRecovery()` Resume → resume callback. Fail (or unclassifiable) → failure callback. KeepWaiting (non-terminal checkpoint) → nothing fires; the registration stays armed for the terminal response. Callbacks receive the materialized payload. |
 
@@ -243,8 +246,8 @@ builder.Services.AddAsyncResponse()
     .WithSqlServerDurableFlows(options =>
         options.ConnectionString = sqlServerConnectionString)
     .WithDurableFlow<TenantProvisioningFlow, ProvisioningInput>() // registers the flow (AOT-safe)
-    // Optional: start a flow on a schedule — replica-safe, exactly one run per occurrence,
-    // no leader election (deterministic ids dedup through the store's atomic create).
+    // Optional: start a flow on a schedule — replica-safe, at most one run per occurrence, no
+    // leader election. An occurrence that falls due while no replica is up is skipped.
     .WithScheduledFlow<TenantProvisioningFlow, ProvisioningInput>(
         "nightly-reprovision", "0 6 * * *", occurrence => new ProvisioningInput(TenantId: 0));
 
@@ -265,7 +268,7 @@ var flowId = await flows.StartAsync<TenantProvisioningFlow, ProvisioningInput>(n
   TimeSpan.FromDays(3))` sleeps as a checkpoint (crashes resume the remainder); on transports
   with native delayed delivery, a sleep longer than `TimerInProcessThreshold` (10 s) suspends the
   run entirely — no worker, lease, or memory while it sleeps. `WithScheduledFlow<TFlow, TInput>("nightly", "0 6 * * *", …)` starts flows on
-  cron with one run per occurrence across replicas and no leader election. See
+  cron with at most one run per occurrence across replicas and no leader election. See
   [docs/timers-and-scheduling.md](docs/timers-and-scheduling.md).
 - **Edit flows like code** — insert, reorder, or branch steps with ordinary C#; in-flight runs
   pick up compatible changes on resume. Stable step keys preserve existing checkpoints; changing
@@ -292,7 +295,7 @@ await using var harness = await FlowTestHarness.StartAsync(o =>
 
 harness.CrashAfterStep("create-workspace");            // die between checkpoint and next step
 var run = await harness.StartFlowAsync<TenantProvisioningFlow, ProvisioningInput>(new(7));
-await harness.AdvanceAsync(TimeSpan.FromSeconds(2));   // redelivery backoff elapses virtually
+await harness.AdvanceAsync(TimeSpan.FromSeconds(5));   // redelivery backoff elapses virtually
 
 await run.WaitForAwaitingStepAsync("run-migration");   // durably parked; reply as the remote system
 await run.ReplyAsync(new MigrationResult { Status = MigrationStatus.Completed });
@@ -307,7 +310,8 @@ Assert.Equal(1, run.StepExecutions("create-workspace")); // crash cost a deliver
 > [!IMPORTANT]
 > Durable flows provide **checkpointed, at-least-once execution**, not distributed exactly-once
 > side effects. A crash after an external side effect but before its checkpoint can repeat that
-> side effect, so step operations and triggers must be idempotent. Built-in state-store packages
+> side effect, so step operations and triggers must be idempotent
+> ([the key to use](docs/durable-flows.md#the-rules-there-are-only-three)). Built-in state-store packages
 > prevent concurrent execution with atomic creation, optimistic revisions, and renewable leases;
 > those fences cannot make an external API call and the following state write one transaction.
 
@@ -362,13 +366,15 @@ contract.
 
 A **channel** delivers responses to waiters and persists recovery state. A **transport** moves
 worker jobs and inbound responses through a broker. A **flow store** owns checkpoint ledgers and
-execution leases. They are independent axes — combine any one of each.
+execution leases. They are independent axes — combine any one of each, within two limits: more than one
+replica needs a channel that is not in memory, and flows that must outlive the process need a broker or
+database transport next to their store.
 
 **Channels** (`AsyncResponse.Channels.*`) — exactly one required:
 
 | Channel | Delivery | Recovery durability |
 |---|---|---|
-| In-memory (in `Core`) | in-process | process lifetime |
+| In-memory (in `Core`) | in-process, for one process only | process lifetime |
 | Redis | pub/sub push, zero polling | TTL'd Redis keys |
 | NATS | core request/reply — "no responders" is a positive lost-waiter signal (pinned per request, whatever the connection's `RequestReplyMode`) | JetStream Key-Value |
 | PostgreSQL | `LISTEN/NOTIFY` wake + keyset-paged table scan—notifications carry only ids, so response size is not constrained by `NOTIFY` | row per waiter registration, database-clock TTLs |
@@ -379,17 +385,17 @@ execution leases. They are independent axes — combine any one of each.
 
 | Transport | Broker mechanics |
 |---|---|
-| In-memory (in `Core`) | bounded in-process queue; configurable capacity and worker concurrency |
+| In-memory (in `Core`) | bounded in-process queue whose jobs end with the process; configurable capacity and worker concurrency |
 | Redis | Redis Streams consumer groups, idempotent worker publish (a retried `XADD` cannot enqueue a job twice), pending-entry retry, poison-entry discard, dead-lettering |
 | RabbitMQ | publisher confirms + mandatory routing, dead-letter exchange |
 | Azure Service Bus | peek-lock ACKs; reuses your own `ServiceBusClient` (e.g. Azure Identity) if registered |
-| Google Pub/Sub | streaming pull; redelivery bounds via the subscription's DeadLetterPolicy |
-| AWS SQS | long-poll `ReceiveMessage` (up to 10/batch; one at a time for the ack-after-handler worker), visibility-timeout redelivery, native dead-letter via redrive policies (provisionable with `CreateQueues`), opt-in FIFO ordering per correlation id; reuses your own `IAmazonSQS` if registered |
+| Google Pub/Sub | streaming pull; redelivery bounds via the subscription's DeadLetterPolicy and RetryPolicy |
+| AWS SQS | long-poll `ReceiveMessage` (up to 10/batch, never more than can start at once), visibility-timeout redelivery, native dead-letter via redrive policies (provisionable with `CreateQueues`), opt-in FIFO ordering per correlation id; reuses your own `IAmazonSQS` if registered |
 | Kafka | classic consumer groups, manual offset management, in-process bounded retry, `{topic}.deadletter` topics; a handler that outlives `DetachHandlerAfter` runs detached with its partition paused, so long flow steps never overrun `max.poll.interval.ms`; also covers Redpanda / Amazon MSK / WarpStream / Aiven / Confluent Cloud |
 | NATS | JetStream explicit ACKs, NAK-with-delay redelivery, dead-lettering |
 | PostgreSQL | queue table claimed with `FOR UPDATE SKIP LOCKED`, idempotent publish, dead-lettering |
 | SQL Server | queue table claimed with `UPDLOCK, ROWLOCK, READPAST` (the `SKIP LOCKED` equivalent), idempotent publish, dead-lettering |
-| MongoDB | queue collection claimed atomically with `findOneAndUpdate` (server-clock leases, `lock_id` fences), idempotent publish, deterministic dead-letter ids; change-stream wake on replica sets |
+| MongoDB | queue collection claimed atomically with `findOneAndUpdate` (server-clock leases, `lock_id` fences), idempotent publish, dead-lettering; change-stream wake on replica sets |
 
 Every broker and database transport ships hosted subscribers for worker jobs and response
 ingress with two ACK modes: the default acknowledges only after your handler completes; opt-in
@@ -410,7 +416,8 @@ server; **Garnet** has no stream commands, so it works as a channel only. Manage
 The registration shape is always the same: engine + one channel + one transport + one flow store.
 The examples below show complete, representative combinations. The
 [provider examples](docs/provider-examples.md) page has one registration for every provider; the
-[configuration guide](docs/configuration.md) covers every option and default.
+[configuration guide](docs/configuration.md) covers every option and default. Before you go live, go
+through the [checklist](docs/before-production.md).
 
 ### Durable recovery — Redis channel
 
@@ -429,8 +436,11 @@ builder.Services.AddAsyncResponse()
     .WithInMemoryDurableFlows();           // required zero-infrastructure flow-store choice
 
 builder.Services.AddHealthChecks()
-    .AddAsyncResponseRecoveryCheck();      // optional: surface the watchdog on /readyz
+    .AddAsyncResponseRecoveryCheck();      // optional: reports stuck flows; map it with app.MapHealthChecks("/readyz")
 ```
+
+Run Redis with `maxmemory-policy noeviction`. Under any other policy a full Redis deletes recovery
+registrations to make room.
 
 Every bundled channel also registers `IRecoverableAsyncResponseBuilder`, which adds the
 `OnLostSubscriber*` callback methods; a durable channel is what makes that recovery survive a
@@ -440,7 +450,7 @@ doesn't opt in can't misuse it at compile time. See [docs/recovery.md](docs/reco
 
 ### Broker transport — Azure Service Bus
 
-Transports pair with any channel; here Redis holds waiters/recovery while Service Bus queues move
+Transports pair with any durable channel; here Redis holds waiters/recovery while Service Bus queues move
 worker jobs and inbound responses. This reuses the Redis connection registration from the previous
 example.
 
@@ -456,18 +466,17 @@ builder.Services.AddAsyncResponse()
         options.WorkerQueue = "orders-worker";
         options.ResponseQueue = "orders-response";
         options.CorrelationIdProperty = "correlationId";
-        // The Redis channel refuses a response without a waiter for up to 90 s after a reconnect; five attempts outlast that.
-        options.ResponseSubscriber.RedeliveryDelay = TimeSpan.FromSeconds(25);
     })
     .WithInMemoryDurableFlows();
 ```
 
-Need more throughput than ack-per-handler? Opt into early ACK with
-`options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256)`
-— messages are completed after bounded enqueue and processed by background workers, with failures
-reported through `OnBackgroundFailure`. Because durable-flow wake-ups ride the worker queue and
-lose broker redelivery under early ACK, startup also requires
-`DurableFlowOptions.AllowEarlyAckWorkerSubscriber = true` as an explicit acknowledgement (see
+Need more throughput? Raise `options.WorkerSubscriber.MaxConcurrency` first: a job then still stays in its
+queue until it has run. Early ACK,
+`options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256)`,
+completes a message as soon as the process has it in memory. A process that dies then loses every job that
+it has accepted and not finished, plain jobs as well as the wake-ups of flows, and a job that fails is only
+reported, through `OnBackgroundFailure`. So keep it for work that may be lost. With durable flows the
+start also asks for `DurableFlowOptions.AllowEarlyAckWorkerSubscriber = true` (see
 [docs/transport-semantics.md](docs/transport-semantics.md)).
 
 ### Broker transport — Kafka
@@ -485,6 +494,10 @@ builder.Services.AddAsyncResponse()
     {
         options.BootstrapServers = bootstrapServers;
         options.TopicPrefix = "orders";
+        // The groups do not follow TopicPrefix. Name them before the first start: a group with a new
+        // name runs every plain job again that the topic still holds.
+        options.WorkerConsumerGroup = "orders-workers";
+        options.ResponseConsumerGroup = "orders-responses";
         options.TopicNumPartitions = 12;
         options.CreateTopics = true;
     })
@@ -514,19 +527,9 @@ builder.Services.AddAsyncResponse()
     .WithPostgreSqlChannel(options =>
         options.SchemaName = "public")
     .WithPostgreSqlTransport(options =>
-    {
-        options.SchemaName = "public";
-        options.WorkerSubscriber.UseAckAfterEnqueue(
-            backgroundWorkerCount: 4,
-            backgroundQueueCapacity: 256);
-    })
+        options.SchemaName = "public")
     .WithPostgreSqlDurableFlows(options =>
-    {
-        options.SchemaName = "public";
-        // Worker-queue early ACK trades flow-wake crash redelivery for throughput; startup
-        // requires this explicit acknowledgement (see docs/transport-semantics.md).
-        options.AllowEarlyAckWorkerSubscriber = true;
-    });
+        options.SchemaName = "public");
 ```
 
 The channel, transport, and flow store share one connection pool but use separate tables.
@@ -547,19 +550,9 @@ builder.Services.AddAsyncResponse()
     .WithSqlServerChannel(options =>
         options.ConnectionString = connectionString)
     .WithSqlServerTransport(options =>
-    {
-        options.ConnectionString = connectionString;
-        options.WorkerSubscriber.UseAckAfterEnqueue(
-            backgroundWorkerCount: 4,
-            backgroundQueueCapacity: 256);
-    })
+        options.ConnectionString = connectionString)
     .WithSqlServerDurableFlows(options =>
-    {
-        options.ConnectionString = connectionString;
-        // Worker-queue early ACK trades flow-wake crash redelivery for throughput; startup
-        // requires this explicit acknowledgement (see docs/transport-semantics.md).
-        options.AllowEarlyAckWorkerSubscriber = true;
-    });
+        options.ConnectionString = connectionString);
 ```
 
 SQL Server has no `LISTEN/NOTIFY`, so its channel polls adaptively and skips the sweep for
@@ -570,7 +563,7 @@ create their schema and tables, but the database must already exist. Details:
 ### AWS-native stack — SQS transport + durable channel
 
 SQS carries worker jobs and response ingress; Redis on ElastiCache/MemoryDB or PostgreSQL on
-RDS/Aurora owns waiter recovery.
+RDS/Aurora owns waiter recovery. The Redis connection is registered as in the first example.
 
 ```csharp
 builder.Services.AddAsyncResponse()
@@ -582,6 +575,10 @@ builder.Services.AddAsyncResponse()
         options.ResponseQueue = "orders-response";
         options.CreateQueues = true; // development; provision queues and DLQs with IaC in production
         options.MaxReceiveCount = 5;
+        // Off by default: another replica then gets the message of a long job, or of a flow that waits.
+        options.WorkerSubscriber.VisibilityTimeout = TimeSpan.FromMinutes(5);
+        options.WorkerSubscriber.VisibilityRenewalInterval = TimeSpan.FromMinutes(1);
+        options.WorkerSubscriber.RedeliveryDelay = TimeSpan.FromSeconds(30); // for a failed job, not the five minutes
     })
     .WithDynamoDbDurableFlows(options =>
         options.TableName = "orders-flow-state");
@@ -604,7 +601,7 @@ is reused automatically; otherwise the AWS SDK credential and region chain is us
 | NATS | `.WithNatsChannel(...)` + `.WithNatsTransport(...)` + one flow store | Core request/reply for responses and JetStream explicit ACKs for worker jobs. |
 
 See [configuration](docs/configuration.md) for every option,
-[PostgreSQL](docs/postgresql.md) and [SQL Server](docs/sqlserver.md) for database-specific tuning,
+[PostgreSQL and SQL Server](docs/postgresql-and-sqlserver.md) for the database packages,
 and [transport semantics](docs/transport-semantics.md) for ACK-mode and delivery trade-offs.
 
 ## Define a payload and await it
@@ -681,16 +678,14 @@ code pushes to `main`; per-commit trends are published to the
 
 ## How it's tested
 
-**56,000+ test executions per CI run** — 8,900+ unit cases, each on .NET 8 and .NET 10 and on Linux,
-Windows and macOS, and 3,100+ integration cases against real servers. The only skips are declared ones:
+**69,000+ test executions per CI run** — 11,000+ unit cases, each on .NET 8 and .NET 10 and on Linux,
+Windows and macOS, and 3,300+ integration cases against real servers. The only skips are declared ones:
 conformance facts about something a provider does not have
 ([listed with the reasons](docs/operations.md#behavioral-contracts)), two explicit opt-out switches
 (`ASYNCRESPONSE_SKIP_AOT_GATE` for the Native AOT gate, `ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS` for
-the Oracle/Cosmos shards), and two Cosmos DB tests that depend on where they run.
+the Oracle/Cosmos shards), and one Cosmos DB test that depends on where it runs:
 `LeaseChecks_OnTimesReadBackWithALocalKind_JudgeTheInstantNotTheTicks` needs a local time other than UTC,
-so on a hosted runner it runs only in a job that sets `TZ`;
-`CosmosPackageStore_ServesLeasesFromAContainerWithoutIndexing` needs a real account, because the
-emulator refuses such a container. The unit suite dogfoods the shipped
+so on a hosted runner it runs only in a job that sets `TZ`. The unit suite dogfoods the shipped
 [`AsyncResponse.Testing`](docs/testing.md) harness: durable timers, cron schedules,
 production-sized timeouts, crash-at-every-checkpoint matrices, and restart-recovery scenarios all
 run on its virtual clock — multi-day sleeps and seven-day timeouts elapse in milliseconds, so the
@@ -725,7 +720,7 @@ runs instead of 660:
 | Contract | Facts | Providers | Cases |
 | --- | ---: | ---: | ---: |
 | Channel conformance | 42 | 6 channels | 282 |
-| Transport conformance | 24 | 11 transports | 264 |
+| Transport conformance | 29 | 11 transports | 319 |
 | Durable-flow store contract | one composed contract | 10 stores | 10 |
 
 The channel contract pins live delivery, `Until` predicates, timeouts, correlation-id isolation and
@@ -818,18 +813,21 @@ The **[docs index](docs/README.md)** maps "I want to…" tasks to the right page
 |---|---|
 | [Configuration](docs/configuration.md) | Wiring and every engine, channel, transport, and flow-store option with defaults |
 | [Provider examples](docs/provider-examples.md) | Copy/paste registration for every channel and transport |
+| [Before production](docs/before-production.md) | Checklist: rules for every deployment, and for each transport, channel, and flow store |
 | [Transport semantics](docs/transport-semantics.md) | Per-transport ACK modes, attempt counting, dead letters, early ACK, shutdown drain, lock renewal |
 | [Recovery](docs/recovery.md) | Lost-subscriber recovery, `OnRecovery`, the watchdog and health check, schema versioning |
 | [Durable flows](docs/durable-flows.md) | Steps, child flows, failure modes, compensation, ledger size, comparison with workflow engines |
 | [Durable-flow state stores](docs/durable-flow-state-stores.md) | Every store's registration, the atomic contract, schema ownership, expiry |
 | [Timers & scheduling](docs/timers-and-scheduling.md) | `flow.DelayAsync`, delayed worker jobs, cron-scheduled flows |
 | [Testing](docs/testing.md) | Virtual clock, flow harness, crash injection, simulated restarts |
-| [Observability](docs/observability.md) | Span names, metric instruments, tags |
+| [Observability](docs/observability.md) | Span names, metric instruments, tags, health checks, what to alert on |
 | [Security & hardening](docs/security.md) | Callback authorization, stack-trace policy, correlation-id rules, type resolution |
 | [Operations](docs/operations.md) | Best practices, building and testing, benchmarks and load tests |
 | [Troubleshooting](docs/troubleshooting.md) | Symptom → cause → fix |
+| [Dead letters](docs/dead-letters.md) | Where each transport keeps them, and how one goes back |
 | [Trimming & Native AOT](docs/aot.md) | What a trimmed/AOT app registers, vendor matrix |
-| [PostgreSQL](docs/postgresql.md) · [SQL Server](docs/sqlserver.md) | Database channel/transport internals and tuning |
+| [PostgreSQL and SQL Server](docs/postgresql-and-sqlserver.md) | How the database channels and transports work: polling, outages, failover, transactions |
+| [PostgreSQL](docs/postgresql.md) · [SQL Server](docs/sqlserver.md) | Scripts, rights and settings of each |
 | [Sample app](docs/sample.md) | The runnable Aspire testbed and curl walkthroughs |
 | [Roadmap](docs/roadmap.md) | What shipped, next priorities, what was declined |
 

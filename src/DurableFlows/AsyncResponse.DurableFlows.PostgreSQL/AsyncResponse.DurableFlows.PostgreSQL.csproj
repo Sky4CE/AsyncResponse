@@ -14,6 +14,7 @@
     <Compile Include="..\Shared\DurableFlowStoreShared.cs" Link="DurableFlowStoreShared.cs" />
     <Compile Include="..\Shared\ExpiryIndexUpkeep.cs" Link="ExpiryIndexUpkeep.cs" />
     <Compile Include="..\..\Shared\PostgreSqlFormerPrimary.cs" Link="PostgreSqlFormerPrimary.cs" />
+    <Compile Include="..\..\Shared\PostgreSqlTransientFaults.cs" Link="PostgreSqlTransientFaults.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -37,6 +38,7 @@
   <ItemGroup>
     <Compile Include="..\..\Shared\PostgreSqlRelationVerifier.cs" Link="PostgreSqlRelationVerifier.cs" />
     <Compile Include="..\..\Shared\PostgreSqlDdlGuard.cs" Link="PostgreSqlDdlGuard.cs" />
+    <Compile Include="..\..\Shared\PostgreSqlPlans.cs" Link="PostgreSqlPlans.cs" />
   </ItemGroup>
 
 </Project>

@@ -72,6 +72,9 @@ A change that adds or removes a public type or member fails the build with `RS00
 until it is recorded in that package's `PublicAPI.Unshipped.txt` — use the IDE code fix ("Add to
 public API") or `dotnet format analyzers`. This is the API-review gate, not a broken build.
 
+From the first release on, packing also compares each package with the one released last, and fails for a member that
+was removed or changed: applications built against that release would break.
+
 ### Changelog
 
 [GitHub Releases](https://github.com/Sky4CE/AsyncResponse/releases) carry the published release
@@ -92,8 +95,8 @@ packages. Measure in one job and publish from a second one that only downloads t
 ### Releases
 
 Maintainers release by tagging a commit of `main`:
-[docs/operations.md](docs/operations.md#releasing) has the steps, what to do when a push fails half-way, and
-the GitHub and nuget.org settings the release relies on.
+[docs/operations.md](docs/operations.md#releasing) has the steps, what to do when a push fails half-way and
+[after a release](docs/operations.md#after-a-release), and the GitHub and nuget.org settings the release relies on.
 
 ---
 

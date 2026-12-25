@@ -3,7 +3,13 @@ using System.Globalization;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using Amazon.Runtime;
+using Amazon.SQS;
 using AsyncResponse.IntegrationTests.CrashWorker;
+using AsyncResponse.Transports.NATS;
+using Microsoft.Extensions.DependencyInjection;
+using NATS.Client.Core;
+using NATS.Client.JetStream;
 using Npgsql;
 using Xunit;
 
@@ -11,7 +17,8 @@ namespace AsyncResponse.IntegrationTests;
 
 /// <summary>
 /// Abrupt-process-crash recovery for durable flows, on a durable broker/store pair (the PostgreSQL
-/// worker transport and the PostgreSQL flow-state store — one container).
+/// worker transport and the PostgreSQL flow-state store — one container). A run that is killed while it
+/// only waits is tried on NATS and SQS as well, which count the deliveries of its message themselves.
 /// <para>
 /// Everything else that calls itself a recovery test is gentler than a crash: the test harness's
 /// <c>SimulateRestartAsync</c> stops services gracefully and expires leases by hand, the sample's
@@ -49,6 +56,19 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
     // window gives up after 1.3 s — 16+ s before the dead owner's lease can expire.
     private static readonly LeaseSettings LongOwnerLease = new(TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(5));
     private static readonly LeaseSettings ShortSuccessorLease = new(TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(300));
+
+    // For the run that is killed again and again while it only waits. Here the other order is the scenario: the lease has
+    // lapsed by the time its message is redelivered, even if two thirds of the hold on it are left when the process dies.
+    // So each process takes the wait up at once, on a delivery that the broker has counted. Every kill costs that time.
+    private static readonly LeaseSettings WaitingLease = new(TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(750));
+    private static readonly TimeSpan WaitingLockTimeout = TimeSpan.FromSeconds(5);
+
+    // The DEFAULT retry budget of all three transports, on purpose. The built-in stores
+    // report their leases, so a contended wake-up is waited out in place on ONE
+    // delivery; a budget inflated to survive being handed back to the queue every
+    // second would hide a regression to that fallback, which under these defaults
+    // dead-letters the wake-up before a 20 s owner lease has expired.
+    private const int MaxDeliveryAttempts = 5;
 
     private static readonly TimeSpan SubprocessStartBudget = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan CrashBudget = TimeSpan.FromSeconds(60);
@@ -194,9 +214,47 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
         });
     }
 
+    /// <summary>
+    /// Processes die one after the other while the run only waits, as often as its message may be delivered at all. None of
+    /// them counts: the PostgreSQL transport takes its own count back for as long as a flow waits, and where the broker
+    /// counts the engine trades the message in for a fresh one. The request goes out once, and the timer keeps its time.
+    /// </summary>
+    [Theory]
+    [InlineData(CrashWorkerContract.Transports.PostgreSql, CrashWorkerContract.CrashPoints.WhileAwaiting)]
+    [InlineData(CrashWorkerContract.Transports.PostgreSql, CrashWorkerContract.CrashPoints.WhileSleeping)]
+    [InlineData(CrashWorkerContract.Transports.Nats, CrashWorkerContract.CrashPoints.WhileAwaiting)]
+    [InlineData(CrashWorkerContract.Transports.Nats, CrashWorkerContract.CrashPoints.WhileSleeping)]
+    [InlineData(CrashWorkerContract.Transports.Sqs, CrashWorkerContract.CrashPoints.WhileAwaiting)]
+    [InlineData(CrashWorkerContract.Transports.Sqs, CrashWorkerContract.CrashPoints.WhileSleeping)]
+    public async Task KilledAgainAndAgainWhileItOnlyWaits_TheRunEndsOnce_AndItsWakeUpIsNeverDeadLettered(string transport, string crashPoint)
+    {
+        var asks = crashPoint == CrashWorkerContract.CrashPoints.WhileAwaiting;
+        await using var scenario = CrashScenario.Create(
+            fixture, output, crashPoint, transport, asks ? CrashWorkerContract.Waits.Answer : CrashWorkerContract.Waits.Timer);
+        await scenario.RunAsync(async () =>
+        {
+            await scenario.StartFlowAsync();
+            var first = await scenario.KillWhileItWaitsAsync(crashPoint, number: 1);
+            Assert.Equal(asks, first.PendingCorrelationId is not null);
+            Assert.Equal(asks, first.WakeAtUtc is null);
+            for (var number = 2; number <= MaxDeliveryAttempts; number++)
+            {
+                // Each process has taken up the wait of the one before it.
+                var again = await scenario.KillWhileItWaitsAsync(crashPoint, number);
+                Assert.Equal((first.PendingCorrelationId, first.WakeAtUtc), (again.PendingCorrelationId, again.WakeAtUtc));
+            }
+
+            await scenario.EndTheWaitAsync(first.PendingCorrelationId);
+
+            var effects = await scenario.ReadEffectsAsync();
+            Assert.Equal(asks ? 1 : 0, effects.CountOf(CrashWorkerContract.Steps.Ask));
+            Assert.Equal(1, effects.CountOf(CrashWorkerContract.Steps.Last));
+        });
+    }
+
     private sealed record LeaseSettings(TimeSpan Duration, TimeSpan RenewInterval);
 
-    /// <summary>One ledger row and the queue around it, read in a single statement (one snapshot).</summary>
+    /// <summary>One ledger row and the queue around it, read in a single statement (one snapshot) where that is in PostgreSQL too.</summary>
     private sealed record LedgerSnapshot(
         FlowState State,
         string? LeaseId,
@@ -223,12 +281,91 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
                 $"found {Count(step, CrashScenario.OwnerLabel)} and {Count(step, CrashScenario.SuccessorLabel)}.");
         }
 
+        /// <summary>How often a step ran, whichever worker ran it.</summary>
+        public int CountOf(string step) => executions.Where(entry => entry.Key.Step == step).Sum(entry => entry.Value);
+
         private int Count(string step, string worker) => executions.GetValueOrDefault((step, worker));
     }
 
+    /// <summary>The queue of a scenario whose jobs are not in PostgreSQL.</summary>
+    /// <param name="Url">Where its workers find it.</param>
+    /// <param name="CountAsync">The jobs that are not settled, and those among the dead letters.</param>
+    /// <param name="DeleteAsync">Removes it.</param>
+    private sealed record Broker(string Url, Func<Task<(long Queued, long Dead)>> CountAsync, Func<Task> DeleteAsync)
+    {
+        public static Broker? Of(string transport, DataBatchFixture fixture, string schema) => transport switch
+        {
+            CrashWorkerContract.Transports.PostgreSql => null,
+            CrashWorkerContract.Transports.Nats => Nats(fixture.NatsConnectionString, schema),
+            CrashWorkerContract.Transports.Sqs => Sqs(fixture.LocalStackServiceUrl, schema),
+            _ => throw new ArgumentOutOfRangeException(nameof(transport), transport, null)
+        };
+
+        private static Broker Nats(string url, string schema)
+        {
+            var names = new NatsTransportSubjectSchema(new NatsAsyncResponseTransportOptions { SubjectPrefix = schema });
+            return new Broker(
+                url,
+                () => WithAsync(async jetStream => (await CountInAsync(jetStream, names.WorkerStream), await CountInAsync(jetStream, names.DeadLetterStream))),
+                () => WithAsync(async jetStream =>
+                {
+                    var deleted = 0;
+                    foreach (var stream in new[] { names.WorkerStream, names.ResponseStream, names.DeadLetterStream })
+                        deleted += await jetStream.DeleteStreamAsync(stream) ? 1 : 0;
+                    return deleted;
+                }));
+
+            async Task<T> WithAsync<T>(Func<NatsJSContext, Task<T>> act)
+            {
+                await using var connection = new NatsConnection(new NatsOpts { Url = url });
+                return await act(new NatsJSContext(connection));
+            }
+
+            static async Task<long> CountInAsync(NatsJSContext jetStream, string stream)
+                => (long)(await jetStream.GetStreamAsync(stream)).Info.State.Messages;
+        }
+
+        private static Broker Sqs(string url, string schema)
+        {
+            var queue = CrashWorkerContract.SqsQueue(schema, "worker");
+            var responses = CrashWorkerContract.SqsQueue(schema, "response");
+            const string dead = "-dlq"; // the transport's default
+            return new Broker(
+                url,
+                () => WithAsync(async client => (await CountInAsync(client, queue), await CountInAsync(client, queue + dead))),
+                () => WithAsync(async client =>
+                {
+                    var deleted = 0;
+                    foreach (var name in new[] { queue, queue + dead, responses, responses + dead })
+                    {
+                        await client.DeleteQueueAsync((await client.GetQueueUrlAsync(name)).QueueUrl);
+                        deleted++;
+                    }
+
+                    return deleted;
+                }));
+
+            async Task<T> WithAsync<T>(Func<AmazonSQSClient, Task<T>> act)
+            {
+                using var client = new AmazonSQSClient(
+                    new BasicAWSCredentials("test", "test"), new AmazonSQSConfig { ServiceURL = url, AuthenticationRegion = "us-east-1" });
+                return await act(client);
+            }
+
+            static async Task<long> CountInAsync(AmazonSQSClient client, string name)
+            {
+                var attributes = await client.GetQueueAttributesAsync(
+                    (await client.GetQueueUrlAsync(name)).QueueUrl,
+                    ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible", "ApproximateNumberOfMessagesDelayed"]);
+                return (long)attributes.ApproximateNumberOfMessages + attributes.ApproximateNumberOfMessagesNotVisible + attributes.ApproximateNumberOfMessagesDelayed;
+            }
+        }
+    }
+
     /// <summary>
-    /// One scenario: a private PostgreSQL schema, the subprocesses run against it, and read-only
-    /// probes. Disposal kills whatever is still running and drops the schema.
+    /// One scenario: a private PostgreSQL schema (and a queue elsewhere, if its transport is another), the
+    /// subprocesses run against it, and read-only probes. Disposal kills whatever is still running and drops
+    /// the schema.
     /// </summary>
     private sealed class CrashScenario : IAsyncDisposable
     {
@@ -241,26 +378,38 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
         private readonly ITestOutputHelper _output;
         private readonly string _name;
         private readonly string _schema;
+        private readonly string _transport;
+        private readonly Broker? _broker;
+        private readonly string? _waitsFor;
         private readonly List<CrashWorkerProcess> _processes = [];
 
-        private CrashScenario(string connectionString, ITestOutputHelper output, string name)
+        private CrashScenario(DataBatchFixture fixture, ITestOutputHelper output, string name, string transport, string? waitsFor)
         {
-            _connectionString = connectionString;
-            _dataSource = NpgsqlDataSource.Create(connectionString);
+            _connectionString = fixture.PostgreSqlConnectionString;
+            _dataSource = NpgsqlDataSource.Create(_connectionString);
             _output = output;
             _name = name;
+            _transport = transport;
+            _waitsFor = waitsFor;
 
             var run = Guid.NewGuid().ToString("N")[..12];
             _schema = $"crashsuite_{run}";
+            _broker = Broker.Of(transport, fixture, _schema);
             FlowId = $"crash-{name}-{run}";
         }
 
         public string FlowId { get; }
         public string ChildFlowId => CrashWorkerContract.ChildFlowId(FlowId);
 
-        public static CrashScenario Create(DataBatchFixture fixture, ITestOutputHelper output, string name)
+        /// <param name="fixture">Where the servers are.</param>
+        /// <param name="output">The test's.</param>
+        /// <param name="name">Names the run.</param>
+        /// <param name="transport">One of <see cref="CrashWorkerContract.Transports"/>.</param>
+        /// <param name="waitsFor">One of <see cref="CrashWorkerContract.Waits"/>, or <c>null</c> for the flow that never waits.</param>
+        public static CrashScenario Create(
+            DataBatchFixture fixture, ITestOutputHelper output, string name, string transport = CrashWorkerContract.Transports.PostgreSql, string? waitsFor = null)
         {
-            var scenario = new CrashScenario(fixture.PostgreSqlConnectionString, output, name);
+            var scenario = new CrashScenario(fixture, output, name, transport, waitsFor);
 
             // Fail here, by name, rather than as an opaque "process exited with 150".
             var assembly = CrashWorkerProcess.WorkerAssemblyPath;
@@ -404,8 +553,83 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
                 $"The successor acquired the lease at {takeover.AtUtc:O}, before the owner's lease expired at {ownerLeaseExpiry:O}.");
         }
 
+        /// <summary>
+        /// Starts one more worker of a run that waits, lets it kill itself in the middle of that, and returns the step it
+        /// was waiting in.
+        /// </summary>
+        public async Task<FlowStepState> KillWhileItWaitsAsync(string crashPoint, int number)
+        {
+            var worker = Spawn($"worker-{number}", CrashWorkerContract.Roles.Worker, crashPoint, WaitingLease);
+            var exitCode = await worker.WaitForExitAsync(CrashBudget);
+            Assert.True(exitCode != 0, $"Worker {number} exited cleanly; it was supposed to be killed while the run waits.");
+            Assert.Contains($"{CrashWorkerContract.CrashMarker} {crashPoint} flow={FlowId}", worker.Output(), StringComparison.Ordinal);
+
+            var killed = await ReadLedgerAsync(FlowId);
+            Assert.NotNull(killed);
+            Assert.Equal(FlowRunStatus.Running, killed.State.Status);
+            Assert.True(killed.DeadLetters == 0, $"The wake-up of the waiting run was dead-lettered with {number} dead process(es).");
+            var step = Assert.Single(killed.State.Steps!).Value;
+            Assert.False(step.Completed);
+            return step;
+        }
+
+        /// <summary>
+        /// Starts a worker that nobody kills, gives the run what it waits for, and looks on until it has ended and its queue
+        /// is empty: the answer to <paramref name="correlationId"/>, or a clock on which the timer is up.
+        /// </summary>
+        public async Task EndTheWaitAsync(string? correlationId)
+        {
+            var worker = Spawn(
+                "last", CrashWorkerContract.Roles.Worker, CrashWorkerContract.CrashPoints.None, WaitingLease,
+                clockAhead: correlationId is null ? CrashWorkerContract.Nap : TimeSpan.Zero);
+            var waiting = Stopwatch.StartNew();
+            var answered = correlationId is null;
+            LedgerSnapshot? last = null;
+            while (waiting.Elapsed < CompletionSlack)
+            {
+                Assert.False(worker.HasExited, $"The last worker died with exit code {worker.ExitCodeOrNull}.");
+                if (!answered && worker.Output().Contains(CrashWorkerContract.WaitingMarker, StringComparison.Ordinal))
+                {
+                    await AnswerAsync(correlationId!);
+                    answered = true;
+                }
+
+                last = await ReadLedgerAsync(FlowId);
+                Assert.NotNull(last);
+                Assert.True(last.DeadLetters == 0, "The run's wake-up was dead-lettered: only an operator could revive it now.");
+                if (last is { State.Status: FlowRunStatus.Succeeded, QueuedJobs: 0 })
+                {
+                    Assert.Null(last.LeaseId);
+                    return;
+                }
+
+                await Task.Delay(250);
+            }
+
+            Assert.Fail(
+                $"Flow '{FlowId}' did not end within {CompletionSlack}: status {last?.State.Status}, attempts {last?.State.Attempts}, " +
+                $"queued jobs {last?.QueuedJobs}, {(answered ? "answered" : "its last worker never waited for the answer")}.");
+        }
+
+        /// <summary>Plays the remote system, over the channel that the workers of this scenario share.</summary>
+        private async Task AnswerAsync(string correlationId)
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddSingleton(_dataSource);
+            services.AddAsyncResponse().WithPostgreSqlChannel(options => options.SchemaName = _schema);
+            await using var provider = services.BuildServiceProvider();
+            await provider.GetRequiredService<IAsyncResponsePublisher>().SetResponse(new CrashSuiteAnswer(), correlationId);
+        }
+
         public async Task<LedgerSnapshot?> ReadLedgerAsync(string flowId)
         {
+            var counts = _broker is null
+                ? $"""
+                   (SELECT count(*) FROM {Table(CrashWorkerContract.Tables.TransportMessages)} WHERE queue = @worker_queue),
+                   (SELECT count(*) FROM {Table(CrashWorkerContract.Tables.TransportMessages)} WHERE queue = @dead_letter_queue)
+                   """
+                : "0::bigint, 0::bigint";
             await using var connection = await _dataSource.OpenConnectionAsync();
             await using var command = connection.CreateCommand();
             command.CommandText =
@@ -414,8 +638,7 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
                        flow.lease_id,
                        flow.lease_expires_at_utc,
                        COALESCE(flow.lease_expires_at_utc > now(), false),
-                       (SELECT count(*) FROM {Table(CrashWorkerContract.Tables.TransportMessages)} WHERE queue = @worker_queue),
-                       (SELECT count(*) FROM {Table(CrashWorkerContract.Tables.TransportMessages)} WHERE queue = @dead_letter_queue)
+                       {counts}
                 FROM {Table(CrashWorkerContract.Tables.FlowState)} AS flow
                 WHERE flow.flow_id = @flow_id;
                 """;
@@ -430,13 +653,14 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
             // The ledger's wire format is plain System.Text.Json over the public FlowState shape.
             var state = JsonSerializer.Deserialize<FlowState>(reader.GetString(0))
                 ?? throw new InvalidOperationException($"Flow '{flowId}' has a null ledger.");
+            var (queued, dead) = _broker is null ? (reader.GetInt64(4), reader.GetInt64(5)) : await _broker.CountAsync();
             return new LedgerSnapshot(
                 state,
                 reader.IsDBNull(1) ? null : reader.GetString(1),
                 reader.IsDBNull(2) ? null : reader.GetDateTime(2).ToUniversalTime(),
                 reader.GetBoolean(3),
-                reader.GetInt64(4),
-                reader.GetInt64(5));
+                queued,
+                dead);
         }
 
         public async Task<long> CountQueuedJobsMentioningAsync(string text)
@@ -477,7 +701,7 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
             return attempts;
         }
 
-        private CrashWorkerProcess Spawn(string label, string role, string crashPoint, LeaseSettings lease)
+        private CrashWorkerProcess Spawn(string label, string role, string crashPoint, LeaseSettings lease, TimeSpan clockAhead = default)
         {
             var process = CrashWorkerProcess.Start(label, new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -490,14 +714,12 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
                 [CrashWorkerContract.Env.CrashPoint] = crashPoint,
                 [CrashWorkerContract.Env.LeaseDurationMs] = Milliseconds(lease.Duration),
                 [CrashWorkerContract.Env.LeaseRenewIntervalMs] = Milliseconds(lease.RenewInterval),
-                [CrashWorkerContract.Env.LockTimeoutMs] = Milliseconds(LockTimeout),
-
-                // The PostgreSQL transport's DEFAULT retry budget, on purpose. The built-in stores
-                // report their leases, so a contended wake-up is waited out in place on ONE
-                // delivery; a budget inflated to survive being handed back to the queue every
-                // second would hide a regression to that fallback, which under these defaults
-                // dead-letters the wake-up before a 20 s owner lease has expired.
-                [CrashWorkerContract.Env.MaxDeliveryAttempts] = "5",
+                [CrashWorkerContract.Env.LockTimeoutMs] = Milliseconds(_waitsFor is null ? LockTimeout : WaitingLockTimeout),
+                [CrashWorkerContract.Env.Transport] = _transport,
+                [CrashWorkerContract.Env.TransportUrl] = _broker?.Url ?? "",
+                [CrashWorkerContract.Env.WaitsFor] = _waitsFor ?? "",
+                [CrashWorkerContract.Env.ClockAheadMs] = Milliseconds(clockAhead),
+                [CrashWorkerContract.Env.MaxDeliveryAttempts] = MaxDeliveryAttempts.ToString(CultureInfo.InvariantCulture),
                 [CrashWorkerContract.Env.RedeliveryDelayMs] = "5000",
                 [CrashWorkerContract.Env.MaxLifetimeSeconds] = "300",
             });
@@ -525,6 +747,16 @@ public sealed class DurableFlowAbruptCrashRecoveryTests(DataBatchFixture fixture
             catch (Exception ex) when (ex is NpgsqlException or InvalidOperationException)
             {
                 _output.WriteLine($"Could not drop schema {_schema}: {ex.Message}");
+            }
+
+            try
+            {
+                if (_broker is not null)
+                    await _broker.DeleteAsync();
+            }
+            catch (Exception ex)
+            {
+                _output.WriteLine($"Could not remove the {_transport} queues of {_schema}: {ex.Message}");
             }
 
             await _dataSource.DisposeAsync();

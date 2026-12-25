@@ -31,9 +31,14 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
 
     protected RabbitMqAsyncResponseOptions Options { get; }
 
-    /// <summary>Runs the pauses of failed deliveries; tests replace it before the start.</summary>
+    /// <summary>
+    /// Runs the pauses of failed deliveries, and the drain after an early ACK; tests replace it before the start.
+    /// </summary>
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
     protected ILogger Logger { get; }
+
+    /// <summary>Where this subscriber reports how it is doing; <c>null</c> outside a host.</summary>
+    protected SubscriberStates? States { get; init; }
 
     protected abstract string QueueName { get; }
     protected abstract RabbitMqSubscriberOptions SubscriberOptions { get; }
@@ -97,32 +102,77 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
     }
 
     /// <summary>
-    /// "Unlimited" is what the cap of 0 says, and what the application gets nearly everywhere. Not on a quorum queue of
-    /// RabbitMQ 4.0 to 4.2: there the broker drops the message after a limit of its own, and tells nobody. The type of the
-    /// queue cannot be seen from here.
+    /// "Unlimited" is what the cap of 0 says, and what the application gets nearly everywhere: then no message ever reaches
+    /// the dead-letter exchange that may be set beside it. Not on a quorum queue of RabbitMQ 4.0 to 4.2: there the broker drops
+    /// the message after a limit of its own, and tells nobody. The type of the queue cannot be seen from here.
     /// </summary>
-    private void WarnAboutTheBrokersOwnLimit()
+    private void WarnAboutAnUnlimitedCap()
     {
-        if (SubscriberOptions.AckMode is not RabbitMqAckMode.AckAfterHandlerCompletes
-            || SubscriberOptions.MaxDeliveryAttempts > 0
-            || !string.IsNullOrWhiteSpace(Options.DeadLetterExchange))
+        if (SubscriberOptions.AckMode is not RabbitMqAckMode.AckAfterHandlerCompletes || SubscriberOptions.MaxDeliveryAttempts > 0)
+            return;
+
+        var option = $"{(SubscriberRole is RabbitMqSubscriberRole.Worker ? nameof(RabbitMqAsyncResponseOptions.WorkerSubscriber) : nameof(RabbitMqAsyncResponseOptions.ResponseSubscriber))}.{nameof(RabbitMqSubscriberOptions.MaxDeliveryAttempts)}";
+        if (!string.IsNullOrWhiteSpace(Options.DeadLetterExchange))
         {
+            SafeLog.Try(() => Logger.LogWarning(
+                "{OptionName} is 0 (unlimited) for queue {Queue}: a message that always fails is tried again for ever, and none is ever sent to {DeadLetterExchangeOption} '{DeadLetterExchange}', unless the queue has a delivery limit of its own. Set a cap of 5 or more, so that such a message ends there.",
+                option,
+                QueueName,
+                nameof(RabbitMqAsyncResponseOptions.DeadLetterExchange),
+                Options.DeadLetterExchange));
             return;
         }
 
         SafeLog.Try(() => Logger.LogWarning(
             "{OptionName} is 0 (unlimited) for queue {Queue}, and no {DeadLetterExchangeOption} is set. If that is a quorum queue on RabbitMQ 4.0 to 4.2, the broker drops a message after 20 returns (its own delivery-limit), and says nothing; failures {RedeliveryDelay} apart get there within minutes. Set a cap of 5 or more and {DeadLetterExchangeOption}, so that such a message is kept. On any other queue a message that always fails is tried again for ever.",
-            $"{(SubscriberRole is RabbitMqSubscriberRole.Worker ? nameof(RabbitMqAsyncResponseOptions.WorkerSubscriber) : nameof(RabbitMqAsyncResponseOptions.ResponseSubscriber))}.{nameof(RabbitMqSubscriberOptions.MaxDeliveryAttempts)}",
+            option,
             QueueName,
             nameof(RabbitMqAsyncResponseOptions.DeadLetterExchange),
             SubscriberOptions.RedeliveryDelay,
             nameof(RabbitMqAsyncResponseOptions.DeadLetterExchange)));
     }
 
+    /// <summary>
+    /// Dead-letter settings that look complete and lead nowhere: a park queue that nothing can get to, and an exchange that
+    /// this package declares without a queue behind it. The broker drops what comes there, and says nothing.
+    /// </summary>
+    private void WarnAboutADeadLetterPathThatLeadsNowhere()
+    {
+        if (string.IsNullOrWhiteSpace(Options.DeadLetterExchange))
+        {
+            if (string.IsNullOrWhiteSpace(Options.ParkQueue))
+                return;
+
+            SafeLog.Try(() => Logger.LogWarning(
+                "{ParkQueueOption} is '{ParkQueue}' for queue {Queue}, but no {DeadLetterExchangeOption} is set. Only a message that a dead-letter exchange has brought back before is parked, so nothing ever gets to the park queue, and a message that has failed for the last time (with a park queue that is its second failure) is dropped by the broker. Set {DeadLetterExchangeOption} and {DeadLetterQueueOption}, or remove the park queue. If a policy of the broker supplies the exchange, ignore this.",
+                nameof(RabbitMqAsyncResponseOptions.ParkQueue),
+                Options.ParkQueue,
+                QueueName,
+                nameof(RabbitMqAsyncResponseOptions.DeadLetterExchange),
+                nameof(RabbitMqAsyncResponseOptions.DeadLetterExchange),
+                nameof(RabbitMqAsyncResponseOptions.DeadLetterQueue)));
+        }
+        else if (Options.DeclareTopology && string.IsNullOrWhiteSpace(Options.DeadLetterQueue))
+        {
+            SafeLog.Try(() => Logger.LogWarning(
+                "{DeadLetterExchangeOption} is '{DeadLetterExchange}' for queue {Queue}, and {DeadLetterQueueOption} is not set: this package declares the exchange and no queue behind it, and the broker drops what an exchange has no queue for. Set {DeadLetterQueueOption}. If you have bound a queue to that exchange yourself, ignore this.",
+                nameof(RabbitMqAsyncResponseOptions.DeadLetterExchange),
+                Options.DeadLetterExchange,
+                QueueName,
+                nameof(RabbitMqAsyncResponseOptions.DeadLetterQueue),
+                nameof(RabbitMqAsyncResponseOptions.DeadLetterQueue)));
+        }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        using var state = States?.Add("rabbitmq", SubscriberRole is RabbitMqSubscriberRole.Worker ? "worker" : "response", QueueName);
+        if (IntakeLifetime is { } lifetime)
+            await new WorkerIntakeGate(lifetime, States).WaitUntilOpenAsync(state, Logger, Clock, stoppingToken).ConfigureAwait(false);
+
         var queue = QueueName;
-        WarnAboutTheBrokersOwnLimit();
+        WarnAboutAnUnlimitedCap();
+        WarnAboutADeadLetterPathThatLeadsNowhere();
 
         // A classic queue does not count a requeue, so the resolved attempt for a plain requeued delivery
         // never exceeds 2 there. Warn once at startup instead of silently never enforcing the cap.
@@ -166,9 +216,11 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
                 copies,
                 OrderOf,
                 Clock);
+            if (state is not null && dispatcher.CountWaitingFlows is { } countWaitingFlows)
+                (state.CountWaitingFlows, state.WaitingLimit) = (countWaitingFlows, SubscriberOptions.MaxWaitingJobs);
 
             await SubscriberSupervisor.RunAsync(
-                ct => RunSubscriberAsync(dispatcher, copies, queue, ct),
+                ct => RunSubscriberAsync(dispatcher, copies, queue, state, ct),
                 stoppingToken,
                 // Covers failed startup and a mid-run consumer/channel termination alike. Jittered
                 // backoff, not NetworkRecoveryInterval (which paces the CLIENT's automatic recovery
@@ -176,13 +228,15 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
                 // replica at once, and a flat shared delay reconnects them all on the same tick.
                 failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
                 // Guarded: a throwing logging provider must not end the restart loop it reports on.
-                (ex, retryDelay) => SafeLog.Try(() => Logger.LogWarning(
+                (level, ex, retryDelay) => SafeLog.Try(() => Logger.Log(
+                    level,
                     ex,
                     "RabbitMQ subscriber failed for queue {Queue} ({Role}); retrying in {RetryDelay}.",
                     queue,
                     SubscriberRole,
                     retryDelay)),
-                healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+                healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
+                state: state).ConfigureAwait(false);
         }
         finally
         {
@@ -192,7 +246,7 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
         }
     }
 
-    private async Task RunSubscriberAsync(RabbitMqMessageDispatcher dispatcher, RabbitMqPublisher copies, string queue, CancellationToken stoppingToken)
+    private async Task RunSubscriberAsync(RabbitMqMessageDispatcher dispatcher, RabbitMqPublisher copies, string queue, SubscriberState? state, CancellationToken stoppingToken)
     {
         IRabbitMqConnection? connection = null;
         IRabbitMqChannel? channel = null;
@@ -235,6 +289,12 @@ internal abstract class RabbitMqSubscriberService : BackgroundService
                 stoppingToken);
             await RabbitMqBoundedClose.UntilCancelledAsync(consuming, stoppingToken).ConfigureAwait(false);
             consumer = await consuming.ConfigureAwait(false);
+
+            // The broker has the consumer, on a channel that is open: that is all a queue without messages lets anybody
+            // know, and the heartbeat ends it when the broker is gone. A worker subscriber takes nothing more once its host
+            // has begun to stop.
+            state?.Receiving();
+            using var pausing = IntakeLifetime?.ApplicationStopping.Register(static subscriber => ((SubscriberState?)subscriber)?.Paused(), state);
 
             // Park until host shutdown or consumer termination. The termination task is the only signal
             // that deliveries stopped (broker-side basic.cancel and channel-level closes raise no
@@ -417,10 +477,12 @@ internal sealed class RabbitMqWorkerSubscriber : RabbitMqSubscriberService
         IOptions<RabbitMqAsyncResponseOptions> options,
         IAsyncResponseIngress ingress,
         ILogger<RabbitMqWorkerSubscriber> logger,
-        IHostApplicationLifetime? hostLifetime = null)
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null)
         : base(options, logger)
     {
         _ingress = ingress;
+        States = states;
         _hostLifetime = hostLifetime;
     }
 
@@ -429,10 +491,12 @@ internal sealed class RabbitMqWorkerSubscriber : RabbitMqSubscriberService
         IAsyncResponseIngress ingress,
         ILogger<RabbitMqWorkerSubscriber> logger,
         IRabbitMqConnectionFactory connectionFactory,
-        IHostApplicationLifetime? hostLifetime = null)
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null)
         : base(options, logger, connectionFactory)
     {
         _ingress = ingress;
+        States = states;
         _hostLifetime = hostLifetime;
     }
 
@@ -520,20 +584,24 @@ internal sealed class RabbitMqResponseIngressSubscriber : RabbitMqSubscriberServ
     public RabbitMqResponseIngressSubscriber(
         IOptions<RabbitMqAsyncResponseOptions> options,
         IAsyncResponseIngress ingress,
-        ILogger<RabbitMqResponseIngressSubscriber> logger)
+        ILogger<RabbitMqResponseIngressSubscriber> logger,
+        SubscriberStates? states = null)
         : base(options, logger)
     {
         _ingress = ingress;
+        States = states;
     }
 
     internal RabbitMqResponseIngressSubscriber(
         IOptions<RabbitMqAsyncResponseOptions> options,
         IAsyncResponseIngress ingress,
         ILogger<RabbitMqResponseIngressSubscriber> logger,
-        IRabbitMqConnectionFactory connectionFactory)
+        IRabbitMqConnectionFactory connectionFactory,
+        SubscriberStates? states = null)
         : base(options, logger, connectionFactory)
     {
         _ingress = ingress;
+        States = states;
     }
 
     protected override string QueueName
@@ -563,9 +631,8 @@ internal sealed class RabbitMqResponseIngressSubscriber : RabbitMqSubscriberServ
             return read;
 
         var messageJson = Encoding.UTF8.GetString(delivery.Body.Span);
-        var correlationId = !_ingress.IsOverInboundBudget(messageJson)
-            ? RabbitMqCorrelationIdExtractor.Extract(delivery, messageJson, Options)
-            : null;
+        // Without a body, over the budget: a header may have the id all the same, and its waiter is told by it.
+        var correlationId = RabbitMqCorrelationIdExtractor.Extract(delivery, _ingress.IsOverInboundBudget(messageJson) ? string.Empty : messageJson, Options);
         delivery.Response = (messageJson, correlationId);
         return (messageJson, correlationId);
     }

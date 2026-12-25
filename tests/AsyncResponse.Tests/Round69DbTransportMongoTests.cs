@@ -34,8 +34,7 @@ public sealed class Round69DbTransportMongoTests
     [InlineData("claim an unreadable document", "raw delete", 7.5, "fails")]
     [InlineData("ack", "delete", 7.5, "fails")]
     [InlineData("release", "release", 7.5, "fails")]
-    [InlineData("bury", "write", 45, "reports that it did not")]
-    [InlineData("bury", "delete", 7.5, "reports that it did not")]
+    [InlineData("bury", "bury", 7.5, "reports that it did not")]
     [InlineData("publish", "write", 45, "fails")]
     [InlineData("publish", "find expired", 30, "succeeds")]
     [InlineData("publish", "delete expired", 30, "succeeds")]
@@ -391,7 +390,7 @@ public sealed class Round69DbTransportMongoTests
         var claim = store.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None);
         clock.Advance(TimeSpan.FromSeconds(35));
 
-        var failure = await Assert.ThrowsAsync<TimeoutException>(() => claim.WaitAsync(HangGuard));
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() => claim.EndsAsync());
         Assert.Contains("did not finish within 35s", failure.Message, StringComparison.Ordinal);
         Assert.Contains("127.0.0.1:1", failure.Message, StringComparison.Ordinal);
         Assert.Contains("Disconnected", failure.Message, StringComparison.Ordinal);
@@ -871,7 +870,11 @@ public sealed class Round69DbTransportMongoTests
                     if (options is { IsUpsert: true })
                         return Write<UpdateResult>(filter, null, null, static () => new UpdateResult.Acknowledged(1, 1, BsonNull.Value), token);
 
-                    return update.Render(arguments).ToString()!.Contains("available_at", StringComparison.Ordinal)
+                    var changes = update.Render(arguments).ToString()!;
+                    if (changes.Contains("dead_letter_reason", StringComparison.Ordinal))
+                        return Answer<UpdateResult>("bury", static () => new UpdateResult.Acknowledged(1, 1, BsonNull.Value), token);
+
+                    return changes.Contains("available_at", StringComparison.Ordinal)
                         ? Answer<UpdateResult>("release", static () => new UpdateResult.Acknowledged(1, 1, BsonNull.Value), token)
                         : Answer<UpdateResult>("renew", () => new UpdateResult.Acknowledged(RenewalsFind(Count("renew")) ? 1 : 0, 0, BsonNull.Value), token);
                 });
@@ -955,9 +958,9 @@ public sealed class Round69DbTransportMongoTests
                 .Setup(collection => collection.FindOneAndUpdateAsync(
                     It.IsAny<FilterDefinition<BsonDocument>>(),
                     It.IsAny<UpdateDefinition<BsonDocument>>(),
-                    It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                    It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                     It.IsAny<CancellationToken>()))
-                .Returns((FilterDefinition<BsonDocument> _, UpdateDefinition<BsonDocument> _, FindOneAndUpdateOptions<BsonDocument, BsonDocument> options, CancellationToken token) =>
+                .Returns((FilterDefinition<BsonDocument> _, UpdateDefinition<BsonDocument> _, FindOneAndUpdateOptions<BsonDocument, RawBsonDocument> options, CancellationToken token) =>
                 {
                     lock (_calls)
                         _claimMaxTimes.Add(options.MaxTime);
@@ -970,19 +973,19 @@ public sealed class Round69DbTransportMongoTests
         }
 
         // The driver's signature says non-null, and a null document is how it reports an empty queue.
-        private BsonDocument NextDocument()
+        private RawBsonDocument NextDocument()
         {
             if (Documents == 0)
                 return null!;
 
             Documents--;
             if (_unreadable)
-                return new BsonDocument { ["_id"] = ObjectId.GenerateNewId(), ["queue"] = "worker", ["payload"] = "{}" };
+                return new RawBsonDocument(new BsonDocument { ["_id"] = ObjectId.GenerateNewId(), ["queue"] = "worker", ["payload"] = "{}" }.ToBson());
 
             var document = new MongoTransportMessageDocument { Id = Guid.NewGuid(), Queue = "worker", Payload = "{}", Attempts = 1 };
             lock (_calls)
                 _claimedIds.Add(document.Id);
-            return document.ToBsonDocument();
+            return new RawBsonDocument(document.ToBson());
         }
 
         /// <summary>A change stream on which nothing happens: the server answers after a second, with an empty batch.</summary>

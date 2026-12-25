@@ -37,6 +37,8 @@ public class NatsResponseChannelClientTests
 
         _raw.Setup(r => r.RequestAsync(It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<NatsHeaders>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new NatsNoReplyException());
+        _raw.Setup(r => r.AskWhetherReadAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new NatsNoReplyException());
         Assert.Equal(NatsDeliveryOutcome.NoReply, await client.RequestAsync("s", "p", probe: false, TimeSpan.FromSeconds(1), CancellationToken.None));
     }
 
@@ -562,7 +564,12 @@ public class NatsJetStreamTransportAdapterTests
         // Created, never "create or update": an existing stream carries an operator's own
         // replicas, limits and placement, and this transport must not write over them.
         _jetStream.Verify(c => c.CreateStreamAsync(
-            It.Is<StreamConfig>(cfg => cfg.Name == "stream" && cfg.Subjects!.Contains("subj") && cfg.MaxMsgs == 100),
+            It.Is<StreamConfig>(cfg => cfg.Name == "stream"
+                && cfg.Subjects!.Contains("subj")
+                && cfg.MaxMsgs == 100
+                && cfg.Retention == StreamConfigRetention.Workqueue
+                && cfg.Discard == StreamConfigDiscard.New // a full stream refuses the publish, and never drops a job that nobody has run
+                && cfg.Storage == StreamConfigStorage.File),
             It.IsAny<CancellationToken>()), Times.Once);
         _jetStream.Verify(c => c.CreateOrUpdateStreamAsync(It.IsAny<StreamConfig>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -950,8 +957,7 @@ public class NatsJetStreamTransportAdapterTests
     [Fact]
     public async Task FetchAsync_ReusesTheConsumerLookupAcrossFetches()
     {
-        // One consumer-INFO round trip per (stream, durable), not per fetch: the wrapper only
-        // carries names for building pull requests, so it stays valid across batches.
+        // One consumer-INFO round trip per (stream, durable), not per fetch.
         var consumer = new Mock<INatsJSConsumer>();
         consumer.Setup(c => c.FetchNoWaitAsync<string>(It.IsAny<NatsJSFetchOpts>(), It.IsAny<INatsDeserialize<string>>(), It.IsAny<CancellationToken>()))
             .Returns(AsyncEnum());

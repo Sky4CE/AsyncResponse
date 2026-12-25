@@ -24,16 +24,19 @@ internal sealed class NatsSubscriptionRefusals : IDisposable
 
     private readonly INatsConnection _connection;
     private readonly Action<string> _onUnclaimedLimit;
+    private readonly Action<string>? _onOtherSubject;
     private readonly object _gate = new();
     private readonly Dictionary<string, List<Watch>> _bySubject = new(StringComparer.Ordinal);
     private readonly HashSet<Watch> _registering = [];
 
     /// <param name="connection">The connection whose errors are listened to.</param>
     /// <param name="onUnclaimedLimit">Told, with the server's text, that the limit was reached while no wait was being registered.</param>
-    public NatsSubscriptionRefusals(INatsConnection connection, Action<string> onUnclaimedLimit)
+    /// <param name="onOtherSubject">Told of each refused subject that is none of a wait's, such as the inbox of the connection.</param>
+    public NatsSubscriptionRefusals(INatsConnection connection, Action<string> onUnclaimedLimit, Action<string>? onOtherSubject = null)
     {
         _connection = connection;
         _onUnclaimedLimit = onUnclaimedLimit;
+        _onOtherSubject = onOtherSubject;
         _connection.ServerError += OnServerErrorAsync;
     }
 
@@ -66,6 +69,8 @@ internal sealed class NatsSubscriptionRefusals : IDisposable
             lock (_gate)
                 refused = _bySubject.TryGetValue(subject, out var watches) ? [.. watches] : [];
             refusal = new NatsSubscriptionForbiddenException(subject);
+            if (refused.Length == 0)
+                _onOtherSubject?.Invoke(subject);
         }
         else if (args.Error.Contains(LimitReached, StringComparison.OrdinalIgnoreCase))
         {

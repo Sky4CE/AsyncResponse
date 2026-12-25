@@ -8,7 +8,7 @@ namespace AsyncResponse.Internal;
 /// now, not that the statement is wrong. Npgsql curates most of the set through
 /// <see cref="NpgsqlException.IsTransient"/> (connection breaks, serialization/deadlock SQLSTATEs,
 /// admin shutdowns, exhausted resources), so this only adds what the driver leaves out and excludes
-/// cancellation. Source-linked into the PostgreSQL channel and transport packages (separate
+/// cancellation. Source-linked into the PostgreSQL channel, transport and flow-store packages (separate
 /// packages cannot share compiled code), so both retry the same set.
 /// </summary>
 internal static class PostgreSqlTransientFaults

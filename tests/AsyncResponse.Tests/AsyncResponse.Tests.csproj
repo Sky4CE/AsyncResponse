@@ -18,6 +18,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Moq" />
     <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" />
     <PackageReference Include="xunit.v3.mtp-v2" />
@@ -48,6 +49,8 @@
        channels it can reach (in-memory here; the container-backed channels over there). -->
   <ItemGroup>
     <Compile Include="..\Shared\ChannelConformanceSuite.cs" Link="Shared\ChannelConformanceSuite.cs" />
+    <!-- What the shared suites put into every message body, and the check that no log line has it. -->
+    <Compile Include="..\Shared\Confidential.cs" Link="Shared\Confidential.cs" />
     <!-- A TCP relay that can drop, refuse or silence connections: outages for tests that use a real client library. -->
     <Compile Include="..\Shared\FaultProxy.cs" Link="Shared\FaultProxy.cs" />
     <!-- The provider cross product. The unit project derives the cells that need no container

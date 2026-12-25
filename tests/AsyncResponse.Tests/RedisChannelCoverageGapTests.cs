@@ -112,9 +112,9 @@ public sealed class RedisChannelCoverageGapTests
     }
 
     /// <summary>
-    /// A terminal delivery landing while the recovery registration is being saved orphans it; the
-    /// creator's compensating delete is best-effort, so its failure is logged (the registration
-    /// then expires by TTL) and the completed waiter is returned.
+    /// A terminal delivery landing while the recovery registration is being saved orphans it. When the
+    /// creator's compensating delete fails, that is logged, the delete is left to the channel, which repeats
+    /// it, and the completed waiter is returned.
     /// </summary>
     [Fact]
     public async Task TerminalDeliveryDuringSave_ACompensatingDeleteThatFails_IsLogged_AndTheWaiterStillReturns()
@@ -150,8 +150,8 @@ public sealed class RedisChannelCoverageGapTests
         await using var waiter = await waiterTask.WaitAsync(HangGuard);
 
         Assert.Equal(OperationStatus.Completed, (await waiter.ResponseTask).Status);
-        Assert.Equal(2, Volatile.Read(ref deletes));
-        Assert.True(_logger.HasEntry(LogLevel.Error, "Post-save recovery-state compensation delete failed for correlationId corr-compensating-delete"));
+        Assert.InRange(Volatile.Read(ref deletes), 2, int.MaxValue); // more, once the channel has repeated it
+        Assert.True(_logger.HasEntry(LogLevel.Warning, "Failed to delete recovery state for correlationId corr-compensating-delete, whose wait is over. The delete is repeated"));
     }
 
     // ---------------------------------------------------------------- cleanup
@@ -217,9 +217,9 @@ public sealed class RedisChannelCoverageGapTests
             var registry = (SerialExecutorRegistry)typeof(RedisAsyncResponseChannel)
                 .GetField("_executors", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .GetValue(channel)!;
-            var channelName = _subscriber.SubscribedChannel.ToString()!;
+            var executorKey = RedisAsyncResponseChannelWaiterTests.ExecutorKeyOf(registry, _subscriber.SubscribedChannel.ToString()!);
             for (var i = 0; i < ExecutorCapacity - 1; i++)
-                Assert.Equal(SerialExecutorRegistry.TryEnqueueOutcome.Accepted, registry.TryEnqueue(channelName, () => Task.CompletedTask));
+                Assert.Equal(SerialExecutorRegistry.TryEnqueueOutcome.Accepted, registry.TryEnqueue(executorKey, () => Task.CompletedTask));
 
             await Publish("overflow"); // faults the wait as overloaded
             await Assert.ThrowsAsync<AsyncResponseIndeterminateDeliveryException>(() => waiter.ResponseTask.WaitAsync(HangGuard));
@@ -442,7 +442,6 @@ public sealed class RedisChannelCoverageGapTests
             .GetField("_executors", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
             .SetValue(channel, registry);
         var waiter = await channel.CreateResponseWaiter<OperationResult>("corr-retire-throws");
-        Assert.True(await registry.EnqueueAsync("asyncresponse:response:corr-retire-throws", () => Task.CompletedTask));
 
         try
         {

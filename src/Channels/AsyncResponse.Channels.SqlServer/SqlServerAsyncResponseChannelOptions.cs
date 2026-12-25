@@ -60,7 +60,8 @@ public sealed class SqlServerAsyncResponseChannelOptions : DurableAsyncResponseC
     /// before it hands the response to the wait's recovery callback instead. A response that no
     /// callback of the wait takes is stored for the waiter until <see cref="MessageRetention"/> ends.
     /// If the database goes away meanwhile, the waiter gets this time again once it is back, so the
-    /// publisher then waits up to three times as long. Default: 5 seconds.
+    /// publisher then waits up to three times as long. A waiter in the publisher's own process that has
+    /// older responses to get first has this time from when they have been read. Default: 5 seconds.
     /// </summary>
     public TimeSpan DeliveryConfirmationTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -84,9 +85,9 @@ public sealed class SqlServerAsyncResponseChannelOptions : DurableAsyncResponseC
     public TimeSpan IdlePollInterval { get; set; } = TimeSpan.FromSeconds(2);
 
     /// <summary>
-    /// Minimum interval between full safety-net sweeps. A full sweep queries the store once per
-    /// subscribed correlation id, so its idle cost is W queries per poll tick with W in-flight
-    /// waiters. CAUTION on this provider: SQL Server has no push wake, so the poll sweep IS
+    /// Minimum interval between full safety-net sweeps. A full sweep asks the store for every in-flight
+    /// waiter: with one query per waiter up to eight of them, and one per 1,000 from there on, plus one for
+    /// each waiter that has something new. CAUTION on this provider: SQL Server has no push wake, so the poll sweep IS
     /// cross-process delivery — raising this raises delivery latency for every response published
     /// from another process, not just lost-wake recovery. Leave null (the default: sweep on every
     /// poll tick) unless idle database load from many concurrent waiters outweighs that latency.

@@ -18,8 +18,9 @@ public sealed class PostgreSqlAsyncResponseTransportOptions
     /// <summary>
     /// Sends a <c>NOTIFY</c> with every publish, so that an idle subscriber takes the job at once. PostgreSQL
     /// commits transactions with a <c>NOTIFY</c> one after the other, across all databases of the server, and
-    /// each holds up the next until its commit is on disk. Turn it off where that limits how much can be
-    /// published: subscribers then find a job at their next poll
+    /// each holds up the next until its commit is on disk. So a publish sends it in a transaction of its own; one
+    /// inside the caller's <c>TransactionScope</c> makes it a part of the caller's. Turn it off where that limits
+    /// how much can be published: subscribers then find a job at their next poll
     /// (<see cref="PostgreSqlSubscriberOptions.EmptyPollDelay"/>). Default: <c>true</c>.
     /// </summary>
     public bool NotifyOnPublish { get; set; } = true;
@@ -65,6 +66,9 @@ public sealed class PostgreSqlAsyncResponseTransportOptions
     /// <summary>
     /// Named reply targets exposed to Core through <see cref="IAsyncResponseReplyTargetProvider"/>.
     /// When empty, <see cref="ResponseQueue"/> becomes the default target.
+    /// The transport's own response subscriber reads that one only. What is sent to any other target is for a consumer
+    /// of your own, which has to pass it to <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/>; the start warns
+    /// about such a target.
     /// </summary>
     public Dictionary<string, PostgreSqlReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 
@@ -239,15 +243,17 @@ public sealed class PostgreSqlSubscriberOptions
     public int MaxConcurrency { get; set; } = 1;
 
     /// <summary>
-    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the
-    /// lease of their run) without keeping the worker subscriber from its next job, in
-    /// <see cref="PostgreSqlAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every wait holds up the
-    /// queue. Default: <c>256</c>. The response subscriber does not use it.
+    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the lease
+    /// of their run) without keeping the worker subscriber from its next job, in
+    /// <see cref="PostgreSqlAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every wait holds up
+    /// the queue. Default: <c>256</c>. On the response subscriber it counts recovery callbacks that wait for
+    /// another response.
     /// <para>
-    /// A waiting flow keeps its row claimed, because that is what wakes the run up again when the process
-    /// dies. That costs one renewal of the lease every third of
-    /// <see cref="PostgreSqlAsyncResponseTransportOptions.LockTimeout"/>. Past the limit the next waiting flow holds
-    /// up the jobs behind it, and a warning says so.
+    /// A waiting flow keeps its row claimed, because that is what wakes the run up again when the process dies.
+    /// That costs one renewal of the lease every third of
+    /// <see cref="PostgreSqlAsyncResponseTransportOptions.LockTimeout"/>. Past the limit the jobs behind still run,
+    /// but only one at a time while waiting flows keep every other place, and each further one that waits holds
+    /// them up for a second. A warning says so.
     /// </para>
     /// </summary>
     public int MaxWaitingJobs { get; set; } = 256;

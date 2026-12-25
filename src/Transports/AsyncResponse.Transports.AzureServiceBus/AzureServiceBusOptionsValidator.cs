@@ -87,9 +87,9 @@ internal static class AzureServiceBusOptionsValidator
         switch (subscriberOptions.AckMode)
         {
             case AzureServiceBusAckMode.AckAfterHandlerCompletes:
-                // ShutdownTimeout is spent at shutdown even without a background drain: settling
-                // what is in hand, joining the lock renewals and handing back what never started
-                // share one; abandoning the messages that wait for their retry and then the
+                // ShutdownTimeout is spent at shutdown even without a background drain: the receive that
+                // is under way, settling what is in hand, joining the lock renewals and handing back what
+                // never started share one; abandoning the messages that wait for their retry and then the
                 // receiver close share another. They run SEQUENTIALLY on the stop path, so with
                 // renewal on the budget must fit two; with renewal off all of them share one. A stop
                 // that overruns the host's budget is ended in the middle: messages that were handled
@@ -132,9 +132,9 @@ internal static class AzureServiceBusOptionsValidator
                 AsyncResponseChannelOptions.EnsureTimerBacked(subscriberOptions.BackgroundDrainTimeout, optionPath, nameof(AzureServiceBusSubscriberOptions.BackgroundDrainTimeout));
 
                 // Service Bus spends the background drain plus one ShutdownTimeout at shutdown —
-                // shared by a Complete still in flight, the hand-back of a batch's unstarted messages
-                // and the receiver close after it (there is no renewal task in early ACK); both must
-                // fit the host budget.
+                // shared by the receive that is under way, a Complete still in flight, the hand-back of a
+                // batch's unstarted messages and the receiver close after it (there is no renewal task in
+                // early ACK); both must fit the host budget.
                 // The worker and response subscribers are two hosted services that the host stops
                 // ONE AFTER THE OTHER inside one budget, so with both roles in early ACK both stop
                 // paths are summed (Kafka/RabbitMQ parity). Each validated alone, the second

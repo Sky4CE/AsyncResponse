@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\DurableFlowStoreShared.cs" Link="DurableFlowStoreShared.cs" />
+    <Compile Include="..\Shared\ServerOutages.cs" Link="ServerOutages.cs" />
   </ItemGroup>
 
   <ItemGroup>

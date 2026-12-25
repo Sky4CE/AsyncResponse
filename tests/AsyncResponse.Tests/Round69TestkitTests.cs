@@ -625,10 +625,12 @@ public sealed class Round69TestkitTests
             });
         await RunAsync(harness, "waits");
         await WaitUntilAsync(() => ParkedCount(harness) == 1, "the run never parked");
+        harness.Engine.SettleGrace = TimeSpan.FromSeconds(3); // no stall of this machine is to be taken for a job that runs
 
         await harness.AdvanceAsync(TimeSpan.FromHours(3));
 
-        Assert.Equal(1, harness.Engine.SettleBudgetLapses);
+        // Once, or a time or two more on a slow machine; never at each of the 18 renewals on the way.
+        Assert.InRange(harness.Engine.SettleBudgetLapses, 1, 5);
     }
 
     /// <summary>

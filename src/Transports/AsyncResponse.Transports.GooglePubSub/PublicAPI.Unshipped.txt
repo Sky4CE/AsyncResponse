@@ -67,6 +67,8 @@ AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions.MaxTotalAckE
 AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions.MaxTotalAckExtension.set -> void
 AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions.OnBackgroundFailure.get -> System.Func<AsyncResponse.Transports.GooglePubSub.GooglePubSubBackgroundFailureContext!, System.Threading.Tasks.ValueTask>?
 AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions.OnBackgroundFailure.set -> void
+AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions.RedeliveryDelay.get -> System.TimeSpan
+AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions.RedeliveryDelay.set -> void
 AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions.UseAckAfterEnqueue(int backgroundWorkerCount, int backgroundQueueCapacity, System.TimeSpan? backgroundDrainTimeout = null) -> AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions!
 AsyncResponse.Transports.GooglePubSub.GooglePubSubWorkerTransport
 AsyncResponse.Transports.GooglePubSub.GooglePubSubWorkerTransport.DisposeAsync() -> System.Threading.Tasks.ValueTask

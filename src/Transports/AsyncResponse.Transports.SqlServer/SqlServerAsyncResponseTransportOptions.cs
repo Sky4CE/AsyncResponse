@@ -8,7 +8,10 @@ public sealed class SqlServerAsyncResponseTransportOptions
 
     /// <summary>
     /// SQL Server connection string used for every queue-table operation. Required. The database it
-    /// targets must already exist; the transport creates only its schema, table, and indexes.
+    /// targets must already exist; the transport creates only its schema, table, and indexes. It opens the string with
+    /// connection pools of its own, unless that sets <c>Pool Blocking Period</c> to <c>AlwaysBlock</c> or
+    /// <c>NeverBlock</c>: a login that the server refuses is tried ever more rarely, and a server that is back after an
+    /// outage is found at once. A publish inside the caller's <c>TransactionScope</c> uses the string as it is.
     /// </summary>
     public string? ConnectionString { get; set; }
 
@@ -59,6 +62,9 @@ public sealed class SqlServerAsyncResponseTransportOptions
     /// <summary>
     /// Named reply targets exposed to Core through <see cref="IAsyncResponseReplyTargetProvider"/>.
     /// When empty, <see cref="ResponseQueue"/> becomes the default target.
+    /// The transport's own response subscriber reads that one only. What is sent to any other target is for a consumer
+    /// of your own, which has to pass it to <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/>; the start warns
+    /// about such a target.
     /// </summary>
     public Dictionary<string, SqlServerReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 
@@ -231,15 +237,17 @@ public sealed class SqlServerSubscriberOptions
     public int MaxConcurrency { get; set; } = 1;
 
     /// <summary>
-    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the
-    /// lease of their run) without keeping the worker subscriber from its next job, in
-    /// <see cref="SqlServerAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every wait holds up the
-    /// queue. Default: <c>256</c>. The response subscriber does not use it.
+    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the lease
+    /// of their run) without keeping the worker subscriber from its next job, in
+    /// <see cref="SqlServerAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every wait holds up
+    /// the queue. Default: <c>256</c>. On the response subscriber it counts recovery callbacks that wait for
+    /// another response.
     /// <para>
-    /// A waiting flow keeps its row claimed, because that is what wakes the run up again when the process
-    /// dies. That costs one renewal of the lease every third of
-    /// <see cref="SqlServerAsyncResponseTransportOptions.LockTimeout"/>. Past the limit the next waiting flow holds
-    /// up the jobs behind it, and a warning says so.
+    /// A waiting flow keeps its row claimed, because that is what wakes the run up again when the process dies.
+    /// That costs one renewal of the lease every third of
+    /// <see cref="SqlServerAsyncResponseTransportOptions.LockTimeout"/>. Past the limit the jobs behind still run,
+    /// but only one at a time while waiting flows keep every other place, and each further one that waits holds
+    /// them up for a second. A warning says so.
     /// </para>
     /// </summary>
     public int MaxWaitingJobs { get; set; } = 256;

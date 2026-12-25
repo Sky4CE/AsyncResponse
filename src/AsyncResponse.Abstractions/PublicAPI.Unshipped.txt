@@ -223,6 +223,7 @@ AsyncResponse.IDurableFlows
 AsyncResponse.IDurableFlows.GetStateAsync(string! flowId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<AsyncResponse.FlowState?>!
 AsyncResponse.IDurableFlows.ResumeAsync(string! flowId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 AsyncResponse.IDurableFlows.StartAsync<TFlow, TInput>(TInput input, string? flowId = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<string!>!
+AsyncResponse.IDurableFlows.SuspendAsync(string! flowId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<bool>!
 AsyncResponse.IFlowStateStore
 AsyncResponse.IFlowStateStore.LoadAsync(string! flowId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<AsyncResponse.FlowState?>!
 AsyncResponse.IFlowStateStore.ReleaseLeaseAsync(string! flowId, string! leaseId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
@@ -338,6 +339,10 @@ AsyncResponse.WorkerJobEnvelope.ReplyTarget.get -> AsyncResponse.AsyncResponseRe
 AsyncResponse.WorkerJobEnvelope.ReplyTarget.set -> void
 AsyncResponse.WorkerJobEnvelope.SchemaVersion.get -> int
 AsyncResponse.WorkerJobEnvelope.SchemaVersion.set -> void
+AsyncResponse.WorkerJobEnvelope.TraceParent.get -> string?
+AsyncResponse.WorkerJobEnvelope.TraceParent.set -> void
+AsyncResponse.WorkerJobEnvelope.TraceState.get -> string?
+AsyncResponse.WorkerJobEnvelope.TraceState.set -> void
 AsyncResponse.WorkerJobEnvelope.WorkerJobEnvelope() -> void
 AsyncResponse.WorkerJobEnvelopeSchema
 const AsyncResponse.FlowStateSchema.Current = 1 -> int

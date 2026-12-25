@@ -226,7 +226,7 @@ public class FlowTestHarnessShowcaseTests
         // The failed attempt marks the step faulted; the transport's redelivery (backoff on the
         // virtual clock) restarts the idempotent step FRESH — a second trigger, a new correlation
         // id — and parks awaiting it, so wait for the trigger, not for an idle worker.
-        await harness.AdvanceAsync(TimeSpan.FromSeconds(2));
+        await harness.AdvanceAsync(TimeSpan.FromSeconds(5));
         var guard = TimeProvider.System.GetUtcNow() + TimeSpan.FromSeconds(10);
         while (client.Calls.Count(c => c == "migrate:9") < 2)
         {
@@ -674,7 +674,7 @@ public class FlowTestHarnessShowcaseTests
         var reply = run.ReplyAsync(new OperationResult { Status = OperationStatus.Completed });
         Assert.False(reply.IsCompleted, "the reply went to the faulted attempt's correlation id");
 
-        await harness.AdvanceAsync(TimeSpan.FromSeconds(1));
+        await harness.AdvanceAsync(TimeSpan.FromSeconds(5));
         await reply;
 
         Assert.Equal(FlowRunStatus.Succeeded, await run.WaitForFinishedAsync());

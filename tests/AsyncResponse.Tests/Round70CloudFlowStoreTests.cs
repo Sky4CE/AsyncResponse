@@ -361,7 +361,7 @@ public sealed class Round70CloudFlowStoreTests
     {
         using var dynamo = new ScriptedTable(autoCreateTable: false, status) { TimeToLive = TimeToLiveStatus.ENABLED };
 
-        await Assert.ThrowsAsync<TimeoutException>(() => dynamo.Store.LoadAsync(FlowId).WaitAsync(HangGuard));
+        await Assert.ThrowsAsync<TimeoutException>(() => dynamo.Store.LoadAsync(FlowId).EndsAsync());
 
         Assert.Equal(TimeSpan.FromSeconds(30), dynamo.Clock.Elapsed);
     }

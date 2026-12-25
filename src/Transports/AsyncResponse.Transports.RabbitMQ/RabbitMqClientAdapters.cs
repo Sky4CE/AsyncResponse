@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 
@@ -323,6 +324,19 @@ internal interface IRabbitMqChannel : IAsyncDisposable
     /// task has completed (<see cref="RabbitMqDeliveryPump"/>).
     /// </summary>
     Task<RabbitMqConsumer> BasicConsumeAsync(string queue, Func<RabbitMqDelivery, Task> handler, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Has the broker send the consumer of this channel up to <paramref name="prefetchCount"/> deliveries more, beside those
+    /// it holds: these stay its own to settle, and count no more. Returns <c>false</c> when there is no consumer to do that
+    /// for. When it fails the consumer is over (<see cref="RabbitMqConsumer.Terminated"/>).
+    /// </summary>
+    /// <param name="prefetchCount">How many deliveries the new window holds.</param>
+    /// <param name="cancellationToken">Ends the attempt.</param>
+    Task<bool> RenewWindowAsync(ushort prefetchCount, CancellationToken cancellationToken = default) => Task.FromResult(false);
+
+    /// <summary>
+    /// Cancels the consumer that <see cref="BasicConsumeAsync"/> has returned under <paramref name="consumerTag"/>.
+    /// </summary>
     Task BasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default);
     ValueTask BasicAckAsync(ulong deliveryTag, CancellationToken cancellationToken = default);
     ValueTask BasicNackAsync(ulong deliveryTag, bool requeue, CancellationToken cancellationToken = default);
@@ -338,6 +352,28 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerCon
 {
     /// <summary>This process asked for the consumer cancel, so the end of the consumer revokes nothing.</summary>
     private volatile bool _cancelRequested;
+
+    /// <summary>
+    /// The consumer of this channel. Once it is there, it is read and replaced only by who holds <see cref="_registering"/>.
+    /// </summary>
+    private volatile Registration? _registration;
+
+    /// <summary>
+    /// Held while the consumer is registered anew or cancelled, so that a cancel meets the registration that is there.
+    /// </summary>
+    private readonly SemaphoreSlim _registering = new(1, 1);
+
+    /// <param name="Queue">What it consumes.</param>
+    /// <param name="Tag">What the broker calls it now.</param>
+    /// <param name="Consumer">The client's consumer. It keeps its deliveries, whatever tag they came under.</param>
+    /// <param name="Pump">Hands them on.</param>
+    /// <param name="Terminated">Completes when nothing will be delivered any more.</param>
+    private sealed record Registration(string Queue, string Tag, AsyncEventingBasicConsumer Consumer, RabbitMqDeliveryPump Pump, TaskCompletionSource<string> Terminated);
+
+    /// <summary>
+    /// The tags of registrations that <see cref="RenewWindowAsync"/> has ended. Their end says nothing about the consumer.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, bool> _replacedTags = new(StringComparer.Ordinal);
 
     public bool IsOpen => inner.IsOpen;
 
@@ -393,8 +429,11 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerCon
         // (cancel-ok also raises UnregisteredAsync; the subscriber filters that out with its stopping
         // token) but revokes nothing: the running handler's delivery is still this consumer's to settle.
         var terminated = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        consumer.UnregisteredAsync += (_, _) =>
+        consumer.UnregisteredAsync += (_, args) =>
         {
+            if (args.ConsumerTags is [var tag] && _replacedTags.TryRemove(tag, out bool _))
+                return Task.CompletedTask;
+
             if (_cancelRequested)
             {
                 pump.Complete();
@@ -442,15 +481,8 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerCon
 
         try
         {
-            var consumerTag = await inner.BasicConsumeAsync(
-                queue,
-                autoAck: false,
-                consumerTag: string.Empty,
-                noLocal: false,
-                exclusive: false,
-                arguments: null,
-                consumer,
-                cancellationToken).ConfigureAwait(false);
+            var consumerTag = await RegisterAsync(queue, consumer, cancellationToken).ConfigureAwait(false);
+            _registration = new Registration(queue, consumerTag, consumer, pump, terminated);
             return new RabbitMqConsumer(consumerTag, terminated.Task) { HandlersDone = pump.Completion };
         }
         catch
@@ -458,6 +490,60 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerCon
             // No consumer, so nothing else ends the pump.
             pump.Revoke();
             throw;
+        }
+    }
+
+    private Task<string> RegisterAsync(string queue, AsyncEventingBasicConsumer consumer, CancellationToken cancellationToken)
+        => inner.BasicConsumeAsync(
+            queue,
+            autoAck: false,
+            consumerTag: string.Empty,
+            noLocal: false,
+            exclusive: false,
+            arguments: null,
+            consumer,
+            cancellationToken);
+
+    /// <summary>
+    /// A prefetch count holds for one registration, and cannot be raised for it. So the consumer is registered once more,
+    /// and its old registration is cancelled. That one keeps what it was sent: a cancel takes nothing back, and all of it
+    /// can still be settled on this channel.
+    /// </summary>
+    public async Task<bool> RenewWindowAsync(ushort prefetchCount, CancellationToken cancellationToken = default)
+    {
+        await _registering.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_cancelRequested
+                || !inner.IsOpen
+                || _registration is not { Terminated.Task.IsCompleted: false, Pump.HoldsOnlyCopies: false } old)
+            {
+                return false;
+            }
+
+            try
+            {
+                // It holds for every registration that follows, and for none that is there. The new one first: a queue declared
+                // elsewhere as auto-delete goes with its last consumer.
+                await BasicQosAsync(prefetchCount, cancellationToken).ConfigureAwait(false);
+                var tag = await RegisterAsync(old.Queue, old.Consumer, cancellationToken).ConfigureAwait(false);
+                _replacedTags[old.Tag] = true;
+                old.Pump.Window = new RabbitMqWindow(tag, prefetchCount);
+                _registration = old with { Tag = tag };
+                await inner.BasicCancelAsync(old.Tag, cancellationToken: cancellationToken).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // A registration that the broker makes after the client has stopped waiting for it belongs to nobody, and
+                // what it is sent would be held for ever. Only a new channel is sure to have none.
+                old.Terminated.TrySetResult($"its prefetch window could not be renewed ({ex.GetType().Name}: {ex.Message})");
+                throw;
+            }
+        }
+        finally
+        {
+            _registering.Release();
         }
     }
 
@@ -471,10 +557,18 @@ internal sealed class RabbitMqChannelAdapter(IChannel inner, TimeSpan? brokerCon
         => brokerConsumerTimeout is { } timeout && held >= 0.9 * timeout;
 
     /// <summary>Runs the BasicCancelAsync operation.</summary>
-    public Task BasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default)
+    public async Task BasicCancelAsync(string consumerTag, CancellationToken cancellationToken = default)
     {
         _cancelRequested = true;
-        return inner.BasicCancelAsync(consumerTag, cancellationToken: cancellationToken);
+        await _registering.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await inner.BasicCancelAsync(_registration?.Tag ?? consumerTag, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _registering.Release();
+        }
     }
 
     /// <summary>Runs the BasicAckAsync operation.</summary>
@@ -564,13 +658,32 @@ internal sealed record RabbitMqDelivery(
     public (string Json, string? CorrelationId)? Response { get; set; }
 
     /// <summary>
+    /// The line about its failure is an Error. Without one the line about the end of the job has to be: an alert goes by the level.
+    /// </summary>
+    public bool HasErrorLine { get; set; }
+
+    /// <summary>
     /// Set while only an alarm keeps the delivery from the park queue: the failure it is parked for. When its turn
     /// comes again it is parked and not run.
     /// </summary>
     public Exception? ToBeParkedFor { get; set; }
 
-    /// <summary>The copy that went out before the broker blocked the connection, if one did. It is not confirmed yet.</summary>
+    /// <summary>
+    /// The copy for the park queue that went out before the broker blocked the connection, if one did. It is not confirmed yet.
+    /// </summary>
     public Task? SentCopy { get; set; }
+
+    /// <summary>
+    /// Set while only an alarm keeps a failed delivery from going back as a copy: what it has failed with, and how many attempts are
+    /// behind it then. When its turn comes again it goes back and is not run.
+    /// </summary>
+    public (Exception Failure, long Attempts)? ToGoBackAfter { get; set; }
+
+    /// <summary>
+    /// The same as <see cref="SentCopy"/> of the copy that is to take its place in the queue. The broker takes it when the alarm is
+    /// over, and with a second one the message would be in the queue twice.
+    /// </summary>
+    public Task? SentReplacement { get; set; }
 
     /// <summary>
     /// Its queue has been deleted under the consumer, so the broker has no copy left to deliver again: dropped

@@ -39,7 +39,9 @@ public static class RedisAsyncResponseServiceCollectionExtensions
         // Durable recovery store; also the watchdog's recovery-state scanner.
         services.TryAddSingleton<RedisRecoveryStateStore>();
         services.Replace(ServiceDescriptor.Singleton<IRecoveryStateStore>(provider => provider.GetRequiredService<RedisRecoveryStateStore>()));
-        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider => provider.GetRequiredService<RedisRecoveryStateStore>()));
+        // The watchdog scans the store that the channel writes to, which an application may replace (see WithInMemoryChannel).
+        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider =>
+            provider.GetRequiredService<IRecoveryStateStore>() as IRecoveryStateScanner ?? AsyncResponseWatchdog.NonScanningRecoveryStateScanner.Instance));
 
         // Redis pub/sub response channel: publisher + subscriber + the watchdog's liveness probe,
         // all one shared instance.

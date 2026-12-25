@@ -177,7 +177,8 @@ public class GooglePubSubSubscriberTests
             Options.Create(new GooglePubSubAsyncResponseOptions
             {
                 ProjectId = "project-a",
-                WorkerSubscriptionId = "workers"
+                WorkerSubscriptionId = "workers",
+                WorkerSubscriber = { RedeliveryDelay = TimeSpan.Zero }
             }),
             ingress.Object,
             NullLogger<GooglePubSubWorkerSubscriber>.Instance,

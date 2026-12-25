@@ -77,6 +77,9 @@ public sealed class MongoDbAsyncResponseTransportOptions
     /// <summary>
     /// Named reply targets exposed to Core through <see cref="IAsyncResponseReplyTargetProvider"/>.
     /// When empty, <see cref="ResponseQueue"/> becomes the default target.
+    /// The transport's own response subscriber reads that one only. What is sent to any other target is for a consumer
+    /// of your own, which has to pass it to <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/>; the start warns
+    /// about such a target.
     /// </summary>
     public Dictionary<string, MongoDbReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 
@@ -249,15 +252,17 @@ public sealed class MongoDbSubscriberOptions
     public int MaxConcurrency { get; set; } = 1;
 
     /// <summary>
-    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the
-    /// lease of their run) without keeping the worker subscriber from its next job, in
+    /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the lease
+    /// of their run) without keeping the worker subscriber from its next job, in
     /// <see cref="MongoDbAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every wait holds up the
-    /// queue. Default: <c>256</c>. The response subscriber does not use it.
+    /// queue. Default: <c>256</c>. On the response subscriber it counts recovery callbacks that wait for
+    /// another response.
     /// <para>
     /// A waiting flow keeps its document claimed, because that is what wakes the run up again when the process
     /// dies. That costs one renewal of the lease every third of
-    /// <see cref="MongoDbAsyncResponseTransportOptions.LockTimeout"/>. Past the limit the next waiting flow holds
-    /// up the jobs behind it, and a warning says so.
+    /// <see cref="MongoDbAsyncResponseTransportOptions.LockTimeout"/>. Past the limit the jobs behind still run, but
+    /// only one at a time while waiting flows keep every other place, and each further one that waits holds them up
+    /// for a second. A warning says so.
     /// </para>
     /// </summary>
     public int MaxWaitingJobs { get; set; } = 256;

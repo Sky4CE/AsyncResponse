@@ -110,11 +110,16 @@ public sealed class SqsSubscriberOptions
     /// fails, or gets no answer within one interval, is logged and repeated after about a second, a little
     /// later each time, while processing continues; should the visibility lapse all the same, the message
     /// simply redelivers, preserving at-least-once semantics.
-    /// <c>null</c> (the default) disables renewal: it is off by default because extending visibility
-    /// silently changes redrive timing operators tune on the queue, and on FIFO queues an extended
+    /// <c>null</c> (the default) disables renewal on the worker subscriber: it is off by default because extending
+    /// visibility silently changes redrive timing operators tune on the queue, and on FIFO queues an extended
     /// message keeps its whole message group blocked if the consumer wedges, delaying failover. Set it
     /// where durable flows wait for answers (<see cref="MaxWaitingJobs"/>).
     /// Ignored in <see cref="SqsAckMode.AckAfterEnqueue"/> (messages are already deleted).
+    /// <para>
+    /// On <see cref="SqsAsyncResponseOptions.ResponseSubscriber"/> a response is renewed in any case, because its recovery callback
+    /// may wait for another one: with <c>null</c> after a quarter of <see cref="VisibilityTimeout"/> each time, or, where that is
+    /// not set either, every 15 seconds for a minute.
+    /// </para>
     /// </summary>
     public TimeSpan? VisibilityRenewalInterval { get; set; }
 
@@ -123,7 +128,9 @@ public sealed class SqsSubscriberOptions
     /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/>. At least <c>1</c>. Default: <c>1</c>, and
     /// <c>16</c> on <see cref="SqsAsyncResponseOptions.ResponseSubscriber"/>.
     /// <para>
-    /// On the worker subscriber: raise it only when jobs may run beside each other in one process. A
+    /// On the worker subscriber: raise it only when jobs may run beside each other in one process. One receive
+    /// then asks for as many jobs as there are free places
+    /// (<see cref="SqsAsyncResponseOptions.MaxMessagesPerReceive"/>). A
     /// durable flow that only waits does not count (<see cref="MaxWaitingJobs"/>). On the response
     /// subscriber: each response waits until its waiter has confirmed it, so this bounds how many
     /// responses per second one replica delivers to waiters elsewhere. Within one replica, responses
@@ -137,12 +144,14 @@ public sealed class SqsSubscriberOptions
     /// How many durable flows may wait in process at once (for the answer to a step, for a timer, for the
     /// lease of their run) without keeping the worker subscriber from its next job, in
     /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/>. At least <c>0</c>, with which every wait holds up
-    /// the queue. Default: <c>256</c>. The response subscriber does not use it.
+    /// the queue. Default: <c>256</c>. On the response subscriber it counts recovery callbacks that wait for
+    /// another response.
     /// <para>
     /// A waiting flow keeps its message, because that is what wakes the run up again when the process
     /// dies. Set <see cref="VisibilityTimeout"/> and <see cref="VisibilityRenewalInterval"/> with it, so
     /// that the message stays invisible for as long as the flow waits (at most the 12 hours SQS allows).
-    /// Past the limit the next waiting flow holds up the jobs behind it, and a warning says so.
+    /// Past the limit the jobs behind still run, but only one at a time while waiting flows keep every other
+    /// place, and each further one that waits holds them up for a second. A warning says so.
     /// </para>
     /// <para>
     /// On a FIFO queue a waiting flow blocks its message group, whatever this says, and without

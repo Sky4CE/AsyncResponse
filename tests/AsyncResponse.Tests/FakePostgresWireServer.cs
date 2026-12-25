@@ -31,6 +31,7 @@ internal sealed class FakePostgresWireServer : IAsyncDisposable
     private readonly ConcurrentDictionary<int, TaskCompletionSource> _terminated = new();
     private readonly ConcurrentDictionary<int, TaskCompletionSource> _dropped = new();
     private readonly ConcurrentQueue<(int Connection, string Sql)> _statements = new();
+    private readonly ConcurrentDictionary<int, Peer> _peers = new();
     private readonly List<Task> _served = [];
     private readonly Task _acceptLoop;
     private int _sessions;
@@ -113,7 +114,9 @@ internal sealed class FakePostgresWireServer : IAsyncDisposable
             }
 
             var session = Interlocked.Increment(ref _sessions);
-            await stream.WriteAsync(StartupResponse(session), token).ConfigureAwait(false);
+            var peer = new Peer(client);
+            await peer.WriteAsync(StartupResponse(session), token).ConfigureAwait(false);
+            _peers[session] = peer;
 
             var pending = new List<char>();
             string? sql = null;
@@ -147,7 +150,13 @@ internal sealed class FakePostgresWireServer : IAsyncDisposable
                         var reply = await Respond(session, statement).WaitAsync(token).ConfigureAwait(false);
                         if (reply.Kind == ReplyKind.Close)
                             return;
-                        await stream.WriteAsync(Answer(pending, reply, session), token).ConfigureAwait(false);
+                        if (reply.Kind == ReplyKind.Complete && statement.StartsWith("LISTEN ", StringComparison.Ordinal))
+                            peer.Listens = true;
+                        if (reply.Kind == ReplyKind.Complete && statement.StartsWith("UNLISTEN ", StringComparison.Ordinal))
+                            peer.Listens = false;
+                        await peer.WriteAsync(Answer(pending, peer.Listens || reply.ToSenderOnly ? reply : reply with { Notification = null }, session), token).ConfigureAwait(false);
+                        if (reply is { Notification: { } notification, ToSenderOnly: false })
+                            await NotifyOthersAsync(peer, session, notification, reply.CloseAfter, token).ConfigureAwait(false);
                         if (reply.CloseAfter)
                             return;
                         pending.Clear();
@@ -167,6 +176,56 @@ internal sealed class FakePostgresWireServer : IAsyncDisposable
         }
         catch (SocketException)
         {
+        }
+        catch (ObjectDisposedException)
+        {
+            // Closed by the session whose notification was the last thing it was to get.
+        }
+    }
+
+    /// <summary>
+    /// Sends <paramref name="notification"/> to the other sessions that listen, as PostgreSQL does when the transaction of a
+    /// <c>NOTIFY</c> has committed, and then drops them if <paramref name="closeAfter"/> says so.
+    /// </summary>
+    private async Task NotifyOthersAsync(Peer sender, int session, (string Channel, string Payload) notification, bool closeAfter, CancellationToken token)
+    {
+        foreach (var other in _peers.Values.Where(other => other != sender && other.Listens))
+        {
+            try
+            {
+                await other.WriteAsync(NotificationResponse(session, notification), token).ConfigureAwait(false);
+                if (closeAfter)
+                    other.Client.Close();
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+            {
+                // It has gone meanwhile.
+            }
+        }
+    }
+
+    /// <summary>One open session, to which other sessions may write as well.</summary>
+    private sealed class Peer(TcpClient client)
+    {
+        private readonly SemaphoreSlim _writing = new(1, 1);
+        private readonly NetworkStream _stream = client.GetStream();
+
+        public TcpClient Client => client;
+
+        /// <summary>Whether it has a <c>LISTEN</c> that was not taken back.</summary>
+        public volatile bool Listens;
+
+        public async Task WriteAsync(byte[] message, CancellationToken token)
+        {
+            await _writing.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                await _stream.WriteAsync(message, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writing.Release();
+            }
         }
     }
 
@@ -219,17 +278,22 @@ internal sealed class FakePostgresWireServer : IAsyncDisposable
             // NotificationResponse, ahead of ReadyForQuery — where PostgreSQL delivers a
             // session's own NOTIFY back to it at commit.
             if (reply.Notification is { } notification)
-            {
-                var processId = new byte[4];
-                BinaryPrimitives.WriteInt32BigEndian(processId, session);
-                Write(buffer, 'A', [.. processId, .. CString(notification.Channel), .. CString(notification.Payload)]);
-            }
+                buffer.Write(NotificationResponse(session, notification));
         }
 
         Write(buffer, 'Z', "I"u8.ToArray());
         return buffer.ToArray();
 
         static byte[] Field(char code, string value) => [(byte)code, .. CString(value)];
+    }
+
+    private static byte[] NotificationResponse(int sender, (string Channel, string Payload) notification)
+    {
+        var processId = new byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(processId, sender);
+        var message = new MemoryStream();
+        Write(message, 'A', [.. processId, .. CString(notification.Channel), .. CString(notification.Payload)]);
+        return message.ToArray();
     }
 
     private static byte[] CString(string value) => [.. Encoding.UTF8.GetBytes(value), 0];
@@ -272,17 +336,25 @@ internal sealed class FakePostgresWireServer : IAsyncDisposable
     /// <summary>How the server answers one statement batch.</summary>
     public readonly record struct Reply(ReplyKind Kind, string Text, bool CloseAfter = false)
     {
-        /// <summary>A notification delivered to the session with this reply (a successful one only).</summary>
+        /// <summary>
+        /// A notification sent with this reply (a successful one only): to every session that listens, or to the one that
+        /// sent the statement alone (<see cref="ToSenderOnly"/>). With <c>CloseAfter</c> the sessions that got it are dropped.
+        /// </summary>
         public (string Channel, string Payload)? Notification { get; init; }
+
+        /// <summary>
+        /// What a transaction-mode pooler makes of it: the notification comes on the server connection that has the
+        /// <c>LISTEN</c>, which is linked to whoever has sent the statement.
+        /// </summary>
+        public bool ToSenderOnly { get; init; }
 
         /// <summary>Success, tagged with the statement's first word (<c>LISTEN</c>, <c>UNLISTEN</c>, ...).</summary>
         public static Reply Complete(string sql, bool closeAfter = false)
             => new(ReplyKind.Complete, sql.Split(' ', ';')[0].Trim(), closeAfter);
 
         /// <summary>
-        /// Success, and a <c>NOTIFY "channel", 'payload'</c> statement's notification delivered back
-        /// to the session that sent it — what PostgreSQL does for a session listening on that
-        /// channel. Any other statement is just completed.
+        /// Success, and a <c>NOTIFY "channel", 'payload'</c> statement's notification delivered to
+        /// the sessions that listen, the sender among them. Any other statement is just completed.
         /// </summary>
         public static Reply CompleteEchoingNotify(string sql, bool closeAfter = false)
         {

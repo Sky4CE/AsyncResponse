@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -76,7 +77,7 @@ public sealed class EFCoreDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     /// (unlimited — relational text/blob columns are effectively unbounded), settable as an
     /// operator budget. Set one on MySQL or MariaDB: there the whole statement must fit the
     /// server's <c>max_allowed_packet</c>, with the ledger's quotes and backslashes doubled, and
-    /// this store does not check that. A budget just under half of it always fits.
+    /// this store learns that limit only from a write that fails. A budget just under half of it always fits.
     /// </summary>
     public long? MaxStateBytes { get; set; }
 }
@@ -200,6 +201,12 @@ internal static class FlowIdCollationRules
     internal static bool IsSqlServer(string? providerName)
         => providerName is not null && providerName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Whether a SQL Server column of <paramref name="storeType"/> holds the characters of one code page alone. With a UTF-8 collation it holds all.</summary>
+    internal static bool IsOneByteColumn(string? storeType, string collation)
+        => storeType is not null
+            && (storeType.StartsWith("varchar", StringComparison.OrdinalIgnoreCase) || storeType.StartsWith("char", StringComparison.OrdinalIgnoreCase))
+            && !collation.EndsWith("_UTF8", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>One provider's answer to "which collations compare byte-wise, and what to suggest".</summary>
     internal sealed record CaseFoldingProviderRules(
         string Name,
@@ -277,7 +284,9 @@ public static class EFCoreDurableFlowModelBuilderExtensions
             entity.HasKey(r => r.FlowId);
             // 400 matches the sibling packages' key column and stays inside every mainstream
             // provider's index-key size limit (SQL Server 900 bytes, MySQL 3072 bytes).
-            entity.Property(r => r.FlowId).HasColumnName("flow_id").HasMaxLength(400);
+            // Unicode in so many words: a flow id is any text, and a model-wide convention may keep
+            // strings in one-byte columns (Properties<string>().AreUnicode(false)).
+            entity.Property(r => r.FlowId).HasColumnName("flow_id").HasMaxLength(400).IsUnicode();
             if (!string.IsNullOrWhiteSpace(flowIdCollation))
             {
                 entity.Property(r => r.FlowId).UseCollation(flowIdCollation);
@@ -309,7 +318,7 @@ public static class EFCoreDurableFlowModelBuilderExtensions
 /// application-owned <typeparamref name="TContext"/>. Requires a relational provider
 /// (deletes and updates use <c>ExecuteDeleteAsync</c>/<c>ExecuteUpdateAsync</c>).
 /// </summary>
-public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.NonPublicConstructors | DynamicallyAccessedMemberTypes.PublicProperties)] TContext> : IFlowStateStore, IFlowStateStoreStartupProbe
+public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.NonPublicConstructors | DynamicallyAccessedMemberTypes.PublicProperties)] TContext> : IFlowStateStore, IFlowStateStoreStartupProbe, IFlowStoreFaults
     where TContext : DbContext
 {
     private readonly ILogger<EFCoreFlowStateStore<TContext>>? _logger;
@@ -324,11 +333,10 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     /// <summary>Insert attempts one <see cref="TryCreateAsync"/> makes before it trusts a duplicate-key failure.</summary>
     private const int MaxCreateAttempts = 2;
 
-    // The pool may be the application's own, and until the address has moved a new connection leads to the same server.
-    private readonly Throttle _poolClears = new(TimeSpan.FromSeconds(10));
-    private long _lastPruneTicks;
     private volatile bool _modelChecked;
-    private volatile bool _lacksSkipLocked;
+
+    /// <summary>What was learned of each database, the last prune included.</summary>
+    internal DatabaseMemory Databases { get; } = new();
 
     public EFCoreFlowStateStore(IServiceScopeFactory scopeFactory, IOptions<EFCoreDurableFlowOptions> options, ILogger<EFCoreFlowStateStore<TContext>>? logger = null)
     {
@@ -392,16 +400,72 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "EF Core");
         var revision = state.Revision;
-        return await RunAsync((db, token) => TryCreateCoreAsync(db, flowId, stateJson, revision, ttl, token), cancellationToken).ConfigureAwait(false);
+        return await WriteLedgerAsync(flowId, stateJson, (db, token) => TryCreateCoreAsync(db, flowId, stateJson, revision, ttl, token), cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Runs a write that carries a ledger. When it may have failed because the ledger does not fit into a statement, the
+    /// server is asked for its limit, and a ledger over that is refused by name: the engine offers one again after any
+    /// other failure, for as long as the step has time. MySQL alone has a limit that a ledger can reach.
+    /// </summary>
+    private async Task<bool> WriteLedgerAsync(string flowId, string stateJson, Func<TContext, CancellationToken, Task<bool>> write, CancellationToken cancellationToken)
+    {
+        string? maxStatementSql = null;
+        try
+        {
+            return await RunAsync(
+                (db, token) =>
+                {
+                    maxStatementSql = ServerRules.Of(db.Database.ProviderName)?.MaxStatementSql;
+                    return write(db, token);
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (maxStatementSql is not null && !cancellationToken.IsCancellationRequested && MySqlPacket.MayHaveRefused(ex, MySqlPacket.EscapedBytes(stateJson)))
+        {
+            if (await FindPacketRefusalAsync(flowId, stateJson, maxStatementSql, cancellationToken).ConfigureAwait(false) is { } refusal)
+                throw refusal;
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The refusal of a ledger that is over the server's limit for a statement; <c>null</c> when it fits, or when the server
+    /// cannot be asked. On a context of its own, because the connection the write has failed on is broken.
+    /// </summary>
+    private async Task<FlowStateTooLargeException?> FindPacketRefusalAsync(string flowId, string stateJson, string maxStatementSql, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await RunAsync(
+                async (db, token) =>
+                {
+                    var budget = MySqlPacket.LedgerBudget(Number(await AskServerAsync(db, maxStatementSql, token).ConfigureAwait(false)) ?? 0);
+                    // An open connection spells its options out.
+                    var noBackslashEscapes = db.Database.GetDbConnection().ConnectionString.Contains("No Backslash Escapes=True", StringComparison.OrdinalIgnoreCase);
+                    var size = MySqlPacket.EscapedBytes(stateJson, noBackslashEscapes);
+                    return budget > 0 && size > budget ? MySqlPacket.TooLarge(flowId, size, budget, "Raise it on the server") : null;
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>A server's answer as a number; <c>null</c> when it is none.</summary>
+    private static long? Number(object? answer)
+        => long.TryParse(Convert.ToString(answer, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) ? number : null;
 
     private async Task<bool> TryCreateCoreAsync(TContext db, string flowId, string stateJson, long revision, TimeSpan ttl, CancellationToken cancellationToken)
     {
         if (FlowIdCollationRules.CaseFoldingProvider(db.Database.ProviderName) is { } provider)
             DurableFlowStoreShared.RefuseIgnoredSpace(flowId, provider.Name);
 
-        if (DurableFlowStoreShared.ShouldPrune(ref _lastPruneTicks, _options.PruneInterval))
-            await DurableFlowStoreShared.PruneQuietlyAsync(() => PruneExpiredAsync(db, cancellationToken), _options.PruneBudget, "EF Core", _logger, cancellationToken).ConfigureAwait(false);
+        var database = Databases.Of(db.Database.GetDbConnection());
+        if (DurableFlowStoreShared.ShouldPrune(ref database.LastPruneTicks, _options.PruneInterval))
+            await DurableFlowStoreShared.PruneQuietlyAsync(() => PruneExpiredAsync(db, database, cancellationToken), _options.PruneBudget, "EF Core", _logger, cancellationToken).ConfigureAwait(false);
 
         // Two tries. An insert that collides with a row that is NOT live — one that expired after
         // this attempt's replace judged it live, or one a peer's prune deleted before the check
@@ -425,7 +489,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
             // run.
             var expiresAtUtc = DurableFlowStoreShared.AddSaturating(now, ttl);
             var replaced = RowCount(
-                await Records(db)
+                await WriteAsync(db, token => Records(db)
                     .Where(r => r.FlowId == flowId && r.ExpiresAtUtc <= now)
                     .ExecuteUpdateAsync(setters => setters
                         .SetProperty(r => r.StateJson, stateJson)
@@ -433,23 +497,48 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                         .SetProperty(r => r.UpdatedAtUtc, now)
                         .SetProperty(r => r.Revision, revision)
                         .SetProperty(r => r.LeaseId, (string?)null)
-                        .SetProperty(r => r.LeaseExpiresAtUtc, (DateTime?)null), cancellationToken)
+                        .SetProperty(r => r.LeaseExpiresAtUtc, (DateTime?)null), token), cancellationToken)
                     .ConfigureAwait(false),
                 "create");
             if (replaced > 0)
                 return true;
 
-            db.Add(new DurableFlowStateRecord
+            var record = new DurableFlowStateRecord
             {
                 FlowId = flowId,
                 StateJson = stateJson,
                 ExpiresAtUtc = expiresAtUtc,
                 UpdatedAtUtc = now,
                 Revision = revision
-            });
+            };
+
+            // A flow's starter and its job both create the ledger, so at every start one of them loses. That is a "no"
+            // like any other, but EF Core logs an INSERT that fails as an error, twice, with the exception. A look
+            // beforehand does not help two that come at the same moment. So the INSERT is one that does not fail where
+            // the store knows the server's; for any other server the look has to do, and those two log the errors.
+            var inserted = await InsertUnlessThereAsync(db, record, cancellationToken).ConfigureAwait(false);
+            if (inserted is true)
+                return true;
+
+            // Where a write that comes to no row says nothing of the server, the server is asked as well.
+            if (await LiveRowExistsAsync(db, flowId, cancellationToken).ConfigureAwait(false))
+                return await HasChangedAsync(db, affected: 0, "create", flowId, cancellationToken).ConfigureAwait(false);
+
+            if (inserted is false && attempt < MaxCreateAttempts)
+                continue;
+
             try
             {
-                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await WriteAsync(
+                    db,
+                    token =>
+                    {
+                        // Anew at each try: once it has saved the record, the context would not send it again.
+                        db.ChangeTracker.Clear();
+                        db.Add(record);
+                        return db.SaveChangesAsync(token);
+                    },
+                    cancellationToken).ConfigureAwait(false);
                 return true;
             }
             // What a server that takes no writes says of the row proves nothing.
@@ -478,6 +567,84 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         }
     }
 
+    /// <summary>
+    /// Inserts the ledger unless there is a row under its id, and says whether it did: in one statement of the server's own,
+    /// to which a row that is there already is no error. <c>null</c> where the store knows no such statement, and where the
+    /// application has mapped more into the table than the ledger, which its own code may fill in as EF Core saves the record.
+    /// </summary>
+    private async Task<bool?> InsertUnlessThereAsync(TContext db, DurableFlowStateRecord record, CancellationToken cancellationToken)
+    {
+        if (ServerRules.Of(db.Database.ProviderName)?.InsertUnlessThereSql is not { } insertSql
+            || FindColumns(db) is not { } columns
+            || BindLedger(db, record) is not { } row)
+        {
+            return null;
+        }
+
+        // EF Core reads braces in the text as places for parameters.
+        var sql = insertSql(columns.Table, columns.Key, [.. row.Select(static cell => (cell.Column, cell.Value.ParameterName))])
+            .Replace("{", "{{", StringComparison.Ordinal).Replace("}", "}}", StringComparison.Ordinal);
+        var insert = db.GetService<IRawSqlCommandBuilder>().Build(sql, row.Select(static cell => (object)cell.Value));
+        return await WriteAsync(db, SendAsync, cancellationToken).ConfigureAwait(false);
+
+        // The strategy has to be asked for: a raw command does not go through it.
+        Task<bool> SendAsync(CancellationToken cancellationToken) => db.Database.CreateExecutionStrategy().ExecuteAsync(
+            async token =>
+            {
+                await using var reader = await insert.RelationalCommand.ExecuteReaderAsync(
+                    new RelationalCommandParameterObject(
+                        db.GetService<IRelationalConnection>(), insert.ParameterValues, null, db, db.GetService<IRelationalCommandDiagnosticsLogger>()),
+                    token).ConfigureAwait(false);
+                // The last answer is the statement's own: a trigger of the application's may give others before it.
+                long? rows = null;
+                do
+                {
+                    while (await reader.DbDataReader.ReadAsync(token).ConfigureAwait(false))
+                        rows = Number(reader.DbDataReader.GetValue(0));
+                }
+                while (await reader.DbDataReader.NextResultAsync(token).ConfigureAwait(false));
+                return rows > 0;
+            },
+            cancellationToken);
+    }
+
+    /// <summary>The columns of a new, unleased ledger and their values, the key first; <c>null</c> when the model maps others into its table.</summary>
+    private static List<(string Column, DbParameter Value)>? BindLedger(TContext db, DurableFlowStateRecord record)
+    {
+        var entity = db.Model.FindEntityType(typeof(DurableFlowStateRecord))!;
+        var table = StoreObjectIdentifier.Create(entity, StoreObjectType.Table)!.Value;
+        var quote = db.GetService<ISqlGenerationHelper>();
+        using var command = db.Database.GetDbConnection().CreateCommand();
+        var row = new List<(string Column, DbParameter Value)>();
+        foreach (var property in entity.GetProperties())
+        {
+            object? value = property.Name switch
+            {
+                nameof(DurableFlowStateRecord.FlowId) => record.FlowId,
+                nameof(DurableFlowStateRecord.StateJson) => record.StateJson,
+                nameof(DurableFlowStateRecord.ExpiresAtUtc) => record.ExpiresAtUtc,
+                nameof(DurableFlowStateRecord.UpdatedAtUtc) => record.UpdatedAtUtc,
+                nameof(DurableFlowStateRecord.Revision) => record.Revision,
+                _ => null
+            };
+            if (value is null)
+            {
+                // Nobody holds the lease of a new run: its two columns are left out.
+                if (property.Name is nameof(DurableFlowStateRecord.LeaseId) or nameof(DurableFlowStateRecord.LeaseExpiresAtUtc))
+                    continue;
+                return null;
+            }
+
+            if (property.GetColumnName(table) is not { } column || property.FindTypeMapping() is not RelationalTypeMapping type)
+                return null;
+
+            var cell = (quote.DelimitIdentifier(column), type.CreateParameter(command, $"@v{row.Count}", value, nullable: false));
+            row.Insert(property.IsPrimaryKey() ? 0 : row.Count, cell);
+        }
+
+        return row;
+    }
+
     private static Task<bool> LiveRowExistsAsync(TContext db, string flowId, CancellationToken cancellationToken)
     {
         var now = DateTime.UtcNow;
@@ -497,7 +664,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         DurableFlowStoreShared.ValidateUpdate(flowId, state, expectedRevision, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "EF Core");
         var revision = state.Revision;
-        return await RunAsync(async (db, token) =>
+        return await WriteLedgerAsync(flowId, stateJson, async (db, token) =>
         {
             if (EndsInIgnoredSpace(db, flowId))
                 return false;
@@ -509,11 +676,11 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 && r.Revision == expectedRevision
                 && r.ExpiresAtUtc > now
                 && (leaseId == null || (r.LeaseId == leaseId && r.LeaseExpiresAtUtc > now)));
-            var updated = await query.ExecuteUpdateAsync(setters => setters
+            var updated = await WriteAsync(db, inner => query.ExecuteUpdateAsync(setters => setters
                     .SetProperty(r => r.StateJson, stateJson)
                     .SetProperty(r => r.ExpiresAtUtc, expiresAtUtc)
                     .SetProperty(r => r.UpdatedAtUtc, now)
-                    .SetProperty(r => r.Revision, revision), token)
+                    .SetProperty(r => r.Revision, revision), inner), token)
                 .ConfigureAwait(false);
             if (await HasChangedAsync(db, updated, "checkpoint", flowId, token).ConfigureAwait(false))
                 return true;
@@ -553,11 +720,11 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 if (EndsInIgnoredSpace(db, flowId))
                     return false;
 
-                var released = await Records(db)
+                var released = await WriteAsync(db, inner => Records(db)
                     .Where(r => r.FlowId == flowId && r.LeaseId == leaseId)
                     .ExecuteUpdateAsync(setters => setters
                         .SetProperty(r => r.LeaseId, (string?)null)
-                        .SetProperty(r => r.LeaseExpiresAtUtc, (DateTime?)null), token)
+                        .SetProperty(r => r.LeaseExpiresAtUtc, (DateTime?)null), inner), token)
                     .ConfigureAwait(false);
 
                 // A lease that is somebody else's by now is no failure. One that a former primary does not know is:
@@ -600,6 +767,12 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         return DurableFlowStoreShared.LeaseObservation(row?.LeaseId, row?.LeaseExpiresAtUtc);
     }
 
+    /// <summary>Whether the backend is away or cannot take a call now: the engine waits for it then (see <c>FlowStoreOutages</c>).</summary>
+    bool IFlowStoreFaults.IsOutage(Exception error) => ServerRules.IsOutage(error);
+
+    /// <summary>The refusal that <see cref="LeaveServerAsync"/> empties the pool for.</summary>
+    bool IFlowStoreFaults.IsRefusedAsReadOnly(Exception error) => ServerRules.IsRefusedByAnyServer(error);
+
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
@@ -608,9 +781,9 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
             if (EndsInIgnoredSpace(db, flowId))
                 return false;
 
-            var deleted = await Records(db)
+            var deleted = await WriteAsync(db, inner => Records(db)
                 .Where(r => r.FlowId == flowId)
-                .ExecuteDeleteAsync(token)
+                .ExecuteDeleteAsync(inner), token)
                 .ConfigureAwait(false);
             return await HasChangedAsync(db, deleted, "delete", flowId, token).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
@@ -618,9 +791,9 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
 
     /// <summary>
     /// Runs one operation on a context of its own, and again when the server has rolled it back (see
-    /// <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>). PostgreSQL does that to a checkpoint that meets the
-    /// run's own lease renewal where the role or the database raises <c>default_transaction_isolation</c> above READ
-    /// COMMITTED. A write that a former primary refuses empties the pool (see <see cref="ServerRules"/>).
+    /// <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>): a deadlock's victim, or on PostgreSQL a write above
+    /// READ COMMITTED (see <see cref="WriteAsync{T}"/>). A write that a former primary refuses empties the pool (see
+    /// <see cref="ServerRules"/>).
     /// </summary>
     private Task<T> RunAsync<T>(Func<TContext, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
         => DurableFlowStoreShared.RepeatRolledBackAsync(
@@ -630,10 +803,12 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 await using var lease = await LeaseContextAsync(token).ConfigureAwait(false);
                 try
                 {
+                    await EnsureServerCommitsAsync(lease.Context, token).ConfigureAwait(false);
                     return await operation(lease.Context, token).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (IsRefusedWrite(ex, lease.Context) && LeaveServer(lease.Context))
+                catch (Exception ex) when (IsRefusedWrite(ex, lease.Context))
                 {
+                    await LeaveServerAsync(lease.Context).ConfigureAwait(false);
                     throw;
                 }
             },
@@ -643,13 +818,112 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     private static bool IsRefusedWrite(Exception exception, TContext db)
         => ServerRules.Of(db.Database.ProviderName) is { } server && ServerRules.Has(exception, server.IsRefusedWrite);
 
-    /// <summary>Empties the pool of the context's connections. Always <c>false</c>, for the filter of an exception that is passed on.</summary>
-    private bool LeaveServer(TContext db)
+    /// <summary>Empties the pool of the context's connections, each database's in its own time.</summary>
+    private async Task LeaveServerAsync(TContext db)
     {
-        if (_poolClears.TryPass())
-            ServerRules.ClearPool(db.Database.GetDbConnection());
-        return false;
+        var connection = db.Database.GetDbConnection();
+        if (!Databases.Of(connection).PoolClears.TryPass())
+            return;
+
+        if (ServerRules.Of(db.Database.ProviderName)?.EndSessionSql is { } endSession)
+            await ServerRules.EndSessionAsync(connection, endSession).ConfigureAwait(false);
+        ServerRules.ClearPool(connection);
     }
+
+    /// <summary>
+    /// Refuses a server on which a statement is not committed by itself. EF Core opens no transaction around a single
+    /// statement, so each write of the store would report success and none would be kept. Every database is asked once,
+    /// while the host starts or by the first operation there.
+    /// </summary>
+    private async Task EnsureServerCommitsAsync(TContext db, CancellationToken cancellationToken)
+    {
+        if (ServerRules.Of(db.Database.ProviderName) is not { AutocommitSql: { } sql } server)
+            return;
+
+        var database = Databases.Of(db.Database.GetDbConnection());
+        if (database.Commits)
+            return;
+
+        if (Number(await AskForSettingAsync(db, server, sql, cancellationToken).ConfigureAwait(false)) == 0)
+        {
+            throw new InvalidOperationException(
+                $"The EF Core durable-flow store cannot work with autocommit off on {server.Name} (@@autocommit = 0, from the server's configuration or its init_connect). " +
+                "It writes with single statements, and none of them would ever be committed although each reports success, so no flow would run. " +
+                "Turn autocommit on for the server, or for the sessions of this user.");
+        }
+
+        database.Commits = true;
+    }
+
+    /// <summary>
+    /// Runs one statement that changes a row. Where PostgreSQL would run it above READ COMMITTED, in a transaction at that
+    /// level: it refuses serializable writes to different rows over each other, by the index page they touch, and each
+    /// refusal holds a run up. READ COMMITTED is enough, since each write decides by its own row. A read is never refused
+    /// over writes at that level and stays as it is. One transaction for each statement, because after a failure PostgreSQL
+    /// takes nothing more in the same one.
+    /// </summary>
+    private async Task<T> WriteAsync<T>(TContext db, Func<CancellationToken, Task<T>> statement, CancellationToken cancellationToken)
+    {
+        if (!await RaisesIsolationAsync(db, cancellationToken).ConfigureAwait(false))
+            return await statement(cancellationToken).ConfigureAwait(false);
+
+        return await db.Database.CreateExecutionStrategy().ExecuteAsync(
+            async token =>
+            {
+                await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, token).ConfigureAwait(false);
+                var answer = await statement(token).ConfigureAwait(false);
+                await transaction.CommitAsync(token).ConfigureAwait(false);
+                return answer;
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Whether a statement runs above READ COMMITTED by itself, because the role, the database or the connection string raises
+    /// the default. Every database is asked once, by the first write there.
+    /// </summary>
+    private async ValueTask<bool> RaisesIsolationAsync(TContext db, CancellationToken cancellationToken)
+    {
+        if (ServerRules.Of(db.Database.ProviderName) is not { DefaultIsolationSql: { } sql } server)
+            return false;
+
+        var database = Databases.Of(db.Database.GetDbConnection());
+        if (!database.IsLevelKnown)
+        {
+            var level = await AskForSettingAsync(db, server, sql, cancellationToken).ConfigureAwait(false) as string;
+            database.RaisesIsolation = level is "repeatable read" or "serializable";
+            database.IsLevelKnown = true;
+        }
+
+        return database.RaisesIsolation;
+    }
+
+    /// <summary>
+    /// What the server answers a question about a setting with; <c>null</c> when it, or a proxy before it, does not know the
+    /// question. The store goes on then, rather than failing every operation over it.
+    /// </summary>
+    private static async Task<object?> AskForSettingAsync(TContext db, ServerRules server, string sql, CancellationToken cancellationToken)
+    {
+        var connection = db.Database.GetDbConnection();
+        try
+        {
+            // It may be the first statement on a connection that has died in the pool (see HoldConnectionAsync).
+            return await db.Database.CreateExecutionStrategy().ExecuteAsync(token => AskServerAsync(db, sql, token), cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (connection.State == ConnectionState.Open && !cancellationToken.IsCancellationRequested && ServerRules.Has(ex, error => !server.IsRefusedWrite(error)))
+        {
+            return null;
+        }
+    }
+
+    /// <summary>One value from the server behind the context's connection. Through EF Core, so that the application's logging and interceptors see it like any other command.</summary>
+    private static Task<object?> AskServerAsync(TContext db, string sql, CancellationToken cancellationToken)
+        => db.GetService<IRawSqlCommandBuilder>()
+            .Build(sql)
+            .ExecuteScalarAsync(
+                new RelationalCommandParameterObject(
+                    db.GetService<IRelationalConnection>(), null, null, db, db.GetService<IRelationalCommandDiagnosticsLogger>()),
+                cancellationToken);
 
     /// <summary>
     /// Asks <paramref name="question"/>, and where its answer counts only from a server that takes writes, whether this
@@ -681,18 +955,11 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     /// <summary>Throws when the server behind the operation's connection takes no writes, and empties the pool.</summary>
     private async Task RefuseReadOnlyServerAsync(TContext db, ServerRules server, string subject, CancellationToken cancellationToken)
     {
-        // Through EF Core, so that the application's logging and interceptors see it like any other command.
-        var answer = await db.GetService<IRawSqlCommandBuilder>()
-            .Build(server.RefusesWritesSql)
-            .ExecuteScalarAsync(
-                new RelationalCommandParameterObject(
-                    db.GetService<IRelationalConnection>(), null, null, db, db.GetService<IRelationalCommandDiagnosticsLogger>()),
-                cancellationToken)
-            .ConfigureAwait(false);
+        var answer = await AskServerAsync(db, server.RefusesWritesSql, cancellationToken).ConfigureAwait(false);
         if (Convert.ToInt32(answer, CultureInfo.InvariantCulture) == 0)
             return;
 
-        LeaveServer(db);
+        await LeaveServerAsync(db).ConfigureAwait(false);
         throw new ReadOnlyServerException(subject, server.Name);
     }
 
@@ -718,32 +985,65 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     /// Deletes one bounded batch of expired rows, without those that another session holds where the server has a way to
     /// leave them out: waiting for one would keep the create this rides on waiting too, up to the command timeout.
     /// </summary>
-    private async Task<int> PruneExpiredAsync(TContext db, CancellationToken cancellationToken)
+    private async Task<int> PruneExpiredAsync(TContext db, DatabaseMemory.Database database, CancellationToken cancellationToken)
     {
-        if (!_lacksSkipLocked && ServerRules.Of(db.Database.ProviderName) is { PruneSql: { } pruneSql } server && FindColumns(db) is { } columns)
+        if (!database.LacksSkipLocked && ServerRules.Of(db.Database.ProviderName) is { PruneSql: { } pruneSql } server && FindColumns(db) is { } columns)
         {
             var sql = pruneSql(columns.Table, columns.Key, columns.Expiry, DurableFlowStoreShared.PruneBatchSize);
+            if (server.PruneAnswers)
+                return await WriteAsync(db, token => PruneForAnAnswerAsync(db, sql, NowParameter(db, columns.ExpiryType), token), cancellationToken).ConfigureAwait(false);
+
             try
             {
-                return server.PrunesInTwoSteps
-                    ? await PruneInTwoStepsAsync(db, sql, columns.ExpiryType, cancellationToken).ConfigureAwait(false)
-                    : await db.Database.ExecuteSqlRawAsync(sql, [NowParameter(db, columns.ExpiryType)], cancellationToken).ConfigureAwait(false);
+                return server.DeleteByKeySql is { } deleteSql
+                    ? await PruneInTwoStepsAsync(db, database, columns, sql, deleteSql, cancellationToken).ConfigureAwait(false)
+                    : await WriteAsync(db, token => db.Database.ExecuteSqlRawAsync(sql, [NowParameter(db, columns.ExpiryType)], token), cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ServerRules.IsUnknownSyntax(ex))
             {
-                _lacksSkipLocked = true;
+                database.LacksSkipLocked = true;
             }
         }
 
-        return await PruneInAnyDialectAsync(db, cancellationToken).ConfigureAwait(false);
+        return await WriteAsync(db, token => PruneInAnyDialectAsync(db, token), cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Locks the expired rows that nobody else holds, and deletes exactly these while the locks last.</summary>
-    private static Task<int> PruneInTwoStepsAsync(TContext db, string lockSql, RelationalTypeMapping expiryType, CancellationToken cancellationToken)
+    /// <summary>
+    /// Locks the expired rows that nobody else holds, and deletes exactly these while the locks last. At READ COMMITTED,
+    /// where InnoDB lets go of a row that it has read and that does not match: above that a prune which reads more than the
+    /// expired rows, for want of the expiry index, keeps every live run locked until it ends. A server whose binary log
+    /// takes statements refuses to write there, and is pruned at REPEATABLE READ.
+    /// </summary>
+    private static async Task<int> PruneInTwoStepsAsync(
+        TContext db, DatabaseMemory.Database database, Columns columns, string lockSql, Func<string, string, string, string> deleteSql, CancellationToken cancellationToken)
+    {
+        if (!database.LogsStatements)
+        {
+            try
+            {
+                return await PruneInTwoStepsAsync(db, database, columns, lockSql, deleteSql, IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ServerRules.IsRowLoggingRequired(ex))
+            {
+                database.LogsStatements = true;
+            }
+        }
+
+        return await PruneInTwoStepsAsync(db, database, columns, lockSql, deleteSql, IsolationLevel.RepeatableRead, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static Task<int> PruneInTwoStepsAsync(
+        TContext db,
+        DatabaseMemory.Database database,
+        Columns columns,
+        string lockSql,
+        Func<string, string, string, string> deleteSql,
+        IsolationLevel isolationLevel,
+        CancellationToken cancellationToken)
         => db.Database.CreateExecutionStrategy().ExecuteAsync(
             async token =>
             {
-                await using var transaction = await db.Database.BeginTransactionAsync(token).ConfigureAwait(false);
+                await using var transaction = await db.Database.BeginTransactionAsync(isolationLevel, token).ConfigureAwait(false);
                 var expired = new List<string>();
                 await using (var command = db.Database.GetDbConnection().CreateCommand())
                 {
@@ -751,7 +1051,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                     command.CommandText = lockSql;
                     if (db.Database.GetCommandTimeout() is { } timeout)
                         command.CommandTimeout = timeout;
-                    command.Parameters.Add(NowParameter(db, expiryType));
+                    command.Parameters.Add(NowParameter(db, columns.ExpiryType));
                     await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
                     while (await reader.ReadAsync(token).ConfigureAwait(false))
                         expired.Add(reader.GetString(0));
@@ -760,11 +1060,60 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 if (expired.Count == 0)
                     return 0;
 
-                var pruned = await Records(db).Where(r => expired.Contains(r.FlowId)).ExecuteDeleteAsync(token).ConfigureAwait(false);
+                var pruned = await DeleteLockedAsync(db, database, columns, expired, deleteSql, token).ConfigureAwait(false);
                 await transaction.CommitAsync(token).ConfigureAwait(false);
                 return pruned;
             },
             cancellationToken);
+
+    /// <summary>
+    /// Deletes the rows that the transaction has locked, through the primary key and nothing else: for so many of them the
+    /// optimizer may prefer to read the whole table, and the DELETE would then wait for any run that somebody has locked.
+    /// Where the application has given the table another key, the server decides.
+    /// </summary>
+    private static async Task<int> DeleteLockedAsync(
+        TContext db, DatabaseMemory.Database database, Columns columns, List<string> expired, Func<string, string, string, string> deleteSql, CancellationToken cancellationToken)
+    {
+        if (!database.LacksPrimaryKey)
+        {
+            DbParameter[] keys;
+            await using (var command = db.Database.GetDbConnection().CreateCommand())
+                keys = [.. expired.Select((id, number) => columns.KeyType.CreateParameter(command, $"@id{number}", id, nullable: false))];
+            try
+            {
+                return await db.Database.ExecuteSqlRawAsync(
+                    deleteSql(columns.Table, columns.Key, string.Join(", ", keys.Select(static key => key.ParameterName))), keys, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ServerRules.IsUnknownIndex(ex))
+            {
+                database.LacksPrimaryKey = true;
+            }
+        }
+
+        return await Records(db).Where(r => expired.Contains(r.FlowId)).ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs a prune that answers with a number of its own. That is the last thing it says: a trigger of the application's may
+    /// select something before it.
+    /// </summary>
+    private static async Task<int> PruneForAnAnswerAsync(TContext db, string sql, DbParameter now, CancellationToken cancellationToken)
+    {
+        var prune = db.GetService<IRawSqlCommandBuilder>().Build(sql, [now]);
+        await using var reader = await prune.RelationalCommand.ExecuteReaderAsync(
+            new RelationalCommandParameterObject(
+                db.GetService<IRelationalConnection>(), prune.ParameterValues, null, db, db.GetService<IRelationalCommandDiagnosticsLogger>()),
+            cancellationToken).ConfigureAwait(false);
+        long? answer = null;
+        do
+        {
+            while (await reader.DbDataReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                answer = Number(reader.DbDataReader.GetValue(0));
+        }
+        while (await reader.DbDataReader.NextResultAsync(cancellationToken).ConfigureAwait(false));
+
+        return (int)(answer ?? throw new InvalidOperationException("The EF Core durable-flow store was not told how many rows its prune has deleted."));
+    }
 
     /// <summary>The time, bound the way EF Core binds a value it compares with the expiry column.</summary>
     private static DbParameter NowParameter(TContext db, RelationalTypeMapping expiryType)
@@ -773,13 +1122,18 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
         return expiryType.CreateParameter(command, "@now", DateTime.UtcNow, nullable: false);
     }
 
-    /// <summary>The names the application's model gives the table and the two columns the prune needs, quoted; <c>null</c> when it maps no table.</summary>
-    private static (string Table, string Key, string Expiry, RelationalTypeMapping ExpiryType)? FindColumns(TContext db)
+    /// <summary>The names, quoted, that the application's model gives the table and the two columns the prune needs, and how to bind a value for each.</summary>
+    private sealed record Columns(string Table, string Key, RelationalTypeMapping KeyType, string Expiry, RelationalTypeMapping ExpiryType);
+
+    /// <summary>What the prune has to know of the application's model; <c>null</c> when it maps no table.</summary>
+    private static Columns? FindColumns(TContext db)
     {
         var quote = db.GetService<ISqlGenerationHelper>();
         if (db.Model.FindEntityType(typeof(DurableFlowStateRecord)) is not { } entity
             || StoreObjectIdentifier.Create(entity, StoreObjectType.Table) is not { } table
-            || entity.FindProperty(nameof(DurableFlowStateRecord.FlowId))?.GetColumnName(table) is not { } key
+            || entity.FindProperty(nameof(DurableFlowStateRecord.FlowId)) is not { } key
+            || key.GetColumnName(table) is not { } keyColumn
+            || key.FindTypeMapping() is not RelationalTypeMapping keyType
             || entity.FindProperty(nameof(DurableFlowStateRecord.ExpiresAtUtc)) is not { } expiry
             || expiry.GetColumnName(table) is not { } expiryColumn
             || expiry.FindTypeMapping() is not RelationalTypeMapping expiryType)
@@ -787,7 +1141,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
             return null;
         }
 
-        return (quote.DelimitIdentifier(table.Name, table.Schema), quote.DelimitIdentifier(key), quote.DelimitIdentifier(expiryColumn), expiryType);
+        return new(quote.DelimitIdentifier(table.Name, table.Schema), quote.DelimitIdentifier(keyColumn), keyType, quote.DelimitIdentifier(expiryColumn), expiryType);
     }
 
     private static async Task<int> PruneInAnyDialectAsync(TContext db, CancellationToken cancellationToken)
@@ -867,9 +1221,9 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 && (acquire
                     ? r.LeaseId == null || r.LeaseExpiresAtUtc <= now || r.LeaseId == leaseId
                     : r.LeaseId == leaseId && r.LeaseExpiresAtUtc > now));
-            var updated = await query.ExecuteUpdateAsync(setters => setters
+            var updated = await WriteAsync(db, inner => query.ExecuteUpdateAsync(setters => setters
                     .SetProperty(r => r.LeaseId, leaseId)
-                    .SetProperty(r => r.LeaseExpiresAtUtc, leaseExpiresAtUtc), token)
+                    .SetProperty(r => r.LeaseExpiresAtUtc, leaseExpiresAtUtc), inner), token)
                 .ConfigureAwait(false);
             return await HasChangedAsync(db, updated, acquire ? "lease acquire" : "lease renewal", flowId, token).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
@@ -969,9 +1323,10 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     /// context that does not map the ledger, or leaves flow_id on a case-folding collation, would
     /// accept every start and dead-letter every job.
     /// <para>
-    /// Only the mapping refusal throws. Obtaining the context is the application's code (its
+    /// Only a refusal throws. Obtaining the context is the application's code (its
     /// factory, its constructor) and may legitimately need what only a running host provides; a
-    /// failure there is logged and left to the first operation, which reports it.
+    /// failure there is logged and left to the first operation, which reports it. So is a server that
+    /// does not answer, where there is something to ask it (see <see cref="EnsureServerCommitsAsync"/>).
     /// </para>
     /// </summary>
     async Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
@@ -996,6 +1351,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
             return;
         }
 
+        bool asksTheServer;
         await using (lease)
         {
             // Only the mapping REFUSAL fails the start: reading the model runs the application's
@@ -1005,6 +1361,7 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
             try
             {
                 refusal = FindMappingRefusal(lease.Context);
+                asksTheServer = refusal is null && ServerRules.Of(lease.Context.Database.ProviderName)?.AutocommitSql is not null;
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
@@ -1018,7 +1375,33 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
             if (refusal is not null)
                 throw new InvalidOperationException(refusal);
         }
+
+        if (asksTheServer)
+            await AskServerAtHostStartAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    private async Task AskServerAtHostStartAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            // An operation that does nothing asks what every first one does, on a context of its own: past the limit it is left behind.
+            await BoundedCall.RunAsync(
+                token => Task.Run(() => RunAsync(static (_, _) => Task.FromResult(true), token), CancellationToken.None),
+                StartupProbeTimeout,
+                "The EF Core durable-flow store's question to its server at host start",
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && !DurableFlowStoreShared.IsTableRefusal(ex, "EF Core"))
+        {
+            SafeLog.Try((Logger: _logger, Error: ex, Context: typeof(TContext).Name), static state => state.Logger?.LogWarning(
+                state.Error,
+                "The EF Core durable-flow store could not ask the server of '{Context}' while the host started; it is asked by the store's first operation instead.",
+                state.Context));
+        }
+    }
+
+    /// <summary>Longest the host start waits for the server before leaving it to the first operation (settable as a test seam).</summary>
+    internal TimeSpan StartupProbeTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
     private void EnsureMapped(TContext context)
     {
@@ -1036,6 +1419,13 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
     {
         if (_modelChecked)
             return null;
+
+        if (!context.Database.IsRelational())
+        {
+            return $"'{typeof(TContext).Name}' uses {context.Database.ProviderName ?? "a provider"}, which is not relational. The EF Core durable-flow store " +
+                "creates, checkpoints and leases runs with set-based updates and deletes, which only a relational provider has, so no flow would ever run. " +
+                "Use a relational provider for this context, or another durable-flow store (WithInMemoryDurableFlows() for tests).";
+        }
 
         var entity = context.Model.FindEntityType(typeof(DurableFlowStateRecord));
         if (entity is null)
@@ -1099,6 +1489,17 @@ public sealed class EFCoreFlowStateStore<[DynamicallyAccessedMembers(Dynamically
                 "collide on the primary key — the second flow fails to start and a load returns the other run's state. Pass " +
                 $"{nameof(AsyncResponseFlowIdCollations)}.{provider.ConstantName} ('{provider.Recommended}') instead, or another " +
                 $"{provider.OrdinalDescription}, and add a migration.";
+        }
+
+        // The collation says how the column compares, not what it can hold. The mapping asks for a Unicode
+        // column; what the application says of it afterwards wins.
+        var keyType = (entity.FindProperty(nameof(DurableFlowStateRecord.FlowId))?.FindTypeMapping() as RelationalTypeMapping)?.StoreType;
+        if (FlowIdCollationRules.IsSqlServer(context.Database.ProviderName) && FlowIdCollationRules.IsOneByteColumn(keyType, collation))
+        {
+            return $"'{typeof(TContext).Name}' maps {nameof(DurableFlowStateRecord)}.{nameof(DurableFlowStateRecord.FlowId)} to {keyType}, which stores a " +
+                "question mark for every character outside its code page. Two flow ids can become one key there: the second flow fails to start and a load " +
+                $"returns the other run's state. Call modelBuilder.Entity<{nameof(DurableFlowStateRecord)}>().Property(record => record.{nameof(DurableFlowStateRecord.FlowId)})" +
+                $".HasColumnType(\"nvarchar(400)\") after {nameof(EFCoreDurableFlowModelBuilderExtensions.ConfigureAsyncResponseDurableFlows)}() and add a migration.";
         }
 
         _modelChecked = true;

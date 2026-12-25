@@ -15,7 +15,11 @@ internal sealed record CrashWorkerSettings(
     TimeSpan LockTimeout,
     int MaxDeliveryAttempts,
     TimeSpan RedeliveryDelay,
-    TimeSpan MaxLifetime)
+    TimeSpan MaxLifetime,
+    string Transport,
+    string? TransportUrl,
+    string? WaitsFor,
+    TimeSpan ClockAhead)
 {
     public static CrashWorkerSettings FromEnvironment()
     {
@@ -24,7 +28,9 @@ internal sealed record CrashWorkerSettings(
             or CrashWorkerContract.CrashPoints.AfterLeaseAcquired
             or CrashWorkerContract.CrashPoints.AfterStepCheckpoint
             or CrashWorkerContract.CrashPoints.AfterPublishBeforeCheckpoint
-            or CrashWorkerContract.CrashPoints.AfterChildCheckpointBeforePublish))
+            or CrashWorkerContract.CrashPoints.AfterChildCheckpointBeforePublish
+            or CrashWorkerContract.CrashPoints.WhileAwaiting
+            or CrashWorkerContract.CrashPoints.WhileSleeping))
         {
             throw new InvalidOperationException($"{CrashWorkerContract.Env.CrashPoint} has unknown value '{crashPoint}'.");
         }
@@ -41,7 +47,11 @@ internal sealed record CrashWorkerSettings(
             LockTimeout: Milliseconds(CrashWorkerContract.Env.LockTimeoutMs, 2_000),
             MaxDeliveryAttempts: Integer(CrashWorkerContract.Env.MaxDeliveryAttempts, 100),
             RedeliveryDelay: Milliseconds(CrashWorkerContract.Env.RedeliveryDelayMs, 1_000),
-            MaxLifetime: TimeSpan.FromSeconds(Integer(CrashWorkerContract.Env.MaxLifetimeSeconds, 300)));
+            MaxLifetime: TimeSpan.FromSeconds(Integer(CrashWorkerContract.Env.MaxLifetimeSeconds, 300)),
+            Transport: Optional(CrashWorkerContract.Env.Transport) ?? CrashWorkerContract.Transports.PostgreSql,
+            TransportUrl: Optional(CrashWorkerContract.Env.TransportUrl),
+            WaitsFor: Optional(CrashWorkerContract.Env.WaitsFor),
+            ClockAhead: Milliseconds(CrashWorkerContract.Env.ClockAheadMs, 0));
 
         // An armed crash point without a flow would fire on whichever flow came first — including
         // the child — and the scenario would no longer be the one its name says.
@@ -49,6 +59,10 @@ internal sealed record CrashWorkerSettings(
             throw new InvalidOperationException($"{CrashWorkerContract.Env.FlowId} is required when a crash point is armed.");
         if (settings.Role == CrashWorkerContract.Roles.Start && settings.FlowId is null)
             throw new InvalidOperationException($"{CrashWorkerContract.Env.FlowId} is required for the '{CrashWorkerContract.Roles.Start}' role.");
+        if (settings.Transport != CrashWorkerContract.Transports.PostgreSql && settings.TransportUrl is null)
+            throw new InvalidOperationException($"{CrashWorkerContract.Env.TransportUrl} is required for the transport '{settings.Transport}'.");
+        if (settings.WaitsFor is not (null or CrashWorkerContract.Waits.Answer or CrashWorkerContract.Waits.Timer))
+            throw new InvalidOperationException($"{CrashWorkerContract.Env.WaitsFor} has unknown value '{settings.WaitsFor}'.");
 
         return settings;
     }

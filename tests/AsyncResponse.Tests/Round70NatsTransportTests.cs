@@ -113,7 +113,7 @@ public sealed class Round70NatsTransportTests
     }
 
     [Fact]
-    public async Task PastTheLimitOfWaitingFlows_TheQueueWaits_AndTheOperatorIsTold()
+    public async Task PastTheLimitOfWaitingFlows_TheQueueGoesOn_AndTheOperatorIsTold()
     {
         var answers = new Dictionary<string, TaskCompletionSource> { ["flow-1"] = NewSignal(), ["flow-2"] = NewSignal() };
         var (first, second, job) = (Enqueue("flow-1"), Enqueue("flow-2"), Enqueue("job"));
@@ -127,14 +127,14 @@ public sealed class Round70NatsTransportTests
 
         await RunAsync(worker, async () =>
         {
-            // The second flow has to keep the only place, and says so at that moment.
+            // What the two flows wait for may be this very job.
+            await EventuallyAsync(() => job.Acks == 1);
             await EventuallyAsync(() => _log.CountEntries(LogLevel.Warning, nameof(NatsSubscriberOptions.MaxWaitingJobs)) == 1);
-            Assert.Equal(["flow-1", "flow-2"], _events);
+            Assert.Equal(["flow-1", "flow-2", "job"], _events);
 
             answers["flow-1"].TrySetResult();
-            await EventuallyAsync(() => first.Acks == 1 && job.Acks == 1);
             answers["flow-2"].TrySetResult();
-            await EventuallyAsync(() => second.Acks == 1);
+            await EventuallyAsync(() => first.Acks == 1 && second.Acks == 1);
         });
     }
 
@@ -878,12 +878,12 @@ public sealed class Round70NatsTransportTests
         // The handlers of early ACK may hold every thread of the process. What the stop still has to do begins late
         // then, but startup validation allows for no more time than from the stop on.
         using var clock = new ClockReadLate(_clock);
+        using var stopping = new CancellationTokenSource();
         var options = new NatsAsyncResponseTransportOptions { AckWait = TimeSpan.FromHours(1) };
         options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 1, backgroundQueueCapacity: 1, TimeSpan.FromSeconds(20));
         var release = NewSignal();
         var dispatcher = new NatsMessageDispatcher(
-            (_, _) => release.Task, _jetStream, options, options.WorkerSubscriber, new NatsTransportSubjectSchema(options), _log, NatsSubscriberRole.Worker, "workers", timeProvider: clock);
-        using var stopping = new CancellationTokenSource();
+            (_, _) => release.Task, _jetStream, options, options.WorkerSubscriber, new NatsTransportSubjectSchema(options), _log, NatsSubscriberRole.Worker, "workers", timeProvider: clock, subscriberStopping: stopping.Token);
         var settled = dispatcher.HandleAsync(Delivery(Settlement.EarlyAck, static () => new ValueTask(Never)), stopping.Token);
 
         clock.StopWhileNoThreadIsFree(stopping, TimeSpan.FromSeconds(5));

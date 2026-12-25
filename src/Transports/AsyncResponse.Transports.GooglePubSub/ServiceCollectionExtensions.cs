@@ -48,7 +48,14 @@ public static class GooglePubSubAsyncResponseServiceCollectionExtensions
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == GooglePubSubAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == GooglePubSubAckMode.AckAfterEnqueue,
-                ResponseAckModePath = $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}"
+                ResponseAckModePath = $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}",
+                // Without a ResponseTopicId it is not known which topic the response subscription belongs to.
+                UnreadReplyTargets = string.IsNullOrWhiteSpace(options.ResponseTopicId)
+                    ? []
+                    : AsyncResponseTransportMarker.NotRead(
+                        options.ReplyTargets,
+                        target => string.IsNullOrWhiteSpace(target.TopicId) ? null : $"projects/{target.ProjectId ?? options.ProjectId}/topics/{target.TopicId}",
+                        target => (target.ProjectId ?? options.ProjectId) == options.ProjectId && target.TopicId == options.ResponseTopicId)
             };
         });
 

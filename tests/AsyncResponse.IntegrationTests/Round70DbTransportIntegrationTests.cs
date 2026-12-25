@@ -375,11 +375,14 @@ public sealed class Round70DbTransportIntegrationTests(DataBatchFixture fixture)
             await ExecuteSqlServerAsync($"ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{database}];");
         }
 
-        // The sessions of the pool were ended with the change of the database.
+        // The sessions of the store's pool were ended with the change of the database.
         static void ForgetConnections(string address)
         {
-            using var connection = new SqlConnection(address);
-            SqlConnection.ClearPool(connection);
+            foreach (var pool in SqlServerTransportStore.PoolsOf(address))
+            {
+                using var connection = new SqlConnection(pool);
+                SqlConnection.ClearPool(connection);
+            }
         }
     }
 
@@ -559,7 +562,7 @@ public sealed class Round70DbTransportIntegrationTests(DataBatchFixture fixture)
         }
     }
 
-    private sealed class DelegateIngress(Func<string, Task> handle) : IAsyncResponseIngress
+    internal sealed class DelegateIngress(Func<string, Task> handle) : IAsyncResponseIngress
     {
         public Task HandleResponseMessageAsync(string messageJson, string? correlationId) => handle(messageJson);
 
@@ -597,7 +600,7 @@ public sealed class Round70DbTransportIntegrationTests(DataBatchFixture fixture)
     }
 
     /// <summary>A queue of its own on one of the batch's servers.</summary>
-    private sealed class TestQueue : IAsyncDisposable
+    internal sealed class TestQueue : IAsyncDisposable
     {
         public const int MaxDeliveryAttempts = 3;
 
@@ -676,9 +679,13 @@ public sealed class Round70DbTransportIntegrationTests(DataBatchFixture fixture)
 
         public PostgreSqlAsyncResponseTransportOptions PostgreSqlOptions { get; } = new();
 
+        public SqlServerAsyncResponseTransportOptions SqlServerOptions => _sqlServer;
+
+        public MongoDbAsyncResponseTransportOptions MongoDbOptions => _mongoDb;
+
         public string Table => _provider == PostgreSql ? $"\"{Name}\".{PostgreSqlOptions.MessageTable}" : $"[{Name}].{_sqlServer.MessageTable}";
 
-        private IMongoCollection<BsonDocument> Collection => _mongo!.GetDatabase(Name).GetCollection<BsonDocument>(_mongoDb.MessageCollection);
+        public IMongoCollection<BsonDocument> Collection => _mongo!.GetDatabase(Name).GetCollection<BsonDocument>(_mongoDb.MessageCollection);
 
         public void AddTransport(AsyncResponseRegistrationBuilder builder, IServiceCollection services)
         {
@@ -709,13 +716,14 @@ public sealed class Round70DbTransportIntegrationTests(DataBatchFixture fixture)
             }
         }
 
-        public BackgroundService CreateWorker(IAsyncResponseIngress ingress)
+        public BackgroundService CreateWorker(IAsyncResponseIngress ingress, ILoggerFactory? log = null)
         {
+            log ??= NullLoggerFactory.Instance;
             BackgroundService worker = _provider switch
             {
-                PostgreSql => new PostgreSqlWorkerSubscriber(Options.Create(PostgreSqlOptions), PostgreSqlStore(), ingress, NullLogger<PostgreSqlWorkerSubscriber>.Instance),
-                SqlServer => new SqlServerWorkerSubscriber(Options.Create(_sqlServer), SqlServerStore(), ingress, NullLogger<SqlServerWorkerSubscriber>.Instance),
-                _ => new MongoDbWorkerSubscriber(Options.Create(_mongoDb), MongoDbStore(), ingress, NullLogger<MongoDbWorkerSubscriber>.Instance)
+                PostgreSql => new PostgreSqlWorkerSubscriber(Options.Create(PostgreSqlOptions), PostgreSqlStore(), ingress, log.CreateLogger<PostgreSqlWorkerSubscriber>()),
+                SqlServer => new SqlServerWorkerSubscriber(Options.Create(_sqlServer), SqlServerStore(), ingress, log.CreateLogger<SqlServerWorkerSubscriber>()),
+                _ => new MongoDbWorkerSubscriber(Options.Create(_mongoDb), MongoDbStore(), ingress, log.CreateLogger<MongoDbWorkerSubscriber>())
             };
             _resources.Add(worker);
             return worker;
@@ -780,8 +788,8 @@ public sealed class Round70DbTransportIntegrationTests(DataBatchFixture fixture)
             var lease = TimeSpan.FromMinutes(5);
             return _provider switch
             {
-                PostgreSql => (await PostgreSqlStore().TryClaimAsync("worker", lease, CancellationToken.None, () => exceptFor))?.Payload,
-                SqlServer => (await SqlServerStore().TryClaimAsync("worker", lease, CancellationToken.None, () => exceptFor))?.Payload,
+                PostgreSql => (await PostgreSqlStore().TryClaimAsync("worker", lease, CancellationToken.None, new(exceptFor: () => exceptFor)))?.Payload,
+                SqlServer => (await SqlServerStore().TryClaimAsync("worker", lease, CancellationToken.None, new(exceptFor: () => exceptFor)))?.Payload,
                 _ => (await MongoDbStore().TryClaimAsync("worker", lease, CancellationToken.None, () => exceptFor))?.Payload
             };
         }
@@ -860,7 +868,7 @@ public sealed class Round70DbTransportIntegrationTests(DataBatchFixture fixture)
                 await ExecuteSqlServerAsync(sql, _fixture.SqlServerConnectionString);
         }
 
-        private async Task<T> ScalarAsync<T>(string sql)
+        public async Task<T> ScalarAsync<T>(string sql)
         {
             if (_provider == PostgreSql)
             {
@@ -874,11 +882,11 @@ public sealed class Round70DbTransportIntegrationTests(DataBatchFixture fixture)
             return (T)(await command.ExecuteScalarAsync())!;
         }
 
-        private PostgreSqlTransportStore PostgreSqlStore() => Kept(new PostgreSqlTransportStore(_dataSource!, Options.Create(PostgreSqlOptions)));
+        public PostgreSqlTransportStore PostgreSqlStore() => Kept(new PostgreSqlTransportStore(_dataSource!, Options.Create(PostgreSqlOptions)));
 
-        private SqlServerTransportStore SqlServerStore() => Kept(new SqlServerTransportStore(Options.Create(_sqlServer)));
+        public SqlServerTransportStore SqlServerStore() => Kept(new SqlServerTransportStore(Options.Create(_sqlServer)));
 
-        private MongoDbTransportStore MongoDbStore() => Kept(new MongoDbTransportStore(_mongo!.GetDatabase(Name), Options.Create(_mongoDb)));
+        public MongoDbTransportStore MongoDbStore() => Kept(new MongoDbTransportStore(_mongo!.GetDatabase(Name), Options.Create(_mongoDb)));
 
         private T Kept<T>(T resource)
             where T : IDisposable
@@ -923,7 +931,7 @@ public sealed class Round70DbTransportIntegrationTests(DataBatchFixture fixture)
     }
 
     /// <summary>A <see cref="FaultProxy"/> that says whether it has been cut.</summary>
-    private sealed class CuttableProxy(string host, int port) : IAsyncDisposable
+    internal sealed class CuttableProxy(string host, int port) : IAsyncDisposable
     {
         private readonly FaultProxy _proxy = new(host, port);
         private volatile bool _cut;

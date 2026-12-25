@@ -156,6 +156,14 @@ internal sealed class FakeKafkaConsumerClient : IKafkaConsumerClient
     /// <summary>When set, Close throws this exception.</summary>
     public Exception? CloseException { get; set; }
 
+    /// <summary>What the consumer says about its brokers.</summary>
+    public bool? IsServed { get; set; } = true;
+
+    /// <summary>The offset of the next message of each partition, for whoever asks the brokers.</summary>
+    public Dictionary<int, long> EndOffsets { get; } = [];
+
+    public long? GetEndOffset(string topic, int partition) => EndOffsets.TryGetValue(partition, out var end) ? end : null;
+
     public void Enqueue(KafkaIncomingMessage message)
     {
         lock (_gate)
@@ -547,6 +555,15 @@ internal sealed class FakeKafkaAdminClient : IKafkaAdminClient
 
     /// <summary>When set, every EnsureTopicsAsync call throws this exception.</summary>
     public Exception? EnsureTopicsException { get; set; }
+
+    /// <summary>What the topics say about how long they keep their messages.</summary>
+    public KafkaTopicRetention? Retention { get; set; }
+
+    /// <summary>What the first questions for that are answered with, in turn.</summary>
+    public System.Collections.Concurrent.ConcurrentQueue<Exception> RetentionExceptions { get; } = new();
+
+    public Task<KafkaTopicRetention?> GetRetentionAsync(string topic, CancellationToken cancellationToken)
+        => RetentionExceptions.TryDequeue(out var failure) ? Task.FromException<KafkaTopicRetention?>(failure) : Task.FromResult(Retention);
 
     public Task EnsureTopicsAsync(
         IReadOnlyList<string> topics,

@@ -45,8 +45,10 @@ public sealed class WorkerJobEnvelope
     /// Stamped by delayed publishes (<see cref="IDelayedWorkerTransport"/>). The worker-job
     /// executor enforces it: a job delivered early — broker imprecision, or a chunked hop on a
     /// transport whose per-publish delay is capped — is re-published for the remaining delay
-    /// instead of executed, so the due time holds on every transport. Additive wire property:
-    /// absent on jobs written before it existed.
+    /// instead of executed, so the due time holds on every transport. Whenever the library publishes a
+    /// delivered job once more, for such a hop or as the wake-up of a durable flow, the copy carries a
+    /// later instant than the message it replaces, by 100 nanoseconds at least and possibly one long
+    /// past, and is told from it by that. Additive wire property: absent on jobs written before it existed.
     /// </summary>
     public DateTime? NotBeforeUtc { get; set; }
 
@@ -86,6 +88,22 @@ public sealed class WorkerJobEnvelope
     /// on a live worker is acknowledged as redundant.
     /// </summary>
     public string? JobId { get; set; }
+
+    /// <summary>
+    /// The W3C <c>traceparent</c> of the span that enqueued this job, or <c>null</c> when there was none. The span of the
+    /// job's execution is linked to it. Carried unchanged by every copy of the job, like <see cref="JobId"/>. For
+    /// diagnostics only: nothing is decided by it. Additive wire property: left out while it is <c>null</c>, and passed
+    /// over by builds that do not know it.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TraceParent { get; set; }
+
+    /// <summary>
+    /// The <c>tracestate</c> that belongs to <see cref="TraceParent"/>, unless it is longer than 512 characters. Additive
+    /// wire property, like that one.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TraceState { get; set; }
 }
 
 /// <summary>
@@ -103,6 +121,14 @@ public sealed class WorkerJobEnvelope
 /// straight back; the engine refuses them (see
 /// <see cref="IAsyncResponseIngress.HandleWorkerMessageAsync"/>), and every round costs the wake-up a
 /// delivery attempt.
+/// </para>
+/// <para>
+/// <b>A message stays in hand for as long as a durable flow waits in it</b>, for an answer, a timer or the lease of its
+/// run: for days if need be. A consumer that awaits one message before it takes the next stands still meanwhile, and what the
+/// flow waits for may be one of the jobs behind it. So handle messages side by side, and keep your hold on each of them (its
+/// lock, its lease, its visibility) until its call has ended. It is what wakes the run up again when the process
+/// dies. Where the broker delivers a message again after a certain time, held or not, implement
+/// <see cref="IWorkerTransportInFlightLimit"/> as well.
 /// </para>
 /// </summary>
 public interface IWorkerTransport

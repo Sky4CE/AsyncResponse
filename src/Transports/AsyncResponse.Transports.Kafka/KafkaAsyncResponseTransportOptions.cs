@@ -44,6 +44,19 @@ public sealed class KafkaAsyncResponseTransportOptions
     public string? WorkerTopic { get; set; }
 
     /// <summary>
+    /// How long the worker topic keeps a record, mirrored here: the topic's <c>retention.ms</c>. Kafka deletes a record
+    /// at that age whether it has been handled or not. So a durable flow must not wait for longer than that under one
+    /// wake-up. The wake-up would be gone when the process dies, and with it the jobs behind it in its partition. The
+    /// value is advertised through <see cref="IWorkerTransportInFlightLimit.MaxInFlightDuration"/>, and the flow goes on
+    /// waiting under a fresh wake-up in time. With <see cref="CreateTopics"/> the worker topic is created with this value.
+    /// For a topic that exists already, set it to the topic's own value or less. The worker subscriber warns at its start
+    /// when the topic keeps its records for a shorter time, if it may read the topic's configuration, and then goes by
+    /// the topic. At least one second; <c>null</c> for a topic that deletes nothing by age. Default: <c>7 days</c>, the
+    /// broker's own default.
+    /// </summary>
+    public TimeSpan? WorkerTopicRetention { get; set; } = TimeSpan.FromDays(7);
+
+    /// <summary>
     /// Consumer group used by the hosted worker subscriber. A fixed default, not derived from
     /// <see cref="TopicPrefix"/>: give each deployment sharing a cluster its own group, or a member
     /// change in any of them rebalances the consumers of all. Choose it before the first start: a group that has
@@ -70,13 +83,23 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// </summary>
     public string ResponseConsumerGroup { get; set; } = "asyncresponse-responses";
 
+    /// <summary>
+    /// The names <see cref="ResponseConsumerGroup"/> has had before. A response that its channel refuses goes to the end of
+    /// its partition as a copy for the group that has read it, and every other group skips that copy. So after a change of
+    /// the name a copy that the group has left under its old name would be skipped, although nothing else is left of
+    /// that response. The copies for a group named here are handled like the group's own. Name only groups that do not
+    /// run any more: two groups that handle each other's copies both handle those responses. Default: none.
+    /// </summary>
+    public string[] FormerResponseConsumerGroups { get; set; } = [];
+
     /// <summary>Response topic handling options.</summary>
     public KafkaSubscriberOptions ResponseSubscriber { get; } = new();
 
     /// <summary>
     /// Creates the worker, response, and dead-letter topics on subscriber startup using
-    /// <see cref="TopicNumPartitions"/> and <see cref="TopicReplicationFactor"/>. Existing topics
-    /// are left untouched. The first job this process publishes, which can come before the subscriber has
+    /// <see cref="TopicNumPartitions"/> and <see cref="TopicReplicationFactor"/>, and the worker topic with
+    /// <see cref="WorkerTopicRetention"/>. Existing topics are left untouched. The first job this process
+    /// publishes, which can come before the subscriber has
     /// started, has the worker topic created as well, without waiting for that call. The producer then
     /// never lets the broker create a topic with its own defaults
     /// (<c>allow.auto.create.topics = false</c>). Disable when your infra team owns topic provisioning.
@@ -126,6 +149,9 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// <summary>
     /// Named reply targets exposed to Core through <see cref="IAsyncResponseReplyTargetProvider"/>.
     /// When empty, the resolved <see cref="ResponseTopic"/> becomes the default target.
+    /// The transport's own response subscriber reads that one only. What is sent to any other target is for a consumer
+    /// of your own, which has to pass it to <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/>; the start warns
+    /// about such a target.
     /// </summary>
     public Dictionary<string, KafkaReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 
@@ -193,14 +219,17 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// Optional last-chance hook over the producer configuration (compression, linger, batch size,
     /// security settings, …) after the package applies its defaults. The package sets
     /// <c>Acks = All</c> and <c>EnableIdempotence = true</c> so a producer-side retry can neither
-    /// duplicate nor reorder a worker job; overriding either from this hook silently breaks that
-    /// guarantee — a retried publish then becomes a duplicate worker execution. The resulting
-    /// <c>MessageMaxBytes</c> (default 1,000,000) also sizes dead-letter copies: while
+    /// duplicate nor reorder a worker job. The client accepts another <c>Acks</c> only together with
+    /// <c>EnableIdempotence = false</c>. A retried publish can then run its job twice, and with <c>Acks = Leader</c> a
+    /// published job can be lost with its leader. The package also sets <c>MessageTimeoutMs</c> to 30 seconds, the time a
+    /// publish waits for the brokers before it fails, and <c>SocketTimeoutMs</c> to 10 seconds, after which a request
+    /// without an answer is sent again, to another broker if the partition has moved. The resulting
+    /// <c>MessageMaxBytes</c> (default 1,048,588, as much as a broker takes by default) also sizes dead-letter copies: while
     /// <see cref="DeadLetterEnabled"/>, a worker job whose record plus the burial headers its copy
     /// would carry exceeds it is refused at publish, since a failed run of it could never be buried.
-    /// Settings that switch the brokers' confirmation off (<c>EnableDeliveryReports = false</c>,
-    /// <c>EnableBackgroundPoll = false</c>, <c>Acks = None</c>) are refused at startup. The package also sets
-    /// <c>MessageTimeoutMs</c> to 30 seconds, the time a publish waits for the brokers before it fails.
+    /// Startup refuses settings that no producer can be built with, and those that switch the brokers' confirmation off
+    /// (<c>EnableDeliveryReports = false</c>, <c>EnableBackgroundPoll = false</c>, <c>Acks = None</c>). A hook that throws
+    /// does not fail the start: the first publish calls it again.
     /// </summary>
     public Action<ProducerConfig>? ConfigureProducer { get; set; }
 
@@ -211,13 +240,16 @@ public sealed class KafkaAsyncResponseTransportOptions
     /// <c>enable.auto.offset.store=false</c> for its manual offset management, on
     /// <c>auto.offset.reset=earliest</c>, on the consumer group from <see cref="WorkerConsumerGroup"/> and
     /// <see cref="ResponseConsumerGroup"/>, and on the topic and the headers of what it receives; startup
-    /// refuses to run without them. A <c>max.poll.interval.ms</c> set here replaces
+    /// refuses to run without them, and with settings that no consumer can be built with. A <c>max.poll.interval.ms</c> set here replaces
     /// <see cref="KafkaSubscriberOptions.MaxPollInterval"/> for the poll-gap validation and the
     /// dead-letter budget too.
     /// </summary>
     public Action<ConsumerConfig>? ConfigureConsumer { get; set; }
 
-    /// <summary>Optional last-chance hook over the admin client configuration used for topic creation.</summary>
+    /// <summary>
+    /// Optional last-chance hook over the configuration of the admin client, which creates the topics and reads how long the
+    /// worker topic keeps its records.
+    /// </summary>
     public Action<AdminClientConfig>? ConfigureAdminClient { get; set; }
 
     /// <summary>Adds or replaces a named Kafka reply target.</summary>

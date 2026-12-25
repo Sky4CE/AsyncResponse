@@ -364,9 +364,9 @@ public sealed class Round70DbTransportStoreTests
             logger: log.For<MongoDbTransportStore>());
         DbQueueRig.Prelatch(store);
 
-        var failure = await Record.ExceptionAsync(() => store.TryClaimAsync("worker", Lease, CancellationToken.None));
+        // A document that cannot be buried either does not keep the claim from those behind it.
+        Assert.Null(await store.TryClaimAsync("worker", Lease, CancellationToken.None));
 
-        Assert.Equal(burialFails, failure is not null);
         var line = Assert.Single(log.Messages, static message => message.Contains("could not be read as a transport message", StringComparison.Ordinal));
         Assert.Contains("ERROR: forged line", line, StringComparison.Ordinal); // it does name the document
         Assert.DoesNotContain('\n', line);
@@ -443,9 +443,7 @@ public sealed class Round70DbTransportStoreTests
                 var server = new PgServer();
                 server.Respond = statement => statement.Contains("INSERT INTO") && rig.IsSilent(statement.Uuid(0)) ? NeverAsync<PgServer.Reply>() : Task.FromResult(statement switch
                 {
-                    _ when statement.Contains("RETURNING") => PgServer.Reply.Rows(
-                        [("id", PgServer.Uuid), ("queue", PgServer.Text), ("payload_json", PgServer.Text), ("headers_json", PgServer.Text), ("attempts", PgServer.Int4)],
-                        [Guid.NewGuid(), "worker", "{}", "{}", 1]),
+                    _ when statement.Contains("RETURNING") => DbClaimReply.PostgreSql(statement, new(Guid.NewGuid(), "{}")),
                     _ when statement.Contains("INSERT INTO") && !rig.Takes(statement.Uuid(0)) => PgServer.Reply.Close(),
                     _ => PgServer.Reply.Command(statement.Sql)
                 });
@@ -463,9 +461,7 @@ public sealed class Round70DbTransportStoreTests
                 var server = new TdsServer();
                 server.Respond = statement => statement.Contains("INSERT INTO") && rig.IsSilent((Guid)statement["id"]!) ? NeverAsync<TdsServer.Reply>() : Task.FromResult(statement switch
                 {
-                    _ when statement.Contains("WITH next AS") => TdsServer.Reply.Rows(
-                        [("id", TdsServer.Type.Guid), ("payload_json", TdsServer.Type.NVarCharMax), ("headers_json", TdsServer.Type.NVarCharMax), ("attempts", TdsServer.Type.Int)],
-                        [Guid.NewGuid(), "{}", "{}", 1]),
+                    _ when statement.Contains("WITH next AS") => DbClaimReply.SqlServer(statement, new(Guid.NewGuid(), "{}")),
                     _ when statement.Contains("INSERT INTO") && !rig.Takes((Guid)statement["id"]!) => TdsServer.Reply.Close(),
                     _ => TdsServer.Reply.Affected(1)
                 });

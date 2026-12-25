@@ -1104,7 +1104,8 @@ public class NatsMessageDispatcherTests
         // The dispose reserve awaited the user's OnBackgroundFailure between burials with no bound:
         // one slow callback (a write to a database that is down) held DisposeAsync past
         // BackgroundDrainTimeout, and the entries behind it were neither buried nor counted. Every
-        // entry is now buried first; the reports follow, each bounded by what is left of the reserve.
+        // entry is now buried first; the reports follow, and the stop waits for them only while the
+        // reserve lasts. All of them are made: a report may be the only record of its job.
         // Wall-clock budget (the dispatcher has no clock seam); the guard below only catches a hang.
         // A 4 s drain leaves a 1 s reserve for the two synchronous burials (a 250 ms one failed
         // only on a GC pause or preemption).
@@ -1144,10 +1145,11 @@ public class NatsMessageDispatcherTests
 
             Assert.Equal(["queued-1", "queued-2"], _jetStream.Published.Select(p => p.Payload).Order().ToArray());
             Assert.All(_jetStream.Published, p => Assert.Equal(DeadLetterSubject, p.Subject));
-            // The first report outlived the reserve, so the second was never started (on a runner
-            // slow enough to spend the whole reserve on the burials, not even the first).
-            Assert.True(Volatile.Read(ref callbacks) <= 1, $"{callbacks} reports were started past a report that never completed");
-            Assert.True(logger.HasEntry(Microsoft.Extensions.Logging.LogLevel.Error, "did not complete within the reserved"));
+            // The first report never ends, and the second is made all the same.
+            await VirtualClockSteps.UntilAsync(() => Volatile.Read(ref callbacks) == 2, () => $"{callbacks} report(s) were made");
+            Assert.True(logger.HasEntry(Microsoft.Extensions.Logging.LogLevel.Error, "lapsed with 2 already-ACKed message(s) never handled"));
+            Assert.True(logger.HasEntry(Microsoft.Extensions.Logging.LogLevel.Error, "2 of them have a dead-letter copy"));
+            Assert.True(logger.HasEntry(Microsoft.Extensions.Logging.LogLevel.Error, "0 of the reports had finished by the end of"));
         }
         finally
         {

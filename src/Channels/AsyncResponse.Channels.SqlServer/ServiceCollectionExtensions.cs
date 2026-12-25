@@ -31,7 +31,9 @@ public static class SqlServerAsyncResponseChannelServiceCollectionExtensions
 
         services.TryAddSingleton<SqlServerRecoveryStateStore>();
         services.Replace(ServiceDescriptor.Singleton<IRecoveryStateStore>(provider => provider.GetRequiredService<SqlServerRecoveryStateStore>()));
-        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider => provider.GetRequiredService<SqlServerRecoveryStateStore>()));
+        // The watchdog scans the store that the channel writes to, which an application may replace (see WithInMemoryChannel).
+        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider =>
+            provider.GetRequiredService<IRecoveryStateStore>() as IRecoveryStateScanner ?? AsyncResponseWatchdog.NonScanningRecoveryStateScanner.Instance));
 
         services.TryAddSingleton<SqlServerAsyncResponseChannel>();
         services.Replace(ServiceDescriptor.Singleton<IAsyncResponsePublisher>(provider => provider.GetRequiredService<SqlServerAsyncResponseChannel>()));

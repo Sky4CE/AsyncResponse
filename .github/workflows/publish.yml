@@ -5,9 +5,11 @@
 #
 # Two jobs. `build` checks the tagged commit, tests it and packs it. `publish` only downloads those packages
 # and pushes them. It runs in the GitHub environment `nuget`, which holds the key and asks a reviewer first.
+# The owner makes these settings. A job starts without a word when they are missing, so `build` asks GitHub for
+# them before it does anything else.
 # GitHub runs the workflow file of the TAGGED commit, so a check in this file stops a mistake, but not somebody
-# who can push a tag and brings a file of their own. The environment's reviewer and tag rule do. They are
-# settings of the repository, and the owner makes them: docs/operations.md#releasing.
+# who can push a tag and brings a file of their own. The environment's reviewer and tag rule do. What even they do
+# not stop is in docs/operations.md#settings-the-release-relies-on.
 name: Publish NuGet
 
 on:
@@ -34,13 +36,26 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-      # Reads the commit's CI run (scripts/require-ci-success.sh); nothing here writes to Actions.
+      # Reads the settings of the environment `nuget` and the commit's CI and CodeQL runs; nothing here writes to
+      # Actions.
       actions: read
+      # Reads what code scanning has found.
+      security-events: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The ancestry check below needs history, not just the tagged commit.
           fetch-depth: 0
+          # The build and the tests run code from packages, and this job's token can read security findings that are
+          # not public. The one fetch below needs no token.
+          persist-credentials: false
+
+      # Before the gates that wait: a missing setting shows in a minute, not after an hour.
+      - name: Require a protected environment for the NuGet key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/require-protected-environment.sh
 
       # A tag can be put on ANY commit, one of a side branch included. Publishing only what `main`
       # contains keeps such a commit off the feed. But `main` itself takes direct pushes and is not a
@@ -60,9 +75,10 @@ jobs:
       # the unit suite below would not tell. The gate requires the commit's latest ci.yml run from
       # a push to main to have concluded `success`
       # (so a run auto-retry.yml re-ran green counts, and one still re-running is waited for). A
-      # run still in progress is waited for up to 45 minutes (a CI run takes 20–25); a failed,
-      # cancelled — e.g. superseded in CI's concurrency queue — or missing run, or an API error,
-      # fails the job, and re-running it once CI is green is enough. Logic and fixtures:
+      # run still in progress is waited for up to 45 minutes, which is enough when nothing in it is
+      # repeated. A run that takes longer, a failed, cancelled — e.g. superseded in CI's concurrency
+      # queue — or missing one, or an API error, fails the job, and re-running it once CI is green is
+      # enough. Logic and fixtures:
       # scripts/require-ci-success.sh, scripts/tests/require-ci-success.test.sh.
       - name: Require a green CI run of the tagged commit
         env:
@@ -82,6 +98,14 @@ jobs:
           CI_WAIT_SECONDS: "900"
           CI_POLL_SECONDS: "60"
         run: COMMIT_SHA="$(git rev-parse HEAD)" bash scripts/require-ci-success.sh
+
+      # That run is green whatever it found: findings are alerts of the repository. It has ended by now, so what it
+      # found is among them.
+      - name: Require that code scanning has no open serious alert
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/require-no-serious-alerts.sh
 
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -105,6 +129,10 @@ jobs:
 
       - name: Restore
         run: dotnet restore
+
+      # The restore above only warns about a vulnerable dependency (Directory.Build.props).
+      - name: Require that no dependency has a known serious vulnerability
+        run: bash scripts/require-no-serious-advisories.sh
 
       - name: Build
         run: dotnet build --configuration Release --no-restore -p:Version="$PACKAGE_VERSION"

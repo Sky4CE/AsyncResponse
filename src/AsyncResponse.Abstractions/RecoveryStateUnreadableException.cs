@@ -33,6 +33,13 @@ namespace AsyncResponse;
 /// elsewhere; it counts as absent, not unreadable. Redis keys are exact, so there such an entry is
 /// corrupt and counts as unreadable.
 /// </para>
+/// <para>
+/// A publish that finds nobody waiting throws it as well when this process cannot read the
+/// <em>response</em> as the registered payload type, for a reason that says nothing about the response:
+/// the type belongs to a durable flow's step that still waits and is not in this build, an assembly is
+/// missing, or memory ran out. No callback of that registration is run and it stays armed. Others of the
+/// same correlation id are served as usual, and a repeated delivery does not reach them again.
+/// </para>
 /// </summary>
 public sealed class RecoveryStateUnreadableException : InvalidOperationException
 {
@@ -48,9 +55,24 @@ public sealed class RecoveryStateUnreadableException : InvalidOperationException
         UnreadableCount = unreadableCount;
     }
 
-    /// <summary>The correlation id whose registrations could not be read.</summary>
+    /// <summary>For one registration whose response this process cannot read as its payload type.</summary>
+    internal RecoveryStateUnreadableException(string? correlationId, string message, Exception? innerException)
+        : base(message, innerException)
+    {
+        CorrelationId = correlationId;
+        UnreadableCount = 1;
+        ConcernsResponse = true;
+    }
+
+    /// <summary>It was the response that could not be read, and not a registration.</summary>
+    internal bool ConcernsResponse { get; }
+
+    /// <summary>The correlation id whose registrations, or whose response, could not be read.</summary>
     public string? CorrelationId { get; }
 
-    /// <summary>How many stored registrations were rejected, for metrics and operator triage.</summary>
+    /// <summary>
+    /// How many stored registrations were rejected, for metrics and operator triage; <c>1</c> when it was the response that could
+    /// not be read.
+    /// </summary>
     public int UnreadableCount { get; }
 }

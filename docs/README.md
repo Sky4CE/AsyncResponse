@@ -33,16 +33,18 @@ recipes; come back here to go deeper.
 | Compare and copy every provider registration | [provider-examples.md](provider-examples.md) |
 | Understand a transport's ACK, redelivery, dead-letter, and shutdown-drain semantics | [transport-semantics.md](transport-semantics.md) |
 | Run the Redis pair on Valkey / Dragonfly / Garnet or managed Redis | [Redis-compatible servers](configuration.md#redis-compatible-servers) |
-| Connect traces and metrics (span names, instruments, tags) | [observability.md](observability.md) |
+| Connect traces and metrics (span names, instruments, tags), add the health checks, set up alerts | [observability.md](observability.md) |
 | Ship a trimmed / Native AOT app | [aot.md](aot.md) |
-| Understand the PostgreSQL channel/transport internals and tuning | [postgresql.md](postgresql.md) |
-| Understand the SQL Server channel/transport internals and tuning | [sqlserver.md](sqlserver.md) |
+| Understand how the PostgreSQL and SQL Server channels and transports work, in an outage too | [postgresql-and-sqlserver.md](postgresql-and-sqlserver.md) |
+| Get the scripts, rights and settings for one of the two | [postgresql.md](postgresql.md), [sqlserver.md](sqlserver.md) |
 
 ## Operations
 
 | I want to… | Read |
 |---|---|
+| Check a deployment before it goes live | [before-production.md](before-production.md) |
 | Apply the production best practices | [Best practices](operations.md#best-practices) |
+| Find a dead letter and put it back | [dead-letters.md](dead-letters.md) |
 | Build the solution and run the unit/integration suites | [Building and testing](operations.md#building-and-testing) |
 | Benchmark, stress-test, or load-test the library | [Benchmarking and load testing](operations.md#benchmarking-and-load-testing) |
 | Release a new version to nuget.org | [Releasing](operations.md#releasing) |

@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging;
+
 namespace AsyncResponse.Transports;
 
 // Shared source for every transport's outer BackgroundService.ExecuteAsync supervise-and-retry
@@ -20,6 +22,12 @@ namespace AsyncResponse.Transports;
 internal static class SubscriberSupervisor
 {
     /// <summary>
+    /// From here on a series of failures is no blip. Its log lines turn from Warning into Error, which is what alerts
+    /// look at: a subscriber that is refused for good, by a changed password say, fails in no other way.
+    /// </summary>
+    internal static readonly TimeSpan LongOutage = TimeSpan.FromMinutes(3);
+
+    /// <summary>
     /// Runs <paramref name="run"/> until it completes or <paramref name="stoppingToken"/> requests
     /// shutdown. <paramref name="delayPolicy"/> receives the 1-based consecutive-failure count and
     /// returns how long to wait before the next attempt; <paramref name="logRetry"/> renders the
@@ -31,18 +39,21 @@ internal static class SubscriberSupervisor
     /// half-jittered <c>AsyncResponseRetry.Backoff</c>, whose answer for any failure count is only
     /// a sample in [max/2, max], and a threshold drawn from it could reset the streak for runs that
     /// die well short of the maximum. <paramref name="timeProvider"/> clocks both the run and the
-    /// wait (a test seam; the system clock when omitted).
+    /// wait (a test seam; the system clock when omitted). <paramref name="state"/> hears of every failure; that the
+    /// subscriber receives again is for the loop inside <paramref name="run"/> to say, and without that no run ends an outage.
     /// </summary>
     public static async Task RunAsync(
         Func<CancellationToken, Task> run,
         CancellationToken stoppingToken,
         Func<int, TimeSpan> delayPolicy,
-        Action<Exception, TimeSpan> logRetry,
+        Action<LogLevel, Exception, TimeSpan> logRetry,
         TimeSpan healthyRunThreshold,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        SubscriberState? state = null)
     {
         var clock = timeProvider ?? TimeProvider.System;
         var failures = 0;
+        long? failingSince = null;
         while (!stoppingToken.IsCancellationRequested)
         {
             var startedAt = clock.GetTimestamp();
@@ -70,18 +81,26 @@ internal static class SubscriberSupervisor
                 // failure starts a new streak. (A run that merely took that long to fail — a
                 // black-holed connect — resets too, harmlessly: its own duration already paces the
                 // retries.)
-                if (failures > 0 && clock.GetElapsedTime(startedAt) >= healthyRunThreshold)
+                var lasted = clock.GetElapsedTime(startedAt) >= healthyRunThreshold;
+                if (lasted)
                     failures = 0;
-
                 failures++;
+
+                // The level does not start over after a run that has only taken long to fail. Behind a firewall that
+                // swallows every packet each one does, and the outage would never be an Error. It does after a run that
+                // has waited for room (Starting again): for so long nobody asked the broker for anything.
+                if (failingSince is null || (lasted && state is null or { Condition: SubscriberCondition.Receiving or SubscriberCondition.Starting }))
+                    failingSince = clock.GetTimestamp();
+                var level = clock.GetElapsedTime(failingSince.Value) >= LongOutage ? LogLevel.Error : LogLevel.Warning;
                 var retryDelay = delayPolicy(failures);
+                state?.Failed();
 
                 // SafeLog: a logging provider that throws (MEL rethrows a provider's failure) would
                 // turn this retry's log line into an exception out of the loop. The
                 // BackgroundService would fault, stopping the host under the default behavior and
                 // leaving the subscriber dead under Ignore, for a failure the loop exists to ride
                 // out.
-                SafeLog.Try((LogRetry: logRetry, Error: ex, Delay: retryDelay), static state => state.LogRetry(state.Error, state.Delay));
+                SafeLog.Try((LogRetry: logRetry, Level: level, Error: ex, Delay: retryDelay), static s => s.LogRetry(s.Level, s.Error, s.Delay));
                 await Task.Delay(retryDelay, clock, stoppingToken).ConfigureAwait(false);
             }
         }

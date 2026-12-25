@@ -47,10 +47,26 @@ internal static class PortableText
     }
 
     /// <summary>
-    /// Finds the first control character, or <c>-1</c> when there is none.
+    /// Whether <paramref name="unit"/> is a control character, a line or paragraph separator (U+2028, U+2029), or a control
+    /// of the writing direction: U+061C, U+200E, U+200F, U+202A to U+202E, or U+2066 to U+2069. NOT all of Unicode's format
+    /// characters: the zero-width joiner is one as well, and composed emoji, which an id may hold, are made with it.
+    /// </summary>
+    internal static bool IsControl(char unit)
+        => char.IsControl(unit)
+           || unit is (char)0x061C or (char)0x200E or (char)0x200F
+               or >= (char)0x2028 and <= (char)0x202E
+               or >= (char)0x2066 and <= (char)0x2069;
+
+    /// <summary>
+    /// Finds the first control character in the sense of <see cref="IsControl"/>, so a separator or a control of the writing
+    /// direction as well, or <c>-1</c> when there is none.
     /// <para>
-    /// Control characters are not merely ugly in diagnostics: U+0000 in particular is rejected
-    /// outright by PostgreSQL's <c>text</c> type (SQLSTATE 22021, "invalid byte sequence for
+    /// An id that was accepted is written into log lines as it is. There, one of these characters would start a line of its
+    /// own, or turn the rest of the line round. Nobody sees them either: an id that caught one when it was copied from a web
+    /// page looks like the id without it, and never matches it.
+    /// </para>
+    /// <para>
+    /// U+0000 in particular is rejected outright by PostgreSQL's <c>text</c> type (SQLSTATE 22021, "invalid byte sequence for
     /// encoding UTF8: 0x00") while SQL Server's <c>nvarchar</c> stores it happily, so an id
     /// carrying one exists on one store and fails at its first write on another — the opposite of
     /// portable, and diagnosed only as an opaque driver error far from the call site.
@@ -60,19 +76,19 @@ internal static class PortableText
     {
         for (var index = 0; index < value.Length; index++)
         {
-            if (char.IsControl(value[index]))
+            if (IsControl(value[index]))
                 return index;
         }
 
         return -1;
     }
 
-    /// <summary>The rejection message for a control character, worded for the given kind of id.</summary>
+    /// <summary>The rejection message for what <see cref="IndexOfControlCharacter"/> finds, worded for the given kind of id.</summary>
     internal static string ControlCharacterRejection(string kind, string excerpt, char offending, int index)
-        => $"{kind} '{excerpt}' contains the control character \\u{(int)offending:x4} at index {index}. Control characters are not " +
-            "portable: PostgreSQL rejects U+0000 in a text column outright (22021) while SQL Server stores it, so the same id " +
-            "succeeds on one store and fails at its first write on another, and control characters corrupt diagnostics " +
-            "everywhere. Use a printable id.";
+        => $"{kind} '{excerpt}' contains the character \\u{(int)offending:x4} at index {index}. An id must not hold control characters, " +
+            "line or paragraph separators (U+2028, U+2029) or controls of the writing direction (U+061C, U+200E, U+200F, U+202A to " +
+            "U+202E, U+2066 to U+2069). They are invisible and often come along with copied text, they break or reorder every log line " +
+            "that names the id, and PostgreSQL rejects U+0000 in a text column, where SQL Server stores it. Use a printable id.";
 
     /// <summary>
     /// The longest prefix of <paramref name="value"/> that fits <paramref name="maxLength"/> UTF-16

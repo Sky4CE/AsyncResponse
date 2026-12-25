@@ -336,7 +336,7 @@ public sealed class Round69DbTransportIntegrationTests(DataBatchFixture fixture)
             await using var connection = await OpenOutsideAsync();
             await using var command = new SqlCommand(
                 "SELECT t.text FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t " +
-                $"WHERE t.text LIKE N'%INSERT INTO [[]{schema}]%' AND t.text NOT LIKE N'%dm_exec_cached_plans%';",
+                $"WHERE (t.text LIKE N'%INSERT INTO [[]{schema}]%' OR t.text LIKE N'%UPDATE [[]{schema}]%SET queue =%') AND t.text NOT LIKE N'%dm_exec_cached_plans%';",
                 connection);
             await using (var reader = await command.ExecuteReaderAsync())
             {

@@ -61,6 +61,17 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
     /// <summary>The SQLSTATE <see cref="Admit"/> refuses with. Default: 57P03, a server that is starting up.</summary>
     public string Refusal { get; set; } = "57P03";
 
+    /// <summary>
+    /// Whether a client can have its statement ended, as on a server that is alive. Without this its request is taken, and nothing comes of it.
+    /// </summary>
+    public bool EndsStatementsOnRequest { get; set; }
+
+    // By session. Its number is the process id that a client gets, and names in its request.
+    private readonly ConcurrentDictionary<int, TaskCompletionSource> _ended = new();
+
+    /// <summary>The encoding of the database, which a server tells every client that connects.</summary>
+    public string ServerEncoding { get; set; } = "UTF8";
+
     /// <summary>Every statement received so far, in arrival order.</summary>
     public IReadOnlyList<Statement> Statements => _statements.ToArray();
 
@@ -70,6 +81,12 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
     /// <summary>One executed statement: its SQL and its bound parameter values (raw binary, <c>null</c> for SQL NULL).</summary>
     public sealed record Statement(int Session, string Sql, IReadOnlyList<byte[]?> Parameters)
     {
+        /// <summary>
+        /// Which part of its session's work it belongs to. Statements with the same number are one transaction, unless a
+        /// transaction was begun before them: the client has sent them up to one <c>Sync</c>.
+        /// </summary>
+        public int Sync { get; init; }
+
         /// <summary>Parameter <paramref name="index"/> (0-based) as UTF-8 text.</summary>
         public string? Text(int index) => Parameters[index] is { } bytes ? Encoding.UTF8.GetString(bytes) : null;
 
@@ -95,6 +112,9 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
         public string Tag { get; init; } = "SELECT 0";
         public string SqlState { get; init; } = "55000";
         public string Message { get; init; } = string.Empty;
+
+        /// <summary>The SQLSTATE that the commit behind this answer is refused with: the row comes, and then the error.</summary>
+        public string? CommitRefusal { get; init; }
 
         /// <summary>A result set: <paramref name="columns"/> described, one row per entry of <paramref name="rows"/>.</summary>
         public static Reply Rows((string Name, int Oid)[] columns, params object?[][] rows)
@@ -161,7 +181,12 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
                 }
 
                 if (code == CancelRequestCode)
+                {
+                    if (_ended.TryGetValue(BinaryPrimitives.ReadInt32BigEndian(body.AsSpan(4)), out var ended))
+                        ended.TrySetResult();
                     return;
+                }
+
                 break;
             }
 
@@ -174,11 +199,12 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
             }
 
             var session = Interlocked.Increment(ref _sessions);
-            await stream.WriteAsync(StartupResponse(session), token).ConfigureAwait(false);
+            await stream.WriteAsync(StartupResponse(session, ServerEncoding), token).ConfigureAwait(false);
 
             var batch = new List<Pending>();
             Pending? current = null;
             var inTransaction = false;
+            var syncs = 0;
             while (true)
             {
                 var type = new byte[1];
@@ -231,6 +257,8 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
                         break;
                     case 'S':
                     {
+                        syncs++;
+                        string? commitRefusal = null;
                         var buffer = new MemoryStream();
                         foreach (var statement in batch)
                         {
@@ -239,15 +267,22 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
                                 inTransaction = true;
                             else if (word is "COMMIT" or "ROLLBACK" or "END")
                                 inTransaction = false;
-                            var recorded = new Statement(session, statement.Sql, statement.Parameters);
+                            var recorded = new Statement(session, statement.Sql, statement.Parameters) { Sync = syncs };
                             _statements.Enqueue(recorded);
-                            var reply = await Respond(recorded).WaitAsync(token).ConfigureAwait(false);
+                            var reply = AlwaysAnswered(recorded) ?? await RespondAsync(recorded).WaitAsync(token).ConfigureAwait(false);
                             if (reply.Kind == ReplyKind.Close)
                                 return;
                             if (!Answer(buffer, statement, reply))
+                            {
+                                commitRefusal = null;
                                 break;
+                            }
+
+                            commitRefusal ??= reply.CommitRefusal;
                         }
 
+                        if (commitRefusal is not null)
+                            Write(buffer, 'E', Refused(commitRefusal, "the commit is refused"));
                         Write(buffer, 'Z', [(byte)(inTransaction ? 'T' : 'I')]);
                         await stream.WriteAsync(buffer.ToArray(), token).ConfigureAwait(false);
                         batch.Clear();
@@ -270,6 +305,26 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
         }
     }
 
+    private async Task<Reply> RespondAsync(Statement statement)
+    {
+        if (!EndsStatementsOnRequest)
+            return await Respond(statement).ConfigureAwait(false);
+
+        var ended = _ended[statement.Session] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reply = Respond(statement);
+        return await Task.WhenAny(reply, ended.Task).ConfigureAwait(false) == reply
+            ? await reply.ConfigureAwait(false)
+            : Reply.Error("57014", "canceling statement due to user request");
+    }
+
+    /// <summary>
+    /// What every server answers in the same way, whatever a test scripts: that a setting was made, and a constant.
+    /// </summary>
+    private static Reply? AlwaysAnswered(Statement statement)
+        => statement.Sql.TrimStart().StartsWith("SELECT set_config(", StringComparison.Ordinal) ? Reply.Rows([("set_config", Text)], ["set"])
+            : statement.Sql.Trim() == "SELECT 1" ? Reply.Rows([("one", Int4)], [1])
+            : null;
+
     private static Pending NewUnparsed(List<Pending> batch)
     {
         var pending = new Pending();
@@ -282,7 +337,7 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
     {
         if (reply.Kind == ReplyKind.Error)
         {
-            Write(buffer, 'E', [.. Field('S', "ERROR"), .. Field('V', "ERROR"), .. Field('C', reply.SqlState), .. Field('M', reply.Message), 0]);
+            Write(buffer, 'E', Refused(reply.SqlState, reply.Message));
             return false;
         }
 
@@ -311,6 +366,12 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
         }
 
         return true;
+    }
+
+    /// <summary>The body of an error of an ordinary statement.</summary>
+    private static byte[] Refused(string sqlState, string message)
+    {
+        return [.. Field('S', "ERROR"), .. Field('V', "ERROR"), .. Field('C', sqlState), .. Field('M', message), 0];
 
         static byte[] Field(char code, string value) => [(byte)code, .. CString(value)];
     }
@@ -445,13 +506,13 @@ internal sealed class DbChannelCoverageGapPostgresServer : IAsyncDisposable
         }
     }
 
-    private static byte[] StartupResponse(int session)
+    private static byte[] StartupResponse(int session, string serverEncoding)
     {
         var buffer = new MemoryStream();
         Write(buffer, 'R', [0, 0, 0, 0]);
         foreach (var (name, value) in new[]
                  {
-                     ("server_version", "16.0"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"),
+                     ("server_version", "16.0"), ("server_encoding", serverEncoding), ("client_encoding", "UTF8"),
                      ("DateStyle", "ISO, MDY"), ("integer_datetimes", "on"), ("TimeZone", "UTC"),
                      ("standard_conforming_strings", "on"), ("is_superuser", "off"), ("session_authorization", "fake")
                  })

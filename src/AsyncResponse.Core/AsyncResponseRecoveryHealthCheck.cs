@@ -103,7 +103,7 @@ public sealed class AsyncResponseRecoveryHealthCheck(AsyncResponseWatchdogState 
             // registrations are corrupt or newer-schema would read as a clean, empty pass, while
             // every response for them is refused at delivery.
             return HealthCheckResult.Degraded(
-                $"{report.UnreadableEntries} stored async-response recovery registration(s) are unreadable by this build (malformed, incomplete identity, or an unsupported schema version); their recovery callbacks cannot run. Deploy a build that can read them, or remove them (the store logs a warning for each).",
+                $"{report.UnreadableEntries} stored async-response recovery registration(s) are unreadable by this build (malformed, incomplete identity, or an unsupported schema version); their recovery callbacks cannot run. Deploy a build that can read them, or remove them (the store names the first few in its log).",
                 data: BuildData(snapshot));
         }
 

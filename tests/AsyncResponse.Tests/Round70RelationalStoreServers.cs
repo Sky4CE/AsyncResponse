@@ -18,6 +18,7 @@ internal sealed class Round70MovingAddress : IAsyncDisposable
     private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Task _accepting;
     private int _target;
+    private int _closeNext;
     private long _left = long.MaxValue;
 
     public Round70MovingAddress(int target)
@@ -37,6 +38,13 @@ internal sealed class Round70MovingAddress : IAsyncDisposable
         set => Volatile.Write(ref _target, value);
     }
 
+    /// <summary>How many of the next connections are closed as soon as they are accepted, as a proxy does whose server is away for a moment.</summary>
+    public int CloseNext
+    {
+        get => Volatile.Read(ref _closeNext);
+        set => Volatile.Write(ref _closeNext, value);
+    }
+
     /// <summary>Where each connection so far was relayed to, in the order they came.</summary>
     public IReadOnlyList<int> Connections => _connections.ToArray();
 
@@ -54,7 +62,18 @@ internal sealed class Round70MovingAddress : IAsyncDisposable
         try
         {
             while (true)
-                _ = RelayAsync(await _listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false));
+            {
+                var client = await _listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
+                if (CloseNext > 0)
+                {
+                    Interlocked.Decrement(ref _closeNext);
+                    client.LingerState = new LingerOption(true, 0); // with a reset
+                    client.Dispose();
+                    continue;
+                }
+
+                _ = RelayAsync(client);
+            }
         }
         catch (Exception) when (_stop.IsCancellationRequested)
         {

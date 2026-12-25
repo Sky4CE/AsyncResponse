@@ -106,7 +106,7 @@ public class KafkaCoverageGapTests
             "the dead-letter copy must fit the producer's message.max.bytes");
 
     [Fact]
-    public void ResolveMessageMaxBytes_AThrowingProducerHook_FallsBackToTheLibrdkafkaDefault()
+    public void ResolveMessageMaxBytes_AThrowingProducerHook_FallsBackToTheDefault()
     {
         var options = KafkaTestData.NewOptions();
         options.ConfigureProducer = _ => throw new InvalidOperationException("hook boom");
@@ -189,14 +189,12 @@ public class KafkaCoverageGapTests
     }
 
     [Fact]
-    public async Task Queued_DrainLapse_ReserveSpentOnOneBurial_CountsTheRest_AndTheFreedWorkerBuriesThem()
+    public async Task Queued_DrainLapse_OneBurialThatHangs_KeepsNobodyElseFromTheirs()
     {
-        // The first dead-letter produce hangs until the reserve lapses: that message has no copy,
-        // the one behind it is counted as neither handled nor dead-lettered — and once the worker's
-        // own handler returns, its lapse branch buries that message after all.
+        // The first dead-letter produce hangs until the time for the copies is over: that message is
+        // reported as unconfirmed. The copy of the one behind it is written meanwhile.
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var thirdNotified = new TaskCompletionSource<KafkaBackgroundFailureContext>(TaskCreationOptions.RunContinuationsAsynchronously);
         var publishCalls = 0;
         var producer = new FakeKafkaProducerClient
         {
@@ -209,11 +207,11 @@ public class KafkaCoverageGapTests
         var logger = new GapLogger();
         var options = KafkaTestData.NewOptions();
         options.PublishMaxAttempts = 1;
-        var subscriber = new KafkaSubscriberOptions().UseAckAfterEnqueue(1, 8, TimeSpan.FromMilliseconds(400));
+        var subscriber = new KafkaSubscriberOptions().UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(2));
+        var reported = new ConcurrentQueue<KafkaBackgroundFailureContext>();
         subscriber.OnBackgroundFailure = context =>
         {
-            if (context.Offset == 3)
-                thirdNotified.TrySetResult(context);
+            reported.Enqueue(context);
             return ValueTask.CompletedTask;
         };
         var runs = new ConcurrentQueue<long>();
@@ -222,11 +220,8 @@ public class KafkaCoverageGapTests
             async (delivery, _) =>
             {
                 runs.Enqueue(delivery.Offset);
-                if (delivery.Offset == 1)
-                {
-                    started.TrySetResult();
-                    await releaseHandler.Task; // ignores the drain token
-                }
+                started.TrySetResult();
+                await releaseHandler.Task; // ignores the drain token
             },
             new FakeKafkaConsumerClient(),
             producer,
@@ -244,23 +239,21 @@ public class KafkaCoverageGapTests
 
         await dispatcher.DisposeAsync().AsTask().WaitAsync(Wait);
 
-        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error
-            && e.Message.StartsWith("1 already-committed Kafka messages on worker-topic were neither handled nor dead-lettered", StringComparison.Ordinal));
-        // The hung produce was abandoned at the reserve, not failed: librdkafka may still deliver
-        // it, so the log says unconfirmed (Warning) rather than lost (round 65).
+        // The hung produce was abandoned at its bound, not failed: librdkafka may still deliver
+        // it, so the log says unconfirmed (Warning) rather than lost.
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning
             && e.Message.Contains("worker-topic[0]@2 was not started", StringComparison.Ordinal)
             && e.Message.Contains("its dead-letter copy is unconfirmed", StringComparison.Ordinal));
-        Assert.Empty(producer.Publishes);
-
-        releaseHandler.SetResult();
-        var context = await thirdNotified.Task.WaitAsync(Wait);
-
-        Assert.IsAssignableFrom<OperationCanceledException>(context.Exception);
-        Assert.Equal([1L], runs);
         var copy = Assert.Single(producer.Publishes);
         Assert.Equal("3", FakeKafkaProducerClient.Header(copy.Headers, "sourceOffset"));
         Assert.Equal("drain_budget_lapsed_after_commit", FakeKafkaProducerClient.Header(copy.Headers, "reason"));
+        Assert.Equal([2L, 3L], reported.Select(context => context.Offset));
+        Assert.All(reported, context => Assert.IsAssignableFrom<OperationCanceledException>(context.Exception));
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error
+            && e.Message.Contains("2 already-committed message(s) that were not handled (partition 0: 2-3). 1 of them have no confirmed dead letter (partition 0: 2)", StringComparison.Ordinal));
+
+        releaseHandler.SetResult();
+        Assert.Equal([1L], runs);
     }
 
     [Fact]

@@ -302,14 +302,13 @@ public sealed class MongoDbDirectIntegrationTests(DataBatchFixture fixture) : In
         Assert.Equal(nakId, redelivered!.Id);
         Assert.Equal(2, redelivered.Attempt);
 
-        // Dead-lettering moves the payload to the DLQ queue with reason headers; the deterministic
-        // dead-letter id makes a crash-redelivered dead-letter collide instead of duplicating.
+        // Dead-lettering moves the message to the DLQ queue with reason headers, under its own id.
         Assert.True(await redelivered.DeadLetterAsync(new InvalidOperationException("poison"), true, CancellationToken.None));
         Assert.Null(await store.TryClaimAsync(options.WorkerQueue, TimeSpan.FromMinutes(5), CancellationToken.None));
 
         var deadLetter = await store.TryClaimAsync(options.DeadLetterQueue, TimeSpan.FromMinutes(5), CancellationToken.None);
         Assert.NotNull(deadLetter);
-        Assert.Equal(MongoDbTransportStore.DeadLetterId(nakId), deadLetter!.Id);
+        Assert.Equal(nakId, deadLetter!.Id);
         Assert.Equal("""{"job":"nak"}""", deadLetter.Payload);
         Assert.Equal("poison", deadLetter.Headers["AR-DeadLetter-Reason"]);
         Assert.Equal(options.WorkerQueue, deadLetter.Headers["AR-DeadLetter-Source-Queue"]);
@@ -785,7 +784,7 @@ public sealed class MongoDbDirectIntegrationTests(DataBatchFixture fixture) : In
         await store.InsertMessageAsync(messageId2, "corr", "{}", TimeSpan.FromMinutes(1), CancellationToken.None);
 
         subscription2.Instance.GetType().GetMethod("MarkSeen", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
-            .Invoke(subscription2.Instance, [messageId2]);
+            .Invoke(subscription2.Instance, [messageId2, TimeSpan.FromMinutes(1)]);
 
         var message2 = new MongoDbChannelMessage(messageId2, "corr", "{}", DateTimeOffset.UtcNow);
         var dispatchMethod = typeof(MongoDbAsyncResponseChannel).GetMethod("DispatchMessageToSubscribersAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;

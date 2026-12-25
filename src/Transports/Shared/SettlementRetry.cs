@@ -36,6 +36,12 @@ internal static class SettlementRetry
     /// <param name="stopping">The stop of the subscriber or the host, whichever comes first.</param>
     /// <param name="clock">The clock that everything here runs on.</param>
     /// <param name="onStillFailing">Told once, with the failure and how long it has been going on.</param>
+    /// <param name="leftAtStop">
+    /// What is left of the stop's time, for a subscriber whose steps share one budget (<c>StopBudget.Remaining</c>). In
+    /// place of <paramref name="stopBudget"/>, which would count the same seconds by a clock of its own. Also asked at the
+    /// moment of the stop, by the thread that stops the subscriber: a budget whose clock starts with the first question
+    /// then starts with the stop, however late this wait gets to go on.
+    /// </param>
     public static async Task RunAsync(
         Func<Task> settle,
         Func<Exception, bool> isTransient,
@@ -44,15 +50,17 @@ internal static class SettlementRetry
         string what,
         CancellationToken stopping,
         TimeProvider clock,
-        Action<Exception, TimeSpan>? onStillFailing = null)
+        Action<Exception, TimeSpan>? onStillFailing = null,
+        Func<TimeSpan>? leftAtStop = null)
     {
+        using var fromTheStopOn = leftAtStop is null ? default : stopping.UnsafeRegister(static ask => ((Func<TimeSpan>)ask!)(), leftAtStop);
         var started = clock.GetTimestamp();
         var said = false;
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                await WaitForAsync(settle(), started, stopBudget, what, stopping, clock).ConfigureAwait(false);
+                await WaitForAsync(settle(), started, stopBudget, leftAtStop, what, stopping, clock).ConfigureAwait(false);
                 return;
             }
             catch (Exception ex)
@@ -63,7 +71,7 @@ internal static class SettlementRetry
 
                 var pause = AsyncResponseRetry.Backoff(attempt, FirstPause, LongestPause);
                 var failing = clock.GetElapsedTime(started);
-                if (failing + pause >= (stopping.IsCancellationRequested ? stopBudget : budget))
+                if (stopping.IsCancellationRequested ? pause >= Left(started, stopBudget, leftAtStop, clock) : failing + pause >= budget)
                     throw;
 
                 if (!said && failing >= QuietTime)
@@ -82,7 +90,8 @@ internal static class SettlementRetry
     /// which may be in the middle of the try, only until the stop's budget is used up. The try is left running
     /// then and may still get through.
     /// </summary>
-    private static async Task WaitForAsync(Task settlement, long started, TimeSpan stopBudget, string what, CancellationToken stopping, TimeProvider clock)
+    private static async Task WaitForAsync(
+        Task settlement, long started, TimeSpan stopBudget, Func<TimeSpan>? leftAtStop, string what, CancellationToken stopping, TimeProvider clock)
     {
         if (!settlement.IsCompleted)
             await settlement.WaitAsync(stopping).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
@@ -92,7 +101,11 @@ internal static class SettlementRetry
             return;
         }
 
-        var left = stopBudget - clock.GetElapsedTime(started);
+        var left = Left(started, stopBudget, leftAtStop, clock);
         await BoundedCall.RunAsync(_ => settlement, left > TimeSpan.Zero ? left : TimeSpan.Zero, what, CancellationToken.None, clock).ConfigureAwait(false);
     }
+
+    /// <summary>What is left of the time that a stop has for this settlement.</summary>
+    private static TimeSpan Left(long started, TimeSpan stopBudget, Func<TimeSpan>? leftAtStop, TimeProvider clock)
+        => leftAtStop?.Invoke() ?? stopBudget - clock.GetElapsedTime(started);
 }

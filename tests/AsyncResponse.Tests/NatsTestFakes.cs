@@ -240,9 +240,31 @@ internal sealed class FakeNatsKvStore : INatsKvStore
         Volatile.Write(ref _getCount, 0);
     }
 
+    private int _listings;
+    private int _getsWhileListing;
+    private int _keysListed;
+
+    /// <summary>How many keys all <see cref="GetKeysAsync"/> calls together have handed out.</summary>
+    public int KeysListed => Volatile.Read(ref _keysListed);
+
+    /// <summary>Somebody else has removed the entry.</summary>
+    public void Remove(string key)
+    {
+        lock (_gate)
+        {
+            Entries.Remove(key);
+            _revisions.Remove(key);
+        }
+    }
+
+    /// <summary>How many <see cref="GetAsync"/> calls were made while a <see cref="GetKeysAsync"/> had not come to its end.</summary>
+    public int GetsWhileListing => Volatile.Read(ref _getsWhileListing);
+
     public async Task<NatsKvEntry?> GetAsync(string key, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _getCount);
+        if (Volatile.Read(ref _listings) > 0)
+            Interlocked.Increment(ref _getsWhileListing);
         var inFlight = Interlocked.Increment(ref _getsInFlight);
         try
         {
@@ -354,11 +376,20 @@ internal sealed class FakeNatsKvStore : INatsKvStore
         lock (_gate)
             keys = Entries.Keys.ToArray();
 
-        foreach (var key in keys)
+        Interlocked.Increment(ref _listings);
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            yield return key;
-            await Task.Yield();
+            foreach (var key in keys)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Interlocked.Increment(ref _keysListed);
+                yield return key;
+                await Task.Yield();
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _listings);
         }
     }
 }
@@ -442,6 +473,17 @@ internal sealed class FakeNatsResponseChannelClient : INatsResponseChannelClient
         return CaptureAnswer is { } answer ? answer(cancellationToken) : Task.FromResult<NatsSubjectCapture?>(null);
     }
 
+    private Action? _onReconnected;
+
+    public IDisposable? WatchReconnects(Action onReconnected)
+    {
+        _onReconnected = onReconnected;
+        return null;
+    }
+
+    /// <summary>Tells the channel that the connection has been replaced.</summary>
+    public void ReportReconnect() => _onReconnected!();
+
     /// <summary>The drop callback the channel handed to the live subscription.</summary>
     private Action<int>? _onMessagesDropped;
 
@@ -481,6 +523,12 @@ internal sealed class FakeNatsResponseChannelClient : INatsResponseChannelClient
     /// <summary>Faults the live subscription's read loop with <paramref name="exception"/>.</summary>
     public void FailSubscription(Exception exception) => _subscription!.Fail(exception);
 
+    /// <summary>Ends the live subscription without an error, as the client does when the application disposes its connection.</summary>
+    public void EndSubscription() => _subscription!.End();
+
+    /// <summary>Completes when the channel has read a subscription to its end.</summary>
+    public TaskCompletionSource ReadToItsEnd { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     private sealed class FakeSubscription : INatsChannelSubscription
     {
         private readonly FakeNatsResponseChannelClient _owner;
@@ -500,10 +548,19 @@ internal sealed class FakeNatsResponseChannelClient : INatsResponseChannelClient
 
         public void Fail(Exception exception) => _channel.Writer.TryComplete(exception);
 
+        public void End() => _channel.Writer.TryComplete();
+
         public async IAsyncEnumerable<NatsInboundResponse> ReadAsync([EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            await foreach (var message in _channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                yield return message;
+            try
+            {
+                await foreach (var message in _channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+                    yield return message;
+            }
+            finally
+            {
+                _owner.ReadToItsEnd.TrySetResult();
+            }
         }
 
         public ValueTask DisposeAsync()

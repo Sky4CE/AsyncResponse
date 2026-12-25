@@ -243,11 +243,14 @@ public sealed class MongoDbChannelCoverageTests
 
         var success = fixture.Subscription(payload => new ValueTask<bool>(payload.Status == OperationStatus.Completed));
         var firstId = Guid.NewGuid();
-        Assert.True(Invoke<bool>(success.Instance, "MarkSeen", firstId));
+        var laterId = Guid.NewGuid();
+        Assert.True(Invoke<bool>(success.Instance, "MarkSeen", laterId, TimeSpan.FromHours(1)));
+        Assert.True(Invoke<bool>(success.Instance, "MarkSeen", firstId, TimeSpan.Zero));
         Assert.True(Invoke<bool>(success.Instance, "HasSeen", firstId));
-        Assert.False(Invoke<bool>(success.Instance, "MarkSeen", firstId));
-        Invoke(success.Instance, "PruneSeen", TimeSpan.Zero); // Evicts every entry: none is younger than a zero age.
+        Assert.False(Invoke<bool>(success.Instance, "MarkSeen", firstId, TimeSpan.Zero));
+        Invoke(success.Instance, "PruneSeen"); // Evicts what has had its time, in whatever order it was marked.
         Assert.False(Invoke<bool>(success.Instance, "HasSeen", firstId));
+        Assert.True(Invoke<bool>(success.Instance, "HasSeen", laterId));
 
         await InvokeTaskAsync(success.Instance, "ProcessAsync", Message("""{"SchemaVersion":1,"Success":true,"Payload":{"Status":1,"Message":"progress"}}"""));
         Assert.False(success.Completion.Task.IsCompleted);
@@ -333,7 +336,7 @@ public sealed class MongoDbChannelCoverageTests
         var fixture = new ChannelFixture();
         var active = fixture.Subscription(_ => new ValueTask<bool>(false));
         var message = Message("""{"SchemaVersion":1,"Success":true,"Payload":{"Status":1}}""");
-        Invoke(active.Instance, "MarkSeen", message.Id);
+        Invoke(active.Instance, "MarkSeen", message.Id, TimeSpan.FromHours(1));
         await DispatchAsync(fixture.Channel, message, active.Instance);
 
         var dropped = fixture.Subscription(_ => new ValueTask<bool>(false));
@@ -694,7 +697,7 @@ public sealed class MongoDbChannelCoverageTests
         };
 
         if (reason == "seen")
-            Invoke(subscription.Instance, "MarkSeen", document.Id);
+            Invoke(subscription.Instance, "MarkSeen", document.Id, TimeSpan.FromHours(1));
         else
             document.AckedAtUtc = DateTime.UtcNow.AddMinutes(-5);
 
@@ -1136,7 +1139,7 @@ public sealed class MongoDbChannelCoverageTests
         // its own when the task never settles, so a bare ThrowsAsync<TimeoutException> would pass
         // on the pre-fix code for entirely the wrong reason. Only the waiter's own timeout names
         // the correlation id.
-        var thrown = await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        var thrown = await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.EndsAsync());
         Assert.Contains("correlationId corr", thrown.Message, StringComparison.Ordinal);
     }
 
@@ -1524,7 +1527,7 @@ public sealed class MongoDbChannelCoverageTests
 
         // 2. A live subscription that has already seen the message does not get it again.
         SetField(subscription.Instance, "_dropped", false);
-        Invoke(subscription.Instance, "MarkSeen", message.Id);
+        Invoke(subscription.Instance, "MarkSeen", message.Id, TimeSpan.FromHours(1));
 
         await DispatchAsync(channel, message, subscription.Instance);
         Assert.False(subscription.Completion.Task.IsCompleted);

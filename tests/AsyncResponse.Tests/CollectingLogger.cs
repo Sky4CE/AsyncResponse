@@ -14,7 +14,7 @@ namespace AsyncResponse.Tests;
 /// </summary>
 internal sealed class CollectingLogger : ILogger
 {
-    private readonly List<(string Message, Exception? Exception)> _entries = [];
+    private readonly List<(LogLevel Level, string Message, Exception? Exception)> _entries = [];
     private readonly object _gate = new();
 
     public IReadOnlyList<string> Messages
@@ -25,7 +25,13 @@ internal sealed class CollectingLogger : ILogger
     /// <summary>Message + attached exception — lets a test pin WHICH failure was logged.</summary>
     public IReadOnlyList<(string Message, Exception? Exception)> Entries
     {
-        get { lock (_gate) return _entries.ToArray(); }
+        get { lock (_gate) return _entries.Select(entry => (entry.Message, entry.Exception)).ToArray(); }
+    }
+
+    /// <summary>Message + level: what an alert goes by.</summary>
+    public IReadOnlyList<(LogLevel Level, string Message)> Levels
+    {
+        get { lock (_gate) return _entries.Select(entry => (entry.Level, entry.Message)).ToArray(); }
     }
 
     public ILogger<T> For<T>() => new Typed<T>(this);
@@ -55,7 +61,7 @@ internal sealed class CollectingLogger : ILogger
         TState state,
         Exception? exception,
         Func<TState, Exception?, string> formatter)
-        => Add(formatter(state, exception), exception);
+        => Add(logLevel, formatter(state, exception), exception);
 
     /// <summary>
     /// When set, a logged message containing this fragment throws instead of being recorded — the
@@ -71,9 +77,9 @@ internal sealed class CollectingLogger : ILogger
     /// </summary>
     public Action<string>? OnMessage { get; set; }
 
-    private void Add(string message, Exception? exception)
+    private void Add(LogLevel level, string message, Exception? exception)
     {
-        lock (_gate) _entries.Add((message, exception));
+        lock (_gate) _entries.Add((level, message, exception));
         OnMessage?.Invoke(message);
 
         if (ThrowOnMessageContaining is { } fragment && message.Contains(fragment, StringComparison.OrdinalIgnoreCase))
@@ -92,6 +98,6 @@ internal sealed class CollectingLogger : ILogger
             TState state,
             Exception? exception,
             Func<TState, Exception?, string> formatter)
-            => owner.Add(formatter(state, exception), exception);
+            => owner.Add(logLevel, formatter(state, exception), exception);
     }
 }

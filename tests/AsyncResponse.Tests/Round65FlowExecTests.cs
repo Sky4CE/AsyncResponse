@@ -215,6 +215,7 @@ public sealed class Round65FlowExecTests
     {
         var store = new TakeoverStore("remote", takeover: state =>
         {
+            state.Attempts++; // as every execution does first
             var step = state.Steps!["remote"];
             step.Faulted = true;
             step.Message = "Timed out by the takeover.";

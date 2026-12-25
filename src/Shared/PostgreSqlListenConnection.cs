@@ -11,11 +11,10 @@ namespace AsyncResponse.Internal;
 /// cannot share compiled code), whose listen loops each hold one pooled connection per
 /// <c>LISTEN</c>.
 /// <para>
-/// Npgsql keeps a connector usable after a cancelled <c>WaitAsync</c>, and with
-/// <c>No Reset On Close=true</c> (which docs/postgresql.md recommends) the pool never runs
-/// <c>DISCARD ALL</c> on it. Handed back as it is, a torn-down listener's connection would go on
-/// listening, and every later NOTIFY would queue up on an idle pooled backend, or be drained,
-/// unseen, by its next user. Hence the <c>UNLISTEN *</c>.
+/// Npgsql keeps a connector usable after a cancelled <c>WaitAsync</c>, and it resets the session only
+/// when somebody uses the connector again, with <c>No Reset On Close=true</c> not even then. Handed back
+/// as it is, a torn-down listener's connection would go on listening, and every later NOTIFY would queue
+/// up on an idle pooled backend, or be drained, unseen, by its next user. Hence the <c>UNLISTEN *</c>.
 /// </para>
 /// <para>
 /// Its wait is bounded because the socket may be half-open (still <c>Open</c> as far as the client

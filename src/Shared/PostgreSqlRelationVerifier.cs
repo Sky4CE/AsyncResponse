@@ -76,13 +76,29 @@ internal static class PostgreSqlRelationVerifier
         /// <see cref="VerifyAsync"/> returns both kinds so the store can warn.
         /// </summary>
         public bool Optional { get; init; }
+
+        /// <summary>
+        /// For an index that serves nothing but a clean-up: a present one of another shape is reported too
+        /// (<see cref="Findings.OtherShape"/>) and not refused. A UNIQUE one is refused all the same, because it can
+        /// turn rows away.
+        /// </summary>
+        public bool AnyShape { get; init; }
     }
 
-    /// <returns>
-    /// The <see cref="ExpectedRelation.Optional"/> relations that do not exist, and the Optional
-    /// indexes that exist with the expected shape but are not valid and ready.
-    /// </returns>
-    public static async Task<(IReadOnlyList<string> Absent, IReadOnlyList<string> NotReady)> VerifyAsync(
+    /// <summary>What <see cref="VerifyAsync"/> found and did not refuse, for the store to warn about.</summary>
+    /// <param name="Absent">The <see cref="ExpectedRelation.Optional"/> relations that do not exist.</param>
+    /// <param name="NotReady">The Optional indexes that exist with the expected shape but are not valid and ready.</param>
+    internal readonly record struct Findings(IReadOnlyList<string> Absent, IReadOnlyList<string> NotReady)
+    {
+        /// <summary>
+        /// The indexes of another shape where <see cref="ExpectedRelation.AnyShape"/> allows one, each with what it is,
+        /// to follow "is": "a btree index over (expires_at_utc, flow_id)".
+        /// </summary>
+        public IReadOnlyList<(string Name, string Found)> OtherShape { get; init; } = [];
+    }
+
+    /// <summary>Verifies every expected relation, and throws for the first one the store cannot work with.</summary>
+    public static async Task<Findings> VerifyAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         string schemaName,
@@ -90,15 +106,37 @@ internal static class PostgreSqlRelationVerifier
         IReadOnlyList<ExpectedRelation> expected,
         CancellationToken cancellationToken)
     {
-        var relations = await LoadRelationsAsync(connection, transaction, schemaName, expected, cancellationToken).ConfigureAwait(false);
+        Dictionary<string, ActualRelation> relations;
+        try
+        {
+            relations = await LoadRelationsAsync(connection, transaction, schemaName, expected, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidCastException ex)
+        {
+            // From the driver, before it sends anything: this query is the first with an array.
+            throw new InvalidOperationException(
+                $"The PostgreSQL {componentName} store cannot use an NpgsqlDataSource without support for arrays. Call EnableArrays() on its " +
+                "NpgsqlSlimDataSourceBuilder.",
+                ex);
+        }
+
         var columns = await LoadTableColumnsAsync(connection, transaction, schemaName, expected, cancellationToken).ConfigureAwait(false);
         return Evaluate(schemaName, componentName, expected, relations, columns);
     }
+
+    // What a declaration says beyond the name of a key column or beyond a type is rendered behind it by the two
+    // queries, so that it compares as different and stands in the message. For these two the message also says what
+    // comes of it.
+    private const string Deferrable = " DEFERRABLE";
+    private const string GeneratedAlways = " GENERATED ALWAYS";
 
     // Both primary-key columns and index key columns come from indkey sliced to indnkeyatts:
     // indkey lists key columns FOLLOWED by INCLUDE payload columns, and a covering
     // PRIMARY KEY (…) INCLUDE (…) enforces exactly the uniqueness the stores rely on — reading
     // the whole vector would reject it for carrying its payload columns.
+    //
+    // A key column of an index that has another collation than the column of the table is rendered with it:
+    // PostgreSQL uses such an index for no comparison with the column, and every lookup reads the whole table.
     internal const string RelationQuery =
         """
         SELECT c.relname,
@@ -109,15 +147,16 @@ internal static class PostgreSqlRelationVerifier
                COALESCE(i.indisunique, false),
                i.indpred IS NOT NULL,
                COALESCE(i.indisvalid AND i.indisready, true),
-               COALESCE((SELECT array_agg(a.attname ORDER BY k.ord)
+               COALESCE((SELECT array_agg(COALESCE(a.attname::text, '(expression)') || COALESCE(' COLLATE ' || quote_ident(co.collname), '') ORDER BY k.ord)
                          FROM unnest(i.indkey[0:i.indnkeyatts-1]) WITH ORDINALITY AS k(attnum, ord)
-                         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum), '{}'),
+                         LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                         LEFT JOIN pg_collation co ON co.oid = i.indcollation[k.ord::int - 1] AND co.oid <> a.attcollation), '{}'),
                COALESCE(s.seqtypid::regtype::text, ''),
                COALESCE(s.seqincrement, 1),
                COALESCE(s.seqcache, 1),
                COALESCE(s.seqcycle, false),
                COALESCE(s.seqmax, 9223372036854775807),
-               COALESCE((SELECT array_agg(a2.attname ORDER BY k2.ord)
+               COALESCE((SELECT array_agg(a2.attname::text || CASE WHEN pi.indimmediate THEN '' ELSE ' DEFERRABLE' END ORDER BY k2.ord)
                          FROM pg_index pi
                          CROSS JOIN LATERAL unnest(pi.indkey[0:pi.indnkeyatts-1]) WITH ORDINALITY AS k2(attnum, ord)
                          JOIN pg_attribute a2 ON a2.attrelid = c.oid AND a2.attnum = k2.attnum
@@ -177,7 +216,9 @@ internal static class PostgreSqlRelationVerifier
     // deterministic default rather than a missing row that would fail every flagged column.
     internal const string TableColumnQuery =
         """
-        SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull,
+        SELECT c.relname, a.attname,
+               format_type(a.atttypid, a.atttypmod) || CASE WHEN a.attgenerated <> '' OR a.attidentity = 'a' THEN ' GENERATED ALWAYS' ELSE '' END,
+               a.attnotnull,
                COALESCE(pg_get_expr(ad.adbin, ad.adrelid), ''),
                ad.adrelid IS NOT NULL OR a.attidentity <> '' OR a.attgenerated <> '',
                COALESCE(co.collname, ''),
@@ -223,7 +264,7 @@ internal static class PostgreSqlRelationVerifier
         return actual;
     }
 
-    internal static (IReadOnlyList<string> Absent, IReadOnlyList<string> NotReady) Evaluate(
+    internal static Findings Evaluate(
         string schemaName,
         string componentName,
         IReadOnlyList<ExpectedRelation> expected,
@@ -237,6 +278,7 @@ internal static class PostgreSqlRelationVerifier
         // hide the culprit. Anything that is present and wrong is checked first; absence is only
         // reported once nothing present explains it.
         List<string>? notReadyOptional = null;
+        List<(string Name, string Found)>? otherShape = null;
         foreach (var relation in expected)
         {
             if (!relations.TryGetValue(relation.Name, out var found))
@@ -280,16 +322,27 @@ internal static class PostgreSqlRelationVerifier
                         "(a failed CREATE INDEX CONCURRENTLY leaves such an index behind). Drop it and restart so the store can recreate it.");
 
                 if (found.IsUnique || found.HasPredicate || found.AccessMethod != "btree" || !found.KeyColumns.AsSpan().SequenceEqual(keyColumns))
-                    throw new InvalidOperationException(
-                        $"The PostgreSQL {componentName} store's index '{schemaName}.{relation.Name}' exists but does not match the " +
-                        $"expected definition: expected a plain btree over ({string.Join(", ", keyColumns)}); found " +
-                        $"{(found.IsUnique ? "a UNIQUE " : "a ")}{(found.HasPredicate ? "partial " : "")}{found.AccessMethod} index over " +
-                        $"({string.Join(", ", found.KeyColumns)}). CREATE INDEX IF NOT EXISTS accepts ANY existing index with the name and " +
-                        "guarantees nothing about its shape — drop or rename the existing index so the store can create the correct one.");
+                {
+                    var shape = $"{(found.IsUnique ? "a UNIQUE " : "a ")}{(found.HasPredicate ? "partial " : "")}{found.AccessMethod} index over " +
+                        $"({string.Join(", ", found.KeyColumns)})";
+                    if (!relation.AnyShape || found.IsUnique)
+                        throw new InvalidOperationException(
+                            $"The PostgreSQL {componentName} store's index '{schemaName}.{relation.Name}' exists but does not match the " +
+                            $"expected definition: expected a plain btree over ({string.Join(", ", keyColumns)}); found {shape}. " +
+                            "CREATE INDEX IF NOT EXISTS accepts ANY existing index with the name and " +
+                            "guarantees nothing about its shape — drop or rename the existing index so the store can create the correct one.");
 
-                if (!found.IsValidAndReady)
+                    (otherShape ??= []).Add((relation.Name, shape));
+                }
+                else if (!found.IsValidAndReady)
                     (notReadyOptional ??= []).Add(relation.Name);
             }
+
+            if (relation.Kind == 'r' && relation.PrimaryKey is not null && found.PrimaryKey.Any(static column => column.EndsWith(Deferrable, StringComparison.Ordinal)))
+                throw new InvalidOperationException(
+                    $"The PostgreSQL {componentName} store's table '{schemaName}.{relation.Name}' has a DEFERRABLE primary key, which PostgreSQL " +
+                    "does not accept for ON CONFLICT: every insert of the store would fail with SQLSTATE 55000. Drop the constraint and add the " +
+                    "primary key again without DEFERRABLE.");
 
             if (relation.Kind == 'r' && relation.PrimaryKey is { } primaryKey && !found.PrimaryKey.AsSpan().SequenceEqual(primaryKey))
                 throw new InvalidOperationException(
@@ -316,7 +369,7 @@ internal static class PostgreSqlRelationVerifier
                 "but it does not. " + CollisionGuidance);
         }
 
-        return (absentOptional ?? (IReadOnlyList<string>)[], notReadyOptional ?? (IReadOnlyList<string>)[]);
+        return new Findings(absentOptional ?? [], notReadyOptional ?? []) { OtherShape = otherShape ?? [] };
     }
 
     /// <summary>
@@ -351,6 +404,12 @@ internal static class PostgreSqlRelationVerifier
                         $"The PostgreSQL {componentName} store's table '{schemaName}.{table.Name}' exists but is missing the column " +
                         $"'{column.Name}' ({column.Type}); a same-name table from another component or a partial manual creation " +
                         "occupies the name. " + CollisionGuidance);
+
+                if (found.Type.EndsWith(GeneratedAlways, StringComparison.Ordinal))
+                    throw new InvalidOperationException(
+                        $"The PostgreSQL {componentName} store's column '{schemaName}.{table.Name}.{column.Name}' is GENERATED ALWAYS, and a " +
+                        "statement that writes such a column fails with SQLSTATE 428C9. The store needs an ordinary column of type " +
+                        $"{column.Type} there.");
 
                 if (!string.Equals(found.Type, column.Type, StringComparison.Ordinal)
                     || found.NotNull == column.Nullable

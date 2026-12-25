@@ -93,7 +93,7 @@ public sealed class Round69RedisTransportTests
     public async Task AnOutageThatOutlastsTheStop_DoesNotHoldIt()
     {
         // One job is inside a handler that does not return, the next one waits behind it. The stop has a
-        // moment for the copy of the second, and the pause before its next attempt would last half an hour.
+        // moment for the copy of the second, which would be repeated for half a minute otherwise.
         var database = new RedisTransportTests.FakeRedisStreamDatabase { TransientAddFailuresBeforeSuccess = int.MaxValue };
         var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -105,7 +105,6 @@ public sealed class Round69RedisTransportTests
                 running.TrySetResult();
                 return finish.Task;
             },
-            retryDelay: TimeSpan.FromHours(1),
             drainTimeout: TimeSpan.FromMilliseconds(400));
         await dispatcher.HandleAsync(Delivery("1-0"), CancellationToken.None);
         await running.Task.WaitAsync(HangGuard);
@@ -212,16 +211,11 @@ public sealed class Round69RedisTransportTests
         Reports reports,
         Func<RedisStreamDelivery, CancellationToken, Task> handler,
         ILogger? logger = null,
-        TimeSpan? retryDelay = null,
         TimeSpan? drainTimeout = null)
         => RedisMessageDispatcher.Create(
             handler,
             database,
-            new RedisAsyncResponseTransportOptions
-            {
-                PublishRetryBaseDelay = retryDelay ?? TimeSpan.FromMilliseconds(1),
-                PublishRetryMaxDelay = retryDelay ?? TimeSpan.FromMilliseconds(5)
-            },
+            new RedisAsyncResponseTransportOptions(),
             new RedisSubscriberOptions { OnBackgroundFailure = reports.AddAsync }.UseAckAfterEnqueue(1, 8, drainTimeout),
             logger ?? NullLogger.Instance,
             "worker-stream",

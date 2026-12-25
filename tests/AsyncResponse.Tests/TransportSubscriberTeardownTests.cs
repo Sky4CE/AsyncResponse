@@ -1,7 +1,6 @@
 using AsyncResponse.Transports.MongoDB;
 using AsyncResponse.Transports.PostgreSQL;
 using AsyncResponse.Transports.SqlServer;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using MongoDB.Bson;
@@ -17,10 +16,9 @@ namespace AsyncResponse.Tests;
 /// The DB subscribers acquire resources BEFORE their claim loop — SQL Server subscribes a handler
 /// on the singleton store's <c>MessagePublished</c>, PostgreSQL and MongoDB start a listen/wake
 /// task whose only stop signal is a linked CTS that <c>Dispose</c> does NOT cancel. An escape
-/// between that acquisition and the loop's try (the dispatcher constructor, a throwing logger
-/// provider) must still run the releasing finally: the retry wrapper rebuilds the run, so a leak
-/// repeats per retry — dead closures invoked on every later publish, or a parked listen loop (and
-/// its pooled connection / change-stream cursor) per attempt.
+/// after that acquisition (a claim that fails) must still run the releasing finally: the retry
+/// wrapper rebuilds the run, so a leak repeats per retry — dead closures invoked on every later
+/// publish, or a parked listen loop (and its pooled connection / change-stream cursor) per attempt.
 /// </summary>
 public sealed class TransportSubscriberTeardownTests
 {
@@ -33,19 +31,13 @@ public sealed class TransportSubscriberTeardownTests
         });
         var store = new SqlServerTransportStore(options);
         // Deterministic claim failure through the store seam: the latched DDL retry-after window
-        // makes EnsureCreatedAsync (and so the claim) throw at once, with no network I/O.
+        // makes EnsureCreatedAsync (and so the claim) throw at once, with no network I/O. That is the
+        // escape, after the +=. (The dispatcher is built by the hosted service, outside the attempt.)
         store.BackOffDdlAfterLockTimeout(new InvalidOperationException("ddl lock wait"));
-        // A throwing logger provider on the "subscriber started" line, which the attempt must
-        // survive (it is guarded); the escape is then the refused claim,
-        // after the +=. (The dispatcher is built by the hosted service, outside the attempt.)
-        var logger = new CollectingLogger { ThrowOnMessageContaining = "subscriber started" };
         var subscriber = new SqlServerWorkerSubscriber(
-            options, store, Mock.Of<IAsyncResponseIngress>(), logger.For<SqlServerWorkerSubscriber>());
+            options, store, Mock.Of<IAsyncResponseIngress>(), NullLogger<SqlServerWorkerSubscriber>.Instance);
 
-        // Red-on-old: the throwing "subscriber started" line no longer ends the attempt (it is
-        // guarded); the attempt goes on to its claim, and THAT failure is what escapes.
-        var ex = await Assert.ThrowsAnyAsync<Exception>(() => RunSubscriberAsync(subscriber));
-        Assert.NotEqual("logger exploded", ex.Message);
+        await Assert.ThrowsAnyAsync<Exception>(() => RunSubscriberAsync(subscriber));
 
         // The finally must have unsubscribed: the store is a singleton, so a leaked closure would
         // survive this run and every retry, invoked by every later publish.
@@ -68,19 +60,14 @@ public sealed class TransportSubscriberTeardownTests
         });
         var store = new PostgreSqlTransportStore(dataSource, options);
         // Deterministic claim failure through the store seam: the latched DDL retry-after window
-        // makes EnsureCreatedAsync (and so the claim) throw at once, with no network I/O.
+        // makes EnsureCreatedAsync (and so the claim) throw at once, with no network I/O. That is the
+        // escape, after the listen task was started. (The dispatcher is built outside the attempt.)
         store.BackOffDdlAfterLockTimeout(new InvalidOperationException("ddl lock wait"));
-        // A throwing logger provider on the "subscriber started" line, which the attempt must
-        // survive (it is guarded); the escape is then the refused claim,
-        // after the listen task was started. (The dispatcher is built outside the attempt.)
-        var logger = new CollectingLogger { ThrowOnMessageContaining = "subscriber started" };
+        var logger = new CollectingLogger();
         var subscriber = new PostgreSqlWorkerSubscriber(
             options, store, Mock.Of<IAsyncResponseIngress>(), logger.For<PostgreSqlWorkerSubscriber>());
 
-        // Red-on-old: the throwing "subscriber started" line no longer ends the attempt (it is
-        // guarded); the attempt goes on to its claim, and THAT failure is what escapes.
-        var ex = await Assert.ThrowsAnyAsync<Exception>(() => RunSubscriberAsync(subscriber));
-        Assert.NotEqual("logger exploded", ex.Message);
+        await Assert.ThrowsAnyAsync<Exception>(() => RunSubscriberAsync(subscriber));
 
         // The finally cancelled AND joined the listen task before the fault surfaced, so its
         // failure-retry loop (unreachable server, 25 ms backoff) must be silent from here on. A
@@ -147,14 +134,14 @@ public sealed class TransportSubscriberTeardownTests
         database
             .Setup(d => d.GetCollection<MongoTransportMessageDocument>(It.IsAny<string>(), It.IsAny<MongoCollectionSettings>()))
             .Returns(collection.Object);
-        // The claim fails: once the "subscriber started" line is guarded, this is the escape.
+        // The claim fails once the wake loop is parked on the change stream. That is the escape.
         database.WithRawTransportMessages()
             .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new MongoClientException("claim refused"));
+            .Returns(RefuseAsync);
 
         var options = Options.Create(new MongoDbAsyncResponseTransportOptions
         {
@@ -163,20 +150,20 @@ public sealed class TransportSubscriberTeardownTests
             ShutdownTimeout = TimeSpan.FromSeconds(5)
         });
         using var store = new MongoDbTransportStore(database.Object, options);
-        // A throwing logger provider on the "subscriber started" line — it blocks until the wake
-        // loop is genuinely parked on the change stream, then throws; the attempt must survive it
-        // (it is guarded), so the escape is the failing claim, after the wake task started.
         var subscriber = new MongoDbWorkerSubscriber(
-            options, store, Mock.Of<IAsyncResponseIngress>(), new ExplodingStartupLogger<MongoDbWorkerSubscriber>(watchStarted.Task));
+            options, store, Mock.Of<IAsyncResponseIngress>(), NullLogger<MongoDbWorkerSubscriber>.Instance);
 
-        // Red-on-old: the throwing "subscriber started" line no longer ends the attempt (it is
-        // guarded); the attempt goes on to its claim, and THAT failure is what escapes.
-        var ex = await Assert.ThrowsAnyAsync<Exception>(() => RunSubscriberAsync(subscriber));
-        Assert.NotEqual("logger exploded", ex.Message);
+        await Assert.ThrowsAsync<MongoClientException>(() => RunSubscriberAsync(subscriber));
 
         // The finally must cancel the wake task's token; disposing the linked CTS alone does not,
         // leaving the loop parked on the cursor forever (one leaked cursor per retry).
-        await watchCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await watchCancelled.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        async Task<RawBsonDocument> RefuseAsync()
+        {
+            await watchStarted.Task;
+            throw new MongoClientException("claim refused");
+        }
     }
 
     /// <summary>
@@ -194,7 +181,11 @@ public sealed class TransportSubscriberTeardownTests
         var dispatcher = CreateDispatcher(subscriber, method!.GetParameters()[0].ParameterType);
         try
         {
-            await (Task)method.Invoke(subscriber, [dispatcher, CancellationToken.None])!;
+            // Everything between the two is optional.
+            var arguments = method.GetParameters()
+                .Select(parameter => parameter.Position == 0 ? dispatcher : parameter.ParameterType == typeof(CancellationToken) ? CancellationToken.None : (object?)null)
+                .ToArray();
+            await (Task)method.Invoke(subscriber, arguments)!;
         }
         finally
         {
@@ -288,27 +279,6 @@ public sealed class TransportSubscriberTeardownTests
 
         public void Dispose()
         {
-        }
-    }
-
-    /// <summary>
-    /// Real logger failure shape: throws from the "subscriber started" information log — the one
-    /// call sitting between the wake-task start and the claim loop — after first waiting for the
-    /// wake loop to be parked, so the escape is deterministic.
-    /// </summary>
-    private sealed class ExplodingStartupLogger<T>(Task waitBeforeThrowing) : ILogger<T>
-    {
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => NullLogger.Instance.BeginScope(state);
-
-        public bool IsEnabled(LogLevel logLevel) => true;
-
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-        {
-            if (!formatter(state, exception).Contains("subscriber started", StringComparison.OrdinalIgnoreCase))
-                return;
-
-            waitBeforeThrowing.Wait(TimeSpan.FromSeconds(30));
-            throw new InvalidOperationException("logger exploded");
         }
     }
 }

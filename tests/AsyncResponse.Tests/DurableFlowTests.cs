@@ -725,7 +725,7 @@ public class DurableFlowTests
 
         state.Status = FlowRunStatus.Succeeded;
         state.LastMessage = "Flow completed.";
-        var failed = await Assert.ThrowsAsync<TimeoutException>(() => lease.SaveAsync(state, TimeSpan.FromMinutes(5)));
+        var failed = await Assert.ThrowsAsync<InvalidOperationException>(() => lease.SaveAsync(state, TimeSpan.FromMinutes(5)));
         Assert.True(lease.IsLost);
         Assert.Equal(1, store.CurrentLoads);
 
@@ -821,7 +821,7 @@ public class DurableFlowTests
 
         public override Task<FlowState?> LoadCurrentAsync(string flowId, CancellationToken cancellationToken = default)
             => Interlocked.Increment(ref _currentLoads) == 1
-                ? Task.FromException<FlowState?>(new TimeoutException("The settle read timed out."))
+                ? Task.FromException<FlowState?>(new InvalidOperationException("The settle read failed.")) // no outage, which would be repeated
                 : base.LoadCurrentAsync(flowId, cancellationToken);
     }
 

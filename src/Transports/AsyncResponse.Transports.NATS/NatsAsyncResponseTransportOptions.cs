@@ -49,14 +49,17 @@ public sealed class NatsAsyncResponseTransportOptions
 
     /// <summary>
     /// Creates the worker and response JetStream streams (and the dead-letter stream when enabled) on
-    /// subscriber startup when they do not exist. A stream that already exists is never modified:
+    /// subscriber startup when they do not exist, and the dead-letter stream again when it is gone as a
+    /// copy is written. A stream that already exists is never modified:
     /// the subscriber refuses it when it does not capture the configured subject or (worker/response
     /// streams) does not use work-queue retention, and logs a warning when its discard policy or
     /// message limit differs from these options — settings tuned on the live stream (replicas, max
-    /// age, max bytes, …) are left alone. Disable when streams are provisioned out of band. The
+    /// bytes, …) are left alone. A max age, or a limit of messages per subject, on a worker or response
+    /// stream is logged once: JetStream then removes messages that nobody has handled. Disable when streams
+    /// are provisioned out of band; a missing dead-letter stream is then logged at the start. The
     /// durable consumers follow the same rule whatever this is set to: created when missing, never
     /// modified — the subscriber refuses an existing one that is a push consumer, does not use
-    /// explicit acks, or has a max deliver at or below
+    /// explicit acks, has priority groups, or has a max deliver at or below
     /// <see cref="NatsSubscriberOptions.MaxDeliveryAttempts"/>. A refusal does not fail host
     /// startup: every subscriber attempt fails with an error naming the stream or consumer, logged
     /// as a warning and retried with backoff, and nothing is consumed until it is fixed. A consumer
@@ -90,7 +93,8 @@ public sealed class NatsAsyncResponseTransportOptions
     /// How long the server waits for an ACK before redelivering a message (the JetStream AckWait).
     /// Applied when this library creates the durable consumer; an existing consumer keeps its own
     /// ack wait (change it on the consumer), and the in-progress heartbeat follows whichever of the
-    /// two is shorter. An ACK, NAK or TERM that does not get through is repeated for as long.
+    /// two is shorter. An ACK or TERM that the server does not confirm, and a NAK that cannot be sent, is
+    /// repeated for as long, but at most a minute.
     /// </summary>
     public TimeSpan AckWait { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -117,6 +121,9 @@ public sealed class NatsAsyncResponseTransportOptions
     /// <summary>
     /// Named reply targets exposed to Core through <see cref="IAsyncResponseReplyTargetProvider"/>.
     /// When empty, the resolved <see cref="ResponseSubject"/> becomes the default target.
+    /// The transport's own response subscriber reads that one, and the subject of any other target only if the
+    /// response stream captures it. Whatever else reads a target's subject has to pass the messages to
+    /// <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/>; the start warns about such a target.
     /// </summary>
     public Dictionary<string, NatsReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 

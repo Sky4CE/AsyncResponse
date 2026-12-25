@@ -11,7 +11,7 @@ namespace AsyncResponse.Testing;
 /// <para>
 /// <see cref="StartFlowAsync{TFlow, TInput}"/> runs the whole production pipeline: the worker
 /// queue executes the run, crashes ride the transport's redelivery-with-backoff, and
-/// <see cref="AsyncResponseTestHarness.AdvanceAsync"/> drives retries, timers, and schedules. Once
+/// <see cref="AsyncResponseTestHarness.AdvanceAsync(TimeSpan)"/> drives retries, timers, and schedules. Once
 /// the worker has let go of a run — after a simulated restart, say —
 /// <see cref="FlowRunHandle.ExecuteDirectAsync"/> runs a further attempt inline, and an injected
 /// crash then surfaces to the caller as <see cref="SimulatedCrashException"/>.
@@ -49,6 +49,12 @@ public sealed class FlowTestHarness : IAsyncDisposable
 
     /// <summary>Advances virtual time (shorthand for <c>Engine.AdvanceAsync</c>).</summary>
     public Task AdvanceAsync(TimeSpan delta) => Engine.AdvanceAsync(delta);
+
+    /// <summary>
+    /// Advances virtual time and waits while <paramref name="busy"/> says that code the harness does not see is working
+    /// (shorthand for <see cref="AsyncResponseTestHarness.AdvanceAsync(TimeSpan, Func{bool})"/>).
+    /// </summary>
+    public Task AdvanceAsync(TimeSpan delta, Func<bool> busy) => Engine.AdvanceAsync(delta, busy);
 
     /// <summary>
     /// Starts a flow through the production pipeline (ledger create + worker-queue wake-up) and
@@ -194,6 +200,9 @@ public sealed class FlowRunHandle
     /// <exception cref="TimeoutException">
     /// The attempt got nowhere for <see cref="AsyncResponseTestHarnessOptions.RealTimeGuard"/>: the
     /// clock did not move and the run recorded nothing.
+    /// </exception>
+    /// <exception cref="OperationCanceledException">
+    /// The attempt was waiting when <see cref="AsyncResponseTestHarness.SimulateRestartAsync"/> ended its incarnation.
     /// </exception>
     public async Task ExecuteDirectAsync()
     {

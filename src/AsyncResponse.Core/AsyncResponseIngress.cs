@@ -16,7 +16,7 @@ internal sealed class AsyncResponseIngress(
     ILogger<AsyncResponseIngress> _logger,
     TimeProvider? _timeProvider = null,
     IAsyncResponseCallbackAuthorizer? _authorizer = null,
-    Microsoft.Extensions.Options.IOptions<AsyncResponseOptions>? _options = null) : IAsyncResponseIngress
+    Microsoft.Extensions.Options.IOptions<AsyncResponseOptions>? _options = null) : IAsyncResponseIngress, IOversizedMessageIngress
 {
     /// <summary>The ingress over the services of <paramref name="provider"/>. It names a missing channel itself (see <c>AddAsyncResponse</c>).</summary>
     public static AsyncResponseIngress Create(IServiceProvider provider) => new(
@@ -53,20 +53,111 @@ internal sealed class AsyncResponseIngress(
         if (!IsOverInboundBudget(messageJson))
             return false;
 
-        var limit = _options!.Value.MaxInboundMessageChars!.Value;
+        RecordOversized(messageJson.Length, CodeUnits, route, correlationId: null, activity);
+        return true;
+    }
+
+    private const string CodeUnits = "UTF-16 code units";
+
+    /// <param name="size">The size of the message, in <paramref name="unit"/>.</param>
+    /// <param name="unit">What it is counted in.</param>
+    /// <param name="route"><c>response</c> or <c>worker</c>.</param>
+    /// <param name="correlationId">The id whose waiter is told; <c>null</c> when nobody can be.</param>
+    /// <param name="activity">The span of the delivery.</param>
+    private void RecordOversized(long size, string unit, string route, string? correlationId, Activity? activity)
+    {
+        var limit = _options?.Value.MaxInboundMessageChars;
 
         AsyncResponseDiagnostics.SetError(
             activity,
             "oversized_message",
             $"Inbound {route} message exceeds the configured size budget of {limit} UTF-16 code units.");
         AsyncResponseDiagnostics.RecordOversizedInboundMessage(route);
-        SafeLog.Try((Logger: _logger, Route: route, messageJson.Length, Limit: limit), static state => state.Logger.LogError(
-            "Ingress received an oversized {Route} message and acknowledged it without dispatch: {PayloadLength} UTF-16 code units exceeds the configured {Limit}.",
-            state.Route,
-            state.Length,
-            state.Limit));
-        return true;
+        SafeLog.Try((Logger: _logger, Route: route, Size: size, Unit: unit, Limit: limit, CorrelationId: correlationId), static state =>
+        {
+            if (state.CorrelationId is null)
+            {
+                state.Logger.LogError(
+                    "Ingress received an oversized {Route} message and acknowledged it without dispatch: {PayloadLength} {Unit} exceeds the configured {Limit} UTF-16 code units.",
+                    state.Route,
+                    state.Size,
+                    state.Unit,
+                    state.Limit);
+            }
+            else
+            {
+                state.Logger.LogError(
+                    "Ingress received an oversized {Route} message for {CorrelationId}, reports that to its waiter and acknowledges it without dispatch: {PayloadLength} {Unit} exceeds the configured {Limit} UTF-16 code units.",
+                    state.Route,
+                    state.CorrelationId,
+                    state.Size,
+                    state.Unit,
+                    state.Limit);
+            }
+        });
     }
+
+    /// <inheritdoc />
+    async Task IOversizedMessageIngress.RefuseResponseAsync(long size, string unit, string? correlationId)
+    {
+        var activity = AsyncResponseDiagnostics.StartActivity("asyncresponse.ingress.response", ActivityKind.Consumer, correlationId);
+        using var spanStop = AsyncResponseDiagnostics.StopOnExit(activity);
+        await RefuseResponseAsync(size, unit, correlationId, activity).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    void IOversizedMessageIngress.RefuseWorkerJob(long size, string unit)
+    {
+        var activity = AsyncResponseDiagnostics.StartActivity("asyncresponse.ingress.worker", ActivityKind.Consumer);
+        using var spanStop = AsyncResponseDiagnostics.StopOnExit(activity);
+        RecordOversized(size, unit, "worker", correlationId: null, activity);
+    }
+
+    /// <summary>
+    /// Drops a response over the size budget, like a worker message, and tells its waiter so. The response will not come in any other
+    /// form, and nobody else would say it: the wait would last for its whole timeout, a week by default on the durable channels.
+    /// <para>
+    /// The waiter is told before the message is acknowledged. Where that keeps failing, for all the pauses of any other response, the
+    /// exception goes to the transport, which delivers the message again. So it does after <see cref="RefusalTime"/>, whatever is left
+    /// of the tries: after an outage a channel takes that long for a single one, until it can say that nobody waits.
+    /// </para>
+    /// </summary>
+    private async Task RefuseResponseAsync(long size, string unit, string? correlationId, Activity? activity)
+    {
+        var isUsable = !CorrelationIdGuard.IsUnroutable(correlationId, out _);
+        RecordOversized(size, unit, "response", isUsable ? correlationId : null, activity);
+        if (!isUsable)
+            return;
+
+        var refusal = OversizedResponse.Mark(new InvalidDataException(
+            $"The response was refused because it is too large: it has {size} {unit}, and {nameof(AsyncResponseOptions)}.{nameof(AsyncResponseOptions.MaxInboundMessageChars)} " +
+            $"allows {_options?.Value.MaxInboundMessageChars} UTF-16 code units. Raise the limit on every replica that takes responses, or have the remote system send a reference to the data."));
+        var clock = _timeProvider ?? TimeProvider.System;
+        var began = clock.GetTimestamp();
+        await AsyncResponseRetry.ExecuteAsync(
+            async _ =>
+            {
+                await _publisher.SetException(refusal, correlationId!).ConfigureAwait(false);
+                return true;
+            },
+            isTransient: ex => IsWorthAnotherTry(ex) && clock.GetElapsedTime(began) < RefusalTime,
+            maxAttempts: 4,
+            baseDelay: TimeSpan.FromMilliseconds(250),
+            maxDelay: TimeSpan.FromSeconds(2),
+            CancellationToken.None,
+            _timeProvider).ConfigureAwait(false);
+    }
+
+    // After an outage a channel can take that long to say that nobody waits. The rest of the tries is left to the next delivery.
+    private static readonly TimeSpan RefusalTime = TimeSpan.FromSeconds(15);
+
+    /// <summary>Whether a publish that failed with <paramref name="ex"/> is repeated within the delivery (see <see cref="HandleResponseMessageAsync"/>).</summary>
+    private static bool IsWorthAnotherTry(Exception ex)
+        => ex is RecoveryCallbackFailedException { Attempts: 1 }
+           || (ex is not (OperationCanceledException or RecoveryCallbackFailedException)
+               && !LostSubscriberCallbackDispatcher.IsPermanentCallbackFailure(ex)
+               && !UnreadableResponse.LacksItsType(ex)
+               && (ex is not (System.Text.Json.JsonException or InvalidDataException) || JsonSafety.IsFaultOfThisProcess(ex)));
 
     /// <summary>Handles the delivered message.</summary>
     public async Task HandleResponseMessageAsync(string messageJson, string? correlationId)
@@ -88,8 +179,11 @@ internal sealed class AsyncResponseIngress(
         // loud — every occurrence is a producer-side contract violation. The ACTIVITY carries the
         // routing context (trace id, the id as extracted); nothing about the body is logged, not
         // even a hash of it — see the note on payload metadata below.
-        if (RejectIfOversized(messageJson, "response", activity))
+        if (IsOverInboundBudget(messageJson))
+        {
+            await RefuseResponseAsync(messageJson.Length, CodeUnits, correlationId, activity).ConfigureAwait(false);
             return;
+        }
 
         if (CorrelationIdGuard.IsUnroutable(correlationId, out var unroutable))
         {
@@ -113,7 +207,7 @@ internal sealed class AsyncResponseIngress(
             // failure and fault the waiter with the logger's exception.
             SafeLog.Try((Logger: _logger, CorrelationId: correlationId, messageJson.Length), static state => state.Logger.LogDebug(
                 "Ingress received an inbound response message for {CorrelationId}. Payload: {PayloadLength} UTF-16 code units.",
-                state.CorrelationId,
+                DiagnosticText.EscapedExcerpt(state.CorrelationId, AsyncResponseChannelOptions.MaxCorrelationIdLength),
                 state.Length));
 
             // Up to four tries within about two seconds. Repeated is what time can mend: a channel or a
@@ -124,22 +218,22 @@ internal sealed class AsyncResponseIngress(
             //
             // The pauses count even where a repetition cannot help, as with registrations that only a newer
             // build can read: they pace the redelivery. A broker that hands a message back at once spends all
-            // its attempts within milliseconds otherwise, or loops at full speed if it has no limit.
+            // its attempts within milliseconds otherwise, or loops at full speed if it has no limit. Only a
+            // response whose payload type is missing goes back at once: a deploy can leave hundreds of them, and
+            // in a Kafka partition the healthy ones wait behind each.
             //
             // Not repeated is what ends the same way every time (a body that cannot be parsed, a callback
             // that can never be wired up), a failure callback that has had its attempts in the dispatcher
             // already, and a cancellation of the publish itself, which is no failure. A callback that ends in
             // a cancellation has failed (an HTTP client's timeout is one) and comes as the dispatcher's
-            // exception, like any other.
+            // exception, like any other. A body that could not be read for want of memory is no broken one.
             await AsyncResponseRetry.ExecuteAsync(
                 async _ =>
                 {
                     await _rawPublisher.SetRawResponseJson(messageJson, correlationId).ConfigureAwait(false);
                     return true;
                 },
-                isTransient: static ex => ex is RecoveryCallbackFailedException { Attempts: 1 }
-                                          || (ex is not (System.Text.Json.JsonException or InvalidDataException or OperationCanceledException or RecoveryCallbackFailedException)
-                                              && !LostSubscriberCallbackDispatcher.IsPermanentCallbackFailure(ex)),
+                isTransient: IsWorthAnotherTry,
                 maxAttempts: 4,
                 baseDelay: TimeSpan.FromMilliseconds(250),
                 maxDelay: TimeSpan.FromSeconds(2),
@@ -147,22 +241,28 @@ internal sealed class AsyncResponseIngress(
                 _timeProvider).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or RecoveryCallbackFailedException or RecoveryStateUnreadableException or RecoveryStateUnconfirmedException)
-                                   && !ChannelOutage.IsMarked(ex))
+                                   && !ChannelOutage.IsMarked(ex)
+                                   && (!JsonSafety.IsFaultOfThisProcess(ex) || LostSubscriberCallbackDispatcher.IsPermanentCallbackFailure(ex)))
         {
             // The waiter is told that its response has failed. The filter leaves out what must go back to the
             // transport instead, to be delivered again:
             // - A recovery callback that failed. This would call the failure callback for a response that may
             //   be a success, or call the one that has just given up once more.
-            // - Registrations that cannot be read, or not for certain. The dispatch below asks the same
-            //   question, and where the answer has just come back it would fail the waiter, or run the failure
-            //   callback, with a lookup's error for a response that the worker has produced.
+            // - Registrations that cannot be read, or not for certain, and a response that this process cannot
+            //   read. The dispatch below asks the same question, and where the answer has just come back it would
+            //   fail the waiter, or run the failure callback, with a lookup's error for a response that the
+            //   worker has produced.
             // - A channel that is out of reach (ChannelOutage). This is one more publish into it, and one that
             //   gets through just as it comes back would do the same.
+            // - A process that lacks something, memory or an assembly. Another replica can publish the response.
             // A resume callback that can never be wired up does not get here either. The dispatcher settles it
             // on its own registration, because this answer goes to every registration of the id.
             //
             // Guarded: a logging provider that throws must not keep the waiter from being told.
-            SafeLog.Try((Logger: _logger, Error: ex), static state => state.Logger.LogError(state.Error, "Ingress failed to process the inbound response message."));
+            SafeLog.Try((Logger: _logger, Error: ex, CorrelationId: correlationId), static state => state.Logger.LogError(
+                state.Error,
+                "Ingress failed to process the inbound response message for {CorrelationId}.",
+                DiagnosticText.EscapedExcerpt(state.CorrelationId, AsyncResponseChannelOptions.MaxCorrelationIdLength)));
             AsyncResponseDiagnostics.SetError(activity, ex);
             try
             {
@@ -170,8 +270,11 @@ internal sealed class AsyncResponseIngress(
             }
             catch (Exception innerEx)
             {
-                SafeLog.Try((Logger: _logger, Error: innerEx, Original: AsyncResponseDiagnostics.SafeDescription(ex, ex.GetType().Name)), static state => state.Logger.LogError(
-                    state.Error, "Ingress failed to publish the exception for the inbound message (original error: {OriginalError}).", state.Original));
+                SafeLog.Try((Logger: _logger, Error: innerEx, CorrelationId: correlationId, Original: AsyncResponseDiagnostics.SafeDescription(ex, ex.GetType().Name)), static state => state.Logger.LogError(
+                    state.Error,
+                    "Ingress failed to publish the exception for the inbound message for {CorrelationId} (original error: {OriginalError}).",
+                    DiagnosticText.EscapedExcerpt(state.CorrelationId, AsyncResponseChannelOptions.MaxCorrelationIdLength),
+                    state.Original));
 
                 // Both the publish and the SetException escalation failed, so returning normally
                 // would ack a response that now exists nowhere. Propagate instead: the transport's
@@ -348,7 +451,7 @@ internal sealed class AsyncResponseIngress(
             // Guarded so the job's own exception is what propagates: transports classify it (a
             // lease hand-back, an oversized re-publish), and a provider that throws would replace
             // it.
-            SafeLog.Try((Logger: _logger, Error: ex), static state => state.Logger.LogError(state.Error, "Ingress worker job execution failed."));
+            SafeLog.Try((Logger: _logger, Job: job, Error: ex, IsLogged: LoggedFailures.Take(ex)), static state => LogFailedJob(state.Logger, state.Job, state.Error, state.IsLogged));
             AsyncResponseDiagnostics.SetError(activity, ex);
 
             // Propagate: the transport dispatcher owns the retry/dead-letter decision for worker
@@ -356,6 +459,36 @@ internal sealed class AsyncResponseIngress(
             // acknowledged as a success: nothing would redeliver it, and the waiter would burn its
             // full timeout.
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Says which job has failed. A Warning, because the job may run again: only the transport knows how many attempts it
+    /// has left, and its line is an Error when that was the last one, or when it cannot know. The names are quoted as in the
+    /// line about its arrival.
+    /// </summary>
+    /// <param name="logger">The ingress's logger.</param>
+    /// <param name="job">The job.</param>
+    /// <param name="failure">What it has failed with.</param>
+    /// <param name="isLogged">Whether the failure stands in the log already, so that its stack is left out here.</param>
+    private static void LogFailedJob(ILogger logger, WorkerJobEnvelope job, Exception failure, bool isLogged)
+    {
+        var correlationId = job.CorrelationId is null ? null : DiagnosticText.EscapedExcerpt(job.CorrelationId, AsyncResponseChannelOptions.MaxCorrelationIdLength);
+        var service = AsyncResponseTypeResolution.DescribeForDiagnostics(job.Call.ServiceInterfaceFullName);
+        var method = DiagnosticText.EscapedExcerpt(job.Call.MethodName, 256);
+        if (AsyncResponseContextPropagation.FlowIdOf(job) is not { } flowId)
+        {
+            logger.LogWarning(
+                failure,
+                "Worker job {Service}.{Method} (correlationId: {CorrelationId}) has failed. Its transport decides whether it runs again.",
+                service, method, correlationId);
+        }
+        else
+        {
+            logger.LogWarning(
+                isLogged ? null : failure,
+                "Worker job {Service}.{Method} (correlationId: {CorrelationId}) for durable flow {FlowId} has failed with {ErrorType}. Its transport decides whether it runs again.",
+                service, method, correlationId, flowId, failure.GetType().FullName);
         }
     }
 

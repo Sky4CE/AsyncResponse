@@ -118,7 +118,7 @@ public static class MatrixScenarios
         try
         {
             await harness.Provider.GetRequiredService<IAsyncResponseBuilder>()
-                .EnqueueWorkerAsync<IMatrixWorkerService>(service => service.RunAsync(41));
+                .EnqueueWorkerAsync<IMatrixWorkerService>(service => service.RunAsync(41, Confidential.Marker));
         }
         finally
         {
@@ -225,7 +225,8 @@ public static class MatrixScenarios
             },
             // Records the statically-typed execution route, which is what the executor prefers over
             // resolving the persisted type name by reflection.
-            builder => builder.WithDurableFlow<MatrixFlow, MatrixFlowInput>());
+            builder => builder.WithDurableFlow<MatrixFlow, MatrixFlowInput>(),
+            new MatrixTransportTuning { WaitsForLastReceive = false });
 
     /// <summary>
     /// Polls the store until the run reaches the expected shape. Stores differ in read-after-write
@@ -258,6 +259,9 @@ public sealed class MatrixFlowInput
 {
     /// <summary>Seeds the memoized step result, so the assertion proves the value survived the store.</summary>
     public int Token { get; set; }
+
+    /// <summary>What must not get into a log.</summary>
+    public string Secret { get; set; } = Confidential.Marker;
 }
 
 /// <summary>Terminal states the matrix's simulated remote operation can report.</summary>
@@ -279,6 +283,9 @@ public sealed class MatrixResult : IAsyncResponsePayload
     public MatrixStatus Status { get; set; }
 
     public string? Message { get; set; }
+
+    /// <summary>What must not get into a log.</summary>
+    public string Secret { get; set; } = Confidential.Marker;
 
     /// <inheritdoc />
     public RecoveryAction OnRecovery() => Status switch
@@ -315,6 +322,7 @@ public sealed class MatrixFlow(MatrixFlowProbe probe) : IDurableFlow<MatrixFlowI
 
         await flow.SetValueAsync("final-message", result.Message);
         await flow.SetValueAsync("stamp", stamp);
+        await flow.SetValueAsync("secret", result.Secret);
         await flow.StepAsync("notify", () =>
         {
             probe.Completed(flow.FlowId);
@@ -362,7 +370,7 @@ public sealed class MatrixFlowProbe
 public interface IMatrixWorkerService
 {
     /// <summary>Offloaded entry point; the attribute-free equivalent of the sample's worker endpoint.</summary>
-    Task RunAsync(int token);
+    Task RunAsync(int token, string secret);
 }
 
 /// <summary>
@@ -372,7 +380,7 @@ public interface IMatrixWorkerService
 public sealed class MatrixWorkerService(IAsyncResponsePublisher publisher) : IMatrixWorkerService
 {
     /// <inheritdoc />
-    public async Task RunAsync(int token)
+    public async Task RunAsync(int token, string secret)
     {
         // Restoring the correlation id is the transport's job and the thing this worker exists to
         // report; failing here rather than publishing to a null id makes a transport that lost it say

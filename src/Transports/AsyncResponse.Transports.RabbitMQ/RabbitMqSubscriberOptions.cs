@@ -97,15 +97,17 @@ public sealed class RabbitMqSubscriberOptions
 
     /// <summary>
     /// Prefetch count set through <c>basic.qos</c>: how many messages the subscriber holds unacknowledged at once.
-    /// Default: <c>16</c>. Must be positive.
+    /// Default: <c>16</c> for jobs and <c>64</c> for responses. Must be positive.
     /// <para>
     /// In <see cref="RabbitMqAckMode.AckAfterHandlerCompletes"/> mode everything received counts: jobs that run or wait for
-    /// their turn, failed ones that wait for <see cref="RedeliveryDelay"/>, and durable flows that wait in process for an
-    /// answer or a timer. So on the worker subscriber make it larger than the number of flows that wait at the same time on
-    /// one replica, plus <see cref="MaxConcurrency"/>: with as many waiting as this value the subscriber receives nothing
-    /// more until one of them goes on, and says so with a warning. With <c>1</c> every waiting flow holds up the queue.
-    /// On the response subscriber make it larger than the number of responses one wait gets in a burst: they are handled one
-    /// after the other, and while a busy wait has this many in hand nothing else is received.
+    /// their turn, and failed ones that wait for <see cref="RedeliveryDelay"/>. Durable flows that wait in process for an
+    /// answer or a timer, and recovery callbacks that wait for another response, count only at first: when they hold as many
+    /// messages as this value, the subscriber has the broker send it as many again at once (past
+    /// <see cref="MaxWaitingJobs"/> one at a time), and they keep theirs beside those. So a replica can hold more than this value
+    /// unacknowledged, by the number of waits, and needs no larger value for them.
+    /// On the response subscriber keep it above <see cref="MaxConcurrency"/>, so that responses go on while recovery callbacks
+    /// wait, and make it larger than the number of responses one wait gets in a burst: they are handled one after the other, and
+    /// while a busy wait has this many in hand nothing else is received.
     /// </para>
     /// <para>
     /// Prefetched messages age against the broker's <c>consumer_timeout</c> while they wait for their turn, and other
@@ -126,14 +128,15 @@ public sealed class RabbitMqSubscriberOptions
     /// <para>
     /// The cap is only as good as the queue's count. A <em>quorum queue</em> counts every delivery, so there a
     /// failing handler gets exactly this many attempts. It counts what it hands out: a delivery that a deploy or a
-    /// lost connection ended before the job started is an attempt too, so prefer a cap of 5 or more. A
+    /// lost connection ended before the job started is an attempt too, so prefer a cap of 5 or more. (Not one of a durable
+    /// flow that only waits: see below.) A
     /// <em>classic queue</em> only marks a message as <c>redelivered</c>: there a failing handler is rejected at
     /// its second delivery whatever a higher cap says (and startup warns).
     /// </para>
     /// <para>
     /// A job that kills its process, or outlives <c>consumer_timeout</c>, fails without an exception: the broker
     /// just hands it out again. With a cap set, a quorum queue ends that after two returns more than
-    /// <see cref="PrefetchCount"/> (18 by default, at least 10 and at most 20), or as many as a higher cap says; the
+    /// <see cref="PrefetchCount"/> (18 for jobs by default, at least 10 and at most 20), or as many as a higher cap says; the
     /// message is then dead-lettered or dropped without running. Fewer returns are not held against it, because healthy
     /// jobs that wait behind others are returned in the same way. With the default of <c>0</c> only the broker's own limit
     /// ends it, if it has one. On a classic queue it is started again every time, for any cap but 1.
@@ -149,10 +152,18 @@ public sealed class RabbitMqSubscriberOptions
     /// waiting.
     /// </para>
     /// <para>
-    /// The attempts of a flow count however long they take. There can be more of them than this value only when its last one
-    /// has taken longer than three quarters of <see cref="RabbitMqAsyncResponseOptions.BrokerConsumerTimeout"/>, or came after
-    /// three returns, and another replica holds the copy of its wake-up: that one does not learn how the attempt has ended.
-    /// Never more than end a crash loop.
+    /// A response that somebody waits for and that this build cannot read (its payload type is only in the next one, say) goes to
+    /// the end of the queue as a copy, so that the ones behind it can be received, and is rejected without requeue after
+    /// four minutes. With a value of <c>0</c> and no <see cref="RabbitMqAsyncResponseOptions.DeadLetterExchange"/> it goes
+    /// round until a replica can read it or nobody waits for it any more; with <c>1</c> it is rejected at once.
+    /// </para>
+    /// <para>
+    /// A durable flow that only waits loses no attempt, whatever ends its process, its connection or the replica that holds
+    /// its wake-up: a run that takes up a wait again goes on under a fresh message, and where that cannot be the wake-up
+    /// says itself how many attempts are behind it. A run that fails counts however long it takes. There can be one more of
+    /// them than this value when another replica holds the wake-up of a run that has taken longer than three quarters of
+    /// <see cref="RabbitMqAsyncResponseOptions.BrokerConsumerTimeout"/>: that one does not learn how the run has ended. A
+    /// run that gets no further, or ends its process each time, has five more at most before its attempts count.
     /// </para>
     /// <para>
     /// A dead-letter path that brings the message back after a delay (a TTL-retry cycle) counts on both queue
@@ -164,7 +175,7 @@ public sealed class RabbitMqSubscriberOptions
     /// <para>
     /// On RabbitMQ 4.0-4.2 quorum queues the broker's own <c>delivery-limit</c> (20 by default) also bounds these
     /// requeues: past the limit the broker dead-letters the message, or drops it without a word when no dead-letter
-    /// exchange is set. From RabbitMQ 4.3 a <c>basic.nack</c> requeue does not count toward that limit, so <c>0</c>
+    /// exchange is set or a TTL-retry cycle is to bring it back. From RabbitMQ 4.3 a <c>basic.nack</c> requeue does not count toward that limit, so <c>0</c>
     /// really is unlimited there: set a positive cap.
     /// </para>
     /// <para>
@@ -179,8 +190,10 @@ public sealed class RabbitMqSubscriberOptions
     /// <summary>
     /// How long a message whose handler has failed waits before it goes back to the queue, in
     /// <see cref="RabbitMqAckMode.AckAfterHandlerCompletes"/> mode. Default: <c>5s</c>. RabbitMQ has no delayed return: a
-    /// message given back is delivered again at once, and without a pause a dependency that is away for a second takes it
-    /// through all its <see cref="MaxDeliveryAttempts"/>, or past the delivery limit of its queue. The message stays
+    /// message given back goes to the front of its queue and is delivered again at once, and without a pause a dependency that
+    /// is away for a second takes it through all its <see cref="MaxDeliveryAttempts"/>, or past the delivery limit of its
+    /// queue. (A quorum queue without a delivery limit, the default up to RabbitMQ 3.13, puts it at the end instead: with a
+    /// backlog the next attempt comes only after that.) The message stays
     /// unacknowledged meanwhile and holds one of the <see cref="PrefetchCount"/>; the subscriber goes on with the others,
     /// and a stop gives it back at once. The last attempt is settled without a pause. It is also the pause before a response
     /// that the channel refuses for now is tried again without counting (at least 1 s then). <c>0</c> gives a failed message
@@ -198,12 +211,12 @@ public sealed class RabbitMqSubscriberOptions
     public int MaxConcurrency { get; set; } = 1;
 
     /// <summary>
-    /// How many durable flows may wait in process (for an answer, a timer, the lease of their run) without keeping the
-    /// worker subscriber from its next job, in <see cref="RabbitMqAckMode.AckAfterHandlerCompletes"/> mode. Default:
-    /// <c>256</c>; <c>0</c>: every wait holds up the queue. Past the limit the next waiting flow holds up the queue, with a
-    /// warning; the jobs received by then go to the end of the queue before the broker's <c>consumer_timeout</c> is over.
-    /// Each holds one of the <see cref="PrefetchCount"/>, which is therefore the lower limit unless it is raised as
-    /// well. Not used by the response subscriber.
+    /// How many durable flows are meant to wait in process (for an answer, a timer, the lease of their run) at once, in
+    /// <see cref="RabbitMqAckMode.AckAfterHandlerCompletes"/> mode. They do not keep the worker subscriber from its next job.
+    /// Default: <c>256</c>. With more, a warning says so once an hour, and the subscriber takes in one message at a time; after
+    /// each further one that waits it takes in none for a second. So a replica does not take a whole backlog in hand, for
+    /// instance while the flow store is away, and still comes to the job that a flow waits for. <c>0</c>: every wait holds up the
+    /// queue. On the response subscriber it counts recovery callbacks that wait for another response.
     /// </summary>
     public int MaxWaitingJobs { get; set; } = 256;
 

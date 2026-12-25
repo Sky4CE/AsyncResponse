@@ -627,12 +627,11 @@ public sealed class OracleCosmosStoreContractTests(OracleCosmosBatchFixture fixt
     }
 
     [Fact]
-    public async Task CosmosPackageStore_ServesLeasesFromAContainerWithoutIndexing()
+    public async Task CosmosPackageStore_ServesLeasesFromAContainerThatIndexesNoProperty()
     {
-        // The lease paths read through a projection query filtered on `id`, which only the
-        // Consistent indexing mode indexes. A container provisioned as a pure key-value store
-        // (IndexingMode.None) refuses such a query unless scans are allowed — every acquire,
-        // renewal, release and observation failed while point reads kept working.
+        // The policy that docs/durable-flow-state-stores.md names for a container of one's own, and
+        // that the store gives the one it creates. The lease paths read through a query filtered on
+        // `id`, which stays indexed.
         var connectionString = Environment.GetEnvironmentVariable("ASYNCRESPONSE_ITEST_COSMOS_CONNECTION_STRING");
         if (string.IsNullOrWhiteSpace(connectionString))
             Assert.Skip("Set ASYNCRESPONSE_ITEST_COSMOS_CONNECTION_STRING to run the Cosmos DB durable-flow store contract test.");
@@ -643,24 +642,16 @@ public sealed class OracleCosmosStoreContractTests(OracleCosmosBatchFixture fixt
         try
         {
             var database = (await client.CreateDatabaseIfNotExistsAsync(databaseName)).Database;
-            try
+            await database.CreateContainerAsync(new ContainerProperties("flow_state_kv", "/flowId")
             {
-                await database.CreateContainerAsync(new ContainerProperties("flow_state_kv", "/flowId")
+                DefaultTimeToLive = -1,
+                IndexingPolicy = new IndexingPolicy
                 {
-                    DefaultTimeToLive = -1,
-                    IndexingPolicy = new IndexingPolicy { IndexingMode = IndexingMode.None, Automatic = false }
-                });
-            }
-            catch (CosmosException ex) when (ex.StatusCode == System.Net.HttpStatusCode.BadRequest
-                && ex.Message.Contains("automatic: false is not supported", StringComparison.OrdinalIgnoreCase))
-            {
-                // Only the emulator's known refusal of the flag IndexingMode.None requires; any
-                // other 400 fails the test instead of skipping it.
-                Assert.Skip(
-                    "This Cosmos endpoint (the emulator) does not support IndexingMode.None (Automatic = false), so an unindexed " +
-                    "container cannot be created here. The scan fix is pinned by the unit test " +
-                    "LeaseQuery_AllowsAScan_SoAContainerWithoutIndexingStillServesLeases; run against a real Cosmos account to exercise it.");
-            }
+                    IndexingMode = IndexingMode.Consistent,
+                    Automatic = true,
+                    ExcludedPaths = { new ExcludedPath { Path = "/*" } }
+                }
+            });
 
             IFlowStateStore store = new CosmosFlowStateStore(
                 client,

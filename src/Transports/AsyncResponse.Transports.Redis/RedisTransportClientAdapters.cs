@@ -81,6 +81,21 @@ internal interface IRedisStreamDatabase
         => StreamClaimIdsOnlyAsync(stream, groupName, consumerName, minIdleTimeInMilliseconds, messageIds, cancellationToken);
 
     /// <summary>
+    /// Lets go of entries that have been handed out to this process and will not run here: XCLAIM … IDLE … RETRYCOUNT …
+    /// JUSTID to <paramref name="consumerName"/>, as if they had been idle there for <paramref name="idle"/>, so that a peer
+    /// may claim them at once. Carries a default that leaves them where they are so out-of-package fakes keep compiling.
+    /// </summary>
+    Task<RedisValue[]> StreamGiveBackAsync(
+        RedisKey stream,
+        RedisValue groupName,
+        RedisValue consumerName,
+        RedisValue[] messageIds,
+        TimeSpan idle,
+        int deliveryCount,
+        CancellationToken cancellationToken)
+        => Task.FromResult(Array.Empty<RedisValue>());
+
+    /// <summary>
     /// Idempotent XADD: appends <paramref name="values"/> only when <paramref name="dedupKey"/>
     /// is not yet claimed (the marker and the append commit atomically, marker expiring after
     /// <paramref name="dedupTtl"/>), returning <see cref="RedisValue.Null"/> when a previous
@@ -551,6 +566,23 @@ internal sealed class RedisStreamDatabaseAdapter(IDatabase _database, TimeSpan _
             cancellationToken).ConfigureAwait(false) ?? [];
     }
 
+    /// <summary>Runs the StreamGiveBackAsync operation.</summary>
+    public async Task<RedisValue[]> StreamGiveBackAsync(
+        RedisKey stream,
+        RedisValue groupName,
+        RedisValue consumerName,
+        RedisValue[] messageIds,
+        TimeSpan idle,
+        int deliveryCount,
+        CancellationToken cancellationToken)
+    {
+        object[] args = [stream, groupName, consumerName, 0, .. messageIds, "IDLE", (long)idle.TotalMilliseconds, "RETRYCOUNT", deliveryCount, "JUSTID"];
+        return (RedisValue[]?)await WithCancellation(
+            static (database, arguments) => database.ExecuteAsync("XCLAIM", arguments),
+            args,
+            cancellationToken).ConfigureAwait(false) ?? [];
+    }
+
     /// <summary>
     /// Starts the command only once the caller's token has been checked, then bounds it. The
     /// command is built INSIDE, not by the caller: StackExchange.Redis queues a command the moment
@@ -621,8 +653,9 @@ internal static class RedisTransportRetry
     /// Whether a failed publish is worth retrying. Besides lost connections and timeouts, that is
     /// the server errors a cluster in transition answers with — TRYAGAIN (the idempotent append is a
     /// two-key script, refused while its slot migrates with only one key moved), CLUSTERDOWN,
-    /// LOADING, MASTERDOWN and READONLY (a failover in progress) — and BUSY, while somebody's script
-    /// blocks the server. Redis raises them BEFORE running anything, and the append is keyed by its
+    /// LOADING, MASTERDOWN and READONLY (a failover in progress), and MOVED or ASK that the client could
+    /// not follow — NOREPLICAS and MISCONF, while the server takes no writes, and BUSY, while somebody's
+    /// script blocks it. Redis raises them BEFORE it changes anything, and the append is keyed by its
     /// dedup marker, so a retry cannot apply it twice. Read as permanent, they would fail every
     /// publish in a migration or failover window at once. The append script's full-stream refusal is
     /// retried too (NATS parity: JetStream answers a full Discard=New work queue with a 503, which
@@ -636,4 +669,11 @@ internal static class RedisTransportRetry
             or TimeoutException
             || RedisReplies.IsTransient(exception)
             || exception is RedisServerException server && RedisStreamDatabaseAdapter.IsStreamFull(server);
+
+    /// <summary>
+    /// The same for the copy that is all that is left of a job. A Redis without free memory is worth waiting for then:
+    /// every job that is settled makes room.
+    /// </summary>
+    public static bool IsTransientForTheOnlyCopy(Exception exception)
+        => IsTransient(exception) || exception is RedisServerException { Kind: RedisErrorKind.OutOfMemory };
 }

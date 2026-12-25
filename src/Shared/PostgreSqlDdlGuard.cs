@@ -237,6 +237,21 @@ internal sealed class PostgreSqlDdlGuard
     }
 
     /// <summary>
+    /// Whether the schema is there. Asked before <c>CREATE SCHEMA IF NOT EXISTS</c> is sent: PostgreSQL demands the right
+    /// to create in the whole database before it looks whether there is anything to create, and a role that may create
+    /// tables in its schema often lacks it.
+    /// </summary>
+    public static async Task<bool> SchemaExistsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, string schema, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = @schema);";
+        command.Parameters.AddWithValue("schema", schema);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+    }
+
+    /// <summary>
     /// Whether an index is absent, usable, or present but not valid and ready (a
     /// <c>CREATE INDEX CONCURRENTLY</c> still running, or one that failed). A relation of another kind
     /// under the name counts as present, so verification names the precise wrong-kind reason instead

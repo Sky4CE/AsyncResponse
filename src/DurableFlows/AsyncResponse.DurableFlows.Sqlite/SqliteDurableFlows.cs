@@ -11,7 +11,12 @@ namespace Microsoft.Extensions.DependencyInjection
     /// <summary>DI registration for the SQLite durable-flow state store.</summary>
     public static class SqliteDurableFlowServiceCollectionExtensions
     {
-        /// <summary>Stores durable-flow state in SQLite.</summary>
+        /// <summary>
+        /// Stores durable-flow state in SQLite: the ledgers outlive the process, on one node. For the runs to go on after a
+        /// restart by themselves, their wake-ups have to outlive it as well, on a database or broker transport. With
+        /// <c>WithInMemoryTransport()</c> a run that was in flight stands still until
+        /// <see cref="IDurableFlows.ResumeAsync"/> is called for it.
+        /// </summary>
         public static AsyncResponseRegistrationBuilder WithSqliteDurableFlows(
             this AsyncResponseRegistrationBuilder builder,
             Action<SqliteDurableFlowOptions>? configure = null)
@@ -32,7 +37,8 @@ public sealed class SqliteDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
 {
     /// <summary>
     /// SQLite connection string. Default: <c>Data Source=asyncresponse-flow-state.db</c>. It has to name a database that
-    /// two connections can share: the store opens one per operation, so <c>:memory:</c> is refused.
+    /// two connections can share: the store opens one per operation, so <c>:memory:</c> is refused. The folder of the file
+    /// has to exist: SQLite creates the file, never a folder.
     /// </summary>
     public string ConnectionString { get; set; } = "Data Source=asyncresponse-flow-state.db";
 
@@ -120,7 +126,7 @@ public sealed class SqliteDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
 }
 
 /// <summary>SQLite implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe
+public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IFlowStoreFaults
 {
     /// <summary>SQLITE_CANTOPEN.</summary>
     private const int CannotOpen = 14;
@@ -299,6 +305,9 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             reader.IsDBNull(1) ? null : reader.GetDateTime(1));
     }
 
+    /// <summary>Whether the backend is away or cannot take a call now: the engine waits for it then (see <c>FlowStoreOutages</c>).</summary>
+    bool IFlowStoreFaults.IsOutage(Exception error) => error is SqliteException sqlite && ServerOutages.OfSqlite(sqlite.SqliteErrorCode);
+
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
@@ -355,9 +364,9 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         SqliteConnection connection;
         try
         {
-            connection = await DurableFlowStoreShared.OpenConnectionAsync<SqliteConnection>(connectionString.ConnectionString, cancellationToken).ConfigureAwait(false);
+            connection = await OpenConnectionAsync(connectionString.ConnectionString, cancellationToken).ConfigureAwait(false);
         }
-        catch (SqliteException ex) when (ex.SqliteErrorCode == CannotOpen)
+        catch (SqliteException ex) when (ex.SqliteErrorCode == CannotOpen && DatabaseFile is { } file && !Path.Exists(file))
         {
             // No database yet: the first operation creates it, or says why it cannot.
             return;
@@ -695,7 +704,74 @@ public sealed class SqliteFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     }
 
     private Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken)
-        => DurableFlowStoreShared.OpenConnectionAsync<SqliteConnection>(_options.ConnectionString, cancellationToken);
+        => OpenConnectionAsync(_options.ConnectionString, cancellationToken);
+
+    /// <summary>
+    /// Opens a connection. SQLite creates a database that is not there, but not the folder it belongs in, and then says no
+    /// more than "unable to open database file". A missing folder is a mistake that no later attempt repairs, a volume that
+    /// was not mounted for the most part, so it is refused by name, at the host start already.
+    /// </summary>
+    private async Task<SqliteConnection> OpenConnectionAsync(string connectionString, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await DurableFlowStoreShared.OpenConnectionAsync<SqliteConnection>(connectionString, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode == CannotOpen)
+        {
+            if (DatabaseFile is not { } file || Path.GetDirectoryName(file) is not { } folder || Directory.Exists(folder))
+                throw;
+
+            throw new InvalidOperationException(
+                $"The SQLite durable-flow store cannot open its database '{file}': the folder '{folder}' does not exist, or this process may not look into it, and " +
+                "SQLite creates no folder. Create it, or mount the volume it is on, before the host starts; or correct " +
+                $"{nameof(SqliteDurableFlowOptions)}.{nameof(SqliteDurableFlowOptions.ConnectionString)}.",
+                ex);
+        }
+    }
+
+    /// <summary>
+    /// The full path of the file the connection string names, found the way the client and SQLite find it. <c>null</c> where
+    /// the name does not say: a database in memory, a file system of SQLite's own (VFS), a URI with a host.
+    /// </summary>
+    private string? DatabaseFile
+    {
+        get
+        {
+            var connection = new SqliteConnectionStringBuilder(_options.ConnectionString);
+            var name = connection.DataSource;
+            if (connection.Mode is SqliteOpenMode.Memory || !string.IsNullOrEmpty(connection.Vfs))
+                return null;
+
+            const string scheme = "file:";
+            if (name.StartsWith(scheme, StringComparison.Ordinal))
+            {
+                var parameters = name.IndexOfAny(['?', '#']);
+                if (parameters >= 0 && name.AsSpan(parameters).Contains("vfs=", StringComparison.Ordinal))
+                    return null;
+
+                name = parameters < 0 ? name[scheme.Length..] : name[scheme.Length..parameters];
+                if (name.StartsWith("//", StringComparison.Ordinal))
+                {
+                    var path = name.IndexOf('/', 2);
+                    if (path < 0 || name[2..path] is not ("" or "localhost"))
+                        return null;
+                    name = name[path..];
+                }
+
+                name = Uri.UnescapeDataString(name);
+                if (OperatingSystem.IsWindows() && name is ['/', _, ':', ..])
+                    name = name[1..];
+            }
+            else if (AppDomain.CurrentDomain.GetData("DataDirectory") is string { Length: > 0 } dataDirectory)
+            {
+                const string macro = "|DataDirectory|";
+                name = Path.Combine(dataDirectory, name.StartsWith(macro, StringComparison.OrdinalIgnoreCase) ? name[macro.Length..] : name);
+            }
+
+            return name.Length == 0 ? null : Path.GetFullPath(name);
+        }
+    }
 
     private string Table => Quote(_options.TableName);
     private string IndexName => Quote($"{_options.TableName}_expires_idx");

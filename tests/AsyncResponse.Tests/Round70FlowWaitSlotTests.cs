@@ -352,6 +352,7 @@ public sealed class Round70FlowWaitSlotTests
         var other = world.StartAnotherJob();
         await other.Runs.WaitAsync(Guard);
         await world.EndTheWaitAsync("ask", stepFails);
+        await world.WaitsForItsTurnAsync();
 
         Assert.True(await FlowStateConcurrency.MutateAsync(world.Store.Ledgers, FlowId, TimeSpan.FromDays(60), world.Clock, state =>
         {
@@ -367,14 +368,17 @@ public sealed class Round70FlowWaitSlotTests
     }
 
     /// <summary>
-    /// The turn has come, and the flow store does not say whether the run is still this execution's. The next step is
-    /// left to the next delivery. Not so after a failed step: flow code has to hear of that, since a replay would send
-    /// the request again, and it goes on from there as it would without the wait for a turn.
+    /// The turn has come, and the flow store does not say whether the run is still this execution's. While it is away the next
+    /// step waits for that, and the place is for others. When it answers with a failure of another kind, the step is left to
+    /// the next delivery. Not so after a failed step: flow code has to hear of that, since a replay would send
+    /// the request again, and it goes on from there as it would without the wait for a turn. What it does then is stored
+    /// once the store is back.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ARunThatCannotAskAfterItsTurn_LeavesTheNextStepToTheNextDelivery(bool stepFails)
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task ARunThatCannotAskAfterItsTurn_DoesNotGoOnUnasked(bool stepFails, bool isOutage)
     {
         await using var world = new World(ShipOnceAnsweredAsync);
         await world.DeliverAsync().WaitAsync(Guard);
@@ -382,18 +386,104 @@ public sealed class Round70FlowWaitSlotTests
         var other = world.StartAnotherJob();
         await other.Runs.WaitAsync(Guard);
         await world.EndTheWaitAsync("ask", stepFails);
+        await world.WaitsForItsTurnAsync();
 
+        if (!isOutage)
+            world.Store.DownWith = static () => new InvalidOperationException("no such column");
         world.Store.Down = true;
-        await world.EndAsync(other);
+        other.End(); // the run gets the place
 
-        Assert.IsType<IOException>(await Record.ExceptionAsync(() => world.Ended.WaitAsync(Guard)));
-        Assert.Equal((stepFails, stepFails), (world.Seen.Contains("step failed"), world.Seen.Contains("shipped")));
-        world.Store.Down = false;
-        if (!stepFails)
+        if (stepFails)
         {
-            await world.WakeUp().WaitAsync(Guard);
-            Assert.Contains("shipped", world.Seen);
+            await Eventually(() => Task.FromResult(world.Seen.Contains("shipped")));
+            Assert.Contains("step failed", world.Seen);
+            await WaitForArmedTimerAsync(world.Clock, TimeSpan.FromSeconds(1));
+            world.Store.Down = false;
+            world.Clock.Advance(TimeSpan.FromSeconds(1));
+            await world.Ended.WaitAsync(Guard);
+            Assert.True((await world.LedgerAsync()).Steps!["ship"].Completed);
+            await world.EndAsync(other);
+            return;
         }
+
+        if (isOutage)
+        {
+            await WaitForArmedTimerAsync(world.Clock, TimeSpan.FromSeconds(1));
+            var third = world.StartAnotherJob();
+            await third.Runs.WaitAsync(Guard);
+            Assert.DoesNotContain("shipped", world.Seen);
+            third.End();
+            await world.EndAsync(third);
+            world.Store.Down = false;
+            world.Clock.Advance(TimeSpan.FromSeconds(1));
+            await world.Ended.WaitAsync(Guard);
+            Assert.Contains("shipped", world.Seen);
+            await world.EndAsync(other);
+            return;
+        }
+
+        Assert.IsType<InvalidOperationException>(await Record.ExceptionAsync(() => world.Ended.WaitAsync(Guard)));
+        Assert.DoesNotContain("shipped", world.Seen);
+        await world.EndAsync(other);
+        world.Store.Down = false;
+        await world.WakeUp().WaitAsync(Guard);
+        Assert.Contains("shipped", world.Seen);
+    }
+
+    /// <summary>
+    /// The host stops while the run waits for its store after its turn. Nothing has failed, whatever flow code makes of it, so
+    /// the delivery is handed back and costs no attempt. A step around the wait is not completed either: it has not got what it
+    /// asked for.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunThatCannotAskAfterItsTurn_IsHandedBack_WhenTheHostStops(bool waitsInsideAStep)
+    {
+        await using var world = new World(async (flow, world) =>
+        {
+            if (waitsInsideAStep)
+            {
+                await flow.StepAsync("order", async () =>
+                {
+                    try
+                    {
+                        await ShipOnceAnsweredAsync(flow, world);
+                    }
+                    catch (Exception)
+                    {
+                        world.Store.Down = false;
+                    }
+                });
+                return;
+            }
+
+            try
+            {
+                await ShipOnceAnsweredAsync(flow, world);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException("the order has failed", ex);
+            }
+        });
+        await world.DeliverAsync().WaitAsync(Guard);
+        await WaitForArmedTimerAsync(world.Clock, TimeSpan.FromMinutes(1));
+        var other = world.StartAnotherJob();
+        await other.Runs.WaitAsync(Guard);
+        await world.EndTheWaitAsync("ask", timesOut: false);
+        await world.WaitsForItsTurnAsync();
+        world.Store.Down = true;
+        other.End(); // the run gets the place
+        await WaitForArmedTimerAsync(world.Clock, TimeSpan.FromSeconds(1)); // and waits for the store
+
+        world.Host.StopApplication();
+
+        Assert.IsType<DurableFlowInterruptedException>(await Record.ExceptionAsync(() => world.Ended.WaitAsync(Guard)));
+        Assert.DoesNotContain("shipped", world.Seen);
+        var steps = (await world.LedgerAsync()).Steps!;
+        Assert.True(steps["ask"].Completed);
+        Assert.False(steps.GetValueOrDefault("order") is { Completed: true }, "the step around the wait counts as done, although its work is not");
     }
 
     private static async Task ShipOnceAnsweredAsync(IDurableFlowContext flow, World world)
@@ -465,39 +555,37 @@ public sealed class Round70FlowWaitSlotTests
             var ended = world.WakeUp(redelivered: true);
             await Eventually(() => Task.FromResult(world.Waits == delivery));
             world.Clock.Advance(TimeSpan.FromMinutes(1));
-            await Assert.ThrowsAsync<TimeoutException>(() => ended.WaitAsync(Guard));
+            await Assert.ThrowsAsync<TimeoutException>(() => ended.EndsAsync());
         }
 
         Assert.Equal((0, 3), (world.Broker.Count, requests));
     }
 
     /// <summary>
-    /// Flow code takes a wait up again that this very execution began, after an observer has failed. The run has asked
-    /// for nothing before that delivery, so its message stays the same.
+    /// Flow code takes a wait up again that this very execution began, after it has given it up by a token of its own. The
+    /// run has asked for nothing before that delivery, so its message stays the same.
     /// </summary>
     [Fact]
     public async Task AWaitThatThisExecutionBegan_StaysWithItsDelivery()
     {
-        await using var world = new World(static async (flow, world) =>
+        using var patience = new CancellationTokenSource();
+        await using var world = new World(async (flow, world) =>
         {
             try
             {
-                await flow.AwaitStepAsync<OperationResult>("ask", world.AskedAsync);
+                await flow.AwaitStepAsync<OperationResult>("ask", world.AskedAsync, cancellationToken: patience.Token);
             }
-            catch (IOException)
+            catch (OperationCanceledException)
             {
                 await flow.AwaitStepAsync<OperationResult>("ask", world.AskedAsync);
             }
         });
-        world.OnStepWaiting = _ =>
-        {
-            world.OnStepWaiting = null;
-            throw new IOException("the audit log is away");
-        };
         await world.CreateAsync(FlowId);
 
         var delivery = world.WakeUp(redelivered: true);
         await Eventually(() => Task.FromResult(world.Waits == 1));
+        await patience.CancelAsync();
+        await Eventually(() => Task.FromResult(world.Waits == 2));
         await world.AnswerAsync(await world.Asked.WaitAsync(Guard));
 
         await delivery.WaitAsync(Guard);
@@ -1108,7 +1196,7 @@ public sealed class Round70FlowWaitSlotTests
 
     /// <summary>
     /// The answer has come, and the flow store does not take it for as long as it is down. That is a wait like any
-    /// other for the jobs behind it.
+    /// other for the jobs behind it. Once the store has the answer, the flow goes on with it in its turn.
     /// </summary>
     [Fact]
     public async Task AResponseHeldForTheStore_HoldsUpNobody()
@@ -1126,16 +1214,16 @@ public sealed class Round70FlowWaitSlotTests
         await other.Runs.WaitAsync(Guard);
         Assert.False(world.Ended.IsCompleted);
         world.Store.Down = false;
-        await Eventually(() =>
+        await Eventually(async () =>
         {
-            if (!world.Ended.IsCompleted && world.Clock.NextTimerDueAt is { } due && due <= world.Clock.GetUtcNow() + TimeSpan.FromSeconds(10))
+            if (world.Clock.NextTimerDueAt is { } due && due <= world.Clock.GetUtcNow() + TimeSpan.FromSeconds(10))
                 world.Clock.AdvanceTo(due);
-            return Task.FromResult(world.Ended.IsCompleted);
+            return (await world.LedgerAsync()).Steps!["ask"].Completed;
         });
 
-        await Assert.ThrowsAsync<DurableFlowLeaseLostException>(() => world.Ended);
-        Assert.True((await world.LedgerAsync()).Steps!["ask"].Completed);
+        Assert.False(world.Ended.IsCompleted);
         await world.EndAsync(other);
+        await world.Ended.WaitAsync(Guard);
         await delivery.WaitAsync(Guard);
     }
 
@@ -1454,7 +1542,10 @@ public sealed class Round70FlowWaitSlotTests
             await base.ReleaseLeaseAsync(flowId, leaseId, cancellationToken);
         }
 
-        private static IOException Outage() => new("the flow store is away");
+        /// <summary>What the calls fail with while it is down: an outage, unless a test says otherwise.</summary>
+        public Func<Exception> DownWith { get; set; } = static () => new IOException("the flow store is away");
+
+        private Exception Outage() => DownWith();
 
         public override Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
             => Down ? Task.FromException<FlowState?>(Outage()) : base.LoadAsync(flowId, cancellationToken);

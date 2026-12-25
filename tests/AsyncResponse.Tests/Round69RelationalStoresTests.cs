@@ -330,7 +330,7 @@ public sealed class Round69RelationalStoresTests
         await store.TryCreateAsync("flow", State("flow"), Ttl);
 
         var prune = Regex.Replace(Assert.Single(server.Statements, statement => statement.Contains("DELETE FROM")).Sql, @"\s+", " ");
-        Assert.Matches(@"^DELETE FROM (?<table>\S+) WHERE ctid IN \(SELECT ctid FROM \k<table> WHERE expires_at_utc <= now\(\) LIMIT 1000 FOR UPDATE SKIP LOCKED\) AND expires_at_utc <= now\(\)$", prune);
+        Assert.Matches(@"^DELETE FROM (?<table>\S+) WHERE ctid IN \(SELECT ctid FROM \k<table> WHERE expires_at_utc <= now\(\) LIMIT \$1 FOR UPDATE SKIP LOCKED\) AND expires_at_utc <= now\(\)$", prune);
     }
 
     // ------------------------------------------------------- PostgreSQL: which host, which table
@@ -1133,8 +1133,10 @@ public sealed class Round69RelationalStoresTests
 
         public bool Exists { get; set; } = true;
         public bool HasIndex { get; set; } = true;
+        public string[] IndexColumns { get; init; } = ["expires_at_utc"];
+        public bool IndexIsPartial { get; init; }
         public string FlowIdType { get; init; } = "text";
-        public string StateJsonType { get; init; } = "text";
+        public string StateJsonType { get; set; } = "text";
         public string LeaseIdType { get; init; } = "text";
         public string RevisionType { get; init; } = "bigint";
 
@@ -1146,6 +1148,8 @@ public sealed class Round69RelationalStoresTests
                 Exists = true;
             if (statement.Contains("CREATE INDEX IF NOT EXISTS"))
                 HasIndex = true;
+            if (statement.Contains("ALTER COLUMN state_json TYPE text"))
+                StateJsonType = "text";
 
             // The verifier's two catalog queries.
             if (statement.Contains("COALESCE(am.amname"))
@@ -1154,7 +1158,7 @@ public sealed class Round69RelationalStoresTests
                 if (Exists)
                     relations.Add([Table, "r", "p", "", "heap", false, false, true, Names(), "", 1L, 1L, false, long.MaxValue, Names("flow_id")]);
                 if (HasIndex)
-                    relations.Add([$"{Table}_expires_idx", "i", "p", Table, "btree", false, false, true, Names("expires_at_utc"), "", 1L, 1L, false, long.MaxValue, Names()]);
+                    relations.Add([$"{Table}_expires_idx", "i", "p", Table, "btree", false, IndexIsPartial, true, Names(IndexColumns), "", 1L, 1L, false, long.MaxValue, Names()]);
                 return PgServer.Reply.Rows(
                     [
                         ("relname", PgServer.Text), ("relkind", PgServer.Text), ("relpersistence", PgServer.Text), ("table", PgServer.Text), ("amname", PgServer.Text),
@@ -1193,7 +1197,7 @@ public sealed class Round69RelationalStoresTests
             }
 
             if (statement.Contains("FROM pg_catalog.pg_index i"))
-                return PgServer.Reply.Rows([("exists", PgServer.Bool)], [HasIndex]);
+                return PgServer.Reply.Rows([("exists", PgServer.Bool)], [HasIndex && !IndexIsPartial && IndexColumns[0] == "expires_at_utc"]);
             if (statement.Contains("pg_is_in_recovery()"))
                 return PgServer.Reply.Rows([("read_only", PgServer.Bool)], [false]);
 
@@ -1421,7 +1425,8 @@ public sealed class Round69RelationalStoresTests
             {
                 case "postgresql":
                 {
-                    var server = new PgServer { Admit = RefuseAsync };
+                    // A refused login: a failure to connect that may pass is repeated by the store itself.
+                    var server = new PgServer { Admit = RefuseAsync, Refusal = PostgresErrorCodes.InvalidPassword };
                     rig = new StoreRig();
                     rig.Store = rig.PostgreSql(server.ConnectionString() + ";Pooling=false", logs);
                     rig._resources.Add(server);

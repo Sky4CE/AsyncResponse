@@ -70,7 +70,7 @@ public sealed class NatsSubscriberOptions
 
     /// <summary>
     /// How many messages one subscriber works on at once in
-    /// <see cref="NatsAckMode.AckAfterHandlerCompletes"/>. At least 1. Default: <c>1</c> for worker jobs
+    /// <see cref="NatsAckMode.AckAfterHandlerCompletes"/>. 1 to 1,000,000. Default: <c>1</c> for worker jobs
     /// (<see cref="NatsAsyncResponseTransportOptions.WorkerSubscriber"/>), <c>16</c> for responses
     /// (<see cref="NatsAsyncResponseTransportOptions.ResponseSubscriber"/>). Raise it for jobs only when
     /// they may run beside each other in one process. Responses with the same correlation id keep their
@@ -82,8 +82,10 @@ public sealed class NatsSubscriberOptions
     /// How many durable flows may wait in process (for an answer, a timer, the lease of their run) without
     /// keeping the worker subscriber from its next job, in
     /// <see cref="NatsAckMode.AckAfterHandlerCompletes"/>. Each keeps its message unacknowledged for the
-    /// whole wait, which costs an in-progress signal every third of the ack wait. Past the limit the next
-    /// waiting flow holds up the queue, with a warning. <c>0</c>: every wait does. Default: <c>256</c>.
+    /// whole wait, which costs an in-progress signal every third of the ack wait. Past the limit the jobs
+    /// behind still run, but only one at a time while waiting flows keep every other place, and each further one
+    /// that waits holds them up for a second. A warning says so. <c>0</c>: every wait holds up the queue. Default: <c>256</c>. On the response subscriber it counts
+    /// recovery callbacks that wait for another response.
     /// </summary>
     public int MaxWaitingJobs { get; set; } = 256;
 
@@ -94,7 +96,7 @@ public sealed class NatsSubscriberOptions
     /// <see cref="NatsAckMode.AckAfterHandlerCompletes"/> mode a fetch pulls no more messages than can
     /// start at once (<see cref="MaxConcurrency"/>), whatever this is set to: JetStream counts a delivery
     /// when it hands a message over, so messages prefetched behind a handler that kills the process would
-    /// lose a delivery attempt without ever running. Default: <c>16</c>.
+    /// lose a delivery attempt without ever running. 1 to 1,000,000. Default: <c>16</c>.
     /// </summary>
     public int BatchSize { get; set; } = 16;
 
@@ -107,7 +109,7 @@ public sealed class NatsSubscriberOptions
     /// <summary>Delay requested when NAKing a failed message, so redelivery is not immediate. Default: <c>5s</c>.</summary>
     public TimeSpan RedeliveryDelay { get; set; } = TimeSpan.FromSeconds(5);
 
-    /// <summary>Number of background workers used by <see cref="NatsAckMode.AckAfterEnqueue"/>. Must be positive for early ACK.</summary>
+    /// <summary>Number of background workers used by <see cref="NatsAckMode.AckAfterEnqueue"/>. 1 to 1,000,000 for early ACK.</summary>
     public int BackgroundWorkerCount { get; set; }
 
     /// <summary>

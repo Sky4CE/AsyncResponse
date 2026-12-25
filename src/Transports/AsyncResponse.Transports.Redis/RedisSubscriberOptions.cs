@@ -33,6 +33,7 @@ public sealed class RedisBackgroundFailureContext
         string subscriberRole,
         string messageId,
         string? correlationId,
+        string payload,
         Exception exception)
     {
         Stream = stream;
@@ -40,6 +41,7 @@ public sealed class RedisBackgroundFailureContext
         SubscriberRole = subscriberRole;
         MessageId = messageId;
         CorrelationId = correlationId;
+        Payload = payload;
         Exception = exception;
     }
 
@@ -57,6 +59,13 @@ public sealed class RedisBackgroundFailureContext
 
     /// <summary>The AsyncResponse correlation id, when one was available.</summary>
     public string? CorrelationId { get; }
+
+    /// <summary>
+    /// The entry's payload, as it was published. When no dead-letter copy could be written, this report is the job's last
+    /// record: appended to the stream again, in the field <see cref="RedisAsyncResponseTransportOptions.PayloadField"/>, the
+    /// job runs once more. The payload can hold personal data, so it does not belong in a log.
+    /// </summary>
+    public string Payload { get; }
 
     /// <summary>The exception thrown by the background handler.</summary>
     public Exception Exception { get; }
@@ -93,9 +102,10 @@ public sealed class RedisSubscriberOptions
     /// <summary>
     /// How many durable flows may wait in process (for an answer, a timer, the lease of their run) without keeping
     /// the worker subscriber from its next job; at least 0. Default: <c>256</c>. Each keeps its entry pending, which
-    /// costs one <c>XCLAIM</c> every third of <see cref="PendingMessageMinIdleTime"/>. Past the limit the next
-    /// waiting flow holds up the queue, with a warning. Only used under
-    /// <see cref="RedisAckMode.AckAfterHandlerCompletes"/>.
+    /// costs one <c>XCLAIM</c> every third of <see cref="PendingMessageMinIdleTime"/>. Past the limit the jobs
+    /// behind still run, but only one at a time while waiting flows keep every other place, and each further one
+    /// that waits holds them up for a second. A warning says so. On the response subscriber it counts recovery callbacks that wait for another response. Only used
+    /// under <see cref="RedisAckMode.AckAfterHandlerCompletes"/>.
     /// </summary>
     public int MaxWaitingJobs { get; set; } = 256;
 
@@ -105,22 +115,28 @@ public sealed class RedisSubscriberOptions
     /// <summary>
     /// How long a failed pending entry must be idle before another loop claims it for retry. An entry that is
     /// being worked on is kept from getting that old by a heartbeat every third of this time, and a finished one
-    /// whose acknowledgement does not get through is acknowledged again for up to this long.
-    /// Default: <c>30s</c>.
+    /// whose acknowledgement does not get through is acknowledged again for up to this long. The dead-letter copy of a
+    /// job that failed after an early ACK is repeated for as long. Default: <c>30s</c>.
+    /// <para>
+    /// A replica refreshes its entries by its own value, and its peers claim them by theirs. Where one value is three
+    /// times the other, a job that runs for longer than the shorter one is started a second time beside itself. So no
+    /// more than double or halve it in one rolling deployment, or stop the old replicas first.
+    /// </para>
     /// </summary>
     public TimeSpan PendingMessageMinIdleTime { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// How often the subscriber scans the pending-entry list for retryable entries.
-    /// Default: <c>5s</c>.
+    /// How often the subscriber begins to scan the pending-entry list for retryable entries, with the oldest. A scan
+    /// goes on, one <see cref="PendingClaimBatchSize"/> after the other, until it has come to the end of the list or the
+    /// next one begins. Default: <c>5s</c>.
     /// </summary>
     public TimeSpan PendingClaimInterval { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Maximum number of pending entries inspected per scan. Default: <c>16</c>. Under
+    /// Maximum number of pending entries listed at a time. Default: <c>16</c>. Under
     /// <see cref="RedisAckMode.AckAfterEnqueue"/> they are claimed together; under
     /// <see cref="RedisAckMode.AckAfterHandlerCompletes"/> each is claimed (XCLAIM, which bumps its
-    /// delivery count) only right before it runs.
+    /// delivery count) only right before it runs. Entries that are tried again take turns with new ones.
     /// </summary>
     public int PendingClaimBatchSize { get; set; } = 16;
 

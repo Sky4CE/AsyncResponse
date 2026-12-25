@@ -29,6 +29,10 @@ public sealed class Round69FlowContextTests
     /// The channel has handed the response over and forgotten it, so the execution holds the only copy.
     /// Before, one failed attempt to store it dropped it: the step stayed pending on an answered id until
     /// its timeout, seven days here, and then sent its request again.
+    /// <para>
+    /// The flow goes on with it where the engine can tell that the store is only away. Any other failure costs the
+    /// lease, and the next execution finds the stored response.
+    /// </para>
     /// </summary>
     [Theory]
     [InlineData(false)]
@@ -37,7 +41,7 @@ public sealed class Round69FlowContextTests
     {
         await using var run = await StartRunAsync("r69-outage");
         // What MongoDB's driver throws for a server that has left the replica set, during a fail-over.
-        run.Store.DownWith = reportedAsDisposed ? static () => new ObjectDisposedException("Server") : null;
+        run.Store.DownWith = reportedAsDisposed ? Disposed : null;
         var sent = 0;
         Task SendAsync(string _)
         {
@@ -53,7 +57,10 @@ public sealed class Round69FlowContextTests
         run.Store.Down = false;
         await DriveAsync(run.Clock, awaiting);
 
-        Assert.IsType<DurableFlowLeaseLostException>(await Record.ExceptionAsync(() => awaiting));
+        if (reportedAsDisposed)
+            Assert.IsType<DurableFlowLeaseLostException>(await Record.ExceptionAsync(() => awaiting));
+        else
+            Assert.Equal("the answer", (await awaiting).Message);
         var step = await run.StepAsync("remote");
         Assert.True(step.Completed, $"the answer is gone: the step still waits for {step.PendingCorrelationId} until {step.AwaitDeadlineUtc:O}");
         Assert.Contains("the answer", step.ResultJson, StringComparison.Ordinal);
@@ -212,23 +219,45 @@ public sealed class Round69FlowContextTests
     }
 
     /// <summary>
-    /// A response that cannot be stored, held by an execution that has lost the run to another one, is lost.
-    /// That is a warning. Before, it was a line at Debug.
+    /// An answer that can never be stored, held by an execution that has lost the run to another one. That one waits for this very
+    /// answer, which does not come a second time, so the run ends all the same: it would send the request again at the step's
+    /// deadline, and get the same answer. Where it has sent a request of its own by now, the answer is lost, and a warning says so.
     /// </summary>
-    [Fact]
-    public async Task AnUnstorableResponse_OfAnExecutionThatLostTheRun_IsLoggedAsLost()
+    [Theory]
+    [InlineData("the ledger has no room for it", false)]
+    [InlineData("the ingress has refused it", false)]
+    [InlineData("the ledger has no room for it", true)]
+    [InlineData("the ingress has refused it", true)]
+    public async Task AnUnstorableResponse_OfAnExecutionThatLostTheRun_EndsIt_UnlessTheStepHasBegunAnew(string because, bool begunAnew)
     {
         var logger = new RecordingThrowingLogger<DurableFlowContext>();
         await using var run = await StartRunAsync("r69-unstorable-superseded", maxStateBytes: 16 * 1024, logger: logger);
         var flow = await run.NextExecutionAsync();
         var awaiting = flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromDays(7));
-        await run.ChangeAsync(state => state.Attempts++);
-        run.Channel.Last<OperationResult>().Respond(Answer(new string('x', 64 * 1024)));
+        await run.ChangeAsync(state =>
+        {
+            state.Attempts++;
+            if (begunAnew)
+                state.Steps!["remote"].PendingCorrelationId = "of-the-other-execution";
+        });
+        if (because == "the ledger has no room for it")
+            run.Channel.Last<OperationResult>().Respond(Answer(new string('x', 64 * 1024)));
+        else
+            run.Channel.Last<OperationResult>().Fail(OversizedResponse.Mark(new Exception("the response is too large")));
         await DriveAsync(run.Clock, awaiting);
 
-        Assert.IsType<DurableFlowLeaseLostException>(await Record.ExceptionAsync(() => awaiting));
-        Assert.Equal(FlowRunStatus.Running, (await run.PersistedAsync()).Status);
-        Assert.Equal(1, logger.CountEntries(LogLevel.Warning, "the response was discarded"));
+        var outcome = await Record.ExceptionAsync(() => awaiting);
+        var ledger = await run.PersistedAsync();
+        Assert.Equal(begunAnew ? FlowRunStatus.Running : FlowRunStatus.Failed, ledger.Status);
+        Assert.Equal(begunAnew ? 1 : 0, logger.CountEntries(LogLevel.Warning, "the response was discarded"));
+        if (begunAnew)
+        {
+            Assert.IsType<DurableFlowLeaseLostException>(outcome);
+            return;
+        }
+
+        Assert.IsType<DurableFlowFailedException>(outcome);
+        Assert.Contains("'remote' has received a response that can never be stored", ledger.LastMessage, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -246,6 +275,7 @@ public sealed class Round69FlowContextTests
             _ => Task.CompletedTask,
             until: async _ =>
             {
+                run.Store.DownWith = Disposed;
                 run.Store.Down = true;
                 await flow.SetValueAsync("seen", 1);
                 return true;
@@ -271,6 +301,7 @@ public sealed class Round69FlowContextTests
         await using var run = await StartRunAsync($"r69-unserializable-{storeIsDown}");
         var flow = await run.NextExecutionAsync();
         var awaiting = flow.AwaitStepAsync<SelfReferring>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromDays(7));
+        run.Store.DownWith = Disposed;
         run.Store.Down = storeIsDown;
         run.Channel.Last<SelfReferring>().Respond(new SelfReferring());
         await DriveAsync(run.Clock, awaiting, until: () => run.Store.Refused >= 4);
@@ -299,6 +330,7 @@ public sealed class Round69FlowContextTests
         await using var run = await StartRunAsync("r69-outage-failure");
         var flow = await run.NextExecutionAsync();
         var awaiting = flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromDays(7));
+        run.Store.DownWith = Disposed;
         run.Store.Down = true;
         run.Channel.Last<OperationResult>().Fail(new Exception("declined"));
         await DriveAsync(run.Clock, awaiting, until: () => run.Store.Refused >= 6);
@@ -321,18 +353,20 @@ public sealed class Round69FlowContextTests
 
     /// <summary>
     /// The same answer, which an execution finds only as it ends its wait, its lease already lost. Before,
-    /// it told nobody. But once another execution has the run, the step is that one's to judge. (The
-    /// second row passes before.)
+    /// it told nobody. It is told as well when another execution has the run by then: that one waits for this answer, which
+    /// will not come a second time. But whether the step has failed for any other reason, a message that the predicate
+    /// choked on for example, is that execution's to judge. (The last row passes before.)
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AFailureFoundAfterTheLeaseWasLost_IsRecorded_UnlessAnotherExecutionHasTheRun(bool takenOver)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task AFailureFoundAfterTheLeaseWasLost_IsRecorded_IfTheRemoteSystemHasSentIt(bool takenOver, bool refused)
     {
-        await using var run = await StartRunAsync($"r69-late-failure-{takenOver}");
+        await using var run = await StartRunAsync($"r69-late-failure-{takenOver}-{refused}");
         var flow = await run.NextExecutionAsync();
         var awaiting = flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromDays(7));
-        run.Channel.Last<OperationResult>().FoundByTheDrain = new Exception("declined");
+        run.Channel.Last<OperationResult>().FoundByTheDrain = refused ? new Exception("declined") : new FormatException("not a number");
         if (takenOver)
             await run.ChangeAsync(state => state.Attempts++);
         run.LoseTheLease();
@@ -340,13 +374,13 @@ public sealed class Round69FlowContextTests
 
         Assert.IsType<DurableFlowLeaseLostException>(await Record.ExceptionAsync(() => awaiting));
         var step = await run.StepAsync("remote");
-        Assert.Equal(!takenOver, step.Faulted);
+        Assert.Equal(refused, step.Faulted);
         Assert.NotNull(step.PendingCorrelationId);
     }
 
     /// <summary>
-    /// A step whose time is up needs no record, the next execution sees that by itself. So a store that is
-    /// down does not hold the delivery then; the clock stands still here. (Pins the limit; passes before.)
+    /// A step whose time is up needs no record, the next execution sees that by itself. So once the lease is lost, a store
+    /// that fails does not hold the delivery then; the clock stands still here. (Pins the limit; passes before.)
     /// </summary>
     [Fact]
     public async Task ATimeoutWhileTheStoreIsDown_EndsTheAttemptAtOnce()
@@ -355,6 +389,7 @@ public sealed class Round69FlowContextTests
         var flow = await run.NextExecutionAsync();
         var awaiting = flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromMinutes(2));
         run.Clock.Advance(TimeSpan.FromMinutes(2));
+        run.Store.DownWith = Disposed;
         run.Store.Down = true;
         run.Channel.Last<OperationResult>().Fail(new TimeoutException("Timed out waiting for the response."));
 
@@ -381,6 +416,7 @@ public sealed class Round69FlowContextTests
         }
 
         var flow = await run.NextExecutionAsync();
+        run.Store.DownWith = Disposed;
         run.Store.ApplyNextFencedWriteAndThen = sentTwice ? AfterWrite.Refuse : AfterWrite.LoseTheReply;
         var outcome = await Record.ExceptionAsync(
             () => flow.AwaitStepAsync<OperationResult>("remote", SendAsync, timeout: TimeSpan.FromDays(7)).WaitAsync(Guard));
@@ -395,17 +431,18 @@ public sealed class Round69FlowContextTests
     }
 
     /// <summary>
-    /// With no answer in hand there is nothing to keep, so an attempt that cannot reach the store before or
-    /// while it sends its request does not hold the delivery until the store is back. The clock stands still
-    /// here. (Pins the limit; passes before.)
+    /// The store fails before or while an attempt sends its request. The ledger may say that the step waits, and only this
+    /// execution knows that nobody was asked, so it holds its delivery until that is recorded. The next one sends the
+    /// request. Before, it made one attempt, and the step waited until its timeout, seven days here.
     /// </summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task AnAttemptWithoutAnAnswer_DoesNotHoldItsDelivery_WhileTheStoreIsDown(bool sending)
+    public async Task AnAttemptThatHasSentNothing_HoldsItsDelivery_UntilTheStoreKnows(bool sending)
     {
-        await using var run = await StartRunAsync($"r69-nothing-in-hand-{sending}");
+        await using var run = await StartRunAsync($"r69-nothing-sent-{sending}");
         var flow = await run.NextExecutionAsync();
+        run.Store.DownWith = Disposed;
         run.Store.Down = !sending;
         var awaiting = flow.AwaitStepAsync<OperationResult>(
             "remote",
@@ -415,10 +452,22 @@ public sealed class Round69FlowContextTests
                 return Task.FromException(new HttpRequestException("no route to the remote system"));
             },
             timeout: TimeSpan.FromDays(7));
+        await DriveAsync(run.Clock, awaiting, until: () => run.Store.Refused >= 6);
+        Assert.False(awaiting.IsCompleted, "nobody knows that the request was not sent");
+        run.Store.Down = false;
+        await DriveAsync(run.Clock, awaiting);
+        Assert.IsType<DurableFlowLeaseLostException>(await Record.ExceptionAsync(() => awaiting));
 
-        await Task.WhenAny(awaiting, Task.Delay(Guard));
-        Assert.True(awaiting.IsCompleted, "a step without an answer holds its delivery until the store is back");
-        Assert.InRange(run.Store.Refused, 1, 2);
+        var sent = 0;
+        var next = await run.NextExecutionAsync();
+        var again = next.AwaitStepAsync<OperationResult>("remote", _ =>
+        {
+            sent++;
+            return Task.CompletedTask;
+        });
+        Assert.True(sent == 1, "the step waits for the answer to a request that was never sent");
+        run.Channel.Last<OperationResult>().Respond(Answer("the answer"));
+        Assert.Equal("the answer", (await again.WaitAsync(Guard)).Message);
     }
 
     /// <summary>
@@ -507,6 +556,7 @@ public sealed class Round69FlowContextTests
         await using var run = await StartRunAsync("r69-superseded");
         var flow = await run.NextExecutionAsync();
         var awaiting = flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromDays(7));
+        run.Store.DownWith = Disposed;
         run.Store.Down = true;
         run.Channel.Last<OperationResult>().Respond(Answer("the old answer"));
         await DriveAsync(run.Clock, awaiting, until: () => run.Store.Refused >= 4);
@@ -535,6 +585,7 @@ public sealed class Round69FlowContextTests
         var flow = await run.NextExecutionAsync();
         var deadline = run.Clock.GetUtcNow() + TimeSpan.FromMinutes(2);
         var awaiting = flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromMinutes(2));
+        run.Store.DownWith = Disposed;
         run.Store.Down = true;
         run.Channel.Last<OperationResult>().Respond(Answer("the answer"));
         await DriveAsync(run.Clock, awaiting);
@@ -562,6 +613,7 @@ public sealed class Round69FlowContextTests
         await using var run = await StartRunAsync($"r69-last-attempt-{storeIsBack}", hostStopping: host.ApplicationStopping);
         var flow = await run.NextExecutionAsync();
         var awaiting = flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromDays(7));
+        run.Store.DownWith = Disposed;
         run.Store.Down = true;
         run.Channel.Last<OperationResult>().Respond(Answer("the answer"));
         await DriveAsync(run.Clock, awaiting, until: () => run.Store.Refused >= 4);
@@ -587,6 +639,7 @@ public sealed class Round69FlowContextTests
         await using var run = await StartRunAsync("r69-hung-store");
         var flow = await run.NextExecutionAsync();
         var awaiting = flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromDays(7));
+        run.Store.DownWith = Disposed;
         run.Store.LoseNextReplies = 1;
         run.Store.HangNextLoad = true;
         run.Channel.Last<OperationResult>().Respond(Answer("the answer"));
@@ -614,6 +667,7 @@ public sealed class Round69FlowContextTests
         await using var run = await StartRunAsync("r69-unknown-outcome", logger: logger);
         var flow = await run.NextExecutionAsync();
         var awaiting = flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask, timeout: TimeSpan.FromDays(7));
+        run.Store.DownWith = Disposed;
         run.Store.LoseNextReplies = 2; // the fenced write's (nothing written), then the lease-less one's (written)
         run.Channel.Last<OperationResult>().Respond(Answer("the answer"));
         await DriveAsync(run.Clock, awaiting);
@@ -684,7 +738,7 @@ public sealed class Round69FlowContextTests
     {
         await using var world = await World.StartAsync();
         world.Store.FailNextUnfencedWriteOf = World.ParentId;
-        await Assert.ThrowsAsync<TimeoutException>(() => world.Child.DelayAsync("cooling-off", TimeSpan.FromDays(3)).WaitAsync(Guard));
+        await Assert.ThrowsAsync<TimeoutException>(() => world.Child.DelayAsync("cooling-off", TimeSpan.FromDays(3)).EndsAsync());
 
         var ranEarly = false;
         await Assert.ThrowsAsync<TimeoutException>(() => world.Child.StepAsync("after-three-days", () =>
@@ -812,7 +866,7 @@ public sealed class Round69FlowContextTests
         else
         {
             store.FailNextCurrentReadOf = World.ChildId;
-            await Assert.ThrowsAsync<TimeoutException>(() => executor.ExecuteAsync(World.ParentId).WaitAsync(Guard));
+            await Assert.ThrowsAsync<TimeoutException>(() => executor.ExecuteAsync(World.ParentId).EndsAsync());
         }
 
         Assert.Equal(FlowRunStatus.Running, (await store.LoadAsync(World.ParentId))!.Status);
@@ -860,7 +914,9 @@ public sealed class Round69FlowContextTests
         var checks = harness.Engine.Services.GetRequiredService<HealthCheckService>();
         var health = await checks.CheckHealthAsync();
         var started = TimeProvider.System.GetTimestamp();
-        while (health.Entries.Values.Any(static entry => entry.Description?.Contains("stopped reporting", StringComparison.Ordinal) is true)
+        while (health.Entries.Values.Any(static entry =>
+                entry.Description?.Contains("stopped reporting", StringComparison.Ordinal) is true
+                || entry.Description?.Contains("never completed its first scan", StringComparison.Ordinal) is true)
             && TimeProvider.System.GetElapsedTime(started) < TimeSpan.FromSeconds(30))
         {
             await harness.AdvanceAsync(TimeSpan.FromHours(6));
@@ -1257,6 +1313,9 @@ public sealed class Round69FlowContextTests
         }
     }
 
+    /// <summary>What a driver may say during a fail-over, too, and what does not sound like an outage to the engine.</summary>
+    private static Exception Disposed() => new ObjectDisposedException("Server");
+
     /// <summary>What the caller of a write that was applied gets to hear.</summary>
     private enum AfterWrite
     {
@@ -1276,7 +1335,11 @@ public sealed class Round69FlowContextTests
 
         public volatile bool Down;
 
-        /// <summary>What it says while it is <see cref="Down"/>; a time-out by default.</summary>
+        /// <summary>
+        /// What it says while it is <see cref="Down"/>, and of a reply that was lost; a time-out by default. The engine knows
+        /// that for an outage and waits, with the lease in hand. After any other exception the lease is lost at once
+        /// (<see cref="Disposed"/>).
+        /// </summary>
         public Func<Exception>? DownWith { get; set; }
 
         /// <summary>Loads and writes refused so far because the store was <see cref="Down"/>.</summary>
@@ -1297,14 +1360,14 @@ public sealed class Round69FlowContextTests
 
         public (string FlowId, Action Act)? BeforeCurrentReadOf { get; set; }
 
-        private static TimeoutException Blip() => new("the flow store does not answer");
+        private Exception Blip() => DownWith?.Invoke() ?? new TimeoutException("the flow store does not answer");
 
         private Task<T>? Refuse<T>()
         {
             if (!Down)
                 return null;
             Interlocked.Increment(ref _refused);
-            return Task.FromException<T>(DownWith?.Invoke() ?? Blip());
+            return Task.FromException<T>(Blip());
         }
 
         public override Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)

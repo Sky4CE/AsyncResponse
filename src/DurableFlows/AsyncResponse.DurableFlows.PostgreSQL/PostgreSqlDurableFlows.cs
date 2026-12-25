@@ -11,6 +11,8 @@ using Npgsql;
 using NpgsqlTypes;
 using PostgreSqlDdlGuard = AsyncResponse.Internal.PostgreSqlDdlGuard;
 using PostgreSqlFormerPrimary = AsyncResponse.Internal.PostgreSqlFormerPrimary;
+using PostgreSqlPlans = AsyncResponse.Internal.PostgreSqlPlans;
+using PostgreSqlTransientFaults = AsyncResponse.Internal.PostgreSqlTransientFaults;
 
 namespace Microsoft.Extensions.DependencyInjection
 {
@@ -41,11 +43,25 @@ namespace Microsoft.Extensions.DependencyInjection
                 var shared = provider.GetService<NpgsqlDataSource>();
                 var logger = provider.GetService<ILogger<PostgreSqlFlowStateStore>>();
                 if (shared is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(options.Value.ConnectionString))
+                    {
+                        SafeLog.Try(() => logger?.LogWarning(
+                            "PostgreSqlDurableFlowOptions.ConnectionString is set, but the application has registered its own NpgsqlDataSource, which is used instead: the runs are " +
+                            "stored in the database that one leads to. Remove the option; or, to store them where it says, register a PostgreSqlFlowStateStore with a data " +
+                            "source of its own ahead of WithPostgreSqlDurableFlows."));
+                    }
+
                     return new PostgreSqlFlowStateStore(shared, options, logger: logger);
+                }
 
                 if (string.IsNullOrWhiteSpace(options.Value.ConnectionString))
                     throw new InvalidOperationException($"{nameof(PostgreSqlDurableFlowOptions)}.{nameof(PostgreSqlDurableFlowOptions.ConnectionString)} must be configured when no NpgsqlDataSource is registered.");
-                return new PostgreSqlFlowStateStore(NpgsqlDataSource.Create(options.Value.ConnectionString), options, ownsDataSource: true, logger: logger);
+
+                // The check builds the data source, because Npgsql judges some settings, a missing host among them, only then.
+                var own = DurableFlowStoreShared.ParseConnectionString(
+                    options.Value.ConnectionString, nameof(PostgreSqlDurableFlowOptions), "Npgsql", static connectionString => NpgsqlDataSource.Create(connectionString));
+                return new PostgreSqlFlowStateStore(own, options, ownsDataSource: true, logger: logger);
             });
             return builder.WithDurableFlows<PostgreSqlFlowStateStore, PostgreSqlDurableFlowOptions>(configure);
         }
@@ -57,7 +73,10 @@ namespace AsyncResponse.DurableFlows.PostgreSQL
 /// <summary>Options for the PostgreSQL durable-flow state store.</summary>
 public sealed class PostgreSqlDurableFlowOptions : DurableFlowOptions, IFlowStateSizeCap
 {
-    /// <summary>Optional PostgreSQL connection string used when no <see cref="NpgsqlDataSource"/> is registered.</summary>
+    /// <summary>
+    /// Optional PostgreSQL connection string used when no <see cref="NpgsqlDataSource"/> is registered. Beside a
+    /// registered one it is not used, and the store logs a warning.
+    /// </summary>
     public string? ConnectionString { get; set; }
 
     /// <summary>Database schema that contains the durable-flow table. Default: <c>public</c>.</summary>
@@ -118,7 +137,7 @@ public sealed class PostgreSqlDurableFlowOptions : DurableFlowOptions, IFlowStat
 }
 
 /// <summary>PostgreSQL implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IDisposable, IAsyncDisposable
+public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IFlowStoreFaults, IDisposable, IAsyncDisposable
 {
     private readonly ILogger<PostgreSqlFlowStateStore>? _logger;
 
@@ -131,7 +150,9 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
     private readonly PostgreSqlDdlGuard _ddl;
     private readonly PostgreSqlFormerPrimary _formerPrimary;
     private readonly ExpiryIndexUpkeep _expiryIndex;
+    private readonly string _planForTheseValues;
     private long _lastPruneTicks;
+    private bool _pinsReadCommitted; // see AsSent; written before _created is set
     private volatile bool _created;
 
     public PostgreSqlFlowStateStore(NpgsqlDataSource dataSource, IOptions<PostgreSqlDurableFlowOptions> options, bool ownsDataSource = false, ILogger<PostgreSqlFlowStateStore>? logger = null)
@@ -151,12 +172,17 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
         _tableLockKey = PostgreSqlDdlGuard.TableLockKey(_options.SchemaName, _options.TableName);
         _ddl = new PostgreSqlDdlGuard("durable-flow", $"'{_options.SchemaName}.{_options.TableName}'", "docs/durable-flow-state-stores.md", logger);
         _formerPrimary = new PostgreSqlFormerPrimary(_dataSource);
+        // PostgreSQL keeps a plan only for a statement that the driver has prepared, which it does by itself where the
+        // application's connection string says so. Elsewhere every execution is planned for its values anyway.
+        _planForTheseValues = new NpgsqlConnectionStringBuilder(dataSource.ConnectionString).MaxAutoPrepare > 0
+            ? PostgreSqlPlans.PlanForTheseValues
+            : string.Empty;
         _expiryIndex = new ExpiryIndexUpkeep("PostgreSQL", $"{_options.SchemaName}.{_options.TableName}", BareIndexName, logger);
     }
 
     /// <summary>
-    /// The clock of the startup-DDL retry-after window (see <see cref="PostgreSqlDdlGuard.RetryAfter"/>) and of the
-    /// pause between two attempts at a missing expiry index (test seam).
+    /// The clock of the startup-DDL retry-after window (see <see cref="PostgreSqlDdlGuard.RetryAfter"/>), of the pause
+    /// between two attempts at a missing expiry index and of <see cref="DurableFlowStoreShared.CallProgress"/> (test seam).
     /// </summary>
     internal TimeProvider Clock
     {
@@ -174,6 +200,13 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
     Task<FlowState?> IFlowStateStore.LoadCurrentAsync(string flowId, CancellationToken cancellationToken)
         => LoadRunAsync(flowId, mustBeCurrent: true, cancellationToken);
 
+    /// <summary>
+    /// "Has not expired", for a statement about one run: written so that the index on the expiry cannot serve it. A table that has
+    /// been busy keeps its pages, and analysed in a quiet hour it has hardly a row by the statistics, however many come afterwards.
+    /// Both indexes cost the same then, and by that one the statement would read what is there for all other runs.
+    /// </summary>
+    private const string HasNotExpired = "expires_at_utc + interval '0' > now()";
+
     private async Task<FlowState?> LoadRunAsync(string flowId, bool mustBeCurrent, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
@@ -185,21 +218,22 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
         return await RunAsync(async (connection, token) =>
         {
             await using var command = connection.CreateCommand();
-            command.CommandText =
+            command.CommandText = AsSent(
                 $"""
-                SELECT state_json::text, revision FROM {Table} WHERE flow_id = @flow_id AND expires_at_utc > now();
+                SELECT state_json::text, revision FROM {Table} WHERE flow_id = @flow_id AND {HasNotExpired};
                 {PostgreSqlFormerPrimary.IsReadOnlySql}
-                """;
+                """);
             command.Parameters.AddWithValue("flow_id", flowId);
 
             await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            await SkipToTheAnswerAsync(reader, token).ConfigureAwait(false);
             var state = await reader.ReadAsync(token).ConfigureAwait(false)
                 ? DurableFlowStoreShared.ReadState(flowId, reader.GetString(0), reader.GetInt64(1))
                 : null;
             return (state is null || mustBeCurrent) && await RefusesWritesAsync(reader, token).ConfigureAwait(false)
                 ? throw _formerPrimary.Refuse($"The state of durable flow {DurableFlowStoreShared.Quoted(flowId)}")
                 : state;
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, mayRunTwice: true).ConfigureAwait(false);
     }
 
     /// <summary>Goes on to the answer of <see cref="PostgreSqlFormerPrimary.IsReadOnlySql"/>, the next result set.</summary>
@@ -274,7 +308,7 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
                 revision = @new_revision
             WHERE flow_id = @flow_id
               AND revision = @expected_revision
-              AND expires_at_utc > now()
+              AND {HasNotExpired}
               AND (@lease_id IS NULL OR (lease_id = @lease_id AND lease_expires_at_utc > now()));
             """,
             parameters =>
@@ -305,7 +339,8 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
                 parameters.AddWithValue("flow_id", flowId);
                 parameters.AddWithValue("lease_id", leaseId);
             },
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            mayRunTwice: true).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -323,14 +358,15 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
         return await RunAsync(async (connection, token) =>
         {
             await using var command = connection.CreateCommand();
-            command.CommandText =
+            command.CommandText = AsSent(
                 $"""
                 SELECT lease_id, lease_expires_at_utc FROM {Table} WHERE flow_id = @flow_id;
                 {PostgreSqlFormerPrimary.IsReadOnlySql}
-                """;
+                """);
             command.Parameters.AddWithValue("flow_id", flowId);
 
             await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+            await SkipToTheAnswerAsync(reader, token).ConfigureAwait(false);
             var observed = await reader.ReadAsync(token).ConfigureAwait(false)
                 ? DurableFlowStoreShared.LeaseObservation(
                     reader.IsDBNull(0) ? null : reader.GetString(0),
@@ -339,8 +375,14 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
             return await RefusesWritesAsync(reader, token).ConfigureAwait(false)
                 ? throw _formerPrimary.Refuse($"The lease of durable flow {DurableFlowStoreShared.Quoted(flowId)}")
                 : observed;
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, mayRunTwice: true).ConfigureAwait(false);
     }
+
+    /// <summary>Whether the backend is away or cannot take a call now: the engine waits for it then (see <c>FlowStoreOutages</c>).</summary>
+    bool IFlowStoreFaults.IsOutage(Exception error) => PostgreSqlTransientFaults.IsTransient(error);
+
+    /// <summary>The refusal that <c>LeaveOn</c> empties the pool for.</summary>
+    bool IFlowStoreFaults.IsRefusedAsReadOnly(Exception error) => error is PostgresException { SqlState: PostgresErrorCodes.ReadOnlySqlTransaction };
 
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
@@ -362,50 +404,92 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
     // the create it rides on waiting too, up to the command timeout. The DELETE asks for the expiry once more,
     // of the row it deletes: servers older than the releases of November 2025 (18.1, 17.7, 16.11, 15.15, 14.20,
     // 13.23) may find another version of a row under its ctid.
+    //
+    // The size of the batch is a parameter because PostgreSQL plans a prepared statement without one once and for all, whatever
+    // PlanForTheseValues asks for: there would be no values to plan it for.
     private Task<int> PruneExpiredAsync(CancellationToken cancellationToken)
         => ExecuteAsync(
             $"""
             DELETE FROM {Table}
-            WHERE ctid IN (SELECT ctid FROM {Table} WHERE expires_at_utc <= now() LIMIT {DurableFlowStoreShared.PruneBatchSize} FOR UPDATE SKIP LOCKED)
+            WHERE ctid IN (SELECT ctid FROM {Table} WHERE expires_at_utc <= now() LIMIT @batch_size FOR UPDATE SKIP LOCKED)
               AND expires_at_utc <= now();
             """,
-            static _ => { },
+            static parameters => parameters.AddWithValue("batch_size", (long)DurableFlowStoreShared.PruneBatchSize),
             cancellationToken);
+
+    /// <summary>
+    /// The statements of one operation as they are sent. They are planned for their own values and the table as it is by
+    /// then (see <see cref="PostgreSqlPlans"/>), and run at READ COMMITTED, which is all they need: each decides by the row it
+    /// changes, as that is once its lock is there.
+    /// <para>
+    /// Where the role, the database or the connection string raises <c>default_transaction_isolation</c>, they run in a
+    /// transaction of their own at that level, in the same round trip. Above it PostgreSQL refuses a checkpoint that meets
+    /// the run's own renewal instead of having it wait. At SERIALIZABLE it tracks what is read by the page of an index as
+    /// well, so that the checkpoints of different runs refuse each other, and one that is sent again meets the same traffic.
+    /// </para>
+    /// </summary>
+    private string AsSent(string statements)
+        => _pinsReadCommitted
+            ? $"BEGIN ISOLATION LEVEL READ COMMITTED;\n{_planForTheseValues}{statements}\nCOMMIT;"
+            : _planForTheseValues + statements;
+
+    /// <summary>Goes past the answer of <see cref="PostgreSqlPlans.PlanForTheseValues"/>, where <see cref="AsSent"/> has put that in front.</summary>
+    private ValueTask SkipToTheAnswerAsync(NpgsqlDataReader reader, CancellationToken cancellationToken)
+        => _planForTheseValues.Length == 0 ? default : new(reader.NextResultAsync(cancellationToken));
 
     /// <summary>
     /// Runs one statement and returns how many rows it changed. "None" is an answer wherever it comes from:
     /// PostgreSQL refuses a write on a read-only server whether or not it would come to a row.
     /// </summary>
-    private Task<int> ExecuteAsync(string sql, Action<NpgsqlParameterCollection> addParameters, CancellationToken cancellationToken)
+    private Task<int> ExecuteAsync(string sql, Action<NpgsqlParameterCollection> addParameters, CancellationToken cancellationToken, bool mayRunTwice = false)
         => RunAsync(async (connection, token) =>
         {
             await using var command = connection.CreateCommand();
-            command.CommandText = sql;
+            command.CommandText = AsSent(sql);
             addParameters(command.Parameters);
             return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-        }, cancellationToken);
+        }, cancellationToken, mayRunTwice);
 
     /// <summary>
-    /// Runs one operation on a run, and again when the server has rolled it back (see
-    /// <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>). Where the role or the database raises
-    /// <c>default_transaction_isolation</c> above READ COMMITTED, a checkpoint that meets the run's own lease
-    /// renewal ends that way instead of waiting for it.
+    /// Runs one operation, and again where that can do nothing twice: when the server has rolled it back (see
+    /// <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>), and when its connection could not be opened for the
+    /// moment, or was lost under a call that <paramref name="mayRunTwice"/> (see <see cref="DurableFlowStoreShared.CallProgress"/>).
+    /// Reads may, and so may all that is done to a lease: a lease taken, extended or given back twice under one id is the
+    /// same lease. What became of a create, a checkpoint or a delete whose connection was lost is for the caller to find out.
     /// </summary>
-    private Task<T> RunAsync<T>(Func<NpgsqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
-        => DurableFlowStoreShared.RepeatRolledBackAsync(
-            token => OnConnectionAsync(operation, token),
-            static failure => failure is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected },
+    private Task<T> RunAsync<T>(Func<NpgsqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken, bool mayRunTwice = false)
+    {
+        var progress = new DurableFlowStoreShared.CallProgress(mayRunTwice, Clock);
+        return DurableFlowStoreShared.RepeatRolledBackAsync(
+            token => OnConnectionAsync(operation, token, progress),
+            failure => failure is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected }
+                || (progress.MayStartOver && IsPassingFailure(failure)),
             cancellationToken);
+    }
+
+    /// <summary>
+    /// Whether a call failed over its connection or the state the server is in, not over what it asked for. The refusal of a
+    /// server that takes no writes is not meant: it empties the pool, but only every so often, and a connection opened at once
+    /// may lead to the same server and fill the pool with it again.
+    /// </summary>
+    private static bool IsPassingFailure(Exception failure)
+        => PostgreSqlTransientFaults.IsTransient(failure)
+            && failure is not (ReadOnlyServerException or PostgresException { SqlState: PostgresErrorCodes.ReadOnlySqlTransaction });
 
     /// <summary>
     /// Opens a connection and runs <paramref name="operation"/> on it. Every statement of the store goes through here:
     /// one that a former primary refuses has to empty the pool (see <see cref="PostgreSqlFormerPrimary"/>).
     /// </summary>
-    private async Task<T> OnConnectionAsync<T>(Func<NpgsqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+    private async Task<T> OnConnectionAsync<T>(
+        Func<NpgsqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken, DurableFlowStoreShared.CallProgress? progress = null)
     {
         try
         {
+            if (progress is not null)
+                progress.IsOpen = false;
             await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            if (progress is not null)
+                progress.IsOpen = true;
             return await operation(connection, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
@@ -429,7 +513,7 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
 
     private async Task CheckExistingTableAsync(CancellationToken cancellationToken)
     {
-        if (await OnConnectionAsync(VerifyExistingTableAsync, cancellationToken).ConfigureAwait(false))
+        if (await RunAsync(VerifyExistingTableAsync, cancellationToken, mayRunTwice: true).ConfigureAwait(false))
             _created = true;
     }
 
@@ -446,7 +530,7 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
                 // Again under the gate: a caller that queued behind the attempt that just failed —
                 // and latched the retry-after window — fails here instead of starting the next one.
                 _ddl.ThrowIfBackingOff();
-                return OnConnectionAsync(EnsureCreatedCoreAsync, token);
+                return RunAsync(EnsureCreatedCoreAsync, token);
             },
             cancellationToken);
     }
@@ -472,6 +556,8 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
         // Every DDL transaction bounds its lock waits, the advisory key's first (see PostgreSqlDdlGuard):
         // while a request for a table's lock waits, every later statement on that table queues behind it, on
         // every host. The one-time rewrite runs under the long-running command timeout, in its own transaction.
+        var isNew = true;
+        var hasSchema = true;
         try
         {
             // 1. The schema-shared DDL, under the schema's advisory key (shared with the
@@ -486,13 +572,15 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
             //    large, for an index that only the prune needs (see EnsureExpiryIndexAsync).
             await using (var transaction = await PostgreSqlDdlGuard.BeginLockedTransactionAsync(connection, _schemaLockKey, cancellationToken).ConfigureAwait(false))
             {
-                var isNew = !(await ReadTableWorkAsync(connection, transaction, cancellationToken).ConfigureAwait(false)).Exists;
-                await using (var command = connection.CreateCommand())
+                isNew = !(await ReadTableWorkAsync(connection, transaction, cancellationToken).ConfigureAwait(false)).Exists;
+                if (isNew)
                 {
+                    hasSchema = await PostgreSqlDdlGuard.SchemaExistsAsync(connection, transaction, _options.SchemaName, cancellationToken).ConfigureAwait(false);
+                    await using var command = connection.CreateCommand();
                     command.Transaction = transaction;
                     command.CommandText =
                         $"""
-                        CREATE SCHEMA IF NOT EXISTS {Schema};
+                        {(hasSchema ? string.Empty : $"CREATE SCHEMA IF NOT EXISTS {Schema};")}
                         CREATE TABLE IF NOT EXISTS {Table} (
                             flow_id text NOT NULL PRIMARY KEY,
                             state_json text NOT NULL,
@@ -504,11 +592,8 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
                         );
                         """;
                     await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                    if (isNew)
-                    {
-                        command.CommandText = CreateExpiryIndexSql;
-                        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                    }
+                    command.CommandText = CreateExpiryIndexSql;
+                    await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
 
                 var table = await ReadTableWorkAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
@@ -555,6 +640,24 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
             // the wrong relation kind — surface the namespace collision instead of the raw
             // "cannot open relation".
             throw new InvalidOperationException(AsyncResponse.Internal.PostgreSqlRelationVerifier.DdlCollisionMessage("durable-flow", _options.SchemaName), ex);
+        }
+        catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.InsufficientPrivilege)
+        {
+            // PostgreSQL names the database or the schema that a right is missing on, never the table it was for.
+            throw new InvalidOperationException(
+                $"The PostgreSQL durable-flow store's table '{_options.SchemaName}.{_options.TableName}' " + (hasSchema, isNew) switch
+                {
+                    (false, _) =>
+                        $"does not exist, nor does the schema '{_options.SchemaName}', and this role may not create a schema: that takes CREATE on the database. " +
+                        "Create the schema and give the role CREATE on it, or run the script in docs/durable-flow-state-stores.md.",
+                    (true, true) =>
+                        $"does not exist, and this role may not create it. Give the role USAGE and CREATE on the schema '{_options.SchemaName}', or run the script in " +
+                        "docs/durable-flow-state-stores.md.",
+                    _ =>
+                        "has a state_json column of type jsonb, and this role may not convert it: only the table's owner may. Have the owner run " +
+                        $"ALTER TABLE {Table} ALTER COLUMN state_json TYPE text USING state_json::text; it rewrites the table and blocks it meanwhile."
+                },
+                ex);
         }
         catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.LockNotAvailable)
         {
@@ -631,8 +734,8 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
         await using (var limit = connection.CreateCommand())
         {
             limit.Transaction = look;
-            limit.CommandText = $"SET LOCAL lock_timeout = '{PostgreSqlDdlGuard.DdlLockTimeout}';";
-            await limit.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            limit.CommandText = $"SET LOCAL lock_timeout = '{PostgreSqlDdlGuard.DdlLockTimeout}';\nSELECT current_setting('default_transaction_isolation');";
+            _pinsReadCommitted = await limit.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is "repeatable read" or "serializable";
         }
 
         var isComplete = false;
@@ -719,10 +822,11 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
     /// </summary>
     /// <remarks>
     /// An expiry index that is absent, or exists but is not valid and ready — an operator's
-    /// <c>CREATE INDEX CONCURRENTLY</c> still running, or one that failed — is prune performance
-    /// lost, on either kind of schema, and never verified as required: that would fail every flow
-    /// operation of every host over it. One that is not ready is warned about, and an absent one where
-    /// the schema is the operator's; elsewhere <see cref="ExpiryIndexUpkeep"/> sees to that.
+    /// <c>CREATE INDEX CONCURRENTLY</c> still running, or one that failed — or has another shape is
+    /// prune performance lost, on either kind of schema, and never verified as required: that would
+    /// fail every flow operation of every host over it. One that is not ready or serves no prune is
+    /// warned about, and an absent one where the schema is the operator's; elsewhere
+    /// <see cref="ExpiryIndexUpkeep"/> sees to that.
     /// <para>
     /// Without <paramref name="isComplete"/> the auto-create DDL still has work to do on the table: what
     /// it repairs is no refusal yet, and nothing to warn about.
@@ -748,7 +852,7 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
         if (!isComplete || table.Index is not PostgreSqlDdlGuard.IndexState.Usable)
             expected[^1] = expected[^1] with { Optional = true };
 
-        var (absent, notReady) = await AsyncResponse.Internal.PostgreSqlRelationVerifier.VerifyAsync(
+        var found = await AsyncResponse.Internal.PostgreSqlRelationVerifier.VerifyAsync(
             connection,
             transaction,
             _options.SchemaName,
@@ -760,7 +864,7 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
 
         // The verifier matches the index by NAME, so all this knows is that {table}_expires_idx
         // is absent — an operator's migration may carry the same index under another name.
-        foreach (var name in _options.AutoCreateSchema ? [] : absent)
+        foreach (var name in _options.AutoCreateSchema ? [] : found.Absent)
         {
             SafeLog.Try(() => logger.LogWarning(
                 "PostgreSQL durable-flow table {Schema}.{Table} has no index named {Index} and AutoCreateSchema is disabled. " +
@@ -771,7 +875,7 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
                 name));
         }
 
-        foreach (var name in notReady)
+        foreach (var name in found.NotReady)
         {
             SafeLog.Try(() => logger.LogWarning(
                 "PostgreSQL durable-flow index {Schema}.{Index} exists but is not valid and ready (a CREATE INDEX CONCURRENTLY " +
@@ -781,14 +885,25 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
                 _options.SchemaName,
                 name));
         }
+
+        // One with more columns behind the expiry serves the prune as well as the store's own.
+        if (found.OtherShape is not [var (other, shape), ..] || await ExpiryIndexExistsAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+            return;
+
+        SafeLog.Try(() => logger.LogWarning(
+            "PostgreSQL durable-flow index {Schema}.{Index} is {Shape}, which no prune can use. Flows run, but each prune batch scans for expired rows — " +
+            "performance only. Create an index on (expires_at_utc) under another name, as described in docs/durable-flow-state-stores.md.",
+            _options.SchemaName,
+            other,
+            shape));
     }
 
     /// <summary>
     /// The catalog shape this store needs. The expiry index is REQUIRED only on a table this store's
     /// DDL has just created (<see cref="VerifyRelationsAsync"/> relaxes it for any other); on an
-    /// operator-managed schema it is verified when present and only warned about when absent —
-    /// it is prune performance, not correctness (loads filter on expiry either way), and a table
-    /// whose migration tool named or omitted it differently must not fail every operation.
+    /// operator-managed schema it is only warned about when absent, and one of another shape on
+    /// either — it is prune performance, not correctness (loads filter on expiry either way), and a
+    /// table whose migration tool named, shaped or omitted it differently must not fail every operation.
     /// <c>revision</c> declares no expected default: every insert names the column, so no default
     /// is load-bearing, and asking for the DDL's <c>DEFAULT 0</c> would refuse an operator table
     /// that declares <c>bigint NOT NULL</c> without one.
@@ -808,7 +923,8 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
                 ], PrimaryKey: ["flow_id"]),
             new(DurableFlowStoreShared.DerivedName(options.TableName, "_expires_idx", 63), 'i', options.TableName, ["expires_at_utc"])
             {
-                Optional = !options.AutoCreateSchema
+                Optional = !options.AutoCreateSchema,
+                AnyShape = true
             },
         ];
 
@@ -864,7 +980,7 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
             UPDATE {Table}
             SET lease_id = @lease_id, lease_expires_at_utc = now() + @lease_duration
             WHERE flow_id = @flow_id
-              AND expires_at_utc > now()
+              AND {HasNotExpired}
               AND {(acquire ? "(lease_id IS NULL OR lease_expires_at_utc <= now() OR lease_id = @lease_id)" : "lease_id = @lease_id AND lease_expires_at_utc > now()")};
             """,
             parameters =>
@@ -873,7 +989,8 @@ public sealed class PostgreSqlFlowStateStore : IFlowStateStore, IFlowStateStoreS
                 parameters.AddWithValue("lease_id", leaseId);
                 parameters.Add("lease_duration", NpgsqlDbType.Interval).Value = DurableFlowStoreShared.ServerClockTtl(leaseDuration);
             },
-            cancellationToken).ConfigureAwait(false) > 0;
+            cancellationToken,
+            mayRunTwice: true).ConfigureAwait(false) > 0;
     }
 
     // Outside the caller's transaction, like every connection of the store.

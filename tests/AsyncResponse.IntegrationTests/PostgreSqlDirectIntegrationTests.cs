@@ -22,11 +22,11 @@ public sealed class PostgreSqlDirectIntegrationTests(DataBatchFixture fixture) :
     [Fact]
     public async Task ChannelListen_IsEstablishedOnceItsDeliveryProbeComesBack()
     {
-        // Fixpoint r2 S5#6: a LISTEN counts as established only once a NOTIFY the listen
-        // connection sends itself has come back through it (behind a transaction-mode pooler none
+        // Fixpoint r2 S5#6: a LISTEN counts as established only once a NOTIFY that the channel
+        // sends over another connection has arrived on it (behind a transaction-mode pooler none
         // ever does). The unit tests drive that against a fake server; this pins that a real
-        // PostgreSQL delivers a listening session its own notification, so the channel's push wake
-        // (and the full-sweep throttle it earns) is not silently lost everywhere.
+        // PostgreSQL delivers it, so the channel's push wake (and the full-sweep throttle it
+        // earns) is not silently lost everywhere.
         await WithDataSourceAsync("listen_probe", async (schema, dataSource) =>
         {
             var sql = new PostgreSqlChannelSql(dataSource, Options.Create(ChannelOptions(schema)));
@@ -406,7 +406,7 @@ public sealed class PostgreSqlDirectIntegrationTests(DataBatchFixture fixture) :
             Assert.Null(await repaired.LoadAsync("missing"));
             Assert.True(await repaired.TryCreateAsync("flow-a", FlowStoreContract.CreateState("flow-a"), TimeSpan.FromMinutes(5)));
 
-            // Present but mis-shaped, the index is still refused: optional covers absence only.
+            // An index of the same name on another column does no harm either: only the prune reads by it.
             await using (var connection = await dataSource.OpenConnectionAsync())
             await using (var misshape = connection.CreateCommand())
             {
@@ -422,9 +422,7 @@ public sealed class PostgreSqlDirectIntegrationTests(DataBatchFixture fixture) :
                     TableName = "flow_state",
                     AutoCreateSchema = false
                 }));
-            var wrongIndex = await Assert.ThrowsAsync<InvalidOperationException>(() => misshapen.LoadAsync("missing"));
-            Assert.Contains("flow_state_expires_idx", wrongIndex.Message, StringComparison.Ordinal);
-            Assert.Contains("does not match the expected definition", wrongIndex.Message, StringComparison.Ordinal);
+            Assert.NotNull(await misshapen.LoadAsync("flow-a"));
         });
     }
 
@@ -1470,7 +1468,7 @@ public sealed class PostgreSqlDirectIntegrationTests(DataBatchFixture fixture) :
     /// <summary>
     /// Fixpoint r1 S5#19 / GS3#6: the channel's and the transport's LISTEN connections come from
     /// the shared pool, and Npgsql keeps a connector usable after a cancelled wait. With
-    /// <c>No Reset On Close=true</c> (the setting docs/postgresql.md recommends) nothing ever ran
+    /// <c>No Reset On Close=true</c>, which an application may set, nothing ever ran
     /// <c>DISCARD ALL</c> on it, so a disposed channel — and every transport subscriber restart —
     /// returned a still-LISTENing connection to the pool. Both now <c>UNLISTEN *</c> before the
     /// connection goes back. A one-connection pool hands the listener's connector straight to the
@@ -2706,7 +2704,7 @@ public sealed class PostgreSqlDirectIntegrationTests(DataBatchFixture fixture) :
             await sql.InsertMessageAsync(messageId2, "corr", "{}", TimeSpan.FromMinutes(1), CancellationToken.None);
 
             subscription2.Instance.GetType().GetMethod("MarkSeen", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
-                .Invoke(subscription2.Instance, [messageId2]);
+                .Invoke(subscription2.Instance, [messageId2, TimeSpan.FromMinutes(1)]);
 
             var message2 = new PostgreSqlChannelMessage(messageId2, "corr", "{}", DateTimeOffset.UtcNow);
             var dispatchMethod = typeof(PostgreSqlAsyncResponseChannel).GetMethod("DispatchMessageToSubscribersAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;

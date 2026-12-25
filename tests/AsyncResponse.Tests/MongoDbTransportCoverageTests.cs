@@ -216,7 +216,7 @@ public sealed class MongoDbTransportCoverageTests
     [Fact]
     public async Task Claim_PinsTheBinaryCollation_SoAFoldingCollectionCannotCrossRouteQueues()
     {
-        FindOneAndUpdateOptions<BsonDocument, BsonDocument>? claimOptions = null;
+        FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>? claimOptions = null;
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         var database = Database(collection.Object);
         var raw = database.WithRawTransportMessages();
@@ -224,14 +224,14 @@ public sealed class MongoDbTransportCoverageTests
             .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .Callback((
                 FilterDefinition<BsonDocument> _,
                 UpdateDefinition<BsonDocument> _,
-                FindOneAndUpdateOptions<BsonDocument, BsonDocument> options,
+                FindOneAndUpdateOptions<BsonDocument, RawBsonDocument> options,
                 CancellationToken _) => claimOptions = options)
-            .ReturnsAsync((BsonDocument)null!);
+            .ReturnsAsync((RawBsonDocument)null!);
         var options = Options.Create(new MongoDbAsyncResponseTransportOptions { AutoCreateIndexes = false });
         using var store = new MongoDbTransportStore(database.Object, options);
 
@@ -253,7 +253,7 @@ public sealed class MongoDbTransportCoverageTests
     [Fact]
     public async Task Claim_SortsByTheClaimIndexKeyOrder()
     {
-        FindOneAndUpdateOptions<BsonDocument, BsonDocument>? claimOptions = null;
+        FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>? claimOptions = null;
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         var database = Database(collection.Object);
         var raw = database.WithRawTransportMessages();
@@ -261,14 +261,14 @@ public sealed class MongoDbTransportCoverageTests
             .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .Callback((
                 FilterDefinition<BsonDocument> _,
                 UpdateDefinition<BsonDocument> _,
-                FindOneAndUpdateOptions<BsonDocument, BsonDocument> options,
+                FindOneAndUpdateOptions<BsonDocument, RawBsonDocument> options,
                 CancellationToken _) => claimOptions = options)
-            .ReturnsAsync((BsonDocument)null!);
+            .ReturnsAsync((RawBsonDocument)null!);
         using var store = new MongoDbTransportStore(database.Object, Options.Create(new MongoDbAsyncResponseTransportOptions { AutoCreateIndexes = false }));
 
         Assert.Null(await store.TryClaimAsync("worker", TimeSpan.FromSeconds(1), CancellationToken.None));
@@ -316,12 +316,11 @@ public sealed class MongoDbTransportCoverageTests
     }
 
     /// <summary>
-    /// The burial's dead-letter insert takes the same path: a copy written on the primary under a
-    /// lapsed wtimeout is a copy, and the burial proceeds to delete the source — it reported "no
-    /// dead-letter copy could be written" and released the job for retry before.
+    /// The dead-letter copy of a job that was acknowledged at enqueue takes the same path: one written on the
+    /// primary under a lapsed wtimeout is a copy.
     /// </summary>
     [Fact]
-    public async Task DeadLetter_WhoseInsertReplicationWaitLapsed_StillBuries()
+    public async Task DeadLetterCopy_WhoseReplicationWaitLapsed_CountsAsWritten()
     {
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
@@ -331,9 +330,6 @@ public sealed class MongoDbTransportCoverageTests
                 It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
             .ThrowsAsync(MongoReplicationTimeouts.Command());
-        collection
-            .Setup(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new DeleteResult.Acknowledged(1));
         var database = Database(collection.Object);
         database.WithRawTransportMessages().ClaimsInOrder(
             new MongoTransportMessageDocument { Id = Guid.NewGuid(), Queue = "worker", Payload = "{}", Attempts = 5 }.ToBsonDocument());
@@ -343,8 +339,7 @@ public sealed class MongoDbTransportCoverageTests
 
         var delivery = await store.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None);
 
-        Assert.True(await delivery!.DeadLetterAsync(new InvalidOperationException("poison"), true, CancellationToken.None));
-        collection.Verify(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.True(await delivery!.DeadLetterAsync(new InvalidOperationException("poison"), false, CancellationToken.None));
     }
 
     /// <summary>
@@ -500,9 +495,9 @@ public sealed class MongoDbTransportCoverageTests
             .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => message.ToBsonDocument());
+            .ReturnsAsync(() => new RawBsonDocument(message.ToBson()));
         collection
             .Setup(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new DeleteResult.Acknowledged(1));
@@ -541,14 +536,11 @@ public sealed class MongoDbTransportCoverageTests
     }
 
     [Fact]
-    public async Task Store_DeadLetterOnAStaleClaim_NoOpsAndKeepsTheDlqCopy()
+    public async Task Store_DeadLetterOnAStaleClaim_ChangesNothing()
     {
-        // Round 29 made a stale claim's burial no-op (fenced delete result honored); round 31
-        // removed the COMPENSATING delete of the DLQ copy that no-op used to run: the id is
-        // deterministic, so a peer that also reached the cap buried into the SAME document, and
-        // compensating away "our" copy erased the peer's just-logged burial — the message
-        // vanished from both the live queue and the DLQ. The copy is kept: the worst it can be
-        // is a spurious, prunable DLQ entry for a message whose new owner later succeeds.
+        // The burial changes the document where it lies, under the lock_id of its claim. One whose lease has
+        // lapsed and whose document a peer has taken finds nothing, and leaves nothing behind either: no
+        // second document that calls a message dead which its new owner may still finish.
         var sourceId = Guid.NewGuid();
         var message = new MongoTransportMessageDocument
         {
@@ -557,29 +549,26 @@ public sealed class MongoDbTransportCoverageTests
             Payload = "{}",
             Headers = new Dictionary<string, string>()
         };
-        var deletes = new List<BsonDocument>();
-        var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
+        var burials = new List<BsonDocument>();
+        var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Strict).SelfPinning();
         var claims = new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning();
         claims
             .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => message.ToBsonDocument());
+            .ReturnsAsync(() => new RawBsonDocument(message.ToBson()));
         collection
-            .Setup(c => c.FindOneAndUpdateAsync(
+            .Setup(c => c.UpdateOneAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
+                It.IsAny<UpdateOptions>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync((BsonDocument)null!);
-        collection
-            .Setup(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()))
-            .Callback((FilterDefinition<MongoTransportMessageDocument> filter, CancellationToken _)
-                => deletes.Add(filter.Render(TransportRenderArgs())))
+            .Callback((FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> _, UpdateOptions _, CancellationToken _)
+                => burials.Add(filter.Render(TransportRenderArgs())))
             // The fence lost: the lease lapsed and a peer re-claimed the document.
-            .ReturnsAsync(new DeleteResult.Acknowledged(0));
+            .ReturnsAsync(new UpdateResult.Acknowledged(0, 0, BsonNull.Value));
 
         var options = Options.Create(new MongoDbAsyncResponseTransportOptions { AutoCreateIndexes = false });
         using var store = CreateStore(collection.Object, options, claims.Object);
@@ -588,10 +577,9 @@ public sealed class MongoDbTransportCoverageTests
 
         Assert.False(await delivery.DeadLetterAsync(new InvalidOperationException("poison"), true, CancellationToken.None));
 
-        // One delete only: the fenced source removal that did not match. The DLQ copy written a
-        // moment earlier is deliberately NOT compensated away — it may be a racing peer's burial.
-        var fenced = Assert.Single(deletes);
+        var fenced = Assert.Single(burials);
         Assert.Equal(sourceId, fenced["_id"].AsGuid);
+        Assert.True(fenced["lock_id"].IsBsonBinaryData);
     }
 
     [Fact]
@@ -770,15 +758,18 @@ public sealed class MongoDbTransportCoverageTests
     }
 
     /// <summary>
-    /// Fixpoint r2 precommit pass 2: moving the unreadable-document Error after the burial meant a
-    /// burial that fails on every claim (a dead-letter copy over the document size limit) never
-    /// logged which document is poison or why it could not be read — the claim just threw once per
-    /// LockTimeout. A failed burial now logs the document and the read error, then propagates.
-    /// Red on the pass-1 code: no line named the document.
+    /// A burial that fails names its document, and why that could not be read. A failure of the database then
+    /// propagates, like that of any claim. One that is the document's own does not: the claim goes on with the
+    /// messages behind it.
     /// </summary>
-    [Fact]
-    public async Task UnreadableDocumentBurial_ThatFails_StillNamesTheDocumentBeforeItPropagates()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnreadableDocumentBurial_ThatFails_NamesTheDocument_AndPropagatesATransientFailureOnly(bool isTransient)
     {
+        Exception failure = isTransient
+            ? new MongoConnectionException(MongoReplicationTimeouts.Connection, "connection reset")
+            : new InvalidOperationException("the server does not take this copy");
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
             .Setup(c => c.FindOneAndUpdateAsync(
@@ -786,7 +777,7 @@ public sealed class MongoDbTransportCoverageTests
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("dead-letter copy too large"));
+            .ThrowsAsync(failure);
         var claims = new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning();
         var poisonId = ObjectId.GenerateNewId();
         claims.ClaimsInOrder(new BsonDocument { ["_id"] = poisonId, ["queue"] = "worker", ["payload"] = "{}" }, null);
@@ -797,10 +788,9 @@ public sealed class MongoDbTransportCoverageTests
             claims.Object,
             logger.For<MongoDbTransportStore>());
 
-        var failure = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => store.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None));
+        var thrown = await Record.ExceptionAsync(() => store.TryClaimAsync("worker", TimeSpan.FromSeconds(30), CancellationToken.None));
 
-        Assert.Equal("dead-letter copy too large", failure.Message);
+        Assert.Equal(isTransient ? failure : null, thrown);
         claims.Verify(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<BsonDocument>>(), It.IsAny<CancellationToken>()), Times.Never);
         Assert.Contains(
             logger.Messages,
@@ -826,10 +816,10 @@ public sealed class MongoDbTransportCoverageTests
         };
         var collection = new Mock<IMongoCollection<MongoTransportMessageDocument>>(MockBehavior.Loose).SelfPinning();
         collection
-            .Setup(c => c.FindOneAndUpdateAsync(
+            .Setup(c => c.UpdateOneAsync(
                 It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument>>(),
+                It.IsAny<UpdateOptions>(),
                 It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("dlq unavailable"));
         var claims = new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning();
@@ -837,9 +827,9 @@ public sealed class MongoDbTransportCoverageTests
             .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => message.ToBsonDocument());
+            .ReturnsAsync(() => new RawBsonDocument(message.ToBson()));
         var logger = new CollectingLogger { ThrowOnMessageContaining = "Failed to write MongoDB dead-letter document" };
         using var store = CreateStore(
             collection.Object,

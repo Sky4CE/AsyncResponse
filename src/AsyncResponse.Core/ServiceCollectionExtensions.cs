@@ -41,6 +41,7 @@ public static class AsyncResponseCoreServiceCollectionExtensions
         // Channel-agnostic engine.
         services.TryAddSingleton<AsyncResponseContextPropagation>();
         services.TryAddSingleton<WorkerJobExecutor>();
+        services.TryAddSingleton<SubscriberStates>();
         // The ingress and the builder name a missing channel themselves: the host constructs every
         // hosted service before it starts the first one, so with a transport's subscribers (they take
         // the ingress) or an application service that takes the builder, the container would fail on
@@ -162,9 +163,10 @@ public static class AsyncResponseCoreServiceCollectionExtensions
     /// <summary>
     /// Starts <typeparamref name="TFlow"/> on a cron schedule. Occurrences carry deterministic run
     /// ids (<c>sched:{name}:{occurrenceUtc}</c>), so any number of replicas can run the scheduler
-    /// and the flow store's atomic create guarantees exactly one run per occurrence, given the same
+    /// and the flow store's atomic create allows at most one run per occurrence, given the same
     /// time-zone data on every replica (see <see cref="ScheduledFlowOptions.TimeZone"/>) — no leader
-    /// election. Occurrences missed while no replica was up are skipped (at-most-once schedule).
+    /// election. An occurrence that falls due while no replica is up is skipped; the next start names the
+    /// latest one in a warning.
     /// The flow type is also registered for statically-typed (AOT-safe) execution, exactly like
     /// <see cref="WithDurableFlow{TFlow, TInput}"/>.
     /// </summary>
@@ -268,7 +270,8 @@ public static class AsyncResponseCoreServiceCollectionExtensions
             provider.GetServices<ScheduledFlowRegistration>(),
             provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<ScheduledFlowService>>(),
             provider.GetService<TimeProvider>(),
-            provider.GetService<DurableFlowOptions>())));
+            provider.GetService<DurableFlowOptions>(),
+            provider.GetServices<AsyncResponseDurableFlowStoreMarker>())));
         return builder;
     }
 
@@ -299,6 +302,7 @@ public static class AsyncResponseCoreServiceCollectionExtensions
         // with an error naming the offending registration and the fix instead, without the
         // executor factory rooting the service collection for the app's lifetime.
         services.TryAddSingleton(new DurableFlowObserverLifetimeAudit(services));
+        services.TryAddSingleton<FlowLedgerWrites>();
         services.TryAddSingleton<IDurableFlowExecutor>(provider => new DurableFlowExecutor(
             provider.GetRequiredService<IServiceScopeFactory>(),
             provider.GetRequiredService<IAsyncResponseBuilder>(),
@@ -319,14 +323,16 @@ public static class AsyncResponseCoreServiceCollectionExtensions
             provider.GetServices<AsyncResponseChannelMarker>()
                 .Select(marker => marker.EffectiveDefaultWaitTimeout)
                 .LastOrDefault(timeout => timeout is not null),
-            provider.GetServices<AsyncResponseDurableFlowStoreMarker>().LastOrDefault()?.IsSingleton ?? false));
+            provider.GetServices<AsyncResponseDurableFlowStoreMarker>().LastOrDefault()?.IsSingleton ?? false,
+            provider.GetRequiredService<FlowLedgerWrites>()));
         services.TryAddSingleton<IDurableFlows>(provider => new DurableFlowService(
             provider.GetRequiredService<IServiceScopeFactory>(),
             provider.GetRequiredService<IAsyncResponseBuilder>(),
             provider.GetRequiredService<AsyncResponseContextPropagation>(),
             provider.GetRequiredService<DurableFlowOptions>(),
             provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<DurableFlowService>>(),
-            provider.GetService<TimeProvider>()));
+            provider.GetService<TimeProvider>(),
+            provider.GetRequiredService<FlowLedgerWrites>()));
     }
 
     /// <summary>
@@ -349,6 +355,11 @@ public static class AsyncResponseCoreServiceCollectionExtensions
     /// and recovery state all live in memory and disappear when the process exits — the simplest
     /// setup, with no durable recovery. Pair with <see cref="WithInMemoryTransport"/> for a fully
     /// in-memory setup including background worker jobs.
+    /// <para>
+    /// With a broker or database transport it is for one process only: with a second replica, or during a rolling
+    /// deploy, a response that another replica takes is acknowledged and lost, because this channel knows only the
+    /// waits of its own process. The start warns about the pair.
+    /// </para>
     /// </summary>
     public static AsyncResponseRegistrationBuilder WithInMemoryChannel(
         this AsyncResponseRegistrationBuilder builder,
@@ -403,7 +414,7 @@ public static class AsyncResponseCoreServiceCollectionExtensions
         services.AddSingleton(provider =>
         {
             var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<InMemoryAsyncResponseOptions>>().Value;
-            return new AsyncResponseChannelMarker("InMemory")
+            return new AsyncResponseChannelMarker(AsyncResponseChannelMarker.InMemory)
             {
                 EffectiveDefaultWaitTimeout = options.DefaultTimeout ?? options.RecoveryStateExpiry
             };
@@ -414,9 +425,14 @@ public static class AsyncResponseCoreServiceCollectionExtensions
     /// <summary>
     /// Registers the in-memory (in-process) worker transport and its background consumer. Jobs run
     /// in the current process and survive only as long as it does — suitable for development, tests,
-    /// and single-node deployments. Chain exactly one transport after <see cref="AddAsyncResponse"/>;
+    /// and single-node deployments that can lose them. Chain exactly one transport after <see cref="AddAsyncResponse"/>;
     /// for distributed, durable execution use a full broker-backed transport package such as
     /// <c>WithGooglePubSubTransport</c> or <c>WithRabbitMqTransport</c>.
+    /// <para>
+    /// What wakes a durable flow is such a job. A flow store that outlives the process does not change that: a run that
+    /// is in flight at a deploy or a crash stays <see cref="FlowRunStatus.Running"/> and stands still until
+    /// <see cref="IDurableFlows.ResumeAsync"/> is called for it. The start warns about the pair.
+    /// </para>
     /// </summary>
     public static AsyncResponseRegistrationBuilder WithInMemoryTransport(
         this AsyncResponseRegistrationBuilder builder,
@@ -430,7 +446,7 @@ public static class AsyncResponseCoreServiceCollectionExtensions
         services.TryAddSingleton<InMemoryWorkerTransport>();
         services.TryAddSingleton<IWorkerTransport>(provider => provider.GetRequiredService<InMemoryWorkerTransport>());
         services.AddHostedService<InMemoryWorkerHost>();
-        services.AddSingleton(new AsyncResponseTransportMarker("InMemory"));
+        services.AddSingleton(new AsyncResponseTransportMarker(AsyncResponseTransportMarker.InMemory));
         return builder;
     }
 }

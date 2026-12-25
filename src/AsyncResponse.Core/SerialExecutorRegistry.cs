@@ -6,7 +6,9 @@ namespace AsyncResponse;
 /// Owns the per-channel <see cref="ChannelSerialExecutor"/> instances for a response channel and
 /// coordinates their lifecycle so that, for any one channel key, work is never enqueued onto an
 /// executor that is concurrently being retired — which would silently drop the message — and at
-/// most one <em>admitting</em> executor exists per channel at a time.
+/// most one <em>admitting</em> executor exists per channel at a time. What a key stands for is up to
+/// the response channel: a correlation id with all its waiters on the database channels, one wait on
+/// the Redis channel.
 /// <para>
 /// The coordination is a single lock guarding the map. <see cref="EnqueueAsync"/> reserves the live
 /// executor under that lock, then waits for bounded queue capacity outside it. Retirement closes
@@ -88,8 +90,8 @@ internal sealed class SerialExecutorRegistry(
     /// waiter on the id a departed waiter's cleanup is still draining — detaches that executor from
     /// the map, so its first delivery creates a successor. Left in place, the retiring entry would
     /// read as <see cref="TryEnqueueOutcome.Full"/> for the whole drain (up to the dispose budget
-    /// behind a wedged predicate): the Redis channel would fault the new wait as overloaded, and
-    /// the DB channels would route its response to recovery. The detached executor stopped
+    /// behind a wedged predicate), and the DB channels would route the new waiter's response to
+    /// recovery. The detached executor stopped
     /// admitting when it began retiring, so it holds only departed subscriptions' work (which no
     /// longer touches the new one), and its retirement removes the map entry only by reference.
     /// </para>
@@ -230,10 +232,7 @@ internal sealed class SerialExecutorRegistry(
     /// in the store for a later rescan of that one correlation id.
     /// <para>
     /// The Redis channel has no store to come back to: a <see cref="TryEnqueueOutcome.Full"/> there
-    /// faults the wait as overloaded. A mid-retirement executor reads as full too, which is why
-    /// per-waiter cleanups retire through <see cref="RetireIfUnreferencedAsync"/>: a fan-out
-    /// sibling still registered on the correlation id keeps the shared executor live instead of
-    /// finding it retiring and being faulted as indeterminate with nothing overloaded at all.
+    /// faults the wait as overloaded.
     /// </para>
     /// </summary>
     public TryEnqueueOutcome TryEnqueue(string channel, Func<Task> work)
@@ -277,16 +276,16 @@ internal sealed class SerialExecutorRegistry(
     /// Retires the channel's serial executor (if present), draining its queued work. Safe to call
     /// concurrently with <see cref="EnqueueAsync"/>: admitted enqueues finish against the retiring
     /// executor, while later enqueues wait until it is fully drained before creating a replacement.
-    /// Unconditional — for disposal paths that tear every subscription down; a single waiter's
-    /// cleanup uses <see cref="RetireIfUnreferencedAsync"/>.
+    /// Unconditional — for disposal paths that tear every subscription down, and for a waiter that has
+    /// the executor to itself; one that shares it uses <see cref="RetireIfUnreferencedAsync"/>.
     /// </summary>
     public ValueTask RemoveAsync(string channel) => RetireAsync(channel, onlyIfUnreferenced: false);
 
     /// <summary>
     /// Retires the channel's serial executor only when no subscription is registered for it any
-    /// more — the per-waiter cleanup's retirement. The executor is keyed by channel, not by waiter:
-    /// two waiters on one correlation id (fan-out, or a re-attached waiter overlapping the old one)
-    /// share it. Retired unconditionally by one waiter's cleanup, it would leave the survivor's
+    /// more — the per-waiter cleanup's retirement where waiters share an executor: two waiters on one
+    /// correlation id (fan-out, or a re-attached waiter overlapping the old one) of a database
+    /// channel. Retired unconditionally by one waiter's cleanup, it would leave the survivor's
     /// deliveries meeting a retiring executor for the whole drain — up to the dispose budget when
     /// the departed waiter's predicate is wedged. Each cleanup retires its registration BEFORE it
     /// calls this, and the check runs under the same lock as the retirement itself, so the last

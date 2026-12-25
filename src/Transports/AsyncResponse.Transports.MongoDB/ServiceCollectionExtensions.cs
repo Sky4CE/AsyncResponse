@@ -78,7 +78,11 @@ public static class MongoDbAsyncResponseTransportServiceCollectionExtensions
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == MongoDbAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(MongoDbAsyncResponseTransportOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == MongoDbAckMode.AckAfterEnqueue,
-                ResponseAckModePath = $"{nameof(MongoDbAsyncResponseTransportOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}"
+                ResponseAckModePath = $"{nameof(MongoDbAsyncResponseTransportOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}",
+                UnreadReplyTargets = AsyncResponseTransportMarker.NotRead(
+                    options.ReplyTargets,
+                    static target => target.ResponseQueue,
+                    target => target.ResponseQueue == options.ResponseQueue)
             };
         });
 

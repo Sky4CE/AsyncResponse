@@ -82,7 +82,7 @@ public sealed class AzureServiceBusCoverageGapTests
         // Longer than the join: one renew is given up after an interval, and here the join must end first.
         options.WorkerSubscriber.LockRenewalInterval = TimeSpan.FromMinutes(2);
         var subscriber = Worker(options, [Delivery("m1", "first", hooks)], ingress.Object, logger);
-        subscriber.Clock = clock;
+        (subscriber.Clock, subscriber.LastReceiveLimit) = (clock, TimeSpan.Zero);
 
         try
         {
@@ -116,7 +116,7 @@ public sealed class AzureServiceBusCoverageGapTests
         var options = WorkerOptions();
         options.WorkerSubscriber.LockRenewalInterval = TimeSpan.FromMinutes(2);
         var subscriber = Worker(options, [Delivery("m1", "first", hooks)], ingress.Object, new CollectingLogger());
-        subscriber.Clock = clock;
+        (subscriber.Clock, subscriber.LastReceiveLimit) = (clock, TimeSpan.Zero);
 
         try
         {
@@ -165,7 +165,7 @@ public sealed class AzureServiceBusCoverageGapTests
             [Delivery("m1", "first", firstHooks), Delivery("m2", "second", secondHooks)],
             ingress.Object,
             logger);
-        subscriber.Clock = clock;
+        (subscriber.Clock, subscriber.LastReceiveLimit) = (clock, TimeSpan.Zero);
 
         await subscriber.StartAsync(CancellationToken.None);
         await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMilliseconds(20), "no renewal is planned");

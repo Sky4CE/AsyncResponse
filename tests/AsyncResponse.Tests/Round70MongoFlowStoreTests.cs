@@ -127,7 +127,7 @@ public sealed class Round70MongoFlowStoreTests
         Assert.Equal(TimeSpan.FromSeconds(30), clock.NextTimerDueAt - clock.GetUtcNow());
         clock.Advance(TimeSpan.FromSeconds(30));
 
-        var lapsed = await Assert.ThrowsAsync<TimeoutException>(() => load.WaitAsync(HangGuard));
+        var lapsed = await Assert.ThrowsAsync<TimeoutException>(() => load.EndsAsync());
         Assert.Contains("did not finish within 30s", lapsed.Message, StringComparison.Ordinal);
         Assert.Contains("127.0.0.1:1", lapsed.Message, StringComparison.Ordinal);
     }
@@ -149,7 +149,7 @@ public sealed class Round70MongoFlowStoreTests
 
         await AssertEndsAtAsync(mongo, loads[0], limitSeconds);
         foreach (var load in loads[1..])
-            await Assert.ThrowsAsync<TimeoutException>(() => load.WaitAsync(HangGuard));
+            await Assert.ThrowsAsync<TimeoutException>(() => load.EndsAsync());
         Assert.Equal(1, mongo.Count(silent));
 
         await mongo.RunAsync("load").WaitAsync(HangGuard);
@@ -301,7 +301,7 @@ public sealed class Round70MongoFlowStoreTests
         Assert.Equal(TimeSpan.FromSeconds(limitSeconds), mongo.NextWait);
         mongo.Clock.Advance(TimeSpan.FromSeconds(limitSeconds));
 
-        var lapsed = await Assert.ThrowsAsync<TimeoutException>(() => work.WaitAsync(HangGuard));
+        var lapsed = await Assert.ThrowsAsync<TimeoutException>(() => work.EndsAsync());
         Assert.Contains($"did not finish within {limitSeconds}s", lapsed.Message, StringComparison.Ordinal);
     }
 

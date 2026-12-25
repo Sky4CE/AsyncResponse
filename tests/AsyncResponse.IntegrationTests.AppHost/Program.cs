@@ -372,6 +372,10 @@ IResourceBuilder<ContainerResource> AddCosmosContainer()
     => builder.AddContainer("cosmos", "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator", "vnext-EN20260907")
         .WithImageSHA256("2db1f9e74c506bcf6fc347aa937aea1c00fa756061296a5a9efba530ce86ec02")
         .WithEnvironment("PROTOCOL", "https")
+        // Half a minute after its start the emulator replaces its system libraries by the newest ones (tdnf distro-sync). Its database
+        // cannot load what it has not loaded by then, so whatever is asked for the first time later on fails with "PostgresError
+        // 58P01": the tests of this batch come to Cosmos after two minutes. Without the package server the image stays as it is pinned.
+        .WithContainerRuntimeArgs("--add-host", "packages.microsoft.com:127.0.0.1")
         .WithEndpoint(targetPort: 8081, scheme: "https", name: "gateway")
         .WithEndpoint(targetPort: 8080, scheme: "http", name: "health")
         .WithHttpHealthCheck("/ready", endpointName: "health");

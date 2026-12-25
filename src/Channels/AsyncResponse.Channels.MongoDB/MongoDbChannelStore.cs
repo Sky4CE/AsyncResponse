@@ -23,7 +23,8 @@ internal readonly record struct MongoDbChannelMessage(
     string? EnvelopeJson,
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset? AckedAtUtc = null,
-    long? AckedSeq = null);
+    long? AckedSeq = null,
+    DateTimeOffset? ExpiresAtUtc = null);
 
 /// <summary>Document adapter for the MongoDB channel collections and change-stream wake.</summary>
 internal sealed class MongoDbChannelStore : IDisposable
@@ -35,6 +36,7 @@ internal sealed class MongoDbChannelStore : IDisposable
     private readonly IMongoCollection<MongoChannelSubscriberDocument> _subscribersHeartbeat;
     private readonly IMongoCollection<BsonDocument> _counters;
     private readonly IMongoCollection<MongoChannelMessageDocument> _messagesReadBack;
+    private readonly IMongoCollection<MongoChannelMessageDocument> _messagesWatched;
     private readonly IMongoCollection<BsonDocument> _countersReadBack;
     private readonly IMongoDatabase _database;
     private readonly MongoDbAsyncResponseChannelOptions _options;
@@ -119,6 +121,9 @@ internal sealed class MongoDbChannelStore : IDisposable
         // inherited readConcernLevel=majority the read-back would miss the very write it exists to
         // find: a recovery claim that won would read back as lost, and the response would be dropped.
         _messagesReadBack = _messages.WithReadConcern(ReadConcern.Local);
+        // A change stream reads at majority or not at all: the server raises a concern that nobody has named, and
+        // refuses any other that the application's connection string names.
+        _messagesWatched = _messages.WithReadConcern(ReadConcern.Majority);
         _countersReadBack = _counters.WithReadConcern(ReadConcern.Local);
         _ownedClient = ownedClient;
         _lifetimeToken = _lifetime.Token;
@@ -787,7 +792,8 @@ internal sealed class MongoDbChannelStore : IDisposable
             envelopeJson,
             new DateTimeOffset(document.CreatedAtUtc, TimeSpan.Zero),
             document.AckedAtUtc is { } acked ? new DateTimeOffset(acked, TimeSpan.Zero) : null,
-            document.AckedSeq);
+            document.AckedSeq,
+            new DateTimeOffset(document.ExpiresAtUtc, TimeSpan.Zero));
 
     /// <summary>
     /// One message document as the primary holds it now (the handle is pinned to the primary and
@@ -976,8 +982,85 @@ internal sealed class MongoDbChannelStore : IDisposable
                 document.EnvelopeJson,
                 new DateTimeOffset(document.CreatedAtUtc, TimeSpan.Zero),
                 document.AckedAtUtc is { } acked ? new DateTimeOffset(acked, TimeSpan.Zero) : null,
-                document.AckedSeq));
+                document.AckedSeq,
+                new DateTimeOffset(document.ExpiresAtUtc, TimeSpan.Zero)));
         return messages;
+    }
+
+    /// <summary>
+    /// The first page of each of many correlation ids in one query, without the envelopes: the documents created after
+    /// <c>AfterUtc</c>, in sweep order, at most <paramref name="pageSize"/> of an id. How the dispatch sweep finds the few
+    /// waits that have something new (<see cref="LoadMessagesByIdAsync"/> brings the envelopes).
+    /// <para>
+    /// A query cannot limit what it returns for each id, so an answer that would hold more than
+    /// <see cref="MostFirstPageDocuments"/> is not used: the sweep reads each id by itself then.
+    /// </para>
+    /// </summary>
+    /// <returns>One page per request, in the order of the requests; <c>null</c> for one that has to be read by itself.</returns>
+    public async Task<IReadOnlyList<MongoDbChannelMessage>?[]> LoadFirstPagesAsync(
+        IReadOnlyList<(string CorrelationId, DateTimeOffset AfterUtc, bool HasOlderRows)> requests,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
+        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        var documents = await _messages.Find(BuildFirstPagesFilter(requests))
+            .Project(WithoutEnvelopeProjection)
+            .Limit(MostFirstPageDocuments + 1)
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        if (documents.Count > MostFirstPageDocuments)
+            return new IReadOnlyList<MongoDbChannelMessage>?[requests.Count];
+
+        // The server's order within a millisecond is that of the ids' bytes, which their text has as well.
+        var messages = ToMessages(documents)
+            .Select(static message => message with { EnvelopeJson = null }) // Left out above, which reads as an empty one.
+            .OrderBy(static message => message.CreatedAtUtc)
+            .ThenBy(static message => message.Id.ToString("N"), StringComparer.Ordinal)
+            .ToLookup(static message => message.CorrelationId, StringComparer.Ordinal);
+        var pages = new IReadOnlyList<MongoDbChannelMessage>?[requests.Count];
+        for (var i = 0; i < pages.Length; i++)
+        {
+            var after = requests[i].AfterUtc;
+            pages[i] = [.. messages[requests[i].CorrelationId].Where(message => message.CreatedAtUtc > after).Take(pageSize)];
+        }
+
+        return pages;
+    }
+
+    internal const int MostFirstPageDocuments = 10_000;
+
+    /// <summary>
+    /// The filter of <see cref="LoadFirstPagesAsync"/>. The waits that have had no document yet, as most have, share one
+    /// condition with the earliest of their instants, which is a single index scan. It rarely brings older documents
+    /// along: only for a wait that has taken an id over from another one. A wait that has had some gets a condition of its
+    /// own, or each query would read its history again. Each condition is complete, the expiry included, because the
+    /// server plans the branches of an <c>$or</c> one by one only when nothing stands beside it.
+    /// </summary>
+    internal static FilterDefinition<MongoChannelMessageDocument> BuildFirstPagesFilter(
+        IReadOnlyList<(string CorrelationId, DateTimeOffset AfterUtc, bool HasOlderRows)> requests)
+    {
+        var filter = Builders<MongoChannelMessageDocument>.Filter;
+        var conditions = new List<FilterDefinition<MongoChannelMessageDocument>>();
+        var withoutDocuments = requests.Where(static request => !request.HasOlderRows).ToList();
+        if (withoutDocuments.Count > 0)
+        {
+            conditions.Add(
+                filter.In(item => item.CorrelationId, withoutDocuments.Select(static request => request.CorrelationId))
+                & filter.Gt(item => item.CreatedAtUtc, withoutDocuments.Min(static request => request.AfterUtc).UtcDateTime)
+                & NotExpiredOnServerClock<MongoChannelMessageDocument>());
+        }
+
+        foreach (var (correlationId, afterUtc, hasOlderRows) in requests)
+        {
+            if (hasOlderRows)
+            {
+                conditions.Add(
+                    filter.Eq(item => item.CorrelationId, correlationId)
+                    & filter.Gt(item => item.CreatedAtUtc, afterUtc.UtcDateTime)
+                    & NotExpiredOnServerClock<MongoChannelMessageDocument>());
+            }
+        }
+
+        return conditions.Count == 1 ? conditions[0] : filter.Or(conditions);
     }
 
     /// <summary>
@@ -1357,7 +1440,7 @@ internal sealed class MongoDbChannelStore : IDisposable
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         var cursor = await CallAsync(
-            token => _messages.WatchAsync(
+            token => _messagesWatched.WatchAsync(
                 BuildMessageWatchPipeline(),
                 new ChangeStreamOptions { FullDocument = ChangeStreamFullDocumentOption.UpdateLookup },
                 token),
@@ -1453,15 +1536,17 @@ internal sealed class MongoDbChannelStore : IDisposable
     /// <summary>
     /// The limit of a poll for an acknowledgement: half of the time its publisher waits, so that one
     /// without an answer does not use up the time for the next, but a second at least, which a healthy
-    /// server under load may need.
+    /// server under load may need, and no more than the default of that time gives: a publisher that waits longer,
+    /// for predicates that take long, still has to notice a dead connection soon.
     /// </summary>
     private TimeSpan AcknowledgementPollTimeLimit
     {
         get
         {
             var half = _options.DeliveryConfirmationTimeout / 2;
-            var atLeast = TimeSpan.FromSeconds(1);
-            return half < atLeast ? atLeast : half < CommandTimeLimit ? half : CommandTimeLimit;
+            var (atLeast, atMost) = (TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2.5));
+            half = half < atLeast ? atLeast : half < atMost ? half : atMost;
+            return half < CommandTimeLimit ? half : CommandTimeLimit;
         }
     }
 

@@ -2,6 +2,7 @@ using Confluent.Kafka;
 using Confluent.Kafka.Admin;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text;
 
 namespace AsyncResponse.Transports.Kafka;
@@ -15,14 +16,21 @@ internal readonly record struct KafkaTransportHeader(string Key, byte[]? Value)
     public string? ValueUtf8 => Value is null ? null : Encoding.UTF8.GetString(Value);
 }
 
-/// <summary>One message pulled from a Kafka topic, decoupled from the vendor client types.</summary>
+/// <summary>
+/// One message pulled from a Kafka topic, decoupled from the vendor client types. <see cref="WrittenAtUtc"/> is the record's
+/// timestamp, by which the topic deletes it one day; <c>null</c> when the client does not pass it on.
+/// <see cref="DeletedFrom"/> is set when Kafka had deleted what the consumer group would have gone on with: the first offset
+/// that is gone. This message is the first one behind the gap.
+/// </summary>
 internal sealed record KafkaIncomingMessage(
     string Topic,
     int Partition,
     long Offset,
     byte[]? Payload,
     IReadOnlyList<KafkaTransportHeader> Headers,
-    string? Key = null);
+    string? Key = null,
+    DateTime? WrittenAtUtc = null,
+    long? DeletedFrom = null);
 
 /// <summary>Broker coordinates assigned to a produced message.</summary>
 internal sealed record KafkaPublishResult(string Topic, int Partition, long Offset);
@@ -45,6 +53,14 @@ internal interface IKafkaProducerClient : IDisposable
         IReadOnlyList<KafkaTransportHeader> headers,
         CancellationToken cancellationToken,
         int? partition = null);
+
+    /// <summary>
+    /// Builds the client now, which contacts no broker, and keeps it for the first publish. Throws when no client can be built
+    /// with the application's settings.
+    /// </summary>
+    void EnsureUsable()
+    {
+    }
 }
 
 /// <summary>
@@ -134,6 +150,19 @@ internal interface IKafkaConsumerClient : IDisposable
     bool IsRebalancing => false;
 
     /// <summary>
+    /// Whether the brokers serve this consumer, as far as it can tell; a poll that brings nothing does not say. <c>null</c>
+    /// until its group has given it an assignment, be it an empty one. <c>false</c> once the client has lost every broker,
+    /// until one answers again. Always <c>true</c> for a client that cannot tell.
+    /// </summary>
+    bool? IsServed => true;
+
+    /// <summary>
+    /// The offset that the next message written to the partition will get. Asks its broker, and waits a second for the answer
+    /// at most. <c>null</c> without one, and for a client that cannot tell.
+    /// </summary>
+    long? GetEndOffset(string topic, int partition) => null;
+
+    /// <summary>
     /// Told, inside a poll, which partitions a rebalance is about to take from this consumer. Their offsets can
     /// still be stored then, and are committed with the revoke. The group waits for the answer. Not told of an
     /// assignment that is lost already, nor by a client that cannot tell.
@@ -154,9 +183,25 @@ internal interface IKafkaConsumerClientFactory
     IKafkaConsumerClient Create(KafkaSubscriberRole role);
 }
 
+/// <summary>What the brokers delete of a topic, whether anybody has read it or not.</summary>
+/// <param name="Time">Records older than this; <c>null</c> when none is deleted for its age.</param>
+/// <param name="BytesPerPartition">The oldest records of a partition larger than this; <c>null</c> when none is deleted for that.</param>
+internal sealed record KafkaTopicRetention(TimeSpan? Time, long? BytesPerPartition);
+
 /// <summary>Adapter seam over the Kafka admin client for startup topic provisioning.</summary>
 internal interface IKafkaAdminClient
 {
+    /// <summary>Throws when no client can be built with the application's settings. Contacts no broker.</summary>
+    void EnsureUsable()
+    {
+    }
+
+    /// <summary>
+    /// Reads what the brokers delete of a topic, which takes the right to describe its configuration. <c>null</c> for a
+    /// client that cannot tell.
+    /// </summary>
+    Task<KafkaTopicRetention?> GetRetentionAsync(string topic, CancellationToken cancellationToken) => Task.FromResult<KafkaTopicRetention?>(null);
+
     /// <summary>Creates any missing topics; existing topics are left untouched.</summary>
     Task EnsureTopicsAsync(
         IReadOnlyList<string> topics,
@@ -177,7 +222,11 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
 
     private readonly KafkaAsyncResponseTransportOptions _options;
     private readonly ILogger? _logger;
+    private readonly KafkaClientLog? _clientLog;
     private readonly TimeProvider _clock;
+
+    /// <summary>When an error was logged last, by code: without a broker the client reports several a second.</summary>
+    private readonly ConcurrentDictionary<ErrorCode, Throttle> _reported = new();
     private readonly object _producerGate = new();
     private IProducer<string?, byte[]>? _producer;
     private long _producerBuiltAt;
@@ -199,6 +248,7 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
     {
         _options = options;
         _logger = logger;
+        _clientLog = logger is null ? null : new KafkaClientLog(logger);
         _clock = clock ?? TimeProvider.System;
     }
 
@@ -234,14 +284,45 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
                     RetireInBackground(dead);
                 }
 
-                if (_producer is not { } current)
-                {
-                    current = CreateProducer();
-                    _producerBuiltAt = _clock.GetTimestamp();
-                    _producer = current;
-                }
+                return _producer ?? Build(BuildConfig(_options));
+            }
+        }
+    }
 
-                return current;
+    /// <summary>To be called under the gate.</summary>
+    private IProducer<string?, byte[]> Build(ProducerConfig config)
+    {
+        var built = CreateProducer(config);
+        _producerBuiltAt = _clock.GetTimestamp();
+        _producer = built;
+        return built;
+    }
+
+    /// <inheritdoc />
+    public void EnsureUsable()
+    {
+        lock (_producerGate)
+        {
+            if (_disposed || _producer is not null)
+                return;
+
+            ProducerConfig config;
+            try
+            {
+                config = BuildConfig(_options);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                return; // the application's hook fails for now: the first publish calls it again, and reports it
+            }
+
+            try
+            {
+                Build(config);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                throw KafkaTransportOptionsValidator.NoClientCanBeBuilt("producer", nameof(KafkaAsyncResponseTransportOptions.ConfigureProducer), ex);
             }
         }
     }
@@ -322,59 +403,76 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
         }
     }
 
-    /// <summary>librdkafka's <c>message.max.bytes</c> default.</summary>
-    internal const int DefaultMessageMaxBytes = 1_000_000;
+    /// <summary>
+    /// The producer's <c>message.max.bytes</c> as the package sets it: as much as a broker takes by default. With the
+    /// client's own default a record that somebody else has written could be received, and never be copied.
+    /// </summary>
+    internal const int DefaultMessageMaxBytes = 1_048_588;
+
+    /// <summary>librdkafka's own default, for an application whose hook clears the setting.</summary>
+    private const int LibrdkafkaMessageMaxBytes = 1_000_000;
 
     /// <summary>
     /// The producer's <c>message.max.bytes</c> as the package will build it (defaults, then
     /// <see cref="KafkaAsyncResponseTransportOptions.ConfigureProducer"/>): librdkafka rejects a
     /// record whose key + value + headers exceed it before it is ever sent, so the dead-letter copy
-    /// budgets its forensic headers against it. Falls back to the librdkafka default when the hook
-    /// throws — this is a size estimate, never a reason to fail.
+    /// budgets its forensic headers against it. <c>false</c> when the hook throws, with the package's default in place of
+    /// the limit — this is a size estimate, never a reason to fail.
     /// </summary>
-    internal static int ResolveMessageMaxBytes(KafkaAsyncResponseTransportOptions options)
+    internal static bool TryResolveMessageMaxBytes(KafkaAsyncResponseTransportOptions options, out int bytes)
     {
         try
         {
-            return BuildConfig(options).MessageMaxBytes is { } configured && configured > 0
+            bytes = BuildConfig(options).MessageMaxBytes is { } configured && configured > 0
                 ? configured
-                : DefaultMessageMaxBytes;
+                : LibrdkafkaMessageMaxBytes;
+            return true;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            return DefaultMessageMaxBytes;
+            bytes = DefaultMessageMaxBytes;
+            return false;
         }
     }
 
-    private IProducer<string?, byte[]> CreateProducer()
+    /// <summary>The limit as <see cref="TryResolveMessageMaxBytes"/> finds it at the moment.</summary>
+    internal static int ResolveMessageMaxBytes(KafkaAsyncResponseTransportOptions options)
     {
-        var config = BuildConfig(_options);
+        TryResolveMessageMaxBytes(options, out var bytes);
+        return bytes;
+    }
+
+    private IProducer<string?, byte[]> CreateProducer(ProducerConfig config)
+    {
         KafkaTransportOptionsValidator.EnsureProducerConfigAccepted(config);
-        return new ProducerBuilder<string?, byte[]>(config)
-            .SetErrorHandler(OnProducerError)
-            .Build();
+        var builder = new ProducerBuilder<string?, byte[]>(config).SetErrorHandler(OnProducerError);
+        if (_clientLog is { } log)
+            builder.SetLogHandler((_, line) => log.Write("producer", line));
+
+        return builder.Build();
     }
 
     /// <summary>
     /// The client's error callback. A fatal error marks the instance for replacement (see
     /// <see cref="_fatalProducer"/>); it is raised before the failed produce is reported, so the
     /// next attempt already sees the mark. Every other error is informational: librdkafka
-    /// reconnects and retries by itself. librdkafka does not log these once a callback is
-    /// registered, so each one is logged here — on stderr, where librdkafka writes without a
-    /// callback, when the transport was built without a logger (it still logs a fatal error
-    /// itself).
+    /// reconnects and retries by itself, and reports one for every attempt, so each kind is logged once a minute.
+    /// Where the transport was built without a logger they go to stderr, where the client's own lines go then.
     /// </summary>
     internal void OnProducerError(IProducer<string?, byte[]> producer, Error error)
     {
         if (error.IsFatal)
             _fatalProducer = producer;
+        else if (!_reported.GetOrAdd(error.Code, static _ => new Throttle(TimeSpan.FromMinutes(1))).TryPass())
+            return;
 
         SafeLog.Try((Logger: _logger, producer.Name, Error: error), static state =>
         {
+            var reason = DiagnosticText.EscapedExcerpt(state.Error.Reason ?? string.Empty, 512);
             if (state.Logger is null)
             {
                 if (!state.Error.IsFatal)
-                    Console.Error.WriteLine($"Kafka producer {state.Name}: {state.Error.Code}: {state.Error.Reason}");
+                    Console.Error.WriteLine($"Kafka producer {state.Name}: {state.Error.Code}: {reason}");
             }
             else if (state.Error.IsFatal)
             {
@@ -382,15 +480,15 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
                     "Kafka producer {Producer} failed for good ({Code}: {Reason}): it refuses every further publish and is replaced by a new one.",
                     state.Name,
                     state.Error.Code,
-                    state.Error.Reason);
+                    reason);
             }
             else
             {
                 state.Logger.LogWarning(
-                    "Kafka producer {Producer} reported {Code}: {Reason}. The client reconnects and retries by itself.",
+                    "Kafka producer {Producer} reported {Code}: {Reason}. The client reconnects and retries by itself. An error of this kind is logged once a minute at most.",
                     state.Name,
                     state.Error.Code,
-                    state.Error.Reason);
+                    reason);
             }
         });
     }
@@ -431,6 +529,14 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
     private const int DeliveryTimeoutMs = 30_000;
 
     /// <summary>
+    /// After this long without an answer the client sends a request again, on another connection and to the partition's
+    /// leader of that moment. Its own default is a minute, longer than <see cref="DeliveryTimeoutMs"/>: a broker that hangs
+    /// would use up the whole time of a publish, although another one has taken its partitions over long ago. A repeated
+    /// produce is written once, because the producer is idempotent.
+    /// </summary>
+    private const int RequestTimeoutMs = 10_000;
+
+    /// <summary>
     /// The longest a produce waits for a topic it does not know. Less than <see cref="DeliveryTimeoutMs"/>, so that
     /// a publish to a missing topic says so instead of timing out.
     /// </summary>
@@ -457,6 +563,8 @@ internal sealed class KafkaProducerClientAdapter : IKafkaProducerClient
             // other partitions idle. Zero picks a partition per job.
             StickyPartitioningLingerMs = 0,
             MessageTimeoutMs = DeliveryTimeoutMs,
+            SocketTimeoutMs = RequestTimeoutMs,
+            MessageMaxBytes = DefaultMessageMaxBytes,
             TopicMetadataPropagationMaxMs = LongestTopicPropagationMs
         };
 
@@ -512,9 +620,33 @@ internal sealed class KafkaAssignmentGenerations
 
 internal sealed class KafkaConsumerClientAdapter(
     IConsumer<string?, byte[]> _consumer,
-    KafkaAssignmentGenerations? _generations = null) : IKafkaConsumerClient
+    KafkaAssignmentGenerations? _generations = null,
+    TimeProvider? _timeProvider = null) : IKafkaConsumerClient
 {
+    /// <summary>The longest that a question to the brokers may hold up the poll thread.</summary>
+    private static readonly TimeSpan LongestQuestion = TimeSpan.FromSeconds(1);
+
+    /// <summary>How often a consumer that has lost all brokers looks whether one of them answers.</summary>
+    private static readonly TimeSpan BetweenLooks = TimeSpan.FromSeconds(10);
+
+    private readonly TimeProvider _clock = _timeProvider ?? TimeProvider.System;
     private readonly KafkaAssignmentGenerations _assignmentGenerations = _generations ?? new KafkaAssignmentGenerations();
+
+    /// <summary>
+    /// The offset behind the last message of each partition, in its present assignment. Poll-thread only.
+    /// </summary>
+    private readonly Dictionary<(string Topic, int Partition), long> _nextOffsets = [];
+
+    /// <summary>Set once the client has gone on somewhere else than it was told to (<see cref="OnOffsetReset"/>).</summary>
+    private volatile bool _offsetWasReset;
+
+    /// <summary>Whether the group has given this consumer an assignment yet. Poll-thread only, like the next two.</summary>
+    private bool _hasBeenAssigned;
+
+    /// <summary>Since when the client has had no broker, by <see cref="_clock"/>; <c>null</c> while it has one.</summary>
+    private long? _brokersLostAt;
+    private long _lookedAt;
+    private string? _topic;
 
     /// <summary>
     /// Partitions paused one by one (<see cref="PausePartition"/>) and not resumed since.
@@ -555,7 +687,10 @@ internal sealed class KafkaConsumerClientAdapter(
 
     /// <summary>Subscribes the consumer group member to the given topic.</summary>
     public void Subscribe(string topic)
-        => _consumer.Subscribe(topic);
+    {
+        _topic = topic;
+        _consumer.Subscribe(topic);
+    }
 
     /// <summary>Polls for one message.</summary>
     public KafkaIncomingMessage? Consume(TimeSpan maxWait)
@@ -563,18 +698,127 @@ internal sealed class KafkaConsumerClientAdapter(
         ResumeReassigned();
         var result = _consumer.Consume(maxWait);
         if (result is null || result.IsPartitionEOF)
+        {
+            if (_brokersLostAt is not null)
+                LookForABroker();
             return null;
+        }
 
+        _brokersLostAt = null;
+        var partition = (result.Topic, result.Partition.Value);
         if (_awaitingFirstMessage.Count > 0)
-            _awaitingFirstMessage.Remove((result.Topic, result.Partition.Value));
+            _awaitingFirstMessage.Remove(partition);
 
+        var deletedFrom = FirstDeletedBefore(partition, result.Offset.Value);
+        _nextOffsets[partition] = result.Offset.Value + 1;
         return new KafkaIncomingMessage(
             result.Topic,
             result.Partition.Value,
             result.Offset.Value,
             result.Message?.Value,
             ReadHeaders(result.Message?.Headers),
-            result.Message?.Key);
+            result.Message?.Key,
+            result.Message?.Timestamp is { Type: not TimestampType.NotAvailable } written ? written.UtcDateTime : null,
+            deletedFrom);
+    }
+
+    /// <summary>
+    /// The first offset that Kafka had deleted before the group came to it, when the message at <paramref name="offset"/> is
+    /// the oldest one left; otherwise <c>null</c>. A topic deletes by age and by size, read or not, and the client goes on with
+    /// what is left (<c>auto.offset.reset = earliest</c>). A gap alone proves nothing: the marker of a transaction leaves one
+    /// as well. So this looks only once the client has said that an offset was not there, and goes by where the partition
+    /// begins, which every fetch brings along.
+    /// </summary>
+    private long? FirstDeletedBefore((string Topic, int Partition) partition, long offset)
+    {
+        if (!_offsetWasReset)
+            return null;
+
+        var goesOn = _nextOffsets.TryGetValue(partition, out var expected);
+        if (goesOn && offset == expected)
+            return null;
+
+        try
+        {
+            var where = new TopicPartition(partition.Topic, new Partition(partition.Partition));
+            if (_consumer.GetWatermarkOffsets(where)?.Low is not { IsSpecial: false } beginning)
+                return null;
+
+            if (!goesOn)
+            {
+                // The first message of an assignment. It should have been the one at the group's committed offset, which takes a
+                // round trip to learn, so only a message with nothing before it is worth the question.
+                if (offset != beginning.Value
+                    || _consumer.Committed([where], LongestQuestion) is not [{ Offset: { IsSpecial: false } committed }])
+                {
+                    return null;
+                }
+
+                expected = committed.Value;
+            }
+
+            return expected < beginning.Value ? expected : null;
+        }
+        catch (KafkaException)
+        {
+            // The client's own line tells of the gap. No further question before the next one: each may hold the poll thread as long.
+            _offsetWasReset = false;
+            return null;
+        }
+    }
+
+    /// <summary>The client has logged that an offset it was to go on with was not there. Called on a thread of the client.</summary>
+    internal void OnOffsetReset() => _offsetWasReset = true;
+
+    /// <inheritdoc />
+    public bool? IsServed => _brokersLostAt is not null ? false : _hasBeenAssigned ? true : null;
+
+    /// <summary>For how long the client has had no broker.</summary>
+    public TimeSpan WithoutBrokersFor => _brokersLostAt is { } since ? _clock.GetElapsedTime(since) : TimeSpan.Zero;
+
+    /// <summary>The client's error callback, run inside a poll.</summary>
+    internal void OnError(Error error)
+    {
+        if (error.Code is not ErrorCode.Local_AllBrokersDown || _brokersLostAt is not null)
+            return;
+
+        _lookedAt = _clock.GetTimestamp();
+        _brokersLostAt = _lookedAt;
+    }
+
+    /// <summary>
+    /// The client reports that the last broker is gone, and not that one is back. Where messages are rare, nothing else would show
+    /// it, so it is asked for something now and then.
+    /// </summary>
+    private void LookForABroker()
+    {
+        if (_topic is null || _clock.GetElapsedTime(_lookedAt) < BetweenLooks)
+            return;
+
+        try
+        {
+            _consumer.Committed([new TopicPartition(_topic, new Partition(0))], LongestQuestion);
+            _brokersLostAt = null;
+        }
+        catch (KafkaException)
+        {
+            _lookedAt = _clock.GetTimestamp();
+        }
+    }
+
+    /// <inheritdoc />
+    public long? GetEndOffset(string topic, int partition)
+    {
+        try
+        {
+            return _consumer.QueryWatermarkOffsets(new TopicPartition(topic, new Partition(partition)), LongestQuestion)?.High is { IsSpecial: false } end
+                ? end.Value
+                : null;
+        }
+        catch (KafkaException)
+        {
+            return null;
+        }
     }
 
     /// <summary>Marks the message resolved by storing the next offset for its partition.</summary>
@@ -687,6 +931,7 @@ internal sealed class KafkaConsumerClientAdapter(
         foreach (var partition in partitions)
         {
             var key = (partition.Topic, partition.Partition.Value);
+            _nextOffsets.Remove(key);
             if (_pausedPartitions.Remove(key))
             {
                 (paused ??= []).Add(partition.TopicPartition);
@@ -725,6 +970,8 @@ internal sealed class KafkaConsumerClientAdapter(
     internal void OnPartitionsAssigned(List<TopicPartition> partitions)
     {
         _rebalancing = false;
+        _hasBeenAssigned = true;
+        _brokersLostAt = null; // it is the group's coordinator that has answered
         if (_backpressure)
             return;
 
@@ -785,6 +1032,7 @@ internal sealed class KafkaConsumerClientFactory(KafkaAsyncResponseTransportOpti
 {
     /// <summary>When an error was logged last, by role and code. It outlives a consumer: a rebuilt one meets the same brokers.</summary>
     private readonly ConcurrentDictionary<(KafkaSubscriberRole Role, ErrorCode Code), Throttle> _logged = new();
+    private readonly KafkaClientLog? _clientLog = _logger is null ? null : new KafkaClientLog(_logger);
 
     /// <summary>Creates one consumer for the given subscriber role.</summary>
     public IKafkaConsumerClient Create(KafkaSubscriberRole role)
@@ -799,30 +1047,45 @@ internal sealed class KafkaConsumerClientFactory(KafkaAsyncResponseTransportOpti
         // Action overloads keep the client's own (incremental) assign and unassign after each
         // callback. The callbacks fire only inside Consume and Close, after the adapter below exists.
         KafkaConsumerClientAdapter? adapter = null;
-        var consumer = new ConsumerBuilder<string?, byte[]>(config)
-            .SetErrorHandler((client, error) => OnConsumerError(client.Name, role, error))
+        var builder = new ConsumerBuilder<string?, byte[]>(config)
+            .SetErrorHandler((client, error) =>
+            {
+                adapter!.OnError(error);
+                OnConsumerError(client.Name, role, error, adapter.WithoutBrokersFor);
+            })
             .SetPartitionsAssignedHandler((_, assigned) => adapter!.OnPartitionsAssigned(assigned))
             .SetPartitionsRevokedHandler((_, revoked) => adapter!.OnPartitionsRevoked(revoked))
-            .SetPartitionsLostHandler((_, lost) => adapter!.OnPartitionsRemoved(lost))
-            .Build();
-        adapter = new KafkaConsumerClientAdapter(consumer);
-        return adapter;
+            .SetPartitionsLostHandler((_, lost) => adapter!.OnPartitionsRemoved(lost));
+        if (_clientLog is { } log)
+        {
+            var client = role is KafkaSubscriberRole.Worker ? "worker subscriber" : "response subscriber";
+            builder.SetLogHandler((_, line) =>
+            {
+                if (line is { Facility: "OFFSET", Level: <= SyslogLevel.Warning })
+                    adapter?.OnOffsetReset();
+                log.Write(client, line);
+            });
+        }
+
+        return adapter = new KafkaConsumerClientAdapter(builder.Build());
     }
 
     /// <summary>
     /// The client's error callback, run inside a poll. The client goes on trying by itself, and a poll says only
     /// that nothing has arrived, so this line is all that tells of a subscriber that cannot reach its brokers or
-    /// log in to them. Once a minute per kind of error, because each attempt to connect reports one. librdkafka
-    /// does not print them any more once a callback is registered, so without a logger they go to stderr here.
+    /// log in to them. Once a minute per kind of error, because each attempt to connect reports one. No attempt of the
+    /// supervisor fails meanwhile, whose lines would turn into errors after a while, so this one does. Without a logger they go to
+    /// stderr, where the client's own lines go then.
     /// </summary>
-    internal void OnConsumerError(string client, KafkaSubscriberRole role, Error error)
+    internal void OnConsumerError(string client, KafkaSubscriberRole role, Error error, TimeSpan withoutBrokersFor = default)
     {
         if (!_logged.GetOrAdd((role, error.Code), static _ => new Throttle(TimeSpan.FromMinutes(1))).TryPass())
             return;
 
         var topics = new KafkaTransportTopicSchema(_options);
         var topic = role is KafkaSubscriberRole.Worker ? topics.WorkerTopic : topics.ResponseTopic;
-        SafeLog.Try((Logger: _logger, Client: client, Topic: topic, error.Code, Reason: DiagnosticText.EscapedExcerpt(error.Reason ?? string.Empty, 512)), static state =>
+        var level = withoutBrokersFor >= SubscriberSupervisor.LongOutage ? LogLevel.Error : LogLevel.Warning;
+        SafeLog.Try((Logger: _logger, Level: level, Client: client, Topic: topic, error.Code, Reason: DiagnosticText.EscapedExcerpt(error.Reason ?? string.Empty, 512)), static state =>
         {
             if (state.Logger is null)
             {
@@ -830,7 +1093,8 @@ internal sealed class KafkaConsumerClientFactory(KafkaAsyncResponseTransportOpti
                 return;
             }
 
-            state.Logger.LogWarning(
+            state.Logger.Log(
+                state.Level,
                 "Kafka consumer {Consumer} for {Topic} reported {Code}: {Reason}. The client goes on trying by itself, but while this lasts the subscriber may receive nothing. An error of this kind is logged once a minute at most.",
                 state.Client,
                 state.Topic,
@@ -917,14 +1181,148 @@ internal sealed class KafkaConsumerClientFactory(KafkaAsyncResponseTransportOpti
 }
 
 [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
-internal sealed class KafkaAdminClientAdapter(KafkaAsyncResponseTransportOptions _options) : IKafkaAdminClient
+internal sealed class KafkaAdminClientAdapter(KafkaAsyncResponseTransportOptions _options, ILogger? _logger = null) : IKafkaAdminClient
 {
+    /// <summary>The setting that says how old a topic lets its records get.</summary>
+    private const string RetentionSetting = "retention.ms";
+
+    private readonly KafkaClientLog? _clientLog = _logger is null ? null : new KafkaClientLog(_logger);
+    private int _isUsable;
+
+    /// <inheritdoc />
+    public void EnsureUsable()
+    {
+        if (Volatile.Read(ref _isUsable) != 0)
+            return;
+
+        AdminClientConfig config;
+        try
+        {
+            config = BuildConfig();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return; // the application's hook fails for now: it is called again for the topics, and reported then
+        }
+
+        try
+        {
+            Build(config).Dispose();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            throw KafkaTransportOptionsValidator.NoClientCanBeBuilt("admin client", nameof(KafkaAsyncResponseTransportOptions.ConfigureAdminClient), ex);
+        }
+
+        Volatile.Write(ref _isUsable, 1);
+    }
+
     /// <summary>Creates any missing topics; existing topics are left untouched.</summary>
     public async Task EnsureTopicsAsync(
         IReadOnlyList<string> topics,
         int numPartitions,
         short replicationFactor,
         CancellationToken cancellationToken)
+    {
+        using var adminClient = Build(BuildConfig());
+        try
+        {
+            await CreateAsync(withRetention: true).ConfigureAwait(false);
+        }
+        catch (CreateTopicsException ex) when (ex.Results.Any(static result => result.Error.Code is ErrorCode.InvalidConfig or ErrorCode.PolicyViolation))
+        {
+            // A cluster may reserve the retention for itself, or have an upper limit for it. The topic is needed all the same, and
+            // the worker subscriber reads what it has got.
+            await CreateAsync(withRetention: false).ConfigureAwait(false);
+        }
+
+        async Task CreateAsync(bool withRetention)
+        {
+            try
+            {
+                await adminClient.CreateTopicsAsync(
+                    Specify(_options, topics, numPartitions, replicationFactor, withRetention),
+                    new CreateTopicsOptions { RequestTimeout = _options.OperationTimeout })
+                    .WaitAsync(cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (CreateTopicsException ex) when (ex.Results.All(result =>
+                result.Error.Code is ErrorCode.NoError or ErrorCode.TopicAlreadyExists))
+            {
+                // The topics already exist; this is the expected path after the first app instance.
+            }
+        }
+    }
+
+    /// <summary>
+    /// The topics as they are created. The worker topic says itself how long it keeps its jobs, because durable flows go by
+    /// that: the default of a cluster may be shorter, and may change.
+    /// </summary>
+    internal static TopicSpecification[] Specify(
+        KafkaAsyncResponseTransportOptions options,
+        IReadOnlyList<string> topics,
+        int numPartitions,
+        short replicationFactor,
+        bool withRetention)
+    {
+        var workerTopic = new KafkaTransportTopicSchema(options).WorkerTopic;
+        return topics
+            .Select(topic => new TopicSpecification
+            {
+                Name = topic,
+                NumPartitions = numPartitions,
+                ReplicationFactor = replicationFactor,
+                Configs = withRetention && topic == workerTopic
+                    ? new Dictionary<string, string>
+                    {
+                        [RetentionSetting] = options.WorkerTopicRetention is { } retention
+                            ? ((long)retention.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)
+                            : "-1"
+                    }
+                    : null
+            })
+            .ToArray();
+    }
+
+    /// <inheritdoc />
+    public async Task<KafkaTopicRetention?> GetRetentionAsync(string topic, CancellationToken cancellationToken)
+    {
+        using var adminClient = Build(BuildConfig());
+        var described = await adminClient.DescribeConfigsAsync(
+            [new ConfigResource { Type = ResourceType.Topic, Name = topic }],
+            new DescribeConfigsOptions { RequestTimeout = _options.OperationTimeout })
+            .WaitAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var settings = described.Single().Entries;
+        return ReadRetention(name => settings.TryGetValue(name, out var entry) ? entry.Value : null);
+    }
+
+    /// <summary>What the settings of a topic say about how long it keeps its records.</summary>
+    internal static KafkaTopicRetention ReadRetention(Func<string, string?> setting)
+    {
+        // A topic that is only compacted deletes nothing by age or size.
+        if (setting("cleanup.policy") is { } policy && !policy.Contains("delete", StringComparison.Ordinal))
+            return new KafkaTopicRetention(null, null);
+
+        return new KafkaTopicRetention(
+            Limit(RetentionSetting) is { } milliseconds ? TimeSpan.FromMilliseconds(Math.Min(milliseconds, TimeSpan.MaxValue.TotalMilliseconds / 2)) : null,
+            Limit("retention.bytes"));
+
+        long? Limit(string name)
+            => long.TryParse(setting(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out var limit) && limit >= 0 ? limit : null;
+    }
+
+    /// <summary>Without an error handler: what the client would tell that, it logs then.</summary>
+    private IAdminClient Build(AdminClientConfig config)
+    {
+        var builder = new AdminClientBuilder(config);
+        if (_clientLog is { } log)
+            builder.SetLogHandler((_, line) => log.Write("admin client", line));
+        return builder.Build();
+    }
+
+    private AdminClientConfig BuildConfig()
     {
         var config = new AdminClientConfig
         {
@@ -935,30 +1333,7 @@ internal sealed class KafkaAdminClientAdapter(KafkaAsyncResponseTransportOptions
         };
 
         _options.ConfigureAdminClient?.Invoke(config);
-        using var adminClient = new AdminClientBuilder(config).Build();
-
-        var specifications = topics
-            .Select(topic => new TopicSpecification
-            {
-                Name = topic,
-                NumPartitions = numPartitions,
-                ReplicationFactor = replicationFactor
-            })
-            .ToArray();
-
-        try
-        {
-            await adminClient.CreateTopicsAsync(
-                specifications,
-                new CreateTopicsOptions { RequestTimeout = _options.OperationTimeout })
-                .WaitAsync(cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (CreateTopicsException ex) when (ex.Results.All(result =>
-            result.Error.Code is ErrorCode.NoError or ErrorCode.TopicAlreadyExists))
-        {
-            // The topics already exist; this is the expected path after the first app instance.
-        }
+        return config;
     }
 }
 
@@ -987,6 +1362,20 @@ internal static class KafkaTransportRetry
     /// </summary>
     internal static bool IsMissingTopic(Exception exception)
         => exception is KafkaException { Error.Code: ErrorCode.Local_UnknownTopic or ErrorCode.UnknownTopicOrPart };
+
+    /// <summary>Whether the brokers will answer a question the same the next time: the right to it is missing, or they do not know it.</summary>
+    internal static bool IsRefusal(Exception exception)
+    {
+        return exception is DescribeConfigsException { Results: { } results }
+            ? results.Any(static result => IsFinal(result.Error))
+            : exception is KafkaException refused && IsFinal(refused.Error);
+
+        static bool IsFinal(Error error) => error.Code is
+            ErrorCode.TopicAuthorizationFailed
+            or ErrorCode.ClusterAuthorizationFailed
+            or ErrorCode.UnsupportedVersion
+            or ErrorCode.Local_UnsupportedFeature;
+    }
 
     /// <summary>
     /// Runs a produce with retries. Without <paramref name="retryMissingTopic"/> a missing topic ends it at

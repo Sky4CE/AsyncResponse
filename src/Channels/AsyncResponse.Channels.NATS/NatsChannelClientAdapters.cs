@@ -20,7 +20,8 @@ internal enum NatsDeliveryOutcome
 
     /// <summary>
     /// No ack arrived within the timeout. A publish reports this only once the server is known to
-    /// have processed the message and still to have a subscriber for it, and treats it as delivered
+    /// have processed the message and still to have a subscriber for it, one that only waiters can be,
+    /// and treats it as delivered
     /// (usually a live subscriber whose ack was slow — but also one whose host died without closing
     /// its connection, see
     /// <see cref="NatsAsyncResponseChannelOptions.DeliveryConfirmationTimeout"/>); a probe reports
@@ -40,14 +41,16 @@ internal enum NatsDeliveryOutcome
 
     /// <summary>
     /// Somebody answered, but not a waiter: a JetStream stream that captures the subject
-    /// acknowledges every message on it. Whether a waiter is left cannot be told then, so this
-    /// counts neither as delivered nor as "nobody is listening".
+    /// acknowledges every message on it. Or nobody did, and that proves nothing, because NATS does not
+    /// report "no responders" to this process even where nobody waits: a wildcard subscription hears the
+    /// response subjects, or the server refuses this process its inbox. Whether a waiter is left cannot be
+    /// told then, so this counts neither as delivered nor as "nobody is listening".
     /// </summary>
     AnsweredByOthers,
 
     /// <summary>
-    /// Nobody acknowledged the message in time, but then a waiter answered the question whether one is
-    /// there. It may have subscribed after the message was sent (a wait that one host has handed over to
+    /// Nobody acknowledged the message in time, but then a waiter said that it is there and has not read
+    /// it. It may have subscribed after the message was sent (a wait that one host has handed over to
     /// another), so this is no delivery: the message has to be published once more. Never reported for a
     /// probe.
     /// </summary>
@@ -135,6 +138,19 @@ internal interface INatsResponseChannelClient
         => Task.FromResult<NatsSubjectCapture?>(null);
 
     /// <summary>
+    /// Whether "no responders" does not reach this process although nobody waits: asked beside
+    /// <paramref name="subject"/>, a response subject, on one that no waiter uses. Throws within seconds when the
+    /// server cannot be asked. Default: <c>false</c>, so that out-of-package fakes keep compiling.
+    /// </summary>
+    Task<bool> MissesNoRespondersAsync(string subject, CancellationToken cancellationToken) => Task.FromResult(false);
+
+    /// <summary>
+    /// Whether there is no connection at the moment. True as well for one that nobody has used yet: the client
+    /// connects at the first call. Default: <c>false</c>, so that out-of-package fakes keep compiling.
+    /// </summary>
+    bool IsDisconnected => false;
+
+    /// <summary>
     /// Whether the connection does not hear what it publishes itself (<c>NatsOpts.Echo = false</c>). Default:
     /// <c>false</c>, so that out-of-package fakes keep compiling.
     /// </summary>
@@ -144,12 +160,28 @@ internal interface INatsResponseChannelClient
     string? InboxPrefix => null;
 }
 
-/// <summary>Header marking a request as a liveness probe rather than a response payload.</summary>
+/// <summary>The headers of the channel's messages. Hosts that do not know one of them ignore it.</summary>
 internal static class NatsChannelHeaders
 {
+    /// <summary>Marks a request as a liveness probe rather than a response payload.</summary>
     public const string Probe = "AR-Probe";
 
+    /// <summary>Names a response, and in a probe the response that it was sent behind.</summary>
+    public const string MessageId = "AR-Message-Id";
+
+    /// <summary>In the answer to such a probe: whether that response has been read there, <c>1</c> or <c>0</c>.</summary>
+    public const string Read = "AR-Read";
+
+    /// <summary>Longest <see cref="MessageId"/> a waiter remembers. What it reads is the sender's text.</summary>
+    public const int MaxMessageIdLength = 64;
+
     public static NatsHeaders ForProbe() => new() { [Probe] = "1" };
+
+    public static NatsHeaders ForMessage(string messageId) => new() { [MessageId] = messageId };
+
+    public static NatsHeaders ForProbeBehind(string messageId) => new() { [Probe] = "1", [MessageId] = messageId };
+
+    public static NatsHeaders ForAnswer(bool read) => new() { [Read] = read ? "1" : "0" };
 }
 
 /// <summary>
@@ -230,6 +262,17 @@ internal interface INatsRawRequester
     /// </summary>
     Task RequestAsync(string subject, string? payload, NatsHeaders? headers, TimeSpan timeout, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Asks the waiters on <paramref name="subject"/> whether one of them has read the message
+    /// <paramref name="messageId"/>, and ends like <see cref="RequestAsync"/> when none answers. <c>false</c>: one is
+    /// there and has not, or does not say, as a host of an older version, and that is the default.
+    /// </summary>
+    async Task<bool> AskWhetherReadAsync(string subject, string messageId, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        await RequestAsync(subject, payload: null, NatsChannelHeaders.ForProbeBehind(messageId), timeout, cancellationToken).ConfigureAwait(false);
+        return false;
+    }
+
     /// <summary>Establishes (and awaits registration of) a Core subscription to <paramref name="subject"/>.</summary>
     Task<INatsSub<string>> SubscribeAsync(string subject, CancellationToken cancellationToken);
 
@@ -248,6 +291,9 @@ internal interface INatsRawRequester
 
     /// <summary>Publishes an empty acknowledgement to <paramref name="replyTo"/>, if that is an inbox.</summary>
     ValueTask PublishReplyAsync(string replyTo, CancellationToken cancellationToken);
+
+    /// <summary>The same for a probe that names a message: the answer says whether that one has been read here. Default: without the word.</summary>
+    ValueTask PublishAnswerAsync(string replyTo, bool read, CancellationToken cancellationToken) => PublishReplyAsync(replyTo, cancellationToken);
 
     /// <summary>
     /// Round-trips to the server (a ping) so everything sent before it is guaranteed processed.
@@ -273,6 +319,9 @@ internal interface INatsRawRequester
     /// <summary>See <see cref="INatsResponseChannelClient.FindCapturingStreamAsync"/>. Default: none.</summary>
     Task<NatsSubjectCapture?> FindCapturingStreamAsync(string subject, CancellationToken cancellationToken)
         => Task.FromResult<NatsSubjectCapture?>(null);
+
+    /// <summary>See <see cref="INatsResponseChannelClient.MissesNoRespondersAsync"/>. Default: <c>false</c>.</summary>
+    Task<bool> MissesNoRespondersAsync(string subject, CancellationToken cancellationToken) => Task.FromResult(false);
 
     /// <summary>See <see cref="INatsResponseChannelClient.IsDeafToItself"/>. Default: <c>false</c>.</summary>
     bool IsDeafToItself => false;
@@ -315,14 +364,22 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
     /// </summary>
     internal static readonly TimeSpan StreamQuestionLimit = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// How long "no responders" may take. One round trip, and the same time as a PING gets
+    /// (<see cref="NatsResponseChannelClient.ConnectionCheckTimeout"/>).
+    /// </summary>
+    internal static readonly TimeSpan NoRespondersTime = TimeSpan.FromSeconds(2);
+
     private readonly INatsConnection _connection;
     private readonly TimeProvider? _timeProvider;
     private readonly ILogger? _logger;
     private readonly NatsPublishPermissions _permissions;
     private readonly NatsSubscriptionRefusals _refusals;
     private readonly NatsGivenUpConnection _givenUp;
+    private readonly NatsConnectionNews _news;
     private INatsJSContext? _jetStream;
     private int _limitReported;
+    private int _inboxReported;
     private int _replySubjectReported;
 
     // 1 from the first answer that did not come from a waiter, for good: since then every answer to a
@@ -364,8 +421,9 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
         _connection.ConnectionDisconnected += OnConnectionDisconnectedAsync;
         _connection.ConnectionOpened += OnConnectionOpenedAsync;
         _permissions = new NatsPublishPermissions(connection);
-        _refusals = new NatsSubscriptionRefusals(connection, ReportUnclaimedLimit);
+        _refusals = new NatsSubscriptionRefusals(connection, ReportUnclaimedLimit, ReportRefusedInbox);
         _givenUp = new NatsGivenUpConnection(connection, logger);
+        _news = new NatsConnectionNews(connection, logger, timeProvider);
     }
 
     /// <inheritdoc />
@@ -382,18 +440,30 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
 
     /// <summary>Runs the RequestAsync operation.</summary>
     public async Task RequestAsync(string subject, string? payload, NatsHeaders? headers, TimeSpan timeout, CancellationToken cancellationToken)
+        => await SendAsync(subject, payload, headers, timeout, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc />
+    public async Task<bool> AskWhetherReadAsync(string subject, string messageId, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var answer = await SendAsync(subject, payload: null, NatsChannelHeaders.ForProbeBehind(messageId), timeout, cancellationToken).ConfigureAwait(false);
+        return answer is not null && answer.TryGetValue(NatsChannelHeaders.Read, out var read) && read == "1";
+    }
+
+    /// <summary>Sends one request within its limits, and returns the headers of the waiter's answer.</summary>
+    private async Task<NatsHeaders?> SendAsync(string subject, string? payload, NatsHeaders? headers, TimeSpan timeout, CancellationToken cancellationToken)
     {
         // A probe has no payload.
         var connectionWait = payload is null ? ProbeConnectionWait : PublishConnectionWait;
         var limit = timeout < AsyncResponseChannelOptions.MaxTimerBackedTimeout - connectionWait
             ? timeout + connectionWait
             : AsyncResponseChannelOptions.MaxTimerBackedTimeout;
+        NatsHeaders? answer;
         try
         {
-            await _permissions.CallAsync(
+            answer = await _permissions.CallAsync(
                 subject,
                 permitted => BoundedCall.RunAsync(
-                    token => AskWaitersAsync(subject, payload, headers, timeout, token),
+                    token => UntilTheLimitAsync(attempt => AskWaitersAsync(subject, payload, headers, timeout, attempt), token),
                     limit,
                     "A request over the NATS connection",
                     permitted,
@@ -413,6 +483,27 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
         }
 
         NoteConnection(reopened: false);
+        return answer;
+    }
+
+    /// <summary>
+    /// How long a request waits for the connection is for this class to say. The client may give up sooner
+    /// (see <see cref="NatsOwnCancellation"/>), and has sent nothing then: the request is made again, until
+    /// <paramref name="limit"/> trips.
+    /// </summary>
+    private async Task<T> UntilTheLimitAsync<T>(Func<CancellationToken, Task<T>> request, CancellationToken limit)
+    {
+        while (true)
+        {
+            try
+            {
+                return await request(limit).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!limit.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(50), _timeProvider ?? TimeProvider.System, limit).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>
@@ -421,7 +512,7 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
     /// request is sent once more, and from then on all answers to every request are read. (The same request, not
     /// a probe: a waiter that answers a probe need not have received the message before it.)
     /// </summary>
-    private async Task AskWaitersAsync(string subject, string? payload, NatsHeaders? headers, TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task<NatsHeaders?> AskWaitersAsync(string subject, string? payload, NatsHeaders? headers, TimeSpan timeout, CancellationToken cancellationToken)
     {
         // Pinned per call: the channel's lost-subscriber routing and liveness probe both rest on
         // a no-responders 503 THROWING. Left unset, that follows the app-supplied connection's
@@ -440,7 +531,7 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
                 replyOpts: replyOpts,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
             if (!NatsForeignAnswerException.Is(first.Data, out var other))
-                return;
+                return first.Headers;
 
             ReportForeignAnswer(subject, other);
         }
@@ -457,7 +548,7 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
             cancellationToken: cancellationToken).ConfigureAwait(false))
         {
             if (!NatsForeignAnswerException.Is(answer.Data, out var other))
-                return;
+                return answer.Headers;
 
             foreign ??= new NatsForeignAnswerException(other);
         }
@@ -507,22 +598,32 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
         return null;
     }
 
+    /// <inheritdoc />
+    public Task<bool> MissesNoRespondersAsync(string subject, CancellationToken cancellationToken)
+        => BoundedCall.RunAsync(
+            token => UntilTheLimitAsync(attempt => SomebodyListensAsync(subject, attempt), token),
+            NoRespondersTime + ProbeConnectionWait,
+            "Asking NATS whether anybody listens on a subject that no waiter uses",
+            cancellationToken,
+            _timeProvider);
+
     /// <summary>
-    /// Whether anybody listens on a subject below <paramref name="pattern"/> that no waiter uses. The listing
-    /// alone does not prove a capture: an account may import the JetStream API of another one, and is then
-    /// told about that account's streams, which do not hear this account's messages.
+    /// Whether anybody listens beside <paramref name="subject"/> on a subject that no waiter uses, as far as this
+    /// process can tell: it looks the same when the server refuses it the inbox that the answer goes to. At the start
+    /// a stream's listing alone does not prove a capture: an account may import the JetStream API of another one, and is
+    /// then told about that account's streams, which do not hear this account's messages.
     /// </summary>
-    private async Task<bool> SomebodyListensAsync(string pattern, CancellationToken cancellationToken)
+    private async Task<bool> SomebodyListensAsync(string subject, CancellationToken cancellationToken)
     {
         try
         {
             await _connection.RequestAsync<string, string>(
-                pattern.Replace("*", "startup-check-" + Guid.NewGuid().ToString("N"), StringComparison.Ordinal),
+                NatsSubjectSchema.UnusedBeside(subject),
                 data: null,
                 headers: NatsChannelHeaders.ForProbe(),
                 requestSerializer: NatsChannelText.Utf8,
                 replySerializer: NatsChannelText.Utf8,
-                replyOpts: new NatsSubOpts { Timeout = TimeSpan.FromSeconds(1), ThrowIfNoResponders = true },
+                replyOpts: new NatsSubOpts { Timeout = NoRespondersTime, ThrowIfNoResponders = true },
                 cancellationToken: cancellationToken).ConfigureAwait(false);
             return true;
         }
@@ -532,7 +633,7 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
         }
         catch (NatsNoReplyException)
         {
-            return true; // a stream that acknowledges nothing
+            return true; // a subscriber that answers nothing, or a stream that acknowledges nothing
         }
     }
 
@@ -565,14 +666,41 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
     }
 
     /// <summary>
+    /// The answers to all requests of the connection go to its inbox. A server that refuses it says so only here; each
+    /// request looks like one that nobody has answered.
+    /// </summary>
+    private void ReportRefusedInbox(string subject)
+    {
+        if (_connection.Opts?.InboxPrefix is not { Length: > 0 } inbox
+            || !subject.StartsWith(inbox + ".", StringComparison.Ordinal)
+            || Interlocked.Exchange(ref _inboxReported, 1) != 0)
+        {
+            return;
+        }
+
+        SafeLog.Try((Logger: _logger, Subject: subject), static state => state.Logger?.LogError(
+            "The NATS user may not subscribe to '{Subject}', the inbox of this process's connection, so no request of the process is ever answered: it can create no wait, and what it publishes is delivered but never confirmed. " +
+            "Grant the user that permission, or set NatsOpts.InboxPrefix to the inbox that it may use. Reported once.",
+            DiagnosticText.EscapedExcerpt(state.Subject, 255)));
+    }
+
+    /// <inheritdoc cref="PublishAsync" />
+    public ValueTask PublishReplyAsync(string replyTo, CancellationToken cancellationToken)
+        => PublishAsync(replyTo, headers: null, cancellationToken);
+
+    /// <inheritdoc cref="PublishAsync" />
+    public ValueTask PublishAnswerAsync(string replyTo, bool read, CancellationToken cancellationToken)
+        => PublishAsync(replyTo, NatsChannelHeaders.ForAnswer(read), cancellationToken);
+
+    /// <summary>
     /// Publishes an acknowledgement. The sender of a message names the subject for it, and this process publishes
     /// there with the application's own rights, so only to an inbox: anything else would lend those rights to the
     /// sender, and an empty message is a complete request to JetStream (purge this stream, delete that one).
     /// </summary>
-    public ValueTask PublishReplyAsync(string replyTo, CancellationToken cancellationToken)
+    private ValueTask PublishAsync(string replyTo, NatsHeaders? headers, CancellationToken cancellationToken)
     {
         if (IsInbox(replyTo))
-            return _connection.PublishAsync(replyTo, string.Empty, serializer: NatsChannelText.Utf8, cancellationToken: cancellationToken);
+            return _connection.PublishAsync(replyTo, string.Empty, headers, serializer: NatsChannelText.Utf8, cancellationToken: cancellationToken);
 
         if (Interlocked.Exchange(ref _replySubjectReported, 1) == 0)
         {
@@ -744,6 +872,7 @@ internal sealed class NatsRawRequester : INatsRawRequester, IDisposable
         _connection.ConnectionOpened -= OnConnectionOpenedAsync;
         _permissions.Dispose();
         _refusals.Dispose();
+        _news.Dispose();
     }
 
     private sealed class DropWatch(ConcurrentDictionary<object, Action<int>> watchers, object subscription) : IDisposable
@@ -792,18 +921,70 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw, TimeProv
     private const int MaxSilentSubjects = 1_000;
     private readonly ConcurrentDictionary<string, bool> _silent = new(StringComparer.Ordinal);
 
+    // What the waits of this process have read lately, by subject. Forgotten all at once like the silent ones; a wait
+    // keeps its own.
+    private const int MaxReadSubjects = 1_000;
+    private readonly ConcurrentDictionary<string, ReadMessages> _read = new(StringComparer.Ordinal);
+    private int _readSubjects;
+
+    /// <summary>
+    /// The messages that were read on <paramref name="subject"/>, shared by all waits of this process on it. The question
+    /// whether a message was read can reach the next wait on an id instead of the one that has read it and is over by
+    /// then. "Not read" would send the message to the next wait, whose response it is not.
+    /// </summary>
+    private ReadMessages ReadOn(string subject)
+    {
+        if (_read.TryGetValue(subject, out var read))
+            return read;
+
+        if (Interlocked.Increment(ref _readSubjects) > MaxReadSubjects)
+        {
+            Volatile.Write(ref _readSubjects, 1);
+            _read.Clear();
+        }
+
+        return _read.GetOrAdd(subject, static _ => new ReadMessages());
+    }
+
+    /// <summary>The ids of the last messages that were read on a subject.</summary>
+    private sealed class ReadMessages
+    {
+        // More messages than this between a message and the question behind it are a flood; the message is then sent
+        // once more, which at-least-once delivery allows.
+        private const int Most = 100;
+        private readonly Queue<string> _ids = new();
+
+        public void Add(string id)
+        {
+            lock (_ids)
+            {
+                if (_ids.Count == Most)
+                    _ids.Dequeue();
+                _ids.Enqueue(id);
+            }
+        }
+
+        public bool Contains(string id)
+        {
+            lock (_ids)
+                return _ids.Contains(id);
+        }
+    }
+
     /// <summary>Runs the RequestAsync operation.</summary>
     public async Task<NatsDeliveryOutcome> RequestAsync(string subject, string? payload, bool probe, TimeSpan timeout, CancellationToken cancellationToken)
     {
         if (probe)
-            return await AskAsync(subject, payload, probe, timeout, cancellationToken).ConfigureAwait(false);
+            return await AskAsync(subject, payload, messageId: null, timeout, cancellationToken).ConfigureAwait(false);
+
+        var messageId = Nuid.NewNuid();
 
         // Not where others answer as well: the request then needs its whole time to tell who has. Nor while the
         // connection is down: the request waits for it to come back.
         var brief = _silent.ContainsKey(subject) && timeout > SilentWaiterTime && !_raw.OthersAnswer && !_raw.IsDisconnected;
         var outcome = brief
-            ? await AskSilentWaiterAsync(subject, payload, timeout, cancellationToken).ConfigureAwait(false)
-            : await AskAsync(subject, payload, probe, timeout, cancellationToken).ConfigureAwait(false);
+            ? await AskSilentWaiterAsync(subject, payload, messageId, timeout, cancellationToken).ConfigureAwait(false)
+            : await AskAsync(subject, payload, messageId, timeout, cancellationToken).ConfigureAwait(false);
 
         if (outcome is NatsDeliveryOutcome.NoReply)
         {
@@ -826,18 +1007,18 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw, TimeProv
     /// message is answered. The server handles both in order, so the message has arrived then, and if nobody listened
     /// for it, the server has said so before the PONG.
     /// </summary>
-    private async Task<NatsDeliveryOutcome> AskSilentWaiterAsync(string subject, string? payload, TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task<NatsDeliveryOutcome> AskSilentWaiterAsync(string subject, string? payload, string messageId, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var sentOn = new SentOn(_raw.CurrentConnection, _raw.Reconnects);
         using var over = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var request = AskAsync(subject, payload, probe: false, timeout, over.Token);
-        var silence = JudgeSilenceAsync(subject, sentOn, over.Token);
+        var request = AskAsync(subject, payload, messageId, timeout, over.Token);
+        var silence = JudgeSilenceAsync(subject, messageId, sentOn, over.Token);
         try
         {
             await Task.WhenAny(request, silence).ConfigureAwait(false);
 
-            // A waiter that is there and has the message acknowledges it before it answers the question behind it. Both
-            // answers can be here together then, and be read in any order.
+            // The waiter that has read the message has acknowledged it before it comes to the question. But another wait
+            // on the id may have answered first, or it is a host of an older version, which does not say what it has read.
             if (silence is { IsCompletedSuccessfully: true, Result: NatsDeliveryOutcome.Present })
                 await Task.WhenAny(request, Task.Delay(ReadingTime, _clock, over.Token)).ConfigureAwait(false);
             return await (request.IsCompleted ? request : silence).ConfigureAwait(false);
@@ -852,20 +1033,26 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw, TimeProv
         static async Task ObserveAsync(Task ended) => await ended.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
-    private async Task<NatsDeliveryOutcome> JudgeSilenceAsync(string subject, SentOn sentOn, CancellationToken cancellationToken)
+    private async Task<NatsDeliveryOutcome> JudgeSilenceAsync(string subject, string messageId, SentOn sentOn, CancellationToken cancellationToken)
     {
         // Not at once: the message may still be waiting its turn to be written, and the PING has to come after it.
         await Task.Delay(SilentWaiterTime - ReadingTime, _clock, cancellationToken).ConfigureAwait(false);
-        return await JudgeUnacknowledgedAsync(subject, sentOn, ReadingTime, cancellationToken).ConfigureAwait(false);
+        return await JudgeUnacknowledgedAsync(subject, messageId, sentOn, ReadingTime, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<NatsDeliveryOutcome> AskAsync(string subject, string? payload, bool probe, TimeSpan timeout, CancellationToken cancellationToken)
+    /// <param name="subject">The response subject.</param>
+    /// <param name="payload">The response, or <c>null</c> for a presence probe.</param>
+    /// <param name="messageId">What the response is called in the question behind it; <c>null</c> for a presence probe.</param>
+    /// <param name="timeout">How long to wait for an answer.</param>
+    /// <param name="cancellationToken">The caller's token.</param>
+    private async Task<NatsDeliveryOutcome> AskAsync(string subject, string? payload, string? messageId, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var sentOn = new SentOn(_raw.CurrentConnection, _raw.Reconnects);
 
         try
         {
-            await _raw.RequestAsync(subject, payload, probe ? NatsChannelHeaders.ForProbe() : null, timeout, cancellationToken).ConfigureAwait(false);
+            var headers = messageId is null ? NatsChannelHeaders.ForProbe() : NatsChannelHeaders.ForMessage(messageId);
+            await _raw.RequestAsync(subject, payload, headers, timeout, cancellationToken).ConfigureAwait(false);
             return NatsDeliveryOutcome.Replied;
         }
         catch (NatsForeignAnswerException)
@@ -883,9 +1070,9 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw, TimeProv
             // Nothing came back within the timeout. That leaves a probe with "unknown"; for a publish
             // it takes a closer look, because the client reports the same for a message that no
             // subscriber ever saw.
-            return probe
+            return messageId is null
                 ? NatsDeliveryOutcome.NoReply
-                : await JudgeUnacknowledgedAsync(subject, sentOn, ConnectionCheckTimeout, cancellationToken).ConfigureAwait(false);
+                : await JudgeUnacknowledgedAsync(subject, messageId, sentOn, ConnectionCheckTimeout, cancellationToken).ConfigureAwait(false);
         }
         catch (NatsPayloadTooLargeException ex)
         {
@@ -906,58 +1093,24 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw, TimeProv
     /// client neither resends what a lost connection took with it nor fails the request waiting for
     /// it, a connection that died without a word looks open until the client's own keep-alive
     /// notices, minutes later, and a "no responders" that arrives after the timeout is not heard. So
-    /// two questions, within <see cref="ConnectionCheckTimeout"/> together:
+    /// up to three questions, the first two within <see cref="ConnectionCheckTimeout"/> together:
     /// <list type="number">
     /// <item><description>Did the server get the message? The connection it went out on must still be
     /// the current one, and must answer a PING: the server handles what one connection sends in
     /// order, so its PONG comes after it processed the message.</description></item>
-    /// <item><description>Did the message have a subscriber? A presence probe asks for the "no
-    /// responders" that may have gone unheard. One that is met with silence again is a subscriber
-    /// too busy to answer, or one whose host died without closing its connection, whose subscription
-    /// the server keeps until its ping timeout; both count as delivered. A waiter that does answer proves only that
-    /// it is there now. It may have subscribed after the message went to one that is gone
-    /// (<see cref="NatsDeliveryOutcome.Present"/>). It has <paramref name="answerTime"/> for that.</description></item>
+    /// <item><description>Did the message have a subscriber, and has that read it? A probe behind it asks for the "no
+    /// responders" that may have gone unheard, and names the message. A waiter that has read it was only slow to
+    /// acknowledge it. One that has not, or does not say, proves only that it is there now: it may have subscribed
+    /// after the message went to one that is gone (<see cref="NatsDeliveryOutcome.Present"/>). It has
+    /// <paramref name="answerTime"/> for that.</description></item>
+    /// <item><description>Silence again is a subscriber too busy to answer, or one whose host died without closing its
+    /// connection, whose subscription the server keeps until its ping timeout; both count as delivered. But only if
+    /// "no responders" would have been heard. So it is asked for on a subject that no waiter uses: it does not come
+    /// while a wildcard subscription hears the response subjects, or while the server refuses this process its inbox,
+    /// and then the silence proves nothing (<see cref="NatsDeliveryOutcome.AnsweredByOthers"/>).</description></item>
     /// </list>
     /// </summary>
-    private async Task<NatsDeliveryOutcome> JudgeUnacknowledgedAsync(string subject, SentOn sentOn, TimeSpan answerTime, CancellationToken cancellationToken)
-    {
-        using var limit = new CancellationTokenSource(ConnectionCheckTimeout, _clock);
-        using var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
-        if (!await ServerHasAllAsync(sentOn, bound.Token, cancellationToken).ConfigureAwait(false))
-            return NatsDeliveryOutcome.Unconfirmed;
-
-        try
-        {
-            await _raw.RequestAsync(subject, payload: null, NatsChannelHeaders.ForProbe(), answerTime, bound.Token).ConfigureAwait(false);
-            return NatsDeliveryOutcome.Present;
-        }
-        catch (NatsForeignAnswerException)
-        {
-            return NatsDeliveryOutcome.AnsweredByOthers;
-        }
-        catch (NatsNoRespondersException)
-        {
-            return NatsDeliveryOutcome.NoResponders;
-        }
-        catch (NatsNoReplyException)
-        {
-            return NatsDeliveryOutcome.NoReply;
-        }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
-        {
-            // The bound lapsed in silence, or the connection failed after all and leaves the question open.
-            return bound.IsCancellationRequested ? NatsDeliveryOutcome.NoReply : NatsDeliveryOutcome.Unconfirmed;
-        }
-    }
-
-    /// <summary>What was known of the connection when a message was sent.</summary>
-    private readonly record struct SentOn(INatsServerInfo? Connection, int Reconnects);
-
-    /// <summary>
-    /// Whether the server has received what was sent at <paramref name="sentOn"/>: the connection it went out on
-    /// must still be the current one, and must answer a PING before <paramref name="bound"/> trips.
-    /// </summary>
-    private async Task<bool> ServerHasAllAsync(SentOn sentOn, CancellationToken bound, CancellationToken cancellationToken)
+    private async Task<NatsDeliveryOutcome> JudgeUnacknowledgedAsync(string subject, string messageId, SentOn sentOn, TimeSpan answerTime, CancellationToken cancellationToken)
     {
         // No connection is known for the publish that opened the client's first one, and never when
         // the server names none. The connection that is up now must then be the one to answer, and no
@@ -965,28 +1118,79 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw, TimeProv
         // first connection that nothing was answered on, goes undetected.
         var connection = sentOn.Connection ?? _raw.CurrentConnection;
         if (WasReplaced())
-            return false;
+            return NatsDeliveryOutcome.Unconfirmed;
 
+        using (var limit = new CancellationTokenSource(ConnectionCheckTimeout, _clock))
+        using (var bound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token))
+        {
+            try
+            {
+                await _raw.FlushAsync(bound.Token).ConfigureAwait(false);
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                return NatsDeliveryOutcome.Unconfirmed;
+            }
+
+            if (WasReplaced())
+                return NatsDeliveryOutcome.Unconfirmed; // the PONG may be a replacement connection's
+
+            try
+            {
+                return await _raw.AskWhetherReadAsync(subject, messageId, answerTime, bound.Token).ConfigureAwait(false)
+                    ? NatsDeliveryOutcome.Replied
+                    : NatsDeliveryOutcome.Present;
+            }
+            catch (NatsForeignAnswerException)
+            {
+                return NatsDeliveryOutcome.AnsweredByOthers;
+            }
+            catch (NatsNoRespondersException)
+            {
+                return NatsDeliveryOutcome.NoResponders;
+            }
+            catch (NatsNoReplyException)
+            {
+                // Silence.
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The bound lapsed in silence, or the connection failed after all and leaves the question open.
+                if (!bound.IsCancellationRequested)
+                    return NatsDeliveryOutcome.Unconfirmed;
+            }
+        }
+
+        // The client tells no waiting request that its connection is gone: that is silence as well.
+        if (_raw.IsDisconnected || WasReplaced())
+            return NatsDeliveryOutcome.Unconfirmed;
+
+        bool silenceIsWorthless;
         try
         {
-            await _raw.FlushAsync(bound).ConfigureAwait(false);
+            silenceIsWorthless = await _raw.MissesNoRespondersAsync(subject, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
-            return false;
+            return NatsDeliveryOutcome.Unconfirmed;
         }
 
-        return !WasReplaced(); // the PONG may be a replacement connection's
+        if (_raw.IsDisconnected || WasReplaced())
+            return NatsDeliveryOutcome.Unconfirmed;
+        return silenceIsWorthless ? NatsDeliveryOutcome.AnsweredByOthers : NatsDeliveryOutcome.NoReply;
 
         bool WasReplaced()
             => (sentOn.Connection is null && _raw.Reconnects != sentOn.Reconnects)
                 || (connection is not null && !NatsRawRequester.IsSameConnection(connection, _raw.CurrentConnection));
     }
 
+    /// <summary>What was known of the connection when a message was sent.</summary>
+    private readonly record struct SentOn(INatsServerInfo? Connection, int Reconnects);
+
     /// <summary>Runs the SubscribeAsync operation.</summary>
     public async Task<INatsChannelSubscription> SubscribeAsync(string subject, Action<int> onMessagesDropped, CancellationToken cancellationToken)
     {
-        var channelSubscription = new NatsChannelSubscription(_raw, _clock);
+        var channelSubscription = new NatsChannelSubscription(_raw, _clock, this, subject);
 
         // Before the server is asked: its refusal can be here before the client has returned.
         var refusals = _raw.WatchRefusals(subject, channelSubscription.Refuse);
@@ -1014,14 +1218,22 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw, TimeProv
         => _raw.FindCapturingStreamAsync(subject, cancellationToken);
 
     /// <inheritdoc />
+    public Task<bool> MissesNoRespondersAsync(string subject, CancellationToken cancellationToken)
+        => _raw.MissesNoRespondersAsync(subject, cancellationToken);
+
+    /// <inheritdoc />
+    public bool IsDisconnected => _raw.IsDisconnected;
+
+    /// <inheritdoc />
     public bool IsDeafToItself => _raw.IsDeafToItself;
 
     /// <inheritdoc />
     public string? InboxPrefix => _raw.InboxPrefix;
 
-    private sealed class NatsChannelSubscription(INatsRawRequester _raw, TimeProvider _clock) : INatsChannelSubscription
+    private sealed class NatsChannelSubscription(INatsRawRequester _raw, TimeProvider _clock, NatsResponseChannelClient _client, string _subject) : INatsChannelSubscription
     {
         private readonly object _gate = new();
+        private ReadMessages? _readHere;
         private INatsSub<string>? _subscription;
         private IDisposable? _dropWatch;
         private NatsSubscriptionRefusals.Watch? _refusals;
@@ -1103,14 +1315,30 @@ internal sealed class NatsResponseChannelClient(INatsRawRequester _raw, TimeProv
             {
                 await foreach (var message in _subscription!.Msgs.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    var isProbe = message.Headers is { } headers
+                    var headers = message.Headers;
+                    var isProbe = headers is not null
                         && headers.TryGetValue(NatsChannelHeaders.Probe, out var marker)
                         && marker == "1";
 
+                    // Read means what an acknowledgement means: the server hands messages over in the order in which
+                    // their sender published them, so a waiter that was there has read the message by the time it
+                    // comes to the question behind it.
+                    bool? hasRead = null;
+                    if (headers is not null
+                        && headers.TryGetValue(NatsChannelHeaders.MessageId, out var named)
+                        && named.ToString() is { Length: > 0 and <= NatsChannelHeaders.MaxMessageIdLength } messageId)
+                    {
+                        _readHere ??= _client.ReadOn(_subject);
+                        if (isProbe)
+                            hasRead = _readHere.Contains(messageId);
+                        else
+                            _readHere.Add(messageId);
+                    }
+
                     var replyTo = message.ReplyTo;
                     ValueTask Reply()
-                        => string.IsNullOrEmpty(replyTo)
-                            ? ValueTask.CompletedTask
+                        => string.IsNullOrEmpty(replyTo) ? ValueTask.CompletedTask
+                            : hasRead is { } read ? _raw.PublishAnswerAsync(replyTo, read, CancellationToken.None)
                             : _raw.PublishReplyAsync(replyTo, CancellationToken.None);
 
                     yield return new NatsInboundResponse(NatsChannelText.Unquote(message.Data), isProbe, Reply)
@@ -1244,7 +1472,10 @@ internal sealed class NatsKvStoreAdapter(INatsKVContext _kvContext, NatsAsyncRes
     /// names: without this every wait of the process would go on failing until some process restarts
     /// and creates the bucket.
     /// </summary>
-    private async Task<T> OnBucketAsync<T>(Func<INatsKVStore, Task<T>> operation, CancellationToken cancellationToken)
+    private Task<T> OnBucketAsync<T>(Func<INatsKVStore, Task<T>> operation, CancellationToken cancellationToken)
+        => NatsOwnCancellation.CallAsync(token => OnOpenBucketAsync(operation, token), cancellationToken);
+
+    private async Task<T> OnOpenBucketAsync<T>(Func<INatsKVStore, Task<T>> operation, CancellationToken cancellationToken)
     {
         var store = await GetStoreAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -1256,7 +1487,16 @@ internal sealed class NatsKvStoreAdapter(INatsKVContext _kvContext, NatsAsyncRes
             Forget(store);
         }
 
-        return await operation(await GetStoreAsync(cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+        try
+        {
+            return await operation(await GetStoreAsync(cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+        catch (NatsJSPublishNoResponseException)
+        {
+            // The client hands one shared instance to every JetStream publish of the process, the application's own
+            // included. What the channel notes on it (ChannelOutage) would then be noted on those as well.
+            throw new NatsJSPublishNoResponseException();
+        }
     }
 
     /// <summary>
@@ -1349,7 +1589,8 @@ internal sealed class NatsKvStoreAdapter(INatsKVContext _kvContext, NatsAsyncRes
     /// </summary>
     public async Task<NatsBucketLeader> CheckLeaderAsync(CancellationToken cancellationToken)
     {
-        var stream = await _kvContext.JetStreamContext.GetStreamAsync(StreamName, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var stream = await NatsOwnCancellation.CallAsync(
+            async token => await _kvContext.JetStreamContext.GetStreamAsync(StreamName, cancellationToken: token).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
         if (stream.Info?.Cluster is not { Replicas: { Count: > 0 } replicas } cluster)
             return NatsBucketLeader.Unreplicated;
 
@@ -1526,6 +1767,13 @@ internal sealed class NatsKvStoreAdapter(INatsKVContext _kvContext, NatsAsyncRes
     private const int MarkerPurgeConcurrency = 8;
 
     /// <summary>
+    /// Most markers that are kept in memory at once. The listing they come from is read to its end, or up to that many of
+    /// them, before the first is purged, for the reason the scan's keys are (see
+    /// <see cref="NatsRecoveryStateStore.ScanAsync"/>): the answers to the purges come over the same connection.
+    /// </summary>
+    private const int MarkersPerListing = 100_000;
+
+    /// <summary>
     /// Removing a key's last registration writes a KV delete marker, and with <c>History = 1</c> that
     /// marker stays until the bucket's <c>MaxAge</c>. If nobody purged the markers, storage, server
     /// subject state and every watchdog scan (which walks them too) would grow with throughput ×
@@ -1543,20 +1791,33 @@ internal sealed class NatsKvStoreAdapter(INatsKVContext _kvContext, NatsAsyncRes
         // Marker timestamps are the server's; the threshold dwarfs any clock skew between the two.
         var cutoff = DateTimeOffset.UtcNow - olderThan;
         long purged = 0;
-
-        await Parallel.ForEachAsync(
-            StaleDeleteMarkersAsync(store, cutoff, cancellationToken),
-            new ParallelOptions { MaxDegreeOfParallelism = MarkerPurgeConcurrency, CancellationToken = cancellationToken },
-            async (marker, token) =>
+        while (true)
+        {
+            var markers = new List<(string Key, ulong Revision)>();
+            await foreach (var marker in StaleDeleteMarkersAsync(store, cutoff, cancellationToken).ConfigureAwait(false))
             {
-                var response = await _kvContext.JetStreamContext.PurgeStreamAsync(
-                    stream,
-                    new StreamPurgeRequest { Filter = subjectPrefix + marker.Key, Seq = marker.Revision + 1 },
-                    token).ConfigureAwait(false);
-                Interlocked.Add(ref purged, response.Purged);
-            }).ConfigureAwait(false);
+                markers.Add(marker);
+                if (markers.Count == MarkersPerListing)
+                    break;
+            }
 
-        return purged;
+            var before = purged;
+            await Parallel.ForEachAsync(
+                markers,
+                new ParallelOptions { MaxDegreeOfParallelism = MarkerPurgeConcurrency, CancellationToken = cancellationToken },
+                async (marker, token) =>
+                {
+                    var response = await _kvContext.JetStreamContext.PurgeStreamAsync(
+                        stream,
+                        new StreamPurgeRequest { Filter = subjectPrefix + marker.Key, Seq = marker.Revision + 1 },
+                        token).ConfigureAwait(false);
+                    Interlocked.Add(ref purged, response.Purged);
+                }).ConfigureAwait(false);
+
+            // The next listing begins behind the markers that are gone. One that has purged nothing would find them again.
+            if (markers.Count < MarkersPerListing || purged == before)
+                return purged;
+        }
     }
 
     /// <summary>

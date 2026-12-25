@@ -226,13 +226,14 @@ public sealed class Round70InMemoryTests
         clock.Advance(DurableFlowContext.TurnLimit);
         if (overflow > 0)
         {
-            await app.UntilAsync(() => app.Transport.OverflowDepth == 1, "the run never made way");
+            // Its old delivery has to be over too, or the wake-up finds the run still taken, and the mail goes first.
+            await app.UntilAsync(() => app.Transport is { OverflowDepth: 1, OutstandingJobs: 3 }, "the run never made way");
         }
         else
         {
             await app.UntilAsync(() => app.Transport.BackingOffJobs == 1, "the run was never refused");
-            await DurableFlowContextTestSupport.WaitForArmedTimerAsync(clock, TimeSpan.FromSeconds(1));
-            clock.Advance(TimeSpan.FromSeconds(1));
+            await DurableFlowContextTestSupport.WaitForArmedTimerAsync(clock, app.Transport.Options.RetryBaseDelay);
+            clock.Advance(app.Transport.Options.RetryBaseDelay);
             await app.UntilAsync(() => app.Transport.CountPlaces().Wanted == 1, "the next attempt never came");
         }
 
@@ -242,8 +243,9 @@ public sealed class Round70InMemoryTests
         await app.FinishedAsync("run");
     }
 
+    /// <summary>What the flows wait for may be a job behind them in the queue, so waits never hold it up.</summary>
     [Fact]
-    public async Task PastMaxWaitingJobs_TheNextWaitHoldsUpTheQueue_UntilOneOfThemGoesOn()
+    public async Task PastMaxWaitingJobs_TheQueueGoesOn_AndTheOperatorHearsOfIt()
     {
         var order = new ConcurrentQueue<string>();
         await using var app = await App.StartAsync(
@@ -265,16 +267,13 @@ public sealed class Round70InMemoryTests
         await app.StartFlowAsync("asks", "second");
         var second = await app.AskedByAsync("second");
 
-        // Said once the second flow has begun to wait, and kept its worker.
         await app.Log.WaitForAsync(nameof(InMemoryWorkerTransportOptions.MaxWaitingJobs));
-        Assert.Equal(0, app.Transport.Slots.Room);
         await app.EnqueueAsync("mail");
+        await app.UntilAsync(() => order.Count == 1, "the queued job never ran");
+        Assert.Equal(["mail"], order);
 
         await app.AnswerAsync(first);
         await app.FinishedAsync("first");
-        await app.UntilAsync(() => order.Count == 2, "the queued job never ran");
-        Assert.Equal(["first went on", "mail"], order);
-
         await app.AnswerAsync(second);
         await app.FinishedAsync("second");
         Assert.Single(app.Log.Messages, message => message.Contains(nameof(InMemoryWorkerTransportOptions.MaxWaitingJobs), StringComparison.Ordinal));
@@ -348,9 +347,9 @@ public sealed class Round70InMemoryTests
         await app.EnqueueAsync("waits");
         await app.EnqueueAsync("works");
         await app.UntilAsync(() => app.Transport.BackingOffJobs == 1, "the first attempt never failed");
-        await DurableFlowContextTestSupport.WaitForArmedTimerAsync(clock, TimeSpan.FromSeconds(1));
+        await DurableFlowContextTestSupport.WaitForArmedTimerAsync(clock, app.Transport.Options.RetryBaseDelay);
 
-        clock.Advance(TimeSpan.FromSeconds(1));
+        clock.Advance(app.Transport.Options.RetryBaseDelay);
         await app.UntilAsync(() => app.Transport.CountPlaces().Wanted == 1 || Volatile.Read(ref attempts) == 2, "the next attempt never came");
         Assert.Equal(1, attempts);
 

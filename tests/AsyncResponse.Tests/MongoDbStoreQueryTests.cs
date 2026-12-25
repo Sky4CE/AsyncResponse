@@ -3,6 +3,7 @@ using AsyncResponse.Transports.MongoDB;
 using Microsoft.Extensions.Options;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization;
+using MongoDB.Bson.Serialization.Serializers;
 using MongoDB.Driver;
 using MongoDB.Driver.Core.Clusters;
 using MongoDB.Driver.Core.Connections;
@@ -352,18 +353,25 @@ public sealed class MongoDbStoreQueryTests
             Headers = new Dictionary<string, string> { ["AR-Correlation-Id"] = "corr-claim" },
             Attempts = 3
         };
-        FindOneAndUpdateOptions<BsonDocument, BsonDocument>? capturedOptions = null;
+        FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>? capturedOptions = null;
+        BsonValue? stampedLock = null;
+        var settled = new List<BsonDocument>();
         var raw = new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning();
         raw
             .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .Callback((FilterDefinition<BsonDocument> _, UpdateDefinition<BsonDocument> _, FindOneAndUpdateOptions<BsonDocument, BsonDocument> options, CancellationToken _) => capturedOptions = options)
-            .ReturnsAsync(claimed.ToBsonDocument());
+            .Callback((FilterDefinition<BsonDocument> _, UpdateDefinition<BsonDocument> update, FindOneAndUpdateOptions<BsonDocument, RawBsonDocument> options, CancellationToken _) =>
+            {
+                capturedOptions = options;
+                stampedLock = update.Render(new RenderArgs<BsonDocument>(BsonDocumentSerializer.Instance, BsonSerializer.SerializerRegistry)).AsBsonArray[0]["$set"]["lock_id"];
+            })
+            .ReturnsAsync(() => new RawBsonDocument(claimed.ToBson()));
         collection
             .Setup(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()))
+            .Callback((FilterDefinition<MongoTransportMessageDocument> filter, CancellationToken _) => settled.Add(filter.Render(TransportRenderArgs())))
             .ReturnsAsync(new DeleteResult.Acknowledged(1));
         collection
             .Setup(c => c.UpdateOneAsync(
@@ -371,6 +379,7 @@ public sealed class MongoDbStoreQueryTests
                 It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
                 It.IsAny<UpdateOptions>(),
                 It.IsAny<CancellationToken>()))
+            .Callback((FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> _, UpdateOptions _, CancellationToken _) => settled.Add(filter.Render(TransportRenderArgs())))
             .ReturnsAsync(new UpdateResult.Acknowledged(1, 1, BsonNull.Value));
         var store = CreateTransportStore(collection.Object, raw.Object);
 
@@ -399,6 +408,16 @@ public sealed class MongoDbStoreQueryTests
                 It.IsAny<UpdateOptions>(),
                 It.IsAny<CancellationToken>()),
             Times.Once);
+
+        // Each finds the document only as long as this very claim holds it.
+        await delivery.RenewAsync(CancellationToken.None);
+        await delivery.DeadLetterAsync(new InvalidOperationException("poison"), true, CancellationToken.None);
+        Assert.Equal(4, settled.Count);
+        Assert.All(settled, filter =>
+        {
+            Assert.Equal(new BsonBinaryData(claimed.Id, GuidRepresentation.Standard), filter["_id"]);
+            Assert.Equal(stampedLock, filter["lock_id"]);
+        });
     }
 
     [Fact]

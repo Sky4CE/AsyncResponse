@@ -87,8 +87,8 @@ public sealed class Round65RedisChannelTests
     }
 
     /// <summary>
-    /// The end-to-end consequence: inside the window a lost-subscriber publish throws (the ingress
-    /// retries and the transport redelivers) instead of settling on "no live waiter". Pre-fix the
+    /// The end-to-end consequence: inside the window a lost-subscriber publish asks for a while and then throws (the
+    /// ingress retries and the transport redelivers) instead of settling on "no live waiter". Pre-fix the
     /// publish returned normally — the response, with this callback-less registration, dropped.
     /// </summary>
     [Fact]
@@ -101,15 +101,17 @@ public sealed class Round65RedisChannelTests
         var store = new Mock<IRecoveryStateStore>();
         store.Setup(s => s.GetAllAsync("corr", It.IsAny<CancellationToken>()))
             .ReturnsAsync([new RecoveryState { CorrelationId = "corr", RegistrationId = Guid.NewGuid() }]);
-        var channel = RedisChannel(multiplexer, store.Object, new VirtualTimeProvider());
+        var clock = new VirtualTimeProvider();
+        var channel = RedisChannel(multiplexer, store.Object, clock);
 
         server.SetupGet(s => s.IsConnected).Returns(false);
         RaiseRedis(multiplexer, server, restored: false);
         server.SetupGet(s => s.IsConnected).Returns(true);
         RaiseRedis(multiplexer, server, restored: true);
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
-            () => channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr"));
+        var publish = channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr");
+        await RedisClock.RunToTheEndAsync(clock, publish);
+        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => publish);
         store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -162,12 +164,22 @@ public sealed class Round65RedisChannelTests
         var store = new Mock<IRecoveryStateStore>();
         store.Setup(s => s.GetAllAsync("corr", It.IsAny<CancellationToken>()))
             .ReturnsAsync([new RecoveryState { CorrelationId = "corr", RegistrationId = Guid.NewGuid() }]);
-        var channel = NatsChannel(client, store.Object, new VirtualTimeProvider());
+        var clock = new VirtualTimeProvider();
+        var channel = NatsChannel(client, store.Object, clock);
 
         client.Reconnect();
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
-            () => channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr"));
+        // It asks again for 20 seconds before it gives up.
+        var publish = channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr");
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (!publish.IsCompleted)
+        {
+            if (clock.NextTimerDueAt is { } due)
+                clock.AdvanceTo(due);
+            await Task.Delay(1, guard.Token);
+        }
+
+        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => publish);
         store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 

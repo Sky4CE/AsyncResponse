@@ -24,6 +24,12 @@ internal sealed class AsyncResponseEnvelope<T>
     public T? Payload { get; set; }
     public string? ExceptionMessage { get; set; }
     public string? ExceptionStackTrace { get; set; }
+
+    /// <summary>
+    /// The failure stands for a response that was too large to be taken (<see cref="OversizedResponse"/>). Written only when it
+    /// does. A build that does not know the property skips it, and reads a failure like any other.
+    /// </summary>
+    public bool IsOversized { get; set; }
 }
 
 /// <summary>
@@ -247,6 +253,7 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
     private static readonly JsonEncodedText PayloadName = JsonEncodedText.Encode("Payload");
     private static readonly JsonEncodedText ExceptionMessageName = JsonEncodedText.Encode("ExceptionMessage");
     private static readonly JsonEncodedText ExceptionStackTraceName = JsonEncodedText.Encode("ExceptionStackTrace");
+    private static readonly JsonEncodedText IsOversizedName = JsonEncodedText.Encode("IsOversized");
 
     /// <summary>Reads the JSON value.</summary>
     public override AsyncResponseEnvelope<T>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
@@ -265,6 +272,7 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
         T? payload = default;
         string? exceptionMessage = null;
         string? exceptionStackTrace = null;
+        bool isOversized = false;
 
         while (reader.Read())
         {
@@ -325,6 +333,11 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
                         throw JsonSafety.WireContractFailure("ExceptionStackTrace must be a string or null.");
                     exceptionStackTrace = reader.TokenType == JsonTokenType.Null ? null : reader.GetString();
                 }
+                else if (property == EnvelopeProperty.IsOversized)
+                {
+                    isOversized = reader.TokenType == JsonTokenType.True;
+                    reader.Skip();
+                }
                 else
                 {
                     reader.Skip();
@@ -359,7 +372,8 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
             Success = success,
             Payload = payload!,
             ExceptionMessage = exceptionMessage,
-            ExceptionStackTrace = exceptionStackTrace
+            ExceptionStackTrace = exceptionStackTrace,
+            IsOversized = isOversized
         };
     }
 
@@ -373,6 +387,8 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
         JsonSerializer.Serialize(writer, (object?)value.Payload, AsyncResponseJson.GetTypeInfo(PayloadWireType.Of<T>(value.Payload), options));
         writer.WriteString(ExceptionMessageName, value.ExceptionMessage);
         writer.WriteString(ExceptionStackTraceName, value.ExceptionStackTrace);
+        if (value.IsOversized)
+            writer.WriteBoolean(IsOversizedName, true);
         writer.WriteEndObject();
     }
 
@@ -393,6 +409,8 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
                     return EnvelopeProperty.ExceptionMessage;
                 case 19 when name[0] == (byte)'E' && reader.ValueTextEquals("ExceptionStackTrace"u8):
                     return EnvelopeProperty.ExceptionStackTrace;
+                case 11 when name[0] == (byte)'I' && reader.ValueTextEquals("IsOversized"u8):
+                    return EnvelopeProperty.IsOversized;
             }
         }
 
@@ -406,6 +424,8 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
             return EnvelopeProperty.ExceptionMessage;
         if (reader.ValueTextEquals("ExceptionStackTrace"u8))
             return EnvelopeProperty.ExceptionStackTrace;
+        if (reader.ValueTextEquals("IsOversized"u8))
+            return EnvelopeProperty.IsOversized;
 
         return EnvelopeProperty.Unknown;
     }
@@ -417,6 +437,7 @@ internal sealed class AsyncResponseEnvelopeConverter<T> : JsonConverter<AsyncRes
         Success,
         Payload,
         ExceptionMessage,
-        ExceptionStackTrace
+        ExceptionStackTrace,
+        IsOversized
     }
 }

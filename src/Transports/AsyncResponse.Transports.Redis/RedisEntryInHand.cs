@@ -42,8 +42,9 @@ internal sealed class RedisEntryInHand(int _attempt, Func<int?, CancellationToke
     private DeliverySlot? _slot;
     private volatile bool _waitsForItsTurn;
 
-    // Changes only while _oneAtATime is held.
+    // Both change only while _oneAtATime is held.
     private volatile int _count;
+    private volatile bool _isGivenBack;
 
     /// <summary>Whether Redis has another count than the one for what the job does right now.</summary>
     public bool NeedsCorrection => _count != WhatTheJobAsksFor;
@@ -113,12 +114,30 @@ internal sealed class RedisEntryInHand(int _attempt, Func<int?, CancellationToke
     /// </summary>
     public Task EndsAsync(bool counts) => CorrectAsync(counts ? Counts : TakenOut);
 
+    /// <summary>
+    /// For an entry that goes back to the queue because its job will not run here. <paramref name="giveBack"/> gets the count
+    /// without this delivery, and sends the last command for the entry: a correction behind it would take the entry back.
+    /// </summary>
+    public async Task GoesBackAsync(Func<int, Task> giveBack, CancellationToken givenUp)
+    {
+        await _oneAtATime.WaitAsync(givenUp).ConfigureAwait(false);
+        try
+        {
+            _isGivenBack = true;
+            await giveBack(_attempt - 1).ConfigureAwait(false);
+        }
+        finally
+        {
+            _oneAtATime.Release();
+        }
+    }
+
     private Task CorrectAsync(int? target)
     {
         // The usual case, after a short wait too: nothing is on its way, and nothing to correct.
         if (_oneAtATime.Wait(0))
         {
-            var correct = _count == (target ?? WhatTheJobAsksFor);
+            var correct = _isGivenBack || _count == (target ?? WhatTheJobAsksFor);
             _oneAtATime.Release();
             if (correct)
                 return Task.CompletedTask;
@@ -151,7 +170,7 @@ internal sealed class RedisEntryInHand(int _attempt, Func<int?, CancellationToke
         {
             var count = target ?? WhatTheJobAsksFor;
             var isCorrect = _count == count;
-            if (isCorrect && onlyToCorrect)
+            if (_isGivenBack || (isCorrect && onlyToCorrect))
                 return;
 
             // Unknown until the command has got through: one that fails may have taken effect all the same.

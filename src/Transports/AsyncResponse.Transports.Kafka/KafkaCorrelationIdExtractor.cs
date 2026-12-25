@@ -26,13 +26,18 @@ internal static class KafkaCorrelationIdExtractor
 
     internal static string? TryReadHeader(IReadOnlyList<KafkaTransportHeader> headers, string headerName)
     {
-        // Kafka headers allow duplicate keys; the first match wins, mirroring broker tooling.
+        // Kafka headers allow duplicate keys; the first match wins, mirroring broker tooling. A name written in
+        // another case counts only where the exact one is missing.
+        KafkaTransportHeader? inAnotherCase = null;
         foreach (var header in headers)
         {
             if (StringComparer.Ordinal.Equals(header.Key, headerName))
                 return header.ValueUtf8;
+
+            if (inAnotherCase is null && StringComparer.OrdinalIgnoreCase.Equals(header.Key, headerName))
+                inAnotherCase = header;
         }
 
-        return null;
+        return inAnotherCase?.ValueUtf8;
     }
 }

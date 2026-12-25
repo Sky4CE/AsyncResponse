@@ -1,5 +1,7 @@
 using Google.Api.Gax;
+using Google.Api.Gax.Grpc;
 using Google.Cloud.PubSub.V1;
+using Grpc.Core;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -17,6 +19,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
 
     /// <summary>Says so when nothing is received because no pull works; one for all clients this service builds.</summary>
     private PullWatch? _pulls;
+
+    /// <summary>The same for acknowledgements and extensions that do not get through.</summary>
+    private SettlementWatch? _settlements;
 
     /// <summary><see cref="Clock"/> timestamp of <c>ApplicationStopping</c>, when the host stop began.</summary>
     private long _hostStoppingAt = HostStopNotSeen;
@@ -45,6 +50,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
 
     protected GooglePubSubAsyncResponseOptions Options { get; }
     protected ILogger Logger { get; }
+
+    /// <summary>Where this subscriber reports how it is doing; <c>null</c> outside a host.</summary>
+    protected SubscriberStates? States { get; init; }
 
     /// <summary>Clocks the host stop and the in-flight drain; replaced by tests to drive them virtually.</summary>
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
@@ -120,6 +128,10 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     protected abstract string SubscriptionId { get; }
     protected abstract GooglePubSubSubscriberOptions SubscriberOptions { get; }
     protected abstract GooglePubSubSubscriberRole SubscriberRole { get; }
+
+    /// <summary>Keeps responses to one wait in order; <c>null</c> for jobs, which have none.</summary>
+    protected virtual ResponseOrder? Order => null;
+
     /// <summary>Handles the delivered message.</summary>
     protected abstract Task HandleMessageAsync(PubsubMessage message, CancellationToken cancellationToken);
 
@@ -135,9 +147,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
         return new GooglePubSubSubscriberClientAdapter(subscriber);
     }
 
-    /// <summary>The builder of this service's own clients, whose pulls it watches.</summary>
+    /// <summary>The builder of this service's own clients, whose calls it watches.</summary>
     internal SubscriberClientBuilder CreateBuilder(SubscriptionName subscriptionName, GooglePubSubSubscriberOptions subscriberOptions)
-        => CreateSubscriberBuilder(subscriptionName, subscriberOptions, _pulls);
+        => CreateSubscriberBuilder(subscriptionName, subscriberOptions, _pulls, _settlements, Order);
 
     /// <summary>
     /// Every streaming-pull knob is set explicitly. Left to the SDK they default to one connection
@@ -149,7 +161,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     internal static SubscriberClientBuilder CreateSubscriberBuilder(
         SubscriptionName subscriptionName,
         GooglePubSubSubscriberOptions subscriberOptions,
-        PullWatch? pulls = null)
+        PullWatch? pulls = null,
+        SettlementWatch? settlements = null,
+        ResponseOrder? order = null)
     {
         // EmulatorOrProduction honors PUBSUB_EMULATOR_HOST when present (local dev / tests) and uses
         // real Google Cloud otherwise.
@@ -158,7 +172,15 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
             SubscriptionName = subscriptionName,
             EmulatorDetection = EmulatorDetection.EmulatorOrProduction,
             ClientCount = subscriberOptions.ClientCount,
-            ApiSettings = new SubscriberServiceApiSettings { Interceptor = new RefusedPullInterceptor(pulls) },
+            ApiSettings = new SubscriberServiceApiSettings
+            {
+                Interceptor = new SubscriberCallInterceptor(pulls, settlements, order),
+
+                // The message of a finished job stays leased for 15 to 60 seconds more. The deadline of a
+                // running one is extended 15 seconds before it is over.
+                AcknowledgeSettings = RepeatedFor(TimeSpan.FromSeconds(30)),
+                ModifyAckDeadlineSettings = RepeatedFor(TimeSpan.FromSeconds(12))
+            },
             Settings = new SubscriberClient.Settings
             {
                 MaxTotalAckExtension = subscriberOptions.MaxTotalAckExtension,
@@ -178,6 +200,19 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     }
 
     /// <summary>
+    /// Has the client repeat a call that Pub/Sub does not answer, or answers with UNAVAILABLE, for
+    /// <paramref name="whole"/>. Its own five tries are over within a second. Then it drops the call: a finished job runs
+    /// again, and a running one is started a second time.
+    /// </summary>
+    private static CallSettings RepeatedFor(TimeSpan whole)
+        => CallSettings.FromExpiration(Expiration.FromTimeout(whole)).WithRetry(RetrySettings.FromExponentialBackoff(
+            maxAttempts: int.MaxValue,
+            initialBackoff: TimeSpan.FromMilliseconds(100),
+            maxBackoff: TimeSpan.FromSeconds(1),
+            backoffMultiplier: 2,
+            RetrySettings.FilterForStatusCodes(StatusCode.Unavailable, StatusCode.DeadlineExceeded)));
+
+    /// <summary>
     /// Validates the subscriber options here, so that a bad one fails the host's start. At the top
     /// of <c>ExecuteAsync</c> it would not: from Microsoft.Extensions.Hosting.Abstractions 10.0.0
     /// on, <c>BackgroundService.StartAsync</c> only queues that method, and a throw there surfaces
@@ -187,6 +222,9 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
     public override Task StartAsync(CancellationToken cancellationToken)
     {
         _ = GooglePubSubOptionsValidator.Required(Options.ProjectId, nameof(Options.ProjectId));
+        if (HasOnlyTheOtherSubscription())
+            return Task.CompletedTask;
+
         _ = SubscriptionId; // Resolving the id enforces its Required check at startup too.
         GooglePubSubMessageDispatcher.ValidateOptions(Options, SubscriberOptions, SubscriberRole);
         if (_hostLifetime is not null)
@@ -203,6 +241,29 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
         return base.StartAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Whether the application has set the other role's subscription and not this one's: it uses one role only, and this
+    /// subscriber has nothing to receive from. Without either of them the start is refused, as for any other required option.
+    /// </summary>
+    private bool HasOnlyTheOtherSubscription()
+    {
+        var isWorker = SubscriberRole is GooglePubSubSubscriberRole.Worker;
+        var (own, other) = isWorker
+            ? (Options.WorkerSubscriptionId, Options.ResponseSubscriptionId)
+            : (Options.ResponseSubscriptionId, Options.WorkerSubscriptionId);
+        if (!string.IsNullOrWhiteSpace(own) || string.IsNullOrWhiteSpace(other))
+            return false;
+
+        SafeLog.Try((Logger, isWorker), static state =>
+        {
+            if (state.isWorker)
+                state.Logger.LogWarning("GooglePubSubAsyncResponseOptions.WorkerSubscriptionId is not set, so this process runs no jobs from Pub/Sub. Set it, unless they are for another application.");
+            else
+                state.Logger.LogWarning("GooglePubSubAsyncResponseOptions.ResponseSubscriptionId is not set, so this process receives no responses over Pub/Sub. Set it if a wait of this application is answered that way.");
+        });
+        return true;
+    }
+
     /// <summary>Releases the host-stop registration, then the service.</summary>
     public override void Dispose()
     {
@@ -215,23 +276,28 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
         var projectId = GooglePubSubOptionsValidator.Required(Options.ProjectId, nameof(Options.ProjectId));
         var subscriptionId = SubscriptionId;
         var subscriptionName = SubscriptionName.FromProjectSubscription(projectId, subscriptionId);
-        _pulls = new PullWatch(Logger, subscriptionName.ToString(), SubscriberRole.ToString(), Clock);
+        using var state = States?.Add("google_pubsub", SubscriberRole is GooglePubSubSubscriberRole.Worker ? "worker" : "response", subscriptionId);
+        if (SubscriberRole is GooglePubSubSubscriberRole.Worker)
+            await new WorkerIntakeGate(_hostLifetime, States).WaitUntilOpenAsync(state, Logger, Clock, stoppingToken).ConfigureAwait(false);
+
+        _pulls = new PullWatch(Logger, subscriptionName.ToString(), SubscriberRole.ToString(), Clock, state);
+        _settlements = new SettlementWatch(Logger, subscriptionName.ToString(), SubscriberRole.ToString(), Clock);
 
         // The transport intentionally has no MaxDeliveryAttempts and no library-managed dead-letter
         // queue for Pub/Sub: capping redelivery is delegated to the subscription's native
         // DeadLetterPolicy. The client cannot cheaply probe whether one is configured, so tell the
         // operator unconditionally instead of failing silently forever on a poison message.
         // The same goes for the RetryPolicy: a subscription without one redelivers a NACKed message
-        // immediately, so a transient fault burns a DeadLetterPolicy's whole delivery-attempt budget
-        // in about a second and dead-letters every message that arrives during the blip. The
+        // immediately, so only RedeliveryDelay lies between the delivery attempts of a DeadLetterPolicy. The
         // package never creates subscriptions and reading one needs an admin client plus
         // pubsub.subscriptions.get, which a consumer identity commonly lacks — so say it here too.
         SafeLog.Try(() => Logger.LogWarning(
             "Pub/Sub redelivery is unbounded for subscription {Subscription} ({Role}): the transport enforces no delivery-attempt cap and has no library dead-letter queue. "
             + "Configure a DeadLetterPolicy on the subscription to cap redeliveries of failing messages, and a RetryPolicy (exponential backoff) with it: "
-            + "without one Pub/Sub redelivers a NACKed message immediately, so a transient failure exhausts the DeadLetterPolicy's delivery attempts within seconds.",
+            + "without one Pub/Sub redelivers a NACKed message immediately, and an outage only has to outlast the delivery attempts times RedeliveryDelay ({RedeliveryDelay}) to dead-letter whatever fails meanwhile.",
             subscriptionName.ToString(),
-            SubscriberRole));
+            SubscriberRole,
+            SubscriberOptions.RedeliveryDelay));
 
         // The dispatcher outlives every supervised attempt; only host stop drains it. A streaming-pull
         // fault (one the SDK does not retry itself, as it does a network blip or UNAVAILABLE: a
@@ -251,27 +317,37 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
             subscriptionId,
             SubscriberRole,
             SubscriberRole is GooglePubSubSubscriberRole.Worker ? new WorkerIntakeGate(_hostLifetime) : null,
-            Clock);
+            Clock,
+            Order);
+        if (state is not null && dispatcher.CountWaitingFlows is { } countWaitingFlows)
+        {
+            // Nothing more is received once they have every place.
+            state.CountWaitingFlows = countWaitingFlows;
+            state.WaitingLimit = SubscriberOptions.MaxOutstandingMessages - 1;
+        }
 
         await SubscriberSupervisor.RunAsync(
-            ct => RunSubscriberAsync(subscriptionName, dispatcher, ct),
+            ct => RunSubscriberAsync(subscriptionName, dispatcher, state, ct),
             stoppingToken,
             failures => AsyncResponseRetry.Backoff(
                 failures,
                 Options.SubscriberRetryBaseDelay,
                 Options.SubscriberRetryMaxDelay),
-            (ex, retryDelay) => Logger.LogWarning(
+            (level, ex, retryDelay) => Logger.Log(
+                level,
                 ex,
                 "Pub/Sub subscriber failed for subscription {Subscription} ({Role}); retrying in {RetryDelay}.",
                 subscriptionName.ToString(),
                 SubscriberRole,
                 retryDelay),
-            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
+            state: state).ConfigureAwait(false);
     }
 
     private async Task RunSubscriberAsync(
         SubscriptionName subscriptionName,
         GooglePubSubMessageDispatcher dispatcher,
+        SubscriberState? state,
         CancellationToken stoppingToken)
     {
         var subscriber = await _subscriberFactory(subscriptionName, SubscriberOptions, stoppingToken).ConfigureAwait(false);
@@ -292,6 +368,7 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
             // first delivery's token is enough.
             var clientEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var watched = 0;
+            dispatcher.BeginClient();
             var runTask = subscriber.StartAsync((message, handlerToken) =>
             {
                 if (Volatile.Read(ref watched) == 0 && Interlocked.Exchange(ref watched, 1) == 0)
@@ -315,7 +392,7 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
 
                 // It ended without an error, and nobody stopped it. The one way there that is known (the
                 // SDK takes a pull the server refused with CANCELLED for its own stop) is closed by
-                // RefusedPullInterceptor. Returning would end the supervised loop for good — the
+                // SubscriberCallInterceptor. Returning would end the supervised loop for good — the
                 // subscriber off, with nothing logged — so this client is replaced like any other that
                 // ended. (If the host stop has begun meanwhile, the supervisor ends quietly.)
                 throw new InvalidOperationException(
@@ -323,6 +400,8 @@ internal abstract class GooglePubSubSubscriberService : BackgroundService
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
+                _pulls?.Stop();
+
                 // ACK-after-handler: let the handlers already running finish — keeping their lease
                 // extension and their Ack — before the client stop hands every message still in
                 // leasing back, for at most BackgroundDrainTimeout and never past what the host
@@ -494,10 +573,12 @@ internal sealed class GooglePubSubWorkerSubscriber : GooglePubSubSubscriberServi
         IOptions<GooglePubSubAsyncResponseOptions> options,
         IAsyncResponseIngress ingress,
         ILogger<GooglePubSubWorkerSubscriber> logger,
-        IHostApplicationLifetime? hostLifetime = null)
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null)
         : base(options, logger, hostLifetime)
     {
         _ingress = ingress;
+        States = states;
     }
 
     internal GooglePubSubWorkerSubscriber(
@@ -505,10 +586,12 @@ internal sealed class GooglePubSubWorkerSubscriber : GooglePubSubSubscriberServi
         IAsyncResponseIngress ingress,
         ILogger<GooglePubSubWorkerSubscriber> logger,
         Func<SubscriptionName, GooglePubSubSubscriberOptions, CancellationToken, Task<IGooglePubSubSubscriberClient>> subscriberFactory,
-        IHostApplicationLifetime? hostLifetime = null)
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null)
         : base(options, logger, subscriberFactory, hostLifetime)
     {
         _ingress = ingress;
+        States = states;
     }
 
     protected override string SubscriptionId
@@ -525,16 +608,19 @@ internal sealed class GooglePubSubWorkerSubscriber : GooglePubSubSubscriberServi
 internal sealed class GooglePubSubResponseIngressSubscriber : GooglePubSubSubscriberService
 {
     private readonly IAsyncResponseIngress _ingress;
+    private ResponseOrder? _order;
 
     /// <summary>Runs the GooglePubSubResponseIngressSubscriber operation.</summary>
     public GooglePubSubResponseIngressSubscriber(
         IOptions<GooglePubSubAsyncResponseOptions> options,
         IAsyncResponseIngress ingress,
         ILogger<GooglePubSubResponseIngressSubscriber> logger,
-        IHostApplicationLifetime? hostLifetime = null)
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null)
         : base(options, logger, hostLifetime)
     {
         _ingress = ingress;
+        States = states;
     }
 
     internal GooglePubSubResponseIngressSubscriber(
@@ -542,10 +628,12 @@ internal sealed class GooglePubSubResponseIngressSubscriber : GooglePubSubSubscr
         IAsyncResponseIngress ingress,
         ILogger<GooglePubSubResponseIngressSubscriber> logger,
         Func<SubscriptionName, GooglePubSubSubscriberOptions, CancellationToken, Task<IGooglePubSubSubscriberClient>> subscriberFactory,
-        IHostApplicationLifetime? hostLifetime = null)
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null)
         : base(options, logger, subscriberFactory, hostLifetime)
     {
         _ingress = ingress;
+        States = states;
     }
 
     protected override string SubscriptionId
@@ -554,13 +642,26 @@ internal sealed class GooglePubSubResponseIngressSubscriber : GooglePubSubSubscr
     protected override GooglePubSubSubscriberOptions SubscriberOptions => Options.ResponseSubscriber;
     protected override GooglePubSubSubscriberRole SubscriberRole => GooglePubSubSubscriberRole.ResponseIngress;
 
+    protected override ResponseOrder Order => _order ??= new ResponseOrder(CorrelationIdOf, Clock);
+
+    /// <summary>What a response keeps its order by. Its body is read only where the attribute is missing.</summary>
+    private string? CorrelationIdOf(PubsubMessage message)
+    {
+        if (GooglePubSubCorrelationIdExtractor.ReadAttribute(message, Options) is { } id && !string.IsNullOrWhiteSpace(id))
+            return id;
+
+        var messageJson = message.Data.ToStringUtf8();
+        return _ingress.IsOverInboundBudget(messageJson) ? null : GooglePubSubCorrelationIdExtractor.Extract(message, messageJson, Options);
+    }
+
     /// <summary>Handles the delivered message.</summary>
     protected override Task HandleMessageAsync(PubsubMessage message, CancellationToken cancellationToken)
     {
         var messageJson = message.Data.ToStringUtf8();
-        var correlationId = !_ingress.IsOverInboundBudget(messageJson)
-            ? GooglePubSubCorrelationIdExtractor.Extract(message, messageJson, Options)
-            : null;
+        // Over the budget the body is left out: an attribute may have the id all the same, and its waiter is told by it.
+        if (!Order.TryGetCorrelationId(message, out var correlationId))
+            correlationId = GooglePubSubCorrelationIdExtractor.Extract(message, _ingress.IsOverInboundBudget(messageJson) ? string.Empty : messageJson, Options);
+
         return _ingress.HandleResponseMessageAsync(messageJson, correlationId);
     }
 }

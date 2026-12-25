@@ -564,7 +564,7 @@ public sealed class Round70CloudDeliveryTests
     [Theory]
     [InlineData(Cloud.Sqs)]
     [InlineData(Cloud.ServiceBus)]
-    public async Task OnceAsManyFlowsWaitAsMay_TheNextOneHoldsUpTheQueue_AndAWarningSaysSo(Cloud cloud)
+    public async Task WhenMoreFlowsWaitThanAreMeantTo_TheQueueGoesOn_AndAWarningSaysSo(Cloud cloud)
     {
         var answers = new[] { NewSignal(), NewSignal() };
         var logger = new CollectingLogger();
@@ -580,13 +580,12 @@ public sealed class Round70CloudDeliveryTests
 
         await subscriber.StartAsync(CancellationToken.None);
         await logger.WaitForAsync("WorkerSubscriber.MaxWaitingJobs");
-        Assert.Equal(["take 0", "take 1"], broker.Steps);
 
-        // One of them goes on: the other one may give its place away, and the job runs.
-        answers[0].SetResult();
-        await UntilAsync(() => broker.Has("done job"), () => $"the queue still stands: {broker}");
-        answers[1].SetResult();
-        await UntilAsync(() => broker.Has("done 1"), "the second flow does not end");
+        // What the two wait for may be this very job.
+        await UntilAsync(() => broker.Has("done job"), () => $"the queue stands: {broker}");
+        foreach (var answer in answers)
+            answer.SetResult();
+        await UntilAsync(() => broker.Has("done 0") && broker.Has("done 1"), "the flows do not end");
         await subscriber.StopAsync(CancellationToken.None).WaitAsync(HangGuard);
         Assert.Single(logger.Messages, message => message.Contains("WorkerSubscriber.MaxWaitingJobs", StringComparison.Ordinal));
     }
@@ -664,7 +663,7 @@ public sealed class Round70CloudDeliveryTests
         Assert.DoesNotContain(logger.Messages, message => message.Contains("MaxWaitingJobs", StringComparison.Ordinal));
 
         broker.Send("flow-3");
-        await logger.WaitForAsync("WorkerSubscriber.PrefetchCount (9)");
+        await logger.WaitForAsync("WorkerSubscriber.PrefetchCount (9) leaves room");
         answer.SetResult();
         await UntilAsync(() => broker.Has("done flow-3"), "the flows do not end");
         await subscriber.StopAsync(CancellationToken.None).WaitAsync(HangGuard);
@@ -1013,7 +1012,11 @@ public sealed class Round70CloudDeliveryTests
         }
     }
 
-    private static BackgroundService Subscriber(
+    /// <param name="waitsForLastReceive">
+    /// Whether a stop gives the receive under way its time, as it does by default. Not here as a rule: a receive of
+    /// <see cref="CloudBroker"/> does not end before a message comes, and the clock of most tests stands still.
+    /// </param>
+    internal static BackgroundService Subscriber(
         Cloud cloud,
         CloudBroker broker,
         Func<string, Task> handler,
@@ -1025,7 +1028,9 @@ public sealed class Round70CloudDeliveryTests
         Action<SqsAsyncResponseOptions>? sqs = null,
         Action<AzureServiceBusAsyncResponseOptions>? serviceBus = null,
         TimeSpan? beat = null,
-        LogLevel minLevel = LogLevel.Trace)
+        LogLevel minLevel = LogLevel.Trace,
+        SubscriberStates? states = null,
+        bool waitsForLastReceive = false)
     {
         var ingress = new Mock<IAsyncResponseIngress>();
         ingress.Setup(i => i.HandleWorkerMessageAsync(It.IsAny<string>())).Returns<string>(handler);
@@ -1036,6 +1041,7 @@ public sealed class Round70CloudDeliveryTests
         });
         logger ??= new CollectingLogger();
         clock ??= TimeProvider.System;
+        TimeSpan? lastReceive = waitsForLastReceive ? null : TimeSpan.Zero;
         if (cloud is Cloud.Sqs)
         {
             var options = new SqsAsyncResponseOptions
@@ -1053,8 +1059,8 @@ public sealed class Round70CloudDeliveryTests
 
             sqs?.Invoke(options);
             return worker
-                ? new SqsWorkerSubscriber(Options.Create(options), broker, ingress.Object, new FromLevel<SqsWorkerSubscriber>(logger, minLevel), host) { Clock = clock }
-                : new SqsResponseIngressSubscriber(Options.Create(options), broker, ingress.Object, new FromLevel<SqsResponseIngressSubscriber>(logger, minLevel)) { Clock = clock };
+                ? new SqsWorkerSubscriber(Options.Create(options), broker, ingress.Object, new FromLevel<SqsWorkerSubscriber>(logger, minLevel), host, states) { Clock = clock, LastReceiveLimit = lastReceive }
+                : new SqsResponseIngressSubscriber(Options.Create(options), broker, ingress.Object, new FromLevel<SqsResponseIngressSubscriber>(logger, minLevel), states) { Clock = clock, LastReceiveLimit = lastReceive };
         }
         else
         {
@@ -1068,8 +1074,8 @@ public sealed class Round70CloudDeliveryTests
             options.WorkerSubscriber.LockRenewalInterval = options.ResponseSubscriber.LockRenewalInterval = beat ?? Beat;
             serviceBus?.Invoke(options);
             return worker
-                ? new AzureServiceBusWorkerSubscriber(Options.Create(options), broker, ingress.Object, new FromLevel<AzureServiceBusWorkerSubscriber>(logger, minLevel), host) { Clock = clock }
-                : new AzureServiceBusResponseIngressSubscriber(Options.Create(options), broker, ingress.Object, new FromLevel<AzureServiceBusResponseIngressSubscriber>(logger, minLevel)) { Clock = clock };
+                ? new AzureServiceBusWorkerSubscriber(Options.Create(options), broker, ingress.Object, new FromLevel<AzureServiceBusWorkerSubscriber>(logger, minLevel), host, states) { Clock = clock, LastReceiveLimit = lastReceive }
+                : new AzureServiceBusResponseIngressSubscriber(Options.Create(options), broker, ingress.Object, new FromLevel<AzureServiceBusResponseIngressSubscriber>(logger, minLevel), states) { Clock = clock, LastReceiveLimit = lastReceive };
         }
     }
 
@@ -1100,7 +1106,7 @@ public sealed class Round70CloudDeliveryTests
         foreach (var service in hosted)
         {
             if (service is SqsSubscriberService subscriber)
-                subscriber.Clock = clock;
+                (subscriber.Clock, subscriber.LastReceiveLimit) = (clock, TimeSpan.Zero);
             await service.StartAsync(CancellationToken.None);
         }
 
@@ -1165,7 +1171,7 @@ public sealed class Round70CloudDeliveryTests
     /// was asked for: <c>take</c>, <c>hold</c> (a renewal), <c>done</c>, <c>back</c> and <c>close receiver</c>.
     /// Service Bus's rule that a receiver settles and renews nothing once it is closed is kept.
     /// </summary>
-    private sealed class CloudBroker : ISqsClient, IAzureServiceBusClient
+    internal sealed class CloudBroker : ISqsClient, IAzureServiceBusClient
     {
         private sealed record Message(string Body, string? CorrelationId)
         {
@@ -1185,7 +1191,10 @@ public sealed class Round70CloudDeliveryTests
         private int _receives;
         private int _receivers;
         private int _left;
+        private int _givenUp;
+        private int _redrivePolicyReads;
         private readonly ConcurrentQueue<TimeSpan> _visibilities = new();
+        private readonly ConcurrentDictionary<string, bool> _settled = new(StringComparer.Ordinal);
 
         /// <summary>For how long an SQS message was to stay invisible, in the order of the <c>hold</c> steps.</summary>
         public TimeSpan[] Visibilities => [.. _visibilities];
@@ -1193,8 +1202,35 @@ public sealed class Round70CloudDeliveryTests
         /// <summary>The receive with this number fails.</summary>
         public int FailReceive { get; init; }
 
+        /// <summary>The receive with this number finds nothing and says so.</summary>
+        public int EmptyReceive { get; init; }
+
+        /// <summary>
+        /// What lies between the moment at which a receive has taken its messages and its return: the way of the answer.
+        /// Given up meanwhile, the receive leaves them taken, and nobody has them.
+        /// </summary>
+        public Func<Task> AnswerArrives { get; init; } = () => Task.CompletedTask;
+
+        /// <summary>How many receives were given up before they ended.</summary>
+        public int GivenUp => Volatile.Read(ref _givenUp);
+
+        /// <summary>What the queue says of its redrive policy.</summary>
+        public Func<Task<string?>> OnRedrivePolicy { get; init; } = () => Task.FromResult<string?>("""{"maxReceiveCount":"5"}""");
+
+        /// <summary>How often it was asked.</summary>
+        public int RedrivePolicyReads => Volatile.Read(ref _redrivePolicyReads);
+
+        /// <summary>For how long a Service Bus message lives; for ever by default.</summary>
+        public TimeSpan? TimeToLive { get; init; }
+
+        /// <summary>Whether the message with this body has been settled for good, and not only asked to be.</summary>
+        public bool IsSettled(string body) => _settled.ContainsKey(body);
+
         /// <summary>How the settlement of a body's message goes.</summary>
         public Func<string, Task> OnDone { get; init; } = _ => Task.CompletedTask;
+
+        /// <summary>What lies between the moment at which a message is available again and the answer to whoever has given it back.</summary>
+        public Func<string, Task> OnBack { get; init; } = _ => Task.CompletedTask;
 
         /// <summary>How a renewal goes.</summary>
         public Func<ValueTask> OnHold { get; init; } = () => ValueTask.CompletedTask;
@@ -1248,32 +1284,52 @@ public sealed class Round70CloudDeliveryTests
         private async Task<List<Message>> TakeAsync(string queue, int maxMessages, CancellationToken cancellationToken)
         {
             _askedFor.Enqueue(maxMessages);
-            if (Interlocked.Increment(ref _receives) == FailReceive)
+            var number = Interlocked.Increment(ref _receives);
+            if (number == FailReceive)
                 throw new ServiceBusException("the link was lost", ServiceBusFailureReason.ServiceCommunicationProblem);
+            if (number == EmptyReceive)
+                return [];
 
-            var available = Queue(queue).Reader;
-            await available.WaitToReadAsync(cancellationToken);
-            var batch = new List<Message>();
-            while (batch.Count < maxMessages && available.TryRead(out var message))
+            try
             {
-                _steps.Enqueue($"take {message.Body}");
-                batch.Add(message);
-            }
+                var available = Queue(queue).Reader;
+                await available.WaitToReadAsync(cancellationToken);
+                var batch = new List<Message>();
+                while (batch.Count < maxMessages && available.TryRead(out var message))
+                {
+                    _steps.Enqueue($"take {message.Body}");
+                    batch.Add(message);
+                }
 
-            return batch;
+                await AnswerArrives().WaitAsync(cancellationToken);
+                return batch;
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref _givenUp);
+                throw;
+            }
         }
 
         private async ValueTask DoneAsync(string body)
         {
             _steps.Enqueue($"done {body}");
             await OnDone(body);
+            _settled[body] = true;
+        }
+
+        private async ValueTask BuryAsync(string body)
+        {
+            _steps.Enqueue($"dead {body}");
+            await OnDone(body);
+            _settled[body] = true;
         }
 
         private ValueTask Back(string queue, Message message)
         {
             _steps.Enqueue($"back {message.Body}");
             Queue(queue).Writer.TryWrite(message);
-            return ValueTask.CompletedTask;
+            return new ValueTask(OnBack(message.Body));
         }
 
         private ValueTask Hold(string body)
@@ -1292,6 +1348,12 @@ public sealed class Round70CloudDeliveryTests
             => throw new NotSupportedException();
 
         public Task<string> GetQueueArnAsync(string queueUrl, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<string?> GetRedrivePolicyAsync(string queueUrl, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _redrivePolicyReads);
+            return OnRedrivePolicy();
+        }
 
         public Task SetQueueAttributesAsync(string queueUrl, IReadOnlyDictionary<string, string> attributes, CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
@@ -1312,12 +1374,12 @@ public sealed class Round70CloudDeliveryTests
                 Queue(queue).Writer.TryWrite(message);
         }
 
-        private ValueTask DeleteAsync(Message message)
+        private async ValueTask DeleteAsync(Message message)
         {
+            await DoneAsync(message.Body);
             if (!message.IsGone)
                 Interlocked.Decrement(ref _left);
             message.IsGone = true;
-            return DoneAsync(message.Body);
         }
 
         async Task<IReadOnlyList<SqsTransportDelivery>> ISqsClient.ReceiveMessagesAsync(SqsReceiveRequest request, CancellationToken cancellationToken)
@@ -1412,9 +1474,13 @@ public sealed class Round70CloudDeliveryTests
                     new Dictionary<string, object?>(),
                     () => SettleAsync(() => broker.DoneAsync(message.Body)),
                     () => SettleAsync(() => broker.Back(queue, message)),
-                    (_, _) => throw new NotSupportedException(),
+                    (_, _) => SettleAsync(() => broker.BuryAsync(message.Body)),
                     _ => Open(() => broker.Hold(message.Body)),
-                    () => lockedUntil);
+                    () => lockedUntil)
+                {
+                    TimeToLive = broker.TimeToLive,
+                    ExpiresAt = broker.Clock.GetUtcNow() + broker.TimeToLive
+                };
             }
 
             private ValueTask Open(Func<ValueTask> call)

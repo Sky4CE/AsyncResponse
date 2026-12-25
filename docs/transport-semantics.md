@@ -10,7 +10,8 @@ the single reference for those differences, derived from each transport's source
 broker documentation.
 
 Per-option defaults and registration syntax live in the
-[configuration guide](configuration.md#transport-options); this page covers behavior.
+[configuration guide](configuration.md#transport-options); this page covers behavior. The in-memory
+transport has rules of [its own](#in-memory).
 
 ## Identical everywhere
 
@@ -31,32 +32,53 @@ These hold for every transport in the matrix:
   the ACK destroys the broker's only copy, the waiter times out, and a durable flow restarts the
   timed-out step and re-sends its request (idempotent triggers required, as the recovery contract
   already demands). Nothing strands.
+- **A message that is too large is dropped.** One above `AsyncResponseOptions.MaxInboundMessageChars` never
+  gets smaller, and would come back for ever. So it is acknowledged without being processed, with an Error
+  and a count in `asyncresponse.ingress.oversized_messages`. The waiter of a **response** is told first: its
+  wait fails at once, or its failure callback runs, with an exception that names both sizes, and a durable
+  flow's run ends as `Failed`. That takes the correlation id in a header, because the body is not searched
+  for one; without it the wait lasts until its timeout. Nobody can tell an oversized progress message from
+  the answer, so it ends the wait as well. A **job** does not come that far: `EnqueueWorkerAsync` and
+  `IDurableFlows.StartAsync`, whose start job carries the initial ledger, throw `WorkerJobTooLargeException`
+  before they publish, and allow for the few characters that a later hop adds. They go by the value of their
+  own host, so keep it the same in the whole deployment, and raise it on every replica before a request is
+  sent again. `null` removes the limit. It protects the memory of your hosts and is no business rule: keep
+  large payloads in a store of your own and send a reference.
+- **A job that fails does not end anybody's wait.** It is tried again, and in the end becomes a dead letter
+  or a report. When its caller should hear of the failure at once, publish it from the job's own error
+  handling; else the wait lasts until its timeout.
 - **A job is done when its method has returned.** Disposing the job's DI scope comes after that and
   cannot change it: a service that throws while it is disposed is logged at Error, and the job is not
   repeated. So work that a service saves in `Dispose` has to be saved in the method instead. A job
   that failed reports its own exception, not the disposal's.
-- **One job runs at a time, and a flow that only waits does not hold up the next job.** In
-  ack-after-handler mode a worker subscriber runs one job at a time (`WorkerSubscriber.MaxConcurrency`,
-  default 1). A durable flow that waits in process (for the answer to an awaited step, for a timer, for
-  the lease of its run) gives its place to the next job. It takes a place back before its own code goes
-  on, ahead of the jobs still in the queue, and in turn with one that has been received already. Such a job
-  stays with its replica: it waits until the flow's code has come to its next wait or its end, also while
-  other replicas are idle. So keep local steps short, or raise `MaxConcurrency`. A flow's delivery stays unsettled for the whole wait and its
-  hold is renewed, because it is what wakes the run up again when the process dies. So at most
-  `WorkerSubscriber.MaxWaitingJobs` (default 256) flows wait like that at once. The next one keeps its
-  place, jobs queue up behind it, and a warning says so: raise the option or add replicas. On RabbitMQ
-  `WorkerSubscriber.PrefetchCount` (default 16) limits them as well. A flow whose wait is over and that gets
-  no place for five minutes, because the running jobs take that long, goes back into the queue as a fresh
-  wake-up, which an idle replica can take, and a
+- **One job runs at a time, and a flow that only waits does not hold up the next job.** In ack-after-handler
+  mode a worker subscriber runs one job at a time (`WorkerSubscriber.MaxConcurrency`, default 1). A durable
+  flow that waits in process (for the answer to an awaited step, for a timer, for the lease of its run, or
+  for a flow store that is down) gives its place to the next job. It takes a place back before its own code
+  goes on, ahead of the jobs still in the queue, and in turn with one that has been received already. Such a
+  job stays with its replica: it waits until the flow's code has come to its next wait or its end, also
+  while other replicas are idle. So keep local steps short, or raise `MaxConcurrency`. (With more than one
+  place SQS and Service Bus give such a job back after a second.) A flow's delivery stays unsettled for the
+  whole wait and its hold is renewed, because it is what wakes the run up again when the process dies. Where
+  the broker would drop the message before the wait is over, the run goes on waiting under a fresh one in
+  time ([timers and waits](timers-and-scheduling.md#timers-that-wait-in-process)). So
+  `WorkerSubscriber.MaxWaitingJobs` (default 256) says how many are meant to wait like that at once. With
+  more, a warning says so and the subscriber goes on more slowly: one job at a time while waiting flows keep
+  every other place, and each further flow that waits holds the queue up for a second. So a step still gets
+  the answer of a job behind it, and one replica does not take a whole backlog in hand. Raise the option or
+  add replicas. With `0` every wait holds up the queue. A flow whose wait is over and that gets no place for
+  five minutes, because the running jobs take that long, goes back into the queue as a fresh wake-up, which
+  an idle replica can take, and a
   [warning](troubleshooting.md#a-durable-flow-cannot-go-on-no-place-among-the-running-jobs-of-this-subscriber-has-become-free)
-  names it. A plain job
-  that waits for a response itself keeps its place. Kafka runs one job per partition instead, and a
-  waiting flow holds its partition; Google Pub/Sub runs up to `MaxOutstandingMessages` at once.
+  names it. A waiting flow keeps its DI scope, so a service of it that holds a database connection open
+  holds it for the whole wait. A plain job that waits for a response itself keeps its place. Kafka runs one
+  job per partition instead, and a waiting flow holds its partition; Google Pub/Sub runs up to
+  `MaxOutstandingMessages` at once.
 - **Responses to different waits are handled side by side.** A response is settled only once its waiter
   has confirmed it. That takes a poll interval on a database channel, and seconds when the waiter is
   busy, so a response subscriber works on `ResponseSubscriber.MaxConcurrency` (default 16) of them at
-  once. Within one replica, responses with the same correlation id keep their order. Kafka does it per
-  partition, Google Pub/Sub within `MaxOutstandingMessages`. Under early ACK the background workers
+  once; Kafka on one per partition, Google Pub/Sub on up to `MaxOutstandingMessages`. Within one replica,
+  responses with the same correlation id keep their order. Under early ACK the background workers
   decide, for both roles.
 - **`OnBackgroundFailure`.** Every subscriber options type exposes
   `Func<<Transport>BackgroundFailureContext, ValueTask>? OnBackgroundFailure`, invoked when a
@@ -110,35 +132,44 @@ These hold for every transport in the matrix:
   checkpointed, an immediate wake-up published, its delivery acknowledged. When that cannot happen —
   the publish failed, the wait began on a host already stopping, or a lease-contention wait is cut
   short by the stop — the delivery is handed back instead (`DurableFlowInterruptedException`). The
-  host fires `ApplicationStopping` *before* it stops any hosted service, so this arrives while the
-  subscriber's own token is still live; every ack-after-handler dispatcher recognizes it by type
+  host fires `ApplicationStopping` *before* it stops any hosted service, so this can arrive while the
+  subscriber's own token is still live, or after that when a step outlasts the subscriber's stop;
+  every ack-after-handler dispatcher recognizes it by type
   and hands the delivery back for redelivery — never counted as a failure, retried or
   dead-lettered:
 
   | Transport | Ack-after-handler hand-back |
   |---|---|
-  | RabbitMQ, Kafka, Redis, Service Bus, database transports | left unsettled (lock/lease lapses, or the channel close requeues) |
+  | RabbitMQ, Kafka, Service Bus, database transports | left unsettled (lock/lease lapses, or the channel close requeues) |
+  | Redis | given back with no delay and without its attempt, for a live peer |
   | NATS | NAKed with no delay, for a live peer |
   | SQS | visibility shortened to `HostShutdownTimeout` when `VisibilityTimeout` is longer |
   | Google Pub/Sub | held, then NACKed once when its client stops |
 
-  The redelivery still spends a delivery attempt wherever the broker or store counts them, so a
-  hand-back at the attempt cap is dead-lettered on redelivery without running (on Service Bus
-  only against the entity's own `MaxDeliveryCount`). Under early ACK the broker has already
+  What the redelivery costs differs. On Redis it is no attempt, on the database transports none if the flow had
+  been waiting for a second, and on Kafka the next process counts afresh. On NATS, SQS, Service Bus and Google
+  Pub/Sub it is one, so a hand-back at the attempt cap is dead-lettered on redelivery without running (on
+  Service Bus only against the entity's own `MaxDeliveryCount`); on RabbitMQ that happens only with a
+  [cap of 1](#rabbitmq). Under early ACK the broker has already
   forgotten the message: where the transport can dead-letter (Kafka, RabbitMQ, Redis, NATS and
   the database transports) the hand-back is copied to the dead-letter destination with a reason
-  starting `handed_back_after_commit` — replaying it is safe, the run resumes from its checkpoint —
+  starting `handed_back_after_commit` ([put it back](dead-letters.md): the run resumes from its checkpoint),
   then logged as a Warning and reported through `OnBackgroundFailure`. When no copy is written (no
   destination configured, or the write failed) — and always on Azure Service Bus, SQS and Google
   Pub/Sub — it is logged at Error: the wake-up is lost unless the report records it, so resume the
-  flow explicitly. Application code must never throw `DurableFlowInterruptedException` itself.
+  flow explicitly. Application code must never throw `DurableFlowInterruptedException` itself. A job that
+  throws it while its host is not stopping counts as failed.
+- **Worker intake begins with the application.** A worker subscriber takes its first job once the whole
+  application has started, so a deploy whose start fails costs no job an attempt.
+  `TakeJobsBeforeHostStarted` lets it begin earlier, for a hosted service that waits for a job in its
+  `StartAsync`. Responses are received from the start.
 - **Worker intake stops at `ApplicationStopping`.** When the host registers
   `IHostApplicationLifetime`, every worker subscriber — except Google Pub/Sub in
   `AckAfterHandlerCompletes`, which keeps starting deliveries until its own stop — takes no new
   delivery from `ApplicationStopping` on, so the wake-ups a stopping host's hand-overs publish go
   to a live replica instead of coming straight back. A delivery already received but not started
-  is handed back without running: left unacknowledged on RabbitMQ, Kafka and Redis; made visible
-  again on SQS; abandoned on Service Bus; NAKed with no delay on NATS and the database transports;
+  is handed back without running: left unacknowledged on RabbitMQ and Kafka; made visible
+  again on SQS; abandoned on Service Bus; given back with no delay on NATS, Redis and the database transports;
   NACKed at client stop on Pub/Sub. Without a registered lifetime, the first hand-back is the stop
   signal. Response subscribers are never gated and keep serving waiters. The gate cannot tell a
   flow wake-up from a plain job: on a single replica, or when the whole fleet stops, queued worker
@@ -168,8 +199,8 @@ These hold for every transport in the matrix:
 | Transport | Ack semantics (default mode) | Attempt counting | Dead-letter destination | After a failure post-early-ACK | Shutdown drain budget | Lock/lease renewal |
 |---|---|---|---|---|---|---|
 | **AzureServiceBus** | peek-lock: complete on success; on failure keep the lock for `RedeliveryDelay` 5 s, then abandon | broker `DeliveryCount`; dead-letter at `MaxDeliveryAttempts` (`0` = defer to the entity's `MaxDeliveryCount`) | native dead-letter subqueue (nothing to declare) | log + `OnBackgroundFailure`; no DLQ write possible | drain + close 5 s (last settlement and renewal-task join, then receiver close; validated in both ack modes — two `ShutdownTimeout` terms with renewal on, one with it off) | `LockRenewalInterval` 10 s, on by default; `null` disables |
-| **GooglePubSub** | streaming pull: ACK on success, NACK on failure | native — subscription retry policy + `DeadLetterPolicy` `maxDeliveryAttempts`; no app counter by design | subscription `DeadLetterPolicy` (delegated) | log + `OnBackgroundFailure`; no DLQ write possible | drain + close 5 s (subscriber-client stop; validated in both ack modes) | — (the Pub/Sub client manages the ack deadline) |
-| **Kafka** | manual offset store, auto-committed every `OffsetCommitInterval` 5 s; offsets cannot NACK one message | in-process retries with backoff (2.5 s → 5 s); counted per process delivery — a restart before the commit resets the count | `{topic}.deadletter` (or one `DeadLetterTopic`); declared by `CreateTopics` (default on) | retried in-process, then produced to the DLQ topic + log + `OnBackgroundFailure` | drain only | — (stay under `max.poll.interval.ms` instead) |
+| **GooglePubSub** | streaming pull: ACK on success; on failure keep the message for `RedeliveryDelay` 5 s, then NACK | native — subscription retry policy + `DeadLetterPolicy` `maxDeliveryAttempts`; no app counter by design | subscription `DeadLetterPolicy` (delegated) | log + `OnBackgroundFailure`; no DLQ write possible | drain + close 5 s (subscriber-client stop; validated in both ack modes) | — (the Pub/Sub client manages the ack deadline) |
+| **Kafka** | manual offset store, auto-committed every `OffsetCommitInterval` 5 s; offsets cannot NACK one message | in-process retries with backoff (2.5 s → 5 s); counted per process delivery — a restart before the commit resets the count; a durable flow whose runs end their process is counted in its ledger | `{topic}.deadletter` (or one `DeadLetterTopic`); declared by `CreateTopics` (default on) | retried in-process, then produced to the DLQ topic + log + `OnBackgroundFailure` | drain only | — (stay under `max.poll.interval.ms` instead) |
 | **MongoDB** | claimed document: delete on success, reschedule after `RedeliveryDelay` 5 s on failure | store — the `findOneAndUpdate` claim increments the attempt | `deadletter` logical queue in the same collection; `DeadLetterEnabled` default on, optional `DeadLetterRetention` | DLQ document + log + `OnBackgroundFailure` | drain + close 5 s (last settlement, and beside it the change-stream join) | automatic fenced renewal at `LockTimeout`/3 (server-clock `$$NOW`, `lock_id` fence) |
 | **NATS** | JetStream explicit ack: ACK on success, NAK + `RedeliveryDelay` 5 s on failure | broker `NumDelivered`; at `MaxDeliveryAttempts` the message is dead-lettered and settled — including one whose earlier attempts never settled, refused before execution | `{prefix}.transport.deadletter` subject/stream (capped at `DeadLetterStreamMaxMessages` 100,000); declared by `CreateStreams` (default on) | published to the DLQ subject + log + `OnBackgroundFailure` | drain only | automatic in-progress heartbeat every `AckWait`/3 across the in-flight batch (not configurable) |
 | **PostgreSQL** | claimed row: delete on success, reschedule after `RedeliveryDelay` 5 s on failure | store — the `FOR UPDATE SKIP LOCKED` claim increments `attempts` | `deadletter` logical queue in the same table; `DeadLetterEnabled` default on, optional `DeadLetterRetention` | DLQ row + log + `OnBackgroundFailure` | drain + close 5 s (last settlement, and beside it the LISTEN task join) | automatic fenced renewal at `LockTimeout`/3 (`lock_id` fence) |
@@ -180,21 +211,11 @@ These hold for every transport in the matrix:
 
 ## Delayed delivery (`IDelayedWorkerTransport`)
 
-Delayed worker jobs — `EnqueueWorkerAsync(..., delay)` and the wake-ups behind suspended
-durable-flow timers — are a per-transport capability. Envelopes carry their absolute due time
-(`NotBeforeUtc`); the shared worker-job executor re-publishes any early delivery for the
-remainder, which is how capped transports chunk long delays with no transport-specific code. Any
-single delay is capped at 3,650 days.
-
-| Transport | Native delayed delivery | Per-hop cap | Mechanism / caveats |
-|---|---|---|---|
-| **InMemory** | ✅ | ~49.7 days (chunked) | `TimeProvider` timer wheel; the per-hop cap is the .NET timer ceiling (virtual-clock aware in tests); delayed jobs die with the process, logged at shutdown; at most `DelayedJobCapacity` (4096) held at once — external publishers wait, in-job publishes are rejected |
-| **AzureServiceBus** | ✅ | — | scheduled messages (`ScheduledEnqueueTime`); broker-held, survives restarts |
-| **SQS** | ✅ | 15 min (chunked) | `DelaySeconds`; standard queues only — a FIFO worker queue advertises no delay capability (`MaxPublishDelay` = zero), so flow timers wait in process and a delayed enqueue fails fast at publish |
-| **PostgreSQL** | ✅ | — | insert with `available_at = now() + delay` (database clock); pickup latency ≤ `EmptyPollDelay` |
-| **SqlServer** | ✅ | — | insert with `available_at = SYSUTCDATETIME() + delay`; pickup latency ≤ `EmptyPollDelay` |
-| **MongoDB** | ✅ | — | insert stamps `available_at` server-relative (`$$NOW + delay`) via an atomic upsert pipeline, so client clock skew cannot shift it; an insert due more than a second out does not wake the queue's change-stream watchers; pickup latency ≤ `EmptyPollDelay` |
-| **Kafka, RabbitMQ, GooglePubSub, Redis, NATS** | — | — | no native mechanism; flow timers wait in process under the lease, and a bare delayed enqueue throws with guidance |
+The in-memory transport, Azure Service Bus, SQS (standard queues) and the database transports can deliver a
+job later: `EnqueueWorkerAsync(..., delay)`, and the wake-ups of sleeping flows. On Kafka, RabbitMQ, Google
+Pub/Sub, Redis, NATS and SQS FIFO queues timers wait in the process, and a delayed enqueue throws. How each
+does it, and how a long delay is cut into hops, is in
+[native delayed delivery by transport](timers-and-scheduling.md#native-delayed-delivery-by-transport).
 
 ## What `OnBackgroundFailure` receives
 
@@ -210,35 +231,116 @@ the already-settled message plus the handler exception:
 | NATS | `NatsBackgroundFailureContext` | subject, consumer, subscriber role, `NumDelivered`, correlation id, exception |
 | PostgreSQL | `PostgreSqlBackgroundFailureContext` | queue, subscriber role, attempt, correlation id, payload, headers, exception |
 | RabbitMQ | `RabbitMqBackgroundFailureContext` | queue, subscriber role, exchange, routing key, delivery tag, the message (`Body`, `Headers`, and `BasicProperties` with message id and correlation id), exception |
-| Redis | `RedisBackgroundFailureContext` | stream, consumer group, subscriber role, entry id (`MessageId`), correlation id, exception |
+| Redis | `RedisBackgroundFailureContext` | stream, consumer group, subscriber role, entry id (`MessageId`), correlation id, payload, exception |
 | SQS | `SqsBackgroundFailureContext` | queue, subscriber role, message id, receive count, correlation id, body, message attributes, exception |
 | SqlServer | `SqlServerBackgroundFailureContext` | queue, subscriber role, attempt, correlation id, payload, headers, exception |
 
 Azure Service Bus, SQS and Google Pub/Sub write no dead-letter copy of a settled message, so there
 this report holds the only one left: publish its body and properties to a queue of your own to keep the
-job. On the database transports it is the last one when the copy could not be written, for example
-because the database is away. The body is your application's own data and may be sensitive, so keep it out of logs.
+job. On Redis and the database transports it is the last one when the copy could not be written, for example
+because the server is away. The body is your application's own data and may be sensitive, so keep it out of logs.
 
 ## Notes per transport
 
 Only what needs more than a table cell. The shared hand-back, intake-gate and drain rules above
 are not repeated here except where a transport differs.
 
+### In-memory
+
+The queue lives in the process, and its jobs end with it. There is no redelivery by a broker and no
+dead-letter queue, so use it for work that may be lost.
+
+- **Workers and waiting flows.** `WorkerCount` jobs run at once, and a flow that only waits gives its worker
+  to the next job, up to `MaxWaitingJobs` (4,096), [as everywhere](#identical-everywhere). A loop that
+  starts flows without end comes to a full queue and waits there. A plain job that awaits a response itself,
+  and a failed job between two tries, keep their worker.
+- **A full queue holds up outside publishers only.** A publish from **inside** a running job, a flow that
+  starts a child or wakes its parent for example, never waits: the workers are the only ones to empty the
+  queue, so one that waited for room would wait for itself. Nor does a job that an `Until` predicate
+  enqueues while a worker depends on the predicate: the in-memory channel runs it on the publisher's flow,
+  one response of a wait at a time, and a running job may be publishing that response or the next one in
+  line. Any other predicate's job waits like an outside publisher's.
+- **The overflow** takes such publishes when the queue is full, `InJobOverflowCapacity` (4,096; `0` for
+  none) at most. The workers empty it, one round at a time, before they take new work off the queue, so a
+  chain of follow-ups cannot starve queued jobs. Past the limit the publish throws
+  `InvalidOperationException`: the job that made it is tried again, so make such publishes idempotent, or,
+  unless the predicate catches it, the wait whose predicate made it fails. The gauge
+  `asyncresponse.worker.inmemory_overflow_depth` and the counter
+  `asyncresponse.worker.inmemory_overflow_rejections` show both.
+- **Delayed jobs** (`EnqueueWorkerAsync(..., delay)` and the wake-ups of sleeping flows) are limited by
+  `DelayedJobCapacity` (4,096), which counts those that wait for their time and those that are due and wait
+  for room. At the limit a publish from outside waits, and its token can end that. One from inside a job, a
+  flow that comes to a timer for example, or from a predicate that a worker depends on, throws
+  `InvalidOperationException` instead, so the job is tried again. The gauge is
+  `asyncresponse.worker.inmemory_delayed_jobs`, the counter
+  `asyncresponse.worker.inmemory_delayed_rejections`.
+- **The workers take their first job once the application has started** (unless `TakeJobsBeforeHostStarted`
+  is on). What is published before that is queued, as much of it as fits. The start itself may be waiting
+  for a publisher that waits for room, so after five seconds of such a wait the workers begin early, and a
+  warning says so. For a hosted service registered *before* `AddAsyncResponse()` they cannot, because the
+  host has not come to them yet: its publish throws `InvalidOperationException` after 30 seconds and says
+  why. Publish from a `BackgroundService` or once the host has started, or raise the capacity. When the
+  start fails, the queued jobs never run, and a warning names the durable flows among them. A stop that is
+  only asked for during the start (`StopApplication()` in a run-once application) loses nothing: the host
+  starts its other services first, and its stop runs what was published.
+- **The execution context.** A job runs under the `ExecutionContext` of the code that enqueued it, so
+  `AsyncLocal` state (trace id, principal, logging scope) reaches it without a context propagator. A job
+  that another **job** enqueues runs under the context that one was started in: the state of the first
+  enqueuer reaches the whole chain, and the scopes and spans that the jobs open do not pile up. What a job
+  sets itself, a tenant it switches to for example, reaches the jobs it enqueues only through a
+  [context propagator](durable-flows.md#injecting-your-own-services-signalr-audit-metrics), as on every
+  other transport. A job enqueued with the flow suppressed (`ExecutionContext.SuppressFlow()`) has only what
+  the propagators captured.
+- **Never part of a transaction.** A job that is enqueued inside a `TransactionScope` runs outside it, and
+  also when the scope rolls back. Enqueue it after the scope when it must not.
+- **A failed job** is tried again after `RetryBaseDelay` (2.5 s, doubling up to `RetryMaxDelay`, 5 s; a
+  shorter maximum also shortens the default base), up to `MaxDeliveryAttempts` times (5). That spreads the
+  tries over 17.5 seconds, about as long as an outage of something it calls may last. It keeps its worker
+  meanwhile, so the jobs behind it wait for the end of the outage instead of running into it. Then it is
+  dropped, with an Error that has the flow id if it was a durable flow's wake-up: that run stays `Running`
+  until you call `ResumeAsync(flowId)`.
+- **A stop** goes on with the queue until the host's budget is used up (`HostOptions.ShutdownTimeout`).
+  Pauses between tries are 100 ms at most then, one that the stop interrupts ends at once, and the jobs
+  behind it run meanwhile. A job without a limit that fails now is dropped and logged, so that the others
+  get through. A flow that comes to a timer now is suspended, but its wake-up is lost like all delayed jobs,
+  so resume it after the restart. A job that the stop itself interrupts (`DurableFlowInterruptedException`)
+  has not failed: it is given up with a warning. Any other cancellation, such as a job's own `HttpClient`
+  timeout, is a failure like others and is tried again.
+- **What a stop leaves behind.** What has not started by the end of the budget is dropped, counts as
+  `dropped` on `asyncresponse.worker.jobs`, and one warning says how many jobs were queued, in the overflow,
+  and running or waiting. All hosted services share the budget, and flows that wait for their answer must
+  not use it up. So once half of it is over and only waiting flows are left, the workers end without them,
+  also with a warning; the services that stop after the workers (those registered before
+  `AddAsyncResponse()`) have the other half. The transport cannot read the host's budget. **A host with a
+  longer `HostOptions.ShutdownTimeout` has to set `HostShutdownTimeout` to the same value**, or its waiting
+  flows are given up after 15 seconds, half of the default. Each warning names the durable flows that are
+  left, the first 20 of them: call `ResumeAsync` for them after the restart.
+
 ### Azure Service Bus
 
-- **One message per receive in ack-after-handler mode (worker).** Service Bus locks — and, when a
-  lock lapses, counts — every message a receive hands over, so a batch would let a
-  process-killing handler spend its batch-mates' `DeliveryCount` and keep them locked while idle
-  peers wait. `MaxMessagesPerReceive` applies to early ACK and to the response subscriber, which
-  asks for no more responses than it has free places (`ResponseSubscriber.MaxConcurrency`), so
-  none of them waits behind a response to another wait. A response whose waiter is gone runs that
+- **A receive asks for no more than can start at once.** Service Bus locks — and, when a
+  lock lapses, counts — every message a receive hands over. So in ack-after-handler mode a subscriber
+  asks for as many as it has free places (`MaxConcurrency`: 1 for the worker, 16 for responses, unless
+  you set it), and never for more than `MaxMessagesPerReceive`. When durable flows that go on have taken
+  those places meanwhile, a job waits for its turn. A worker with more than one place abandons it after a
+  second instead, once, so that another replica can have it. A response whose waiter is gone runs that
   correlation's recovery callbacks, retries included. With `ResponseSubscriber.LockRenewalInterval =
   null` a slow callback can let the lock of its response lapse, and a peer runs it too (callbacks are
   at-least-once by contract; keep renewal on where they can be slow).
 - **Host stop.** From `ApplicationStopping` the worker subscriber stops receiving, and abandons what
   it has received but not started: a message that still waits for its turn and, under early ACK, the
-  rest of a batch (never completed first). A delivery the engine hands back is left locked, not
+  rest of a batch (never completed first). The receive that is under way ends by itself, so that what it
+  brings can be abandoned too: a stop that finds the queue idle takes up to `ReceiveWaitTime` (1 s), and at
+  most half of `ShutdownTimeout`. A delivery the engine hands back is left locked, not
   abandoned.
+- **A settlement that fails is repeated** while the namespace cannot be reached, for as long as the
+  message is locked, in both ack modes. After five seconds a Warning says so. Given up, a finished job runs
+  once more. Under early ACK the messages received along with it are not started then, because their locks
+  are over as well.
+- **Keep the queue's `DefaultMessageTimeToLive` long**, and turn on dead-lettering on message
+  expiration. A job or a wake-up that sits in the queue for longer is gone. A locked message stays past its
+  end, and is gone as soon as its lock lapses, so the engine replaces the message of a waiting flow in
+  time. A Warning names a worker queue whose messages live for less than an hour.
 - **A failed message waits `RedeliveryDelay` (5 s) for its next delivery.** Service Bus has no delayed
   abandon: an abandoned message is available again at once, so without the pause a dependency that is
   down for a second would take every message it touches through all its attempts. The subscriber keeps
@@ -249,13 +351,16 @@ are not repeated here except where a transport differs.
   stop abandons the waiting messages at once, and a process that dies while they wait costs them the
   same one attempt when their locks lapse. Once 250 messages wait, the subscriber logs a Warning and
   receives nothing until one of them is due.
-- **`PrefetchCount` limits how much may wait.** A message keeps its prefetch credit while it waits,
-  whether for its retry or because its durable flow waits in process. The AMQP library tells Service Bus
-  of free places only once two thirds of the window are settled: with more waiting, the subscriber would
-  receive nothing. So with a `PrefetchCount` above 0, waiting flows and failed messages share a third of
-  the window (rounded up, and none with a window of 1). Any other failed message is abandoned at once,
-  and any other flow that waits holds up the queue, with a warning that names `PrefetchCount`. Leave it
-  at 0 where durable flows run, or where every failed message is to wait.
+- **`PrefetchCount` limits how much may wait.** A message keeps its prefetch credit while it waits, whether
+  for its retry or because its durable flow waits in process. The AMQP library tells Service Bus of free
+  places only once two thirds of the window are settled: with more waiting, the subscriber would receive
+  nothing. So with a `PrefetchCount` above 0, waiting flows and failed messages share a third of the window
+  (rounded up, and none with a window of 1). Any other failed message is abandoned at once. With more flows
+  than that waiting, nothing more is received until one of them goes on, and a Warning that names
+  `PrefetchCount` says so. Messages in the window are locked and never renewed: keep
+  `PrefetchCount × handler latency` well under the queue's `LockDuration`, and under early ACK the time in
+  which a full background queue holds up the receive loop. So leave it at 0, the default, where durable
+  flows run, or where every failed message is to wait. Startup warns when it is positive.
 - **Lock renewal.** `LockRenewalInterval` (10 s) renews the peek-lock of every message from its receive
   until it is settled: while its handler runs, and while its durable flow waits in process. So slow
   handlers do not hit `MessageLockLostException` redeliveries of already-processed messages
@@ -276,10 +381,10 @@ are not repeated here except where a transport differs.
   settle it. When a receive fails while messages are still being worked on, the subscriber goes on with
   the same receiver, whose links the SDK opens again by itself; otherwise it creates a new one. A stop
   closes the receiver after the last message has been settled.
-- **Shutdown budget.** A stop waits for its running handlers as long as the host lets it. From the
-  return of the last one it settles and joins the renewals (one
-  `ShutdownTimeout`), then abandons the messages waiting for their retry and closes the receiver
-  (another one), so in ack-after-handler mode `HostShutdownTimeout` must fit `2 × ShutdownTimeout`
+- **Shutdown budget.** A stop waits for its running handlers as long as the host lets it. The receive
+  under way and, from the return of the last handler, settling and joining the renewals take one
+  `ShutdownTimeout`; then the subscriber abandons the messages waiting for their retry and closes the
+  receiver (another one), so in ack-after-handler mode `HostShutdownTimeout` must fit `2 × ShutdownTimeout`
   with renewal on and `1 ×` with `LockRenewalInterval = null`, where all of these share one; in early
   ACK it must fit `BackgroundDrainTimeout + ShutdownTimeout` (a Complete still in flight, the hand-back
   of unstarted messages and the close share that one term). A call the namespace does not answer in
@@ -303,11 +408,6 @@ are not repeated here except where a transport differs.
   `LockDuration` maximum to the durable-flow engine — only an upper bound, since the transport
   never reads the entity's real `LockDuration` (60 s by default) — and the worker subscriber warns
   at startup.
-- `PrefetchCount` (default 0) buffers locked messages the renewal heartbeat never reaches. In
-  ack-after-handler mode keep `PrefetchCount × handler latency` well under `LockDuration`, or
-  leave it at 0; in early ACK the buffer ages the same way while the background queue is
-  saturated, so keep it at 0 or well under what the workers drain within one `LockDuration`.
-  Startup warns when it is positive in either mode.
 - In early ACK the receive loop waits for background-queue capacity before receiving, so
   queue-full abandons cannot burn `DeliveryCount` in steady state.
 - Every abandon burns broker `DeliveryCount`, which also counts toward the *entity's*
@@ -335,8 +435,32 @@ are not repeated here except where a transport differs.
 - The transport intentionally has no `MaxDeliveryAttempts` and no library-managed dead-letter:
   attempts and dead-lettering are the subscription's `RetryPolicy` and `DeadLetterPolicy`,
   configured in GCP (startup always logs a reminder: the transport never reads the subscription, so
-  the Warning appears even when both policies are configured). A failed handler
-  NACKs and Pub/Sub redelivers per those policies.
+  the Warning appears even when both policies are configured).
+- **A failed message waits `RedeliveryDelay` (5 s) before it is NACKed**, with its deadline extended
+  meanwhile. Pub/Sub redelivers it then after the backoff of the `RetryPolicy`, and at once without one: an
+  outage of its handler's dependency may last about 20 s there before a `DeadLetterPolicy` with five
+  attempts takes the message away. So set a `RetryPolicy` as well, with a minimum backoff of 10 s. `0` NACKs
+  at once. A stop does not wait for the delay. The message keeps its place meanwhile: with a small
+  `MaxOutstandingMessages`, such as `1` for one job at a time, a job that always fails holds up the others,
+  so set `0` there and leave the pause to the `RetryPolicy`.
+- **An ACK that does not get through is repeated** for half a minute, and the extension of a deadline for
+  12 seconds. (The SDK's own five tries are over within a second, and then it drops the call without a
+  word.) A Warning says so after five seconds, or at once when Pub/Sub refuses the call. An ACK given up
+  runs its finished job once more; an extension given up starts a running one a second time.
+- **`MaxOutstandingMessages` and `MaxOutstandingBytes` count what waits.** A durable flow keeps its place
+  for the whole wait, and a second one from `MaxTotalAckExtension` on (see below). When one of the two is
+  used up nothing more is received. When flows wait among them, a Warning says so after a minute, with their
+  number, and again every hour. Raise the option, or add replicas.
+- **Keep the subscription's retention at a day or more** (7 days by default). Pub/Sub drops a message at its
+  end, also one that is held. The transport cannot read how long it is, so the engine replaces the message of
+  a waiting flow before it is a day old.
+- **Responses with the same correlation id** keep their order within a replica: each waits for the one before
+  it, with its deadline extended, and holds one of `MaxOutstandingMessages`. On a subscription with message
+  ordering, a message's own ordering key counts instead. A response that Pub/Sub delivers again while this
+  process still works on it is not handled twice: it gets the reply of its first delivery.
+- **An application may use one role only.** With just one of `WorkerSubscriptionId` and
+  `ResponseSubscriptionId` set, the other subscriber does not start, and a Warning says so. Without either
+  the host does not start.
 - **Crashes, waiting flows and a `DeadLetterPolicy`.** Pub/Sub counts deliveries only on a subscription
   with this policy, and there every one that ends without an ACK. So a process that dies costs each message
   it held one attempt, those of the durable flows that were waiting in it included. Nobody can set the count
@@ -363,8 +487,9 @@ are not repeated here except where a transport differs.
   retries, and the handlers running meanwhile keep their leases and their ACKs.
 - **A subscription that receives nothing says so.** The SDK repeats a failed pull without a word, for
   the better part of an hour before it gives up, and longer where every attempt takes its time. When
-  none of a subscriber's pulls has worked for a minute, the transport logs one Warning with the last
-  error (`no streaming pull has worked on …`), and one line when a pull works again. A pull works when
+  none of a subscriber's pulls has worked for a minute, the transport logs a Warning with the last
+  error (`no streaming pull has worked on …`), after three minutes an Error, and one line when a pull works
+  again. A pull works when
   the service answers it, be it with an empty keep-alive, or, from a service that sends none (the
   emulator), when it stays open for ten seconds.
 - **A publish ends within `PublishTimeout`** (30 s), for building the client, for a place and for the
@@ -417,18 +542,28 @@ are not repeated here except where a transport differs.
   the `RetryPolicy` delay) when the client stop hands it back — at most one refill per slot freed,
   per replica stop. Size `MaxOutstandingMessages` (default 1,000) and the policy's
   `maxDeliveryAttempts` for rolling deploys accordingly.
-- Reply targets name the correlation attribute (`correlationIdAttribute`) a remote producer must
-  set. A correlation id over the 1,024-byte attribute-value limit is published without the
-  attribute (the worker path reads the id from the body).
+- Reply targets name the correlation attribute (`correlationIdAttribute`) a remote producer must set. A
+  correlation id over the 1,024-byte attribute-value limit is published without the attribute (the worker
+  path reads the id from the body). Startup checks the attribute's name: at most 256 UTF-8 bytes, and not
+  beginning with `goog`.
 
 ### Kafka
 
 - **Redelivery is in-process.** Kafka offsets cannot NACK a single message, so a failing handler is
-  retried with backoff (`HandlerRetryBaseDelay` 2.5 s, doubling up to `HandlerRetryMaxDelay` 5 s) up to
+  retried with backoff (`HandlerRetryBaseDelay` 2.5 s, doubling up to `HandlerRetryMaxDelay` 5 s, each pause cut by a
+  random part of up to a half; a shorter maximum also shortens the default base) up to
   `MaxDeliveryAttempts`, and its partition waits while it retries. Attempts are counted per process
   delivery: a consumer restart before the offset commit resets the count. The message that
   exhausts its attempts is produced to the dead-letter topic with failure-detail headers and its
   offset stored, so the partition keeps moving.
+- **A job that ends its process.** Kafka counts no deliveries, so code that kills the process (a stack
+  overflow, memory that runs out, `Environment.FailFast`) meets the same message at every start. For a durable
+  flow the ledger counts instead: a wake-up whose run has been started `MaxDeliveryAttempts` times (twice at
+  least, because a deploy may have ended the first process) without getting any further is dead-lettered
+  without another run, and the partition goes on. The count starts afresh
+  then, so a replay of the dead letter, or `ResumeAsync`, gets all its attempts. A flow that has come to a wait
+  is not given up for what went wrong before, nor for the processes that end while it only waits. A plain job has no such count: it holds its partition until somebody
+  [moves the group past it](troubleshooting.md#kafka-a-job-ends-its-process-at-every-start).
 - **What an outage of a handler's dependency costs, and what a poison message costs.** At the defaults the
   five attempts are spread over 9 to 18 s, so a message survives an outage of about 10 s. Each further
   attempt adds 2.5 to 5 s: with `MaxDeliveryAttempts = 15` a message outlasts a failover of half a minute.
@@ -438,16 +573,16 @@ are not repeated here except where a transport differs.
 - **Two failures do not count as attempts.** One is a durable flow's wake-up that finds the flow still
   running on another replica, on this same message. A rebalance during a long flow causes that. The
   message is the last copy of the wake-up, so it stays, its partition waiting with it, and is tried again
-  every minute until the flow has ended or the other replica's lease has lapsed. The other one is a refused
-  response.
+  every minute until the flow has ended or the other replica's lease has lapsed. The other ones are a
+  refused response and one that this build cannot read.
 - **A response the channel refuses.** A channel that is out of reach refuses every response. For a while
   after the outage it cannot tell a waiter that is gone from one that is still on its way back, and refuses
   a response that nobody takes (`RecoveryStateUnconfirmedException`). The response subscriber does not count a
   failed attempt for up to four minutes of the outage, and for up to four minutes more once the channel is
-  back. It tries the response again where it is for about ten seconds, and after that from the end of its
-  partition, so that the responses behind it do not wait: it writes the same record once more, to the same
-  partition, with one more header (`asyncResponsePutBack`), and commits this one. That can happen several
-  times, every ten seconds at most.
+  back. It tries the response again where it is for about ten seconds (or once, if a single try takes longer), and
+  after that from the end of its partition, so that the responses behind it do not wait: it writes the same
+  record once more, to the same partition, with one more header (`asyncResponsePutBack`), and commits this
+  one. That can happen several times, every ten seconds at most.
   Under early ACK it frees the background worker. What follows from it:
   - the response comes after later ones then, also after later ones of its own correlation id;
   - it can be in the topic twice, if its offset is not committed after the copy was written, or if its
@@ -463,6 +598,11 @@ are not repeated here except where a transport differs.
   taken, or nothing has been refused for four minutes. However often that happens, the attempts of one
   response count after eight minutes in all. The first refused response is logged at Warning, and
   one a minute after that.
+- **A response that this build cannot read** although somebody waits for it
+  ([when that is](recovery.md#when-this-process-cannot-read-the-response)) goes to the end of its partition at once, in
+  the same way. A copy that comes up again within five seconds stays at the head for the rest of them. Each response has four
+  minutes of its own. Then it is dead-lettered without further attempts. Without the right to write to the topic its
+  attempts count from the beginning.
 - **How much runs at once.** The messages of one partition are handled one after another, so a
   consumer group handles at most `TopicNumPartitions` (default 8) at once. In ack-after-handler mode
   a single replica often handles fewer. It has one poll thread, which waits up to
@@ -488,7 +628,25 @@ are not repeated here except where a transport differs.
   that waits for an answer, and every timer, stops one partition for as long as it waits: allow for that in
   `TopicNumPartitions`. For timers set `DurableFlowOptions.MaxInProcessParkDuration` (a minute, say). The flow
   then ends its delivery after that time and goes on waiting under a new one from the end of a partition, so
-  the jobs behind it get their turn. Awaited steps cannot do that.
+  the jobs behind it get their turn. An awaited step holds its partition for longer: it goes on under a new
+  message only in time before Kafka deletes its present one (see the next point). A worker subscriber says all
+  this in a Warning when an application with durable flows starts. While it runs, it asks the brokers once a
+  minute what waits behind such flows, and warns once an hour at most when messages have waited for longer than
+  that.
+- **A topic deletes its messages at some age, handled or not.** Kafka goes by the topic's `retention.ms` (7
+  days by default) and `retention.bytes` (off by default) alone. In a partition that has stood still for
+  that long, the jobs that wait and the wake-up of the flow in front of them are gone. So the age is a
+  ceiling on one wait: `WorkerTopicRetention` (default 7 days) mirrors the topic's `retention.ms`, and a
+  flow that waits for longer goes on under a fresh message at about half of it. A worker topic that the
+  package creates gets the option's value. For one of yours the worker subscriber reads the two settings
+  after its start, which takes the right to describe the topic's configuration, and warns when the topic
+  keeps less: set the option to the topic's value then, in every host that runs flows. `null` stands for a
+  topic that keeps everything. Under early ACK the option only sets the retention of a topic that the
+  package creates. If messages are gone all the same, the subscriber goes on with the oldest one that is
+  left, and an Error names the topic, the partition and the offsets that were lost
+  ([troubleshooting](troubleshooting.md#kafka-kafka-has-deleted-messages-of-)). The brokers also forget the
+  committed offsets of a group that has had no member for `offsets.retention.minutes` (7 days by default).
+  It then begins at the oldest message again, and every plain job that the topic still holds runs once more.
 - **Responses of different partitions are handled side by side.** A response is settled once its waiter has
   confirmed it, and a waiter in another process can take a poll interval of the channel for that, or seconds
   when it is busy. So the response subscriber does not wait for a handler, whatever `DetachHandlerAfter`
@@ -541,14 +699,14 @@ are not repeated here except where a transport differs.
   its message runs once more afterwards (at-least-once, never concurrently). Only during a host stop
   is its offset kept until that message has decided.
 - **Early-ACK backpressure.** A background queue that stays full pauses consumption on all assigned
-  partitions rather than dropping messages. A pause is expensive: the client throws away what it has
-  fetched for them (up to its whole prefetch buffer, 64 MB by default) and can take a second to fetch
-  again. So a full queue first gets up to `DetachHandlerAfter` (default 1 s) to free a slot, which
-  with short jobs it does, and a pause once taken lasts until half of the queue is free (checked every
-  `BackpressurePollDelay`, 50 ms). A message that arrives at a full queue all the same, from a
-  partition gained in a rebalance, waits for a free slot and is committed only then. The pause holds
-  across a rebalance (librdkafka keeps it on a partition revoked and handed back) and is lifted on a
-  partition that is unassigned at that moment as soon as it is assigned again.
+  partitions rather than dropping messages. A pause is expensive: the client throws away what it has fetched
+  for them (up to its whole prefetch buffer, 64 MB by default) and can take a second to fetch again. So a
+  full queue first gets up to `DetachHandlerAfter` (default 1 s, but no more than half of `MaxPollInterval`
+  less `PollTimeout`) to free a slot, which with short jobs it does, and a pause once taken lasts until half
+  of the queue is free (checked every `BackpressurePollDelay`, 50 ms). A message that arrives at a full
+  queue all the same, from a partition gained in a rebalance, waits for a free slot and is committed only
+  then. The pause holds across a rebalance (librdkafka keeps it on a partition revoked and handed back) and
+  is lifted on a partition that is unassigned at that moment as soon as it is assigned again.
 - **Host stop.** A Kafka partition has exactly one owner, so no live replica can run its jobs while a
   stopping host holds it. From `ApplicationStopping` the ack-after-handler worker therefore leaves
   its consumer group as soon as it has no handler left to settle, without waiting for its own stop;
@@ -586,10 +744,17 @@ are not repeated here except where a transport differs.
   - a burial runs off the poll thread, so a revoke during it can leave a second dead-letter copy.
 - **The early-ACK queue outlives the consumer.** One dispatcher serves every consumer the
   supervisor builds; a poll-loop fault rebuilds the consumer while the queued, already-committed
-  work keeps running. At stop, the reserved quarter dead-letters still-queued messages first, then
-  reports each buried one through `OnBackgroundFailure`, waiting for each callback only while the
-  reserve lasts. Reports it could not make because a callback held its thread are counted in one
-  Warning.
+  work keeps running.
+- **What an early-ACK stop leaves behind has a dead letter, a report and a line in the log.** Kafka does not deliver
+  a committed message again. In the quarter of `BackgroundDrainTimeout` that is reserved for it, the stop hands the
+  dead-letter copies of all that is still queued to the producer at once and waits for them together: for half of
+  that time while the brokers have not confirmed a single one, for three quarters once they have. Then it reports
+  each message through `OnBackgroundFailure`, whatever became of its copy, and waits for each callback only while
+  the reserve lasts. Reports it could not make because a callback held its thread are counted in one Warning. A job
+  that fails during the drain waits a quarter of a second at most for its copy, so that the jobs behind it get their
+  turn. At the end one line names what was not handled by partition and offsets (at Error when a dead letter is not
+  confirmed), and another one, at Error, the jobs that still run: they get no dead letter, and are lost if the
+  process exits first. The source topic still has all of these messages at those offsets.
 - **Malformed messages stay in partition order.** A message without a payload is produced to the
   dead-letter topic and its offset stored, ignoring the stopping token like every other settlement.
   Consumed behind a detached handler of the same partition, it is held like a valid delivery and
@@ -603,21 +768,43 @@ are not repeated here except where a transport differs.
 - **A response that cannot be routed is dropped, not dead-lettered.** When its correlation id is
   missing or unusable, no retry can help it: it is acknowledged, logged at Error and counted on
   `asyncresponse.ingress.unroutable_responses`, as on every transport.
-- **Dead-letter copies replace, never stack, burial headers, and fit the producer's size limit.**
-  A record replayed from a dead-letter topic (one carrying both `sourceTopic` and `sourceOffset`)
-  has its earlier `sourceTopic`/`reason`/`exception*` set replaced; any other record keeps all of
-  its own headers. `exceptionMessage` (then `exceptionType`) is shortened so the copy stays under
-  the producer's `message.max.bytes` (from `ConfigureProducer`, default 1,000,000). The other burial
-  headers cannot be shortened, so while `DeadLetterEnabled` the worker transport refuses at publish
-  a job whose record plus their widest size would exceed the limit (an `InvalidOperationException`
-  naming the sizes; nothing is published). A durable-flow start refused this way surfaces as
-  `DurableFlowNotDispatchedException`; do not retry it — raise the producer's `message.max.bytes`
-  (or shrink the input). A record that still leaves no room (a foreign one, or one published under
-  a larger limit) fails its burial with an error naming the size and `ConfigureProducer`.
+- **Dead-letter copies replace, never stack, burial headers, and fit the producer's size limit.** A record
+  replayed from a dead-letter topic (one carrying both `sourceTopic` and `sourceOffset`) has its earlier
+  `sourceTopic`/`reason`/`exception*` set replaced; any other record keeps all of its own headers.
+  `exceptionMessage` (then `exceptionType`) is shortened so the copy stays under the producer's
+  `message.max.bytes` (from `ConfigureProducer`; the package sets 1,048,588, as much as a broker takes by
+  default). The other burial headers cannot be shortened, so while `DeadLetterEnabled` the worker transport
+  refuses at publish a job whose record plus their widest size would exceed the limit (an
+  `InvalidOperationException` naming the sizes; nothing is published). A durable-flow start refused this way
+  surfaces as `DurableFlowNotDispatchedException`; do not retry it — raise the producer's
+  `message.max.bytes` and the topics' `max.message.bytes` (or shrink the input). A worker job that still
+  leaves no room, because a process with a larger limit published it, fails its burial with an error naming
+  the size and `ConfigureProducer`.
+- **A response, or a malformed message, that is too large to be copied does not hold its partition.** Anybody who
+  may write to a topic can write such a record. When its copy exceeds the producer's limit, or the dead-letter
+  topic refuses it for its size, the dead letter is written without a payload (and without the message's own
+  headers, if those are what is so large). Its header `omittedPayloadBytes` says how large the payload was, and
+  `sourceTopic`, `sourcePartition` and `sourceOffset` where the message itself still is, for as long as that topic
+  keeps it. A Warning says so too.
+- **`MaxPollInterval` has to leave room.** Startup requires that `DetachHandlerAfter + PollTimeout` fits
+  into half of the interval that counts in the end: this option, or a `MaxPollIntervalMs` from
+  `ConfigureConsumer`, which runs last. Under the classic group protocol the interval must also be at least
+  the consumer's `session.timeout.ms` (45 s by default): for a shorter one lower `SessionTimeoutMs` in
+  `ConfigureConsumer`.
+- **Settings of the client that are refused.** `ConfigureProducer`, `ConfigureConsumer` and
+  `ConfigureAdminClient` run last and may change nearly everything. Startup refuses what would lose or
+  repeat messages without any error: on the consumer `EnableAutoCommit = false`, `AutoCommitIntervalMs = 0`,
+  `EnableAutoOffsetStore = true`, any `AutoOffsetReset` but `Earliest`, a `GroupId` other than the
+  configured group, and `ConsumeResultFields` without `topic` and `headers`; on the producer
+  `EnableDeliveryReports = false`, `EnableBackgroundPoll = false` and `Acks = None`. What the client library
+  itself refuses (`Acks = Leader` beside idempotence, credentials without a name, a certificate file that is
+  not there) fails the start as well: each client is built once then, which contacts no broker. A
+  `ConfigureProducer` or `ConfigureAdminClient` that throws does not fail the start; it is called again when
+  the client is needed.
 - **Dead-letter produces are time-bounded.** Every dead-letter produce's retry ladder is bounded to
   a quarter of the effective `max.poll.interval.ms` (`MaxPollInterval`, default 5 min, or the
-  value `ConfigureConsumer` sets), so an undeliverable dead-letter topic (missing, a
-  leaderless partition, an over-sized payload) cannot evict the consumer mid-burial.
+  value `ConfigureConsumer` sets), so an undeliverable dead-letter topic (missing, or a
+  leaderless partition) cannot evict the consumer mid-burial.
 - **Who creates the topics.** With `CreateTopics` on (the default) each subscriber creates its topic
   and dead-letter topic before it consumes, and the first job that a process publishes has the worker
   topic created as well, in case that comes first. That runs in the background: no publish waits for
@@ -628,17 +815,16 @@ are not repeated here except where a transport differs.
   while the app runs), it is created again and the job sent once more, as for a dead-letter topic; if that
   fails, the publish fails with the topic's name and the reason. With `CreateTopics = false` the topics are
   up to your cluster, and a publish looks for a missing one for 20 s.
-- **A burial that keeps failing stalls its partition, and only that one** (ack-after-handler
-  mode). Kafka commits a partition *position*, so carrying on without the dead-letter copy would
-  commit past the message. Instead the partition stays paused at it, its offset unstored and later
-  messages held, while the produce is tried again on the subscriber's backoff
-  (`SubscriberRetryBaseDelay` → `SubscriberRetryMaxDelay`). The handler is **not** run again, the
-  other partitions keep flowing, and every failed attempt is an Error naming the remedy, until the
-  dead-letter topic is fixed or `message.max.bytes` is raised. A stop ends the wait, and so does
-  another member getting the partition; the message redelivers. Early ACK differs: a failed job's
-  offset is already committed, so its burial failure is logged and surfaced through
-  `OnBackgroundFailure`, while a *malformed* message that cannot be buried restarts the subscriber on
-  that backoff until it can (the queued jobs keep running).
+- **A burial that keeps failing stalls its partition, and only that one** (ack-after-handler mode). Kafka
+  commits a partition *position*, so carrying on without the dead-letter copy would commit past the message.
+  Instead the partition stays paused at it, its offset unstored and later messages held, while the produce
+  is tried again on the subscriber's backoff (`SubscriberRetryBaseDelay` → `SubscriberRetryMaxDelay`). The
+  handler is **not** run again, the other partitions keep flowing, and every failed attempt is an Error
+  naming the remedy, until the dead-letter topic is fixed or `message.max.bytes` is raised. (Dead letters
+  stay as long as that topic's own retention says.) A stop ends the wait, and so does another member getting
+  the partition; the message redelivers. Early ACK differs: a failed job's offset is already committed, so
+  its burial failure is logged and surfaced through `OnBackgroundFailure`, while a *malformed* message that
+  cannot be buried restarts the subscriber on that backoff until it can (the queued jobs keep running).
 - **A poll-loop failure tears down within `FaultDrainTimeout`** (default 5 s; `0` abandons at
   once). The loop fails on an error the client reports from a poll (a missing topic, an authorization
   failure, committed offsets it could not fetch, an exceeded `max.poll.interval.ms`), not on a dropped
@@ -664,6 +850,9 @@ are not repeated here except where a transport differs.
   the wait itself has, and a flow start takes up to two minutes, because it tries four times. The job may
   have been accepted all the same (a leader that dies can have passed it on without answering), so a caller
   that enqueues it again may run it twice. Set `MessageTimeoutMs` in `ConfigureProducer` for another limit.
+  A single request that a broker has taken and does not answer is given up after 10 seconds
+  (`SocketTimeoutMs`; the client's own default is a minute) and sent again, so that a broker that hangs does not
+  cost a publish all of its time.
 - **Publish retries are for transient errors only.** `Local_MsgTimedOut` (raised only after
   librdkafka already retried for `message.timeout.ms`), message/record-size and topic/cluster
   authorization errors fail the publish at once instead of burning `PublishMaxAttempts`.
@@ -687,10 +876,18 @@ are not repeated here except where a transport differs.
   finished a single message there, and the tool writes the end of the log for such a partition: the jobs in
   it would be skipped, and nobody would be told. Without a line in the file the new group reads the partition
   from its beginning.
+  Name the old response group in `FormerResponseConsumerGroups` as well. A refused response that the old group
+  has put back to the end of its partition is meant for that group alone, and the new one skips it otherwise: it
+  logs that, one such copy an hour at Warning, and nobody handles the response. The option can go once the topic
+  no longer holds messages from before the change.
 - **A consumer that cannot reach its brokers says so.** The client goes on trying by itself, and a poll only
   returns nothing, whether a broker is down, a listener is wrong or the credentials are refused. The
-  subscriber logs `Kafka consumer … reported …` at Warning for it, once a minute per kind of error
-  ([troubleshooting](troubleshooting.md#kafka-the-subscriber-has-started-and-receives-nothing)).
+  subscriber logs `Kafka consumer … reported …` for it, once a minute per kind of error
+  ([troubleshooting](troubleshooting.md#kafka-the-subscriber-has-started-and-receives-nothing)): at Warning, and
+  at Error once it has had no broker for three minutes. The producer logs its errors at Warning in the same way.
+- **What the client library logs goes to the application's log**, at the library's own level and once a minute per
+  kind, instead of to stderr: a commit that failed, a session that was lost, an offset that was not there any
+  more. A connection that ended is a Debug line, because the error above says it as well.
 
 ### RabbitMQ
 
@@ -699,27 +896,46 @@ are not repeated here except where a transport differs.
   message to every queue bound with its routing key, so both run every job and both handle every
   response. A subscriber whose queue is renamed while its exchange and routing key are still the
   defaults warns once at startup. A virtual host per deployment works as well.
+- **TLS needs an `amqps://` connection string.** `HostName` and `Port` always connect without it. The
+  broker's certificate has to carry the host name in the string: one that was issued for another name, or
+  does not list the alias or the IP address used here, is refused. With or without TLS a connection attempt
+  fails when the broker does not answer a step of the handshake within 10 s.
 - **A failed message waits `RedeliveryDelay` (5 s) for its next delivery**, on both subscribers. RabbitMQ
-  has no delayed return: a message given back is delivered again at once, so without the pause a
-  dependency that is away for a second would take every message it touches through all its attempts. The
-  subscriber keeps the failed message unacknowledged, goes on with the others, and returns it when the
-  delay is over; a stop returns it at once, and `0` always does. So a job survives an outage of its
-  dependency of about 20 s with a cap of 5 on a quorum queue, of 5 s with any cap on a classic queue
-  (which counts to two), and of any length without a cap. Each message that waits holds one of
+  has no delayed return: a message given back goes to the front of its queue and is delivered again at once,
+  so without the pause a dependency that is away for a second would take every message it touches through all
+  its attempts. The subscriber keeps the failed message unacknowledged, goes on with the others, and returns
+  it when the delay is over; a stop returns it at once, and `0` always does. One that fails while its
+  connection is lost waits for the rest of the delay when the same process gets it again. So a job survives an
+  outage of its dependency of about 20 s with a cap of 5 on a quorum queue, of 5 s with any cap on a classic
+  queue (which counts to two), and of any length without a cap. Each message that waits holds one of
   `PrefetchCount`: while that many wait, the subscriber receives nothing new. The last attempt is settled
   without a pause, and logged with the message's ids and what becomes of it.
+- **On RabbitMQ 3.13 and earlier declare quorum queues with an `x-delivery-limit`.** Without one, which is
+  the default there, a quorum queue puts a returned message behind its whole backlog: with an hour of jobs
+  waiting, each further attempt comes an hour later, and so does the dead letter. With a limit of 20, the
+  default from RabbitMQ 4.0 on, it goes to the front, and the queue's log stays short.
 - **Two failures are no attempts.** A durable flow's wake-up that finds the flow still running on this very
   job (`DurableFlowLeaseContendedException.IsHeldByOwnJob`) is kept for as long as the flow runs: it is the
   last wake-up the flow has, should its process die. It is tried again every five minutes, or as soon as the
-  run ends when that is in the same process. A response that the channel refuses for now, because it is out of
-  reach or cannot say yet who is waiting (`RecoveryStateUnconfirmedException`, for a while after an outage), is
-  kept and tried again every `RedeliveryDelay`: for up to four minutes while the channel is away, and for up to
-  four more once it is back and cannot say yet, however long it was away. After that its attempts count. Under
-  early ACK the background worker does the same with a response.
+  run ends when that is in the same process. A response that the channel refuses for now, because it is out
+  of reach or cannot say yet who is waiting (`RecoveryStateUnconfirmedException`, for a while after an
+  outage), is kept and tried again every `RedeliveryDelay` (at least 1 s then): for up to four minutes while
+  the channel is away, and for up to four more once it is back and cannot say yet, however long it was away.
+  After that its attempts count. Under early ACK the background worker does the same with a response.
+- **A response that this build cannot read** although somebody waits for it
+  ([when that is](recovery.md#when-this-process-cannot-read-the-response)) would come back to the front of a classic
+  queue, and as many of them as `PrefetchCount` would keep every other response from being received. So a copy of it
+  goes to the end of the queue (through the default exchange, with the header `AR-Put-Back`), and the delivery is
+  acknowledged. A copy that comes up again within `RedeliveryDelay` is kept for the rest of it. After four minutes the
+  response is rejected without requeue. With `MaxDeliveryAttempts = 0` and no `DeadLetterExchange` the broker would drop it
+  then, so it goes round until a replica can read it or nobody waits for it any more. A cap of 1 allows no copy: there it
+  is rejected at once. Where the copy cannot be written, a Warning says why, and the response goes back like any failed
+  message. Under early ACK the same happens to a response that is acknowledged already.
 - **Attempt counting depends on the queue type.** A **quorum queue** counts every delivery, so a
   handler that fails gets exactly `MaxDeliveryAttempts` attempts there. The count includes deliveries
   that a deploy, a crash or a lost connection sent back before their turn came: with a low cap a job
-  that fails right after a deploy has no retry left, so set the cap to 5 or more. A **classic queue**
+  that fails right after a deploy has no retry left, so set the cap to 5 or more. (A durable flow that only
+  waits loses nothing by that, see below.) A **classic queue**
   only marks a message as `redelivered` and cannot tell its second delivery from its tenth. There a
   failing handler is rejected at its second delivery whatever a higher cap says (with a
   [startup warning](troubleshooting.md#rabbitmq-startup-warns-about-maxdeliveryattempts-or-a-poison-message-loops-forever)),
@@ -735,10 +951,14 @@ are not repeated here except where a transport differs.
 - **A TTL-retry dead-letter cycle counts failures on both queue types**: every hop adds to the
   `x-death` header. Only rejections out of the queue itself count, so a delay queue in front of it costs
   no attempt. Once a message has been through the cycle, every retry below the cap is rejected without
-  requeue so that the cycle does the counting. On a quorum queue set `ParkQueue` with such a cycle: it is
-  how the transport knows that there is one, and a failing job then enters it at its second delivery,
-  as on a classic queue. Without `ParkQueue` a quorum queue first gives a failing job all its attempts
+  requeue so that the cycle does the counting. On a quorum queue set `ParkQueue` with such a cycle, and only
+  then: it is how the transport knows that there is one, and a failing job then enters it at its second
+  delivery, as on a classic queue. Without `ParkQueue` a quorum queue first gives a failing job all its attempts
   as requeues, `RedeliveryDelay` apart, and the cycle then adds up to `MaxDeliveryAttempts − 1` more.
+- **What a queue ends by its own `delivery-limit` does not come back through such a cycle.** The broker takes a
+  message that reaches a queue for the second time without having been rejected on the way for an endless loop, and
+  drops it. Only its own log says so, and only once (`dead letter cycle without reason 'rejected'`). So with a cycle set
+  `MaxDeliveryAttempts`, which rejects, and leave the queue's limit at 20 or above.
 - **A job that kills its process throws nothing.** The broker only sees the connection close and
   requeues what was unsettled. With the default `MaxDeliveryAttempts` of 0 nothing in this package ends
   that: the job is started again and again, and takes one replica after the other down, until the broker's
@@ -749,19 +969,19 @@ are not repeated here except where a transport differs.
   such proof, because it goes up for every job handed out, started or not, and a healthy job that waits
   behind long ones can come back as often as there are places in the prefetch window. It counts from two
   returns more than `PrefetchCount` on (18 by default, at least 10 and at most 20), or from the cap if
-  that is higher. So with a cap a quorum queue ends a crash loop after 18 starts, that of a durable flow which
-  waits before it kills the process after up to three times as many
+  that is higher. So with a cap a quorum queue ends a crash loop after 18 starts, that of a durable flow
+  after up to about 60
   (RabbitMQ 3.13 begins to count again after a hop through the dead-letter exchange, so there up to as many
   more), and a job that a few deploys have sent back still runs. The jobs prefetched behind one that is
   given up came back together with it; they get their run when the same consumer has received them, while
-  on another replica one of them can be given up in its place after as many returns. Configure a
-  `DeadLetterExchange`, so that nothing that is given up is lost.
-- **At the cap with `x-death` present the message is parked, terminally.** It is copied to
-  `ParkQueue` — or, without one, `DeadLetterQueue` — through the default exchange (bypassing the
-  cycling `DeadLetterExchange`) and ACKed; with neither configured it is ACKed and **dropped** with
-  an error log. `ParkQueue` is declared unbound, so unlike `DeadLetterQueue` it never collects the
-  hops of messages still riding the cycle. A parked copy carries the original headers, those that count
-  its attempts included — [strip them when replaying](troubleshooting.md#rabbitmq-startup-warns-about-maxdeliveryattempts-or-a-poison-message-loops-forever).
+  on another replica one of them can be given up in its place after as many returns.
+- **At the cap a message that has been dead-lettered before is parked, terminally** (`x-death` says so, or
+  `AR-Earlier-Deaths` on a copy that the package has made). It is copied to `ParkQueue` — or, without one,
+  `DeadLetterQueue` — through the default exchange (bypassing the cycling `DeadLetterExchange`) and ACKed;
+  with neither configured it is ACKed and **dropped** with an error log. `ParkQueue` is declared unbound,
+  so unlike `DeadLetterQueue` it never collects the hops of messages still riding the cycle. A parked copy
+  carries the original headers, those that count its attempts included — [strip them when
+  replaying](troubleshooting.md#rabbitmq-startup-warns-about-maxdeliveryattempts-or-a-poison-message-loops-forever).
 - **Parks and dead-letter copies go out on a connection of their own**, opened with the first one, and
   the broker confirms each before the delivery it replaces is ACKed. A copy the broker cannot route (a
   missing queue, a full `reject-publish` queue), refuses or never answers fails loudly and costs the
@@ -770,9 +990,10 @@ are not repeated here except where a transport differs.
   after the `SubscriberRetryBaseDelay`/`SubscriberRetryMaxDelay` backoff and retried on redelivery,
   without running the handler again. The dead-letter copy of an early-ACKed job is the only one left
   of it, so while the broker is away it is tried again for up to `PublishTimeout`.
-- **Permissions.** A park is published through the default exchange, so the broker user needs the
-  `write` permission on `amq.default`, RabbitMQ's name for it; a dead-letter copy needs `write` on
-  `DeadLetterExchange`. Without them the copy is refused with 403 and logged at Error.
+- **Permissions.** Parks, and the copy of a response that this build cannot read, go through the default
+  exchange, so the broker user needs the `write` permission on `amq.default`, RabbitMQ's name for it. A
+  dead-letter copy needs `write` on `DeadLetterExchange`, and a job, a flow's wake-up or the copy of one
+  `write` on `WorkerExchange`. Without them the copy is refused with 403 and logged at Error.
 - **A publish waits for the broker no longer than `PublishTimeout`** (default 30 s, for connecting,
   sending and the publisher confirm together), whatever token the caller passed. It then throws a
   `TimeoutException` that says whether the job was not sent, or may have been accepted; a retry can run
@@ -790,26 +1011,41 @@ are not repeated here except where a transport differs.
   it, so it is sent all the same, once, and reported as unconfirmed at once. The transport logs a
   Warning when the broker blocks a connection and an Information line when it unblocks it.
 - **Unlimited by default.** `MaxDeliveryAttempts = 0` means unlimited requeues: a poison message comes
-  back every `RedeliveryDelay` until a cap (with a `DeadLetterExchange`) is configured, and holds one
-  prefetched delivery all the time. With a cap but no `DeadLetterExchange`, the exhausted message is
-  rejected without requeue and **dropped**, which is logged at Error with its ids. On RabbitMQ 4.0-4.2
-  **quorum queues** the broker's own `delivery-limit` (20 by default) also bounds these requeues: past it
-  the message is dead-lettered, or dropped without a word when no dead-letter exchange is set, after
-  about 100 s of failures at the default delay. So each subscriber warns at startup when the cap is 0 and no
-  `DeadLetterExchange` is set. From RabbitMQ 4.3 a `basic.nack` requeue no longer counts toward that limit,
-  so `0` really is unlimited there: set a positive cap.
-- **Size `PrefetchCount` for the flows that wait.** A flow that waits in process gives its place to the next
-  job, but it keeps one prefetched delivery. The broker hands a subscriber no more than `PrefetchCount` of
-  them, so with that many flows waiting on a replica it receives nothing more until one of them goes on; the
-  subscriber warns when that happens. Make `WorkerSubscriber.PrefetchCount` (default 16) larger than the
-  number of flows that wait at the same time on one replica, also when another replica is down, plus
-  `MaxConcurrency` and a few for jobs that fail; `MaxWaitingJobs` (256) is the limit above that. With
-  `PrefetchCount = 1` every waiting flow holds up the queue. The other side of a large window: jobs in it
+  back every `RedeliveryDelay` until a cap is configured, holds one prefetched delivery all the time, and
+  never gets to the `DeadLetterExchange`. On RabbitMQ 4.0-4.2 **quorum queues** the broker's own
+  `delivery-limit` (20 by default) also bounds these requeues: past it the message is dead-lettered, or
+  dropped without a word when no dead-letter exchange is set or a retry cycle is to bring it back, after
+  about 100 s of failures at the default delay. So each subscriber warns at startup when the cap is 0.
+  From RabbitMQ 4.3 a `basic.nack` requeue no longer counts toward that limit, so `0` really is unlimited
+  there: set a positive cap.
+- **A cap needs `DeadLetterExchange` and `DeadLetterQueue` beside it.** An exhausted message is rejected
+  without requeue. Without the exchange the broker **drops** it, which is logged at Error with its ids. An
+  exchange keeps nothing either: without a `DeadLetterQueue`, or a queue you have bound to it yourself, the
+  message is dropped there. A `ParkQueue` gets only what has come back through the exchange before. Each
+  subscriber warns at startup about the settings that lead nowhere. Keep the cap no higher than a
+  `delivery-limit` of the queue: what the broker ends by that limit is neither logged nor counted here.
+- **A failed attempt is a Warning in the log only when the job is sure to run again, and to have an Error at its
+  end** ([what to alert on](observability.md#logs)). Without a cap it has no end, so every failed attempt is an
+  Error. With one, so is each from the 21st on, because a quorum queue of RabbitMQ 4.0-4.2 may then end the job
+  by its own limit, and each that sends the job into a dead-letter cycle, unless `ParkQueue` is set and this
+  subscriber has seen a message come back.
+- **Flows that wait do not use up `PrefetchCount`.** A flow that waits in process gives its place to the next
+  job, but it keeps its delivery, and the broker hands a consumer no more than `WorkerSubscriber.PrefetchCount`
+  (default 16) at once. When waits hold that many, the subscriber registers its consumer once more and cancels
+  the old registration. The broker then hands out as many again, and the flows keep their deliveries beside
+  those. So the jobs behind them always run, also those that the flows wait for. Once `MaxWaitingJobs` (256)
+  wait, the next registration takes one message at a time, and there is a new one every second at most. With a
+  thousand flows started in front of the first of these jobs that job comes after twelve minutes, so raise the
+  option for such a batch. On the response subscriber the same goes for recovery
+  callbacks that wait for another response. Jobs that run, wait for their turn, or have failed and wait
+  for `RedeliveryDelay` do count, so size it for those. The other side of a large window: jobs in it
   wait for their turn on this replica while another may be idle, and age against `consumer_timeout`. So where
-  many jobs run for minutes, keep it small, or raise `MaxConcurrency` or the number of replicas.
-- **Size `ResponseSubscriber.PrefetchCount` for the longest burst of one wait.** Responses to one wait are
+  many jobs run for minutes, keep it small, or raise `MaxConcurrency` or the number of replicas. Startup refuses a
+  `MaxConcurrency` of yours above it.
+- **Size `ResponseSubscriber.PrefetchCount` for the longest burst of one wait.** It is 64 by default, more than
+  the places, so that responses go on while recovery callbacks wait. Responses to one wait are
   handled one after the other. Those behind the first take none of the `MaxConcurrency` places, up to four
-  times as many as there are, but each holds one of `PrefetchCount` (16 on this subscriber too). While a busy
+  times as many as there are, but each holds one of `PrefetchCount`. While a busy
   wait has that many in hand, the responses to all others stay in the queue. So raise it where a step sends
   many progress messages.
 - **`consumer_timeout` counts from the send, not from the handler.** The broker requeues a delivery
@@ -830,23 +1066,27 @@ are not repeated here except where a transport differs.
     flow that has run that long dies, another one goes on with it within a few minutes; if the copy is still in
     the queue, only when the jobs in front of it have been taken.
   - **Runs that long count like any other.** The broker counts the copy's deliveries from the start, so the copy
-    carries the number of those before it, and a flow that fails gets `MaxDeliveryAttempts` attempts. The
+    carries the number of attempts before it, and a flow that fails gets `MaxDeliveryAttempts` attempts. The
     process of the last run acknowledges its copy when the run succeeds and dead-letters it when it fails. If the
     copy is with another replica by then, or still in the queue, nobody there knows how the run has ended, and the
     flow gets one more. That ends when as many runs that long have been behind it as end a crash loop (18 by
     default): then the copy is dead-lettered unrun, whatever becomes of the run, and `ResumeAsync(flowId)` wakes
-    up a flow that has not ended. A deploy is none of these runs as a rule: the run hands itself over to a fresh
-    wake-up, whose count starts from zero, and the copy goes with it. With a cap of 1 nothing is replaced. A
-    `consumer_timeout` above your longest wait saves you all of that. The user of a worker needs the `write`
-    permission on `WorkerExchange` for the copy, as for every wake-up a flow publishes.
+    up a flow that has not ended. With a cap of 1 nothing is replaced. A
+    `consumer_timeout` above your longest wait saves you all of that.
+  - **A flow that only waits loses no attempt**, whatever ends its process, its connection or the replica that
+    holds its wake-up. At a deploy the run hands itself over to a fresh wake-up, whose count starts from zero.
+    After a crash the next run does the same when it takes up the wait again, unless five runs in a row have
+    [led nowhere](durable-flow-state-stores.md#lease-contention-and-deployments-that-change-the-lease-duration).
+    And a copy is judged by the number it carries, not by how often the broker has returned it: when its run
+    fails, it goes back as another copy, at the end of the queue.
   - A copy also takes the place of a wake-up that has come back three times, as soon as its flow waits: a job
     that kills its process brings back all that waits beside it, and those returns would end the flows before
-    they end the job. (A flow that fails is still judged by all its deliveries.) And of a message held up by `MaxWaitingJobs` for three quarters of the timeout, of which
-    nothing has been started.
+    they end the job. And, with `MaxWaitingJobs = 0`, of a message that the waits have held up for three
+    quarters of the timeout, of which nothing has been started.
   - A **durable timer** waits in process in hops. The transport advertises half of `BrokerConsumerTimeout` as
     its in-flight ceiling, which leaves the other half for the jobs in front, and a timer waits for at most
-    half of that per delivery. `PrefetchCount = 1` gives timers the whole timeout. Where `MaxWaitingJobs` is
-    lower than `PrefetchCount`, the flows above it wait one after the other, so the timeout is divided among
+    half of that per delivery. `PrefetchCount = 1` gives timers the whole timeout. With `MaxWaitingJobs = 0`
+    the flows wait one after the other, so the timeout is divided among
     them, with a floor of **one minute** (or `BrokerConsumerTimeout` when that is shorter); the worker
     subscriber warns at startup when the share is below it.
 
@@ -858,7 +1098,9 @@ are not repeated here except where a transport differs.
   `BackgroundQueueCapacity`/`PrefetchCount` so sustained saturation stays well inside it, or disable
   the timeout for that queue (`x-consumer-timeout`).
 - **The early-ACK queue outlives the channel.** One dispatcher serves every channel the supervisor
-  builds, so a broker restart or channel close does not drop already-ACKed work. A failed job's copy
+  builds, so a broker restart or channel close does not drop already-ACKed work. A stop writes the dead-letter
+  copies of the jobs still queued side by side; when the broker confirms none for half of the reserve, the rest
+  of the time goes to the reports, and `OnBackgroundFailure` is called for every one of them. A failed job's copy
   that comes back through the dead-letter exchange and fails again is parked in
   `ParkQueue`/`DeadLetterQueue` (dropped with an error when neither is set) — for handler failures
   only; a returned copy handed back at host stop, or lapsing in a drain, goes to the dead-letter
@@ -884,12 +1126,17 @@ are not repeated here except where a transport differs.
   `BackgroundDrainTimeout`, before it consumes again, so a handler about to finish is not overlapped
   on this host by its own redelivery. It does not wait for flows that only wait: they go on beside the next
   consumer, and no more than `MaxConcurrency` jobs run at once all the same.
+- **A replica whose connection goes silent keeps the messages it was sent for up to 90 s.** When nobody closes the
+  connection (a frozen virtual machine, a firewall that has forgotten it) the broker learns of it only from missed
+  heartbeats (`RequestedHeartbeat`, 30 s), and until then it gives those messages to nobody else. A response can be
+  among them, so keep the timeouts of waits above that, or lower the heartbeat.
 - **Deliveries from a deleted queue still run.** The broker cancels the consumer then too, but it
   redelivers nothing from a deleted queue: what the subscriber had received exists only there. It
   runs all of it, also when the channel is lost meanwhile, declares the queue again and consumes. A job
   among them that publishes another job, or a flow its next wake-up, does not have to wait for that: with
   `DeclareTopology` on, a job that comes back unroutable (or finds its exchange gone) is published once more
-  after the topology has been declared again. A flow that waits goes on here, and a copy of its wake-up goes to
+  after the topology has been declared again (with `false` that publish fails; a retry cycle is never declared by the
+  library). A flow that waits goes on here, and a copy of its wake-up goes to
   the new queue as soon as there is one. In ack-after-handler mode a delivery that fails, or has used up its
   attempts, leaves a copy where the broker would have
   dead-lettered it: in `DeadLetterExchange`, or in the park queue at the end of a cycle. Without such a
@@ -932,8 +1179,9 @@ are not repeated here except where a transport differs.
 
 - **The Redis *channel* (pub/sub) is fire-and-forget, and its per-wait buffer is bounded.** A
   publisher is never backpressured and the StackExchange.Redis subscription queue is unbounded, so
-  the channel buffers at most 1,024 responses per correlation id behind the wait's serial
-  processing (an `Until` predicate runs one message at a time). A response that finds that buffer
+  the channel buffers at most 1,024 responses for each wait behind its serial
+  processing (an `Until` predicate runs one message at a time; waits on the same correlation id do not
+  share a buffer, and their predicates can run at the same time). A response that finds that buffer
   full faults the wait with the overload form of `AsyncResponseIndeterminateDeliveryException` (a
   terminal response may be among the queued or refused ones), unsubscribes, and counts
   `asyncresponse.channel.overloaded_waits` — never buffered without bound, never silently dropped.
@@ -941,27 +1189,36 @@ are not repeated here except where a transport differs.
   channel (PostgreSQL, SQL Server, MongoDB), whose backlog stays server-side.
 - Requires **Redis 6.2+** (or a compatible server): the reclaim loop uses `XPENDING … IDLE`, and
   on an older server every subscriber attempt fails on it.
-- **Delivery and reclaim.** New entries arrive via `XREADGROUP` at attempt 1. A reclaim loop scans
-  the pending-entries list every `PendingClaimInterval` (5 s, monotonic clock) and `XCLAIM`s
-  entries idle longer than `PendingMessageMinIdleTime` (30 s), so a crashed consumer's in-flight
-  work is retried by a peer; the attempt is the PEL delivery count + 1. The ack-after-handler
-  reclaim loop re-reads each candidate's pending entry right before claiming it, so the attempt
-  reflects claims a peer made meanwhile. It leaves out what this process is still working on, or
-  waiting with, however old that looks after an outage.
+- **Delivery and reclaim.** New entries arrive via `XREADGROUP` at attempt 1. A reclaim loop scans the
+  pending-entries list every `PendingClaimInterval` (5 s, monotonic clock) and `XCLAIM`s entries idle
+  longer than `PendingMessageMinIdleTime` (30 s), so a crashed consumer's in-flight work is retried by a
+  peer; the attempt is the PEL delivery count + 1. It begins with the oldest and goes on without a
+  pause, so after an outage all failed jobs run again as soon as they may. They take turns with new
+  entries: one for one at the first retry, and one that has been delivered n times lets n new ones go
+  first (at most 8). Flows that only waited in a process that has died are no retries (Redis counts no
+  delivery of them, nor of what a stop gave back): up to `PendingClaimBatchSize` of them share one turn, for
+  a second at most. The ack-after-handler reclaim loop re-reads each candidate's pending entry right
+  before claiming it, so the attempt reflects claims a peer made meanwhile. It leaves out what this
+  process is still working on, or waiting with, however old that looks after an outage.
 - **One entry at a time in ack-after-handler mode.** Redis counts a delivery when `XREADGROUP` or
   `XCLAIM` hands an entry over, not when a handler starts. So `AckAfterHandlerCompletes` reads one
   entry at a time, once it has a place for it (`MaxConcurrency`), and although `XPENDING` lists up to
   `PendingClaimBatchSize` (16) reclaim candidates, each is `XCLAIM`ed only right before it runs:
   nothing queued behind a process-crashing handler has its count bumped without running, and nothing is
   pinned behind a handler that runs for hours. Early ACK keeps `BatchSize` (16) reads and batch claims,
-  clamped to the dispatcher's free capacity so backpressure pauses consumption instead of spending
-  attempts (Redis has no NACK).
+  clamped to the dispatcher's free capacity so backpressure pauses consumption instead of spending attempts.
 - **Heartbeat.** While an entry is in flight, a flow that only waits included, a heartbeat re-claims it
   (and, in an early-ACK batch, the entries still waiting their turn) with `XCLAIM … JUSTID` every
   `PendingMessageMinIdleTime`/3, resetting the idle clock without bumping the delivery count. A beat
-  that fails is repeated after about a second, so an outage has to last for most of
+  that fails is repeated after about a second, so an outage has to last for two thirds of
   `PendingMessageMinIdleTime` before a peer can take a job that is still running. The heartbeat is not
   tied to the stop signal and ends only when the entry has been settled or let go of.
+- **Change `PendingMessageMinIdleTime` by a factor of two at most in one rolling deployment**, or stop the
+  old replicas first. A replica refreshes its entries every third of its own value, and its peers claim them
+  by theirs: where one is three times the other, every long job runs twice.
+- **How long a failing job goes on.** It waits `PendingMessageMinIdleTime` for each further attempt and up
+  to `PendingClaimInterval` until it is found. So its five attempts are used up after about two minutes, if
+  there is always a place to run it.
 - **A job that only waits uses up no attempt.** Redis counts a delivery when it hands the entry out, and
   hundreds of flows can wait beside the job that runs. If that job ends its process, all of them are handed
   out again; a few times in a row, and `MaxDeliveryAttempts` would bury flows that never failed. So the
@@ -973,19 +1230,22 @@ are not repeated here except where a transport differs.
   process. A flow's wake-up that finds the flow alive in another process, on this very job, is kept and
   looked at again without counting.
 - **A finished job is settled in spite of a short outage.** An acknowledgement that does not get through
-  (a lost connection, a failover, a busy server) is repeated for up to `PendingMessageMinIdleTime` while
+  (a lost connection, a failover, a busy server, or one that takes no writes for the moment: `NOREPLICAS`,
+  `MISCONF`) is repeated for up to `PendingMessageMinIdleTime` while
   the heartbeat goes on, in both ACK modes and after a dead-letter copy. Without that the entry would be
   claimed again, and the job run a second time or, on its last attempt, be buried as failed. Once the
   host is stopping the acknowledgement gets a third of that time, at most 5 seconds; under early ACK at
   most a quarter of `BackgroundDrainTimeout`, which it comes out of.
-- **Stop.** Nothing new starts and nothing more is read or claimed (the stream adapter checks the
-  stop before sending a command, since Redis queues a command the moment it is called). An entry that is
-  in hand but has not started, the rest of a batch, and any reclaim candidate not yet claimed stay
-  pending for a peer. From
-  `ApplicationStopping` the worker subscriber reads, claims and starts nothing (an early-ACK entry
-  is never enqueued and ACKed after it). A hand-back leaves the entry pending with no failure log
-  of its own, and uses up no attempt if the run had been waiting for a second; after the first hand-back
-  the subscriber reads and claims nothing more until its own stop.
+- **Stop.** Nothing new starts and nothing more is read or claimed. What has been handed out and will
+  not run here goes back at once, without the delivery that was not used: an entry that waits for its
+  turn, the rest of a batch, a run that the flow engine hands back, and what a read or claim under way
+  brings, whose reply the stop waits for. The command is `XCLAIM … IDLE … RETRYCOUNT … JUSTID`, to a
+  consumer named `asyncresponse-given-back` that only holds such entries, and a peer claims them with
+  its next scan. The reply and the command get a second each, under early ACK at most a quarter of
+  `BackgroundDrainTimeout`, which both come out of; what does not get through stays pending for
+  `PendingMessageMinIdleTime`. From `ApplicationStopping` the worker subscriber reads, claims and starts
+  nothing (an early-ACK entry is never enqueued and ACKed after it), nor does any subscriber after the
+  first hand-back.
 - **Early-ACK drain lapse.** Entries still queued when the handler share lapses are dead-lettered
   with reason `drain_budget_lapsed_after_ack` before any callback. Until Redis has taken one of these
   copies they get half of the reserve, all of them together, and then what is left of it; past that no
@@ -993,40 +1253,37 @@ are not repeated here except where a transport differs.
   after the other, off the stop path. One that blocks its thread delays the stop by at most a second past
   the reserve, but the reports behind it start only once it returns: a Warning counts those not made when
   the stop goes on.
-- **The dead-letter copy of an early-ACKed job is retried.** Redis will not deliver the job again, so a
-  transient fault while the copy is written is retried like a publish (`PublishMaxAttempts` and its
-  backoff), under a marker that keeps an attempt whose reply was lost from leaving a second copy. At stop
-  the reserve bounds the retries. When the copy cannot be written at all, `OnBackgroundFailure` and an
-  Error log are the job's only record.
+- **The dead-letter copy of an early-ACKed job is repeated.** Redis will not deliver the job again, and
+  the outage that failed it often refuses the copy as well. So the copy is tried again for up to
+  `PendingMessageMinIdleTime`, also while Redis has no free memory (`OOM`), under a marker that keeps an
+  attempt whose reply was lost from leaving a second copy. Its background worker starts no other job
+  meanwhile. At stop the reserve bounds it. When the copy cannot be written at all,
+  `OnBackgroundFailure` has the payload, and an Error log names the job.
 - **Dead-letter failures leave the entry pending.** A dead-letter `XADD` that fails (MISCONF/OOM, a
   timeout, `WRONGTYPE` on the dead-letter key) is logged and leaves the entry pending for the next
   reclaim cycle on every burial path — at-cap and pre-execution burials of both ACK modes and the
   discard of an unparsable entry — instead of faulting the subscriber. Discarding an unparsable
   entry is a settlement and ignores cancellation. With `DeadLetterEnabled = false` a burial is only
   the `XACK`: the entry is dropped with no copy, logged at Error.
-- **`StreamMaxLength` (default `100000`) is a capacity: a full worker stream refuses the publish,
-  it never evicts work** (NATS `Discard=New` parity). Settling a worker entry — handled,
-  dead-lettered, or ACKed at enqueue under early ACK — deletes it (`XACK` + `XDEL` in one script, or as
-  two commands where Redis refuses the script), so the stream holds only unread jobs and jobs pending in
-  a handler. With `StreamMaxLength = null`
-  nothing needs the room and settlement is only the `XACK`, so another consumer group reading the
-  worker stream keeps the entries it has not read yet. A publish that finds the
-  stream at capacity first drops whatever the worker group has already settled (entries an older
-  version only ACKed, or an operator ACKed) with `XTRIM … MINID` below both the group's
-  last-delivered id (read with `XINFO GROUPS`) and its oldest pending id (read with `XPENDING`
-  inside the script, atomically with the trim); when that frees nothing the script answers
-  `ASYNCRESPONSE_STREAM_FULL …`, which the publish retries within `PublishMaxAttempts` and then
-  throws as a `RedisServerException`. Until the worker group exists nothing counts as settled, so
-  the stream fills to the capacity and then refuses. Only the worker group is consulted: another
-  consumer group attached to the worker stream does not hold entries back. A publish from inside a
-  running worker job may fill the stream up to **twice** `StreamMaxLength`: each job in the stream holds
-  a place until it ends, so in a full one a job that has to enqueue another before it can end (a flow's
-  wake-up, a follow-up) would otherwise be refused, fail, and in the end be dead-lettered. Earlier versions
-  appended with `XADD … MAXLEN ~ N`, which trimmed by length alone and deleted unread and pending
-  jobs (a durable flow's wake-up included) with no dead-letter copy; the tombstone handling below
-  remains only for entries trimmed or deleted outside the library. On Redis 6.2 `XCLAIM` answers a
-  trimmed-while-pending id with a nil entry, which is ACKed by its pending id with a Warning (7.0+
-  drops such an id from the pending list itself). `null` leaves the stream unbounded.
+- **`StreamMaxLength` (default `100000`) is a capacity: a full worker stream refuses the publish, it never
+  evicts work** (NATS `Discard=New` parity). Settling a worker entry — handled, dead-lettered, or ACKed at
+  enqueue under early ACK — deletes it (`XACK` + `XDEL` in one script, or as two commands where Redis
+  refuses the script), so the stream holds only unread jobs and jobs pending in a handler. With
+  `StreamMaxLength = null` nothing needs the room and settlement is only the `XACK`, so another consumer
+  group reading the worker stream keeps the entries it has not read yet. A publish that finds the stream at
+  capacity first drops whatever the worker group has already settled (entries an older version only ACKed,
+  or an operator ACKed) with `XTRIM … MINID` below both the group's last-delivered id (read with
+  `XINFO GROUPS`) and its oldest pending id (read with `XPENDING` inside the script, atomically with the
+  trim); when that frees nothing the script answers `ASYNCRESPONSE_STREAM_FULL …`, which the publish retries
+  within `PublishMaxAttempts` and then throws as a `RedisServerException`. Until the worker group exists
+  nothing counts as settled, so the stream fills to the capacity and then refuses. Only the worker group is
+  consulted: another consumer group attached to the worker stream does not hold entries back. A publish from
+  inside a running worker job may fill the stream up to **twice** `StreamMaxLength`: each job in the stream
+  holds a place until it ends, so in a full one a job that has to enqueue another before it can end (a
+  flow's wake-up, a follow-up) would otherwise be refused, fail, and in the end be dead-lettered. Do not
+  trim this stream by length yourself (`MAXLEN`): that deletes unread and pending jobs. An entry that
+  somebody has deleted while it was pending is dropped, with a Warning on Redis 6.2 (7.0 and later takes it
+  off the pending list by itself). `null` leaves the stream unbounded.
 - **Producers trim the response stream, by age.** The library bounds only its own worker publishes, and
   the response ingress only ACKs (never deletes) its entries. So whoever writes the **response** stream has
   to trim it, and must not take responses that nobody has read yet:
@@ -1044,11 +1301,12 @@ are not repeated here except where a transport differs.
   `XLEN`, `XPENDING` and `XTRIM … MINID` (Redis 6.2+; validated on Redis 6.2, 7, 8, Valkey 8 and
   Dragonfly), and the group's last-delivered id is read with `XINFO GROUPS` outside the script
   (Dragonfly wedges the key on `XINFO` inside a script). Besides connection faults and timeouts,
-  the retry covers the replies of a cluster in transition — `TRYAGAIN`, `CLUSTERDOWN`, `LOADING`,
-  `MASTERDOWN`, `READONLY` (also as Redis 6.2 words it from inside a script) — and `BUSY`, all of which
-  the server raises before anything is written, and the
-  `ASYNCRESPONSE_STREAM_FULL` refusal; every other server error fails the publish at once. This is not
-  exactly-once execution: handlers must still tolerate redelivery.
+  the retry covers the replies of a cluster in transition (`TRYAGAIN`, `CLUSTERDOWN`, `LOADING`,
+  `MASTERDOWN`, `READONLY`, and a `MOVED` or `ASK` that the client could not follow), of a server that
+  takes no writes for the moment (`NOREPLICAS`, `MISCONF`), and `BUSY`. A write refused inside a script
+  counts too, which Redis 6.2 words differently. The server raises all of them before anything is written.
+  The `ASYNCRESPONSE_STREAM_FULL` refusal is also retried; every other server error fails the publish at
+  once. This is not exactly-once execution: handlers must still tolerate redelivery.
 - **An acknowledged write is only as durable as your Redis deployment.** A worker publish (a flow
   wake-up included) returns once the primary has run the append script, and the Redis channel's
   recovery registrations once the primary has applied the `SET`; neither waits for a replica
@@ -1056,11 +1314,17 @@ are not repeated here except where a transport differs.
   restarts from a snapshot or a non-fsynced AOF — can roll back an acknowledged job or
   registration. Run replicas with AOF persistence (`appendfsync everysec` or `always`) where that
   matters; `WAIT` would narrow the window but not close it. And set `maxmemory-policy noeviction`: a
-  stream is one key, and a full Redis that evicts (`allkeys-*`) deletes it with every job in it. (The
-  MongoDB transport, by contrast,
+  stream is one key, and a full Redis that evicts (`allkeys-*`) deletes it with every job in it. With
+  `noeviction` a full Redis refuses publishes, and consumers go on, also those that start then: settled
+  jobs make room. (The MongoDB transport, by contrast,
   waits for a bounded `w: "majority"` — see [its notes](#postgresql-sql-server-mongodb).)
 - Flow timers wait in process on Redis (no delayed delivery), keeping one entry pending for the whole
   remainder under the heartbeat. They hold up no other job and use up no attempt, however long they are.
+- **Groups and consumers.** `CreateConsumerGroups` creates a missing group at the start of the stream, so a
+  new group on a stream with a history works through that. Consumers that share a name share one list of
+  pending entries, so every running process needs a name of its own. The generated one has the machine, the
+  process id, a GUID and the role, within 64 characters; set `ConsumerName` only where your orchestrator
+  hands out unique values.
 - A subscriber that stops for good deletes its own generated consumer from the group
   (`XGROUP DELCONSUMER`) — only while that consumer owns no pending entries, checked atomically in
   one script. A crashed process's consumer is left behind; a configured `ConsumerName` is never
@@ -1079,22 +1343,30 @@ are not repeated here except where a transport differs.
   subscriber restarts. The consumer is created with `MaxDeliver = -1` because the dispatcher bounds
   attempts itself — including a delivery whose earlier attempts never settled (process killed
   mid-handler, a failed NAK): past the cap it is dead-lettered and TERMed before the handler runs.
-- **Dead-letter republish.** It drops every inbound `Nats-*` header (JetStream publish directives
+- **Dead-letter republish.** The copy has the message's body byte for byte. It drops every inbound
+  `Nats-*` header (JetStream publish directives
   and server metadata of the *live* publish — `Nats-Msg-Id` would dedupe a second burial, and
-  `Nats-Expected-*`, `Nats-Rollup` or `Nats-TTL` would make the DLQ stream refuse it). The
+  `Nats-Expected-*`, `Nats-Rollup` or `Nats-TTL` would make the DLQ stream refuse it) and every header
+  whose name NATS.Net reads but does not write (anything outside printable ASCII). The
   `AR-DeadLetter-Reason` header is capped at 512 characters. A copy that is still larger than
   `max_payload`, because the job itself nearly fills it, goes without that header (a warning then
-  carries the reason) and, if need be, without the transport's other headers.
+  carries the reason) and, if need be, without the transport's other headers. If NATS refuses even that,
+  because a limit has been lowered or the dead-letter stream has a smaller one of its own, the copy goes
+  without the message's body, or without its headers when those are what is too large. Its reason and a
+  warning say so.
 - **The dead-letter copy of an early-ACKed job is its only record**, so it is tried again for
   15 seconds while nobody answers, always under one `Nats-Msg-Id`: a stream without a leader gives no
   answer, and an election takes up to about ten seconds. A refusal that does not pass ends it at once:
-  the stream is full, does not exist, or the user may not publish there. After 15 seconds in vain the
+  the stream is full, the user may not publish there, or it does not exist and `CreateStreams` is off.
+  After 15 seconds in vain the
   copies of further jobs get one attempt each, until one is written. While the connection is down a copy
-  waits for the reconnect. During a stop, copies that nobody answers get at most half of the reserve,
-  all queued jobs together, so that every queued job is still reported through `OnBackgroundFailure`.
+  waits for the reconnect. Once the host stops, the copy of a failed job is waited for at most 5 seconds, so
+  that the jobs behind it still run. The jobs that are left in the queue are copied side by side; when no copy
+  is written for half of the reserve, the rest is left. Every queued job is reported through
+  `OnBackgroundFailure`, also when no time is left for its copy: the stop then no longer waits for the report.
 - **A message NATS.Net cannot decode is dead-lettered at its first delivery**, in both ack modes,
   because the client would make the same of it again. One malformed header line is enough (a space
-  before the colon, or a header name with a character outside printable ASCII), and the client then
+  before the colon, say), and the client then
   drops the body. The dead-letter copy has the body, read back from the stream, which needs
   `$JS.API.STREAM.MSG.GET.{stream}`. If the body cannot be read, the copy has the header lines instead,
   and its reason says so. The message leaves the queue either way.
@@ -1103,7 +1375,9 @@ are not repeated here except where a transport differs.
   streams' work-queue retention, since nothing consumes it and a full work-queue stream would
   reject every burial. JetStream cannot change an existing stream's retention in place: a DLQ
   stream created with another retention keeps it, with a startup warning explaining how to migrate
-  (export its dead letters if needed, delete it, and let the subscriber recreate it).
+  (export its dead letters if needed, delete it, and let the subscriber recreate it). A dead-letter
+  stream that is deleted while hosts run is created again by the next copy (`CreateStreams`). With
+  `CreateStreams = false` a warning at the start says when it is missing.
 - **Fetching.** Consumption fetches what is already available (`FetchNoWaitAsync`), or long-polls
   for a single message (`FetchAsync`) when idle. In ack-after-handler mode a fetch takes no more
   messages than can start at once, whatever `BatchSize` says: one for the worker subscriber, up to 16
@@ -1111,14 +1385,24 @@ are not repeated here except where a transport differs.
   over. Early ACK fetches up to `BatchSize` (16). When a flow goes on after its wait and keeps the last
   place for more than a second, the poll under way is ended, so that the next job goes to a host that can
   start it. A fetch that the server has forgotten, for example because the consumer's leader has moved,
-  ends after about six seconds without a sign of life, and the next one follows.
+  ends after about six seconds without a sign of life, and the next one follows. A fetch keeps to the
+  `max_batch` and `max_expires` of an existing consumer.
+- **`StreamMaxMessages` (100,000) is a capacity.** A full stream refuses publishes and never drops a job, so
+  keep it above your deepest backlog. It holds for streams that the transport creates.
+- **Names.** A prefix with dots (`my.app`) is fine. Startup refuses a prefix or subject with an empty part,
+  and any subject, stream or consumer name of more than 255 characters.
+- **No `max_age` on the worker stream.** JetStream removes a message at that age whether it is waiting,
+  running or already failing, and nobody is told: the job never runs, and there is no dead letter. The same
+  goes for `max_msgs_per_subject`, which removes the oldest job. A warning at the start names the limit. If
+  you need one, set it above the longest time a job may wait in the queue. A flow that waits longer than that
+  gets a fresh wake-up in time.
 - **Waiting flows and `MaxAckPending`.** A flow that waits in process keeps its message
   unacknowledged. So the consumers the transport creates have no limit on unacknowledged messages
   (`MaxAckPending = -1`). An existing consumer keeps its limit, which all hosts share (the server's
   default is 1000): once as many flows wait, no job is delivered any more. A warning says for how many
   hosts it is enough when that is fewer than four; raise it with `nats consumer edit`. Each wait also has a
   subscription of its own: where the server limits those per connection (`max_subscriptions`), see
-  [NATS permissions](configuration.md#channel-options).
+  [NATS permissions](configuration.md#nats-permissions).
 - **An outage longer than `AckWait`** makes the server hand out every unacknowledged message once more, and
   count that delivery. A process that still works on the message does not run it again. The server knows a
   message by its sequence, so the signals and the ACK of the first delivery still count. In another process
@@ -1135,13 +1419,22 @@ are not repeated here except where a transport differs.
   of the batch. The heartbeat is advisory: it carries the batch's cancellation token, and the batch joins
   it for at most one interval — a heartbeat wedged on a dead socket is abandoned with a warning, and
   unsettled deliveries fall back to the server's own `AckWait`.
-- **An ACK, NAK or TERM that does not get through is tried again** for as long as `AckWait`, while the
-  heartbeat holds the message: a job that is done must not run a second time over one lost write. While
-  the connection is down a settlement waits for the reconnect. A stop waits at most 5 seconds for
-  settlements and dead-letter copies that get no answer; the messages come back when their ack wait
-  lapses. In early ACK that time is a part of `BackgroundDrainTimeout`, at most a quarter of it, and the
-  handlers get that much less; in ack-after-handler mode it is what the other subscriber's
-  `BackgroundDrainTimeout` leaves of `HostShutdownTimeout`, but at least one second.
+- **The server confirms every ACK and TERM**, so each message costs one more round trip, during which it
+  keeps its place. In early ACK the messages of one fetch are acknowledged side by side. An ACK that is lost
+  with the connection, or sent while the consumer has no leader, is noticed after 5 seconds
+  (`NatsOpts.RequestTimeout`, but at most 10 seconds and a third of `AckWait`) and sent again, for as long as
+  `AckWait` (at most a minute), while the heartbeat holds the message: a job that is done must not run a
+  second time over one lost write.
+  If none is confirmed by then, a warning says so and the message is delivered again. Before a second try,
+  and after a reconnect, the transport looks whether the stream is still the one that delivered the message:
+  one that was deleted and created again counts from one, and another host's job may have the number by now.
+  A NAK is tried again
+  only when it cannot be sent; one that is lost costs the ack wait in place of `RedeliveryDelay`. While
+  the connection is down a settlement waits for the reconnect, and its time begins anew after that. A
+  stop waits at most 5 seconds for settlements and dead-letter copies that get no answer; the messages
+  come back when their ack wait lapses. In early ACK that time is a part of `BackgroundDrainTimeout`, at
+  most a quarter of it, and the handlers get that much less; in ack-after-handler mode it is what the
+  other subscriber's `BackgroundDrainTimeout` leaves of `HostShutdownTimeout`, but at least one second.
 - **Stop and hand-back.** A stop NAKs a batch's unstarted messages with no delay. From
   `ApplicationStopping` the worker subscriber ends an idle long poll at once and fetches nothing
   more; a batch's unstarted messages — including one waiting for room in the early-ACK queue — are
@@ -1154,15 +1447,17 @@ are not repeated here except where a transport differs.
   handlers' share of `BackgroundDrainTimeout` counts the jobs still running and still queued, and an
   Error at the end of the reserve counts those that neither finished nor got a dead-letter copy.
 - **Consumers are filtered to the transport's subject** when the transport creates them (the response
-  consumer also to the subjects of named reply targets that its stream captures). A consumer from an
-  earlier version has no filter and is used as it is. If its stream carries other subjects as well, it
+  consumer also to the subjects of named reply targets that its stream captures). An existing consumer without a
+  filter is used as it is. If its stream carries other subjects as well, it
   takes their messages too, and a warning says so once: add the filter, or delete the consumer and let
   the subscriber create it again.
 - **Existing consumers are never modified** — whatever `CreateStreams` says — so operator-tuned
   settings (`MaxAckPending`, `BackOff`, metadata) survive every start. An existing consumer this
   transport cannot work with is refused by name: a push consumer, an ack policy other than
   explicit, a finite max deliver at or below `MaxDeliveryAttempts` (any finite one when it is 0), a
-  headers-only consumer, or one whose filter subject(s) do not capture the transport's subject. A
+  headers-only consumer, one with priority groups, one with a max expires below a second, or one whose
+  filter subject(s) do not capture the transport's subject. A higher finite max deliver is accepted with a
+  warning: when the last delivery cannot bury its message either, the message stays on the stream for good. A
   refusal does not fail host startup: every subscriber attempt fails with that error (logged as a
   warning, retried with backoff) until the consumer is fixed or deleted. An existing consumer's own
   ack wait is honored — the heartbeat renews inside the shorter of it and `AckWait`; on a consumer
@@ -1176,11 +1471,12 @@ are not repeated here except where a transport differs.
   (or configure a UTF-8 header encoding on both connections).
 - NATS refuses a message above the server's `max_payload` (1 MiB by default) before sending it;
   the worker publish fails such a job on the first attempt instead of running its retry ladder.
-- **A worker publish while the connection is down ends by itself**: each of its `PublishMaxAttempts`
-  waits up to 5 seconds longer for the connection than for a reply (the client's `RequestTimeout`,
-  5 s), so by default it fails with a `TimeoutException` after about 30 seconds. All attempts of one
-  publish carry the same `Nats-Msg-Id`, so they add no copies; a caller that enqueues the job again
-  may.
+- **A worker publish while the connection is down ends by itself**: each of its `PublishMaxAttempts` waits
+  up to 5 seconds longer for the connection than for a reply (the client's `RequestTimeout`, 5 s), so by
+  default it fails with a `TimeoutException` after about 30 seconds; the job may have been accepted all the
+  same. With `NatsOpts.PublishTimeoutOnDisconnected` the client ends each attempt itself after its
+  `CommandTimeout`, which counts as the same time-out. All attempts of one publish carry the same
+  `Nats-Msg-Id`, so they add no copies; a caller that enqueues the job again may.
 - A worker stream that is deleted while a process runs is created again (`CreateStreams`) by the
   publish after the one that failed.
 
@@ -1192,24 +1488,32 @@ are not repeated here except where a transport differs.
   `RedeliveryDelay` optionally shortens a *failed* message's remaining invisibility via
   `ChangeMessageVisibility`; accounting stays native either way — every receive increments
   `ApproximateReceiveCount` and the queue's redrive policy dead-letters after `maxReceiveCount`.
-- **One message per receive in ack-after-handler mode (worker).** SQS counts — and starts the
-  visibility clock of — every message a receive hands over, so a batch would let a
-  process-killing handler bump its batch-mates' receive counts, spend the later positions'
-  visibility, and on FIFO run a failed message's same-group batch-mates ahead of its redelivery.
-  `MaxMessagesPerReceive` (default 10) applies to early ACK and to the response subscriber, which
-  asks for no more responses than it has free places (`ResponseSubscriber.MaxConcurrency`). Its
-  handler can run slow recovery callbacks: set `ResponseSubscriber.VisibilityTimeout` and
-  `VisibilityRenewalInterval` where they can be slow. `ReceiveWaitTime = 0` (short polling) backs
+- **A receive asks for no more than can start at once.** SQS counts — and starts the
+  visibility clock of — every message a receive hands over. So in ack-after-handler mode a subscriber asks
+  for as many as it has free places (`MaxConcurrency`: 1 for the worker, 16 for responses, unless you set
+  it), and never for more than `MaxMessagesPerReceive` (default 10). When durable flows that go on have
+  taken those places meanwhile, a job waits for its turn. A worker with more than one place makes it visible
+  again after a second instead, once, so that another replica can have it. From a FIFO queue the worker takes
+  one at a time, because a batch can hold several messages of a group. `ReceiveWaitTime = 0` (short polling) backs
   off on the subscriber retry schedule between empty receives.
+- **The visibility of a response is renewed until it is settled**, also where the options say nothing: its recovery
+  callback may be slow, or [wait for another response](recovery.md#a-callback-that-waits). Unless
+  `VisibilityRenewalInterval` is set, that happens after a quarter of `VisibilityTimeout` each time, and where that is not
+  set either, every 15 seconds for a minute. Most responses are settled long before the first renewal.
 - **Turn renewal on where durable flows wait for answers.** The message of a waiting flow stays in
   flight for the whole wait. Without `VisibilityRenewalInterval` it comes back whenever its visibility
   lapses, also to the replica that has it. The engine recognises it and puts it off, so no step runs
-  twice and no wake-up is lost, but each time that is a delivery and a publish. On a FIFO
+  twice and no wake-up is lost, but each time that is a delivery and a publish. If SQS refuses the delete that
+  follows, the old message comes back beside its copy, and is dropped then by a replica that has published
+  a later copy: a waiting flow never has more messages for long than there are replicas. On a FIFO
   queue, which takes no delay, the message goes to another replica instead, every two minutes for as long as
   the flow waits, and from every second look on it goes back as a fresh one, so that being looked at does not
   use up its receives. There a flow keeps its place, and holds up the jobs behind it, until
-  renewal is on. Without renewal a job received just as a flow goes on waits for its turn for at most
-  ten seconds, or a third of `VisibilityTimeout` if that is shorter, and is made visible again then,
+  renewal is on. A wake-up that waits for a flow store that is down is not put off, so without renewal it survives
+  an outage of `maxReceiveCount` times the visibility timeout at most. Two replicas may have it in hand by the
+  end of the outage. When one of them has gone on with the run, the other does not execute it under a message
+  that may be gone: it publishes a fresh wake-up. Without renewal a job received just as
+  a flow goes on waits for its turn for at most ten seconds, or a third of `VisibilityTimeout` if that is shorter, and is made visible again then,
   since its handler needs the rest. That receive counts: with a `maxReceiveCount` of 1 the job is in the
   dead-letter queue then, without having run.
 - **A process that dies costs each message it held one receive**, those of the durable flows that were
@@ -1220,19 +1524,30 @@ are not repeated here except where a transport differs.
   those flows stay `Running` until someone resumes them (`ResumeAsync(flowId)`) or redrives the queue. So
   give a queue that carries durable flows at least 3 (`CreateQueues` sets 5). On a FIFO queue the fresh
   message goes to the end of its message group.
+- **The redrive policy is checked once.** In ack-after-handler mode it is all that ends the redelivery of a
+  message that fails every time. So each subscriber reads its queue's (`sqs:GetQueueAttributes`), and logs a
+  Warning when there is none, when `maxReceiveCount` is below 3, or when it may not read it.
 - **Host stop.** From `ApplicationStopping` the worker subscriber stops receiving, and makes visible
   again what it has received but not started: a message that still waits for its turn and, under early
-  ACK, the rest of a batch (never deleted first). A handed-back delivery is not released at once —
+  ACK, the rest of a batch (never deleted first). The receive that is under way is waited for, a second as a
+  rule and at most half of `ShutdownTimeout`, so that what it brings can be given back too. A handed-back
+  delivery is not released at once —
   replicas stopping alongside could bounce it — but its visibility is shortened to `HostShutdownTimeout`
   (30 s when `null`) when `VisibilityTimeout` is longer.
-- **`VisibilityRenewalInterval` is off by default**, because extending visibility silently overrides
+- **SQS goes on with a poll whose caller has gone.** It gives it the next message all the same, and nobody sees
+  that until its visibility timeout is over. So a receive waits for a second only where messages come, which a
+  stop can wait for, and longer the longer nothing comes: `ReceiveWaitTime` (20 s) after ten minutes. A stop
+  gives such a long poll up after a second. A message that arrives in the rest of its time comes late by the
+  visibility timeout, and has used up one receive. `ReceiveWaitTime = 1 s` rules that out, at one request a
+  second for each subscriber.
+- **`VisibilityRenewalInterval` is off by default for jobs**, because extending visibility silently overrides
   redrive timing operators tune on the queue, and on FIFO queues an extended message keeps its
   whole message group blocked if the consumer wedges. When enabled it requires `VisibilityTimeout`
   to be set and longer than the renewal interval, and is ignored in early ACK. Renewal and
   failure-path visibility changes serialize per receipt: once the failure path schedules
   `RedeliveryDelay`, that change is applied after any already-started renewal and the heartbeat stops
   renewing the message, so the shortened redelivery stays the last change. Waiting for a wedged
-  renewal is bounded by `ShutdownTimeout` and host cancellation; if it fails, the failure is logged
+  renewal is bounded by `ShutdownTimeout`; if it fails, the failure is logged
   and the original visibility timeout governs redelivery. A renewal that fails, or that SQS has not
   answered after one interval, is logged and repeated after about a second, a little later each time, on
   another connection; an attempt and the pause after it each take at most half of what is left of the
@@ -1243,6 +1558,10 @@ are not repeated here except where a transport differs.
   logged at Debug.
   Each message has a heartbeat of its own, from its receive until its delete has gone through, so a slow
   delete does not let a finished job run again, and the host stop does not end it.
+- **A delete that fails is repeated** while SQS cannot be reached, for as long as the message is invisible
+  (`VisibilityTimeout`, or 30 s where it is not set), in both ack modes. After five seconds a Warning says
+  so. Given up, a finished job runs once more. Under early ACK the messages received along with it are not
+  started then, because their visibility is over as well.
 - **A settlement that hangs does not hold the stop.** Once the subscriber is stopping and its handlers
   have returned, it waits for their deletes (or retry delays) and for handing back what never started for
   one `ShutdownTimeout` in all. A call SQS has not answered by then is left running and logged, and the stop
@@ -1270,18 +1589,20 @@ are not repeated here except where a transport differs.
   `TimeoutException`; in the first case the job may have been accepted all the same. An `IAmazonSQS` you
   register keeps its own limits: set `Timeout` (above 20 s) and `ConnectTimeout` on its
   `AmazonSQSConfig`.
-- **FIFO worker queues** group jobs by correlation id; every job without one — durable-flow start,
-  resume and wake-up jobs among them, unless the flow was started inside a request scope — shares
-  the single `FifoMessageGroupIdFallback` group, which SQS delivers strictly one at a time across
-  all consumers. FIFO also keeps flow timers in process, so one flow parked on a timer or an awaited
-  step holds that group — and every other flow's jobs — for as long as it waits (the worker
-  subscriber warns at startup). `MaxWaitingJobs` does not change that: SQS hands out nothing more of a
-  group while one of its messages is in flight, so an answer that comes from a job of the same group
-  never comes. Prefer a standard worker queue for durable flows. The fallback must
-  itself be a valid `MessageGroupId` (startup validates it).
+- **FIFO worker queues** group jobs by correlation id, and each message gets a deduplication id of its own;
+  every job without one — durable-flow start, resume and wake-up jobs among them, unless the flow was
+  started inside a request scope — shares the single `FifoMessageGroupIdFallback` group, which SQS delivers
+  strictly one at a time across all consumers. FIFO also keeps flow timers in process, so one flow parked on
+  a timer or an awaited step holds that group — and every other flow's jobs — for as long as it waits (the
+  worker subscriber warns at startup). `MaxWaitingJobs` does not change that: SQS hands out nothing more of
+  a group while one of its messages is in flight, so an answer that comes from a job of the same group never
+  comes. Prefer a standard worker queue for durable flows. The fallback must itself be a valid
+  `MessageGroupId` (startup validates it).
 - **`CreateQueues` is the only provisioning default that is off** — production queues and their
   redrive policies are usually owned by infrastructure code. When on, converging an existing
-  `.fifo` queue re-applies only its mutable attributes (`FifoQueue` is create-only). Startup
+  `.fifo` queue re-applies only its mutable attributes (`FifoQueue` is create-only). A dead-letter queue is
+  created with 14 days of retention, the most SQS allows: on a standard queue a message keeps the age it had
+  when it is moved there. One that exists keeps the retention it has, 4 days unless somebody has set it. Startup
   validates the queue names it would create — dead-letter names derived with
   `DeadLetterQueueSuffix` included — against the SQS name rule (80 characters of letters, digits,
   `-` and `_`, `.fifo` counted). Provisioning retries only what can still succeed (throttling, 5xx,
@@ -1306,14 +1627,30 @@ are not repeated here except where a transport differs.
 - **Claims.** The claim is atomic (`FOR UPDATE SKIP LOCKED` / `UPDLOCK, ROWLOCK, READPAST` /
   `findOneAndUpdate`) and increments the attempt counter in the store, so attempts survive
   process restarts and are visible in the queue table/collection.
+- **What a claim brings into the process.** On PostgreSQL and SQL Server a message over
+  [`MaxInboundMessageChars`](configuration.md#engine-options-asyncresponseoptions) is not fetched: not
+  its payload, and not headers that are too large themselves. It gets what the ingress has for every
+  message of that kind: an Error, a count in `asyncresponse.ingress.oversized_messages`, and word to the
+  waiter of a response, if the headers name its correlation id. Only then is it acknowledged, under
+  early ACK as well; the claims go on meanwhile, and a stop that comes first gives the message back. The
+  payload of a message that has used up its attempts is not fetched either, since it may be the one that
+  kills every process that reads it. PostgreSQL measures in bytes and lets three per character pass, the
+  most that a character takes in UTF-8. On MongoDB, where a document has 16 MB at most, and on SQL Server
+  with `Column Encryption Setting=Enabled`, every message is fetched and judged afterwards.
 - **Late claims.** A lease begins when the server begins with the claim, not when the answer arrives. A
   claim that had to wait for a third of `LockTimeout`, for a lock on the table for example, is renewed
   before its job starts. If a peer has taken the row over by then, it is the peer's, and the next one is
   claimed. The first renewal of a shorter wait is due that much earlier.
+- **Slow claims.** A claim has a time limit, whatever the connection string says about command timeouts, so
+  that a connection which has died does not hold up its queue: `LockTimeout`, but at least 5 s and at most
+  30 s on PostgreSQL and SQL Server (MongoDB: see the table below). Without the claim index a claim reads
+  the whole table or collection, and that can take longer. The server ends it then and says so, and the next
+  claim gets twice the time, up to an hour, with a log line that names the index. The queue is then consumed
+  only as fast as the table can be read.
 - **Lease renewal.** As long as a delivery is in hand in ack-after-handler mode (its handler runs, its
   flow waits, or it waits for its turn behind another response with the same correlation id), a heartbeat
-  renews the claim's lease every `LockTimeout`/3 (`LockTimeout` default 30 s), fenced by the claim's `lock_id`
-  (MongoDB also evaluates the lease against the server clock via `$$NOW`, so client clock skew
+  renews the claim's lease after `LockTimeout`/3 at the latest (`LockTimeout` default 30 s), fenced by
+  the claim's `lock_id` (MongoDB also evaluates the lease against the server clock via `$$NOW`, so client clock skew
   cannot fence messages in or out; on a sharded cluster that clock is the router's, so keep the
   `mongos` hosts synchronized). If the fence no longer matches — the lease lapsed and a peer
   re-claimed the row — renewal stops and the fenced ack/NAK no-ops for the stale claim
@@ -1325,6 +1662,13 @@ are not repeated here except where a transport differs.
   **not** joined before settlement (every settlement is fenced by `lock_id`) and **not** tied to
   the subscriber's stop: the handler takes no token and runs on through the host's stop budget,
   and the heartbeat keeps its lease until the handler actually ends.
+- **A settlement is repeated.** Success deletes the row, a failure gives it back, and both are fenced by
+  `lock_id`, so doing them twice does no harm. One that meets a passing fault is tried again until
+  `LockTimeout` is over. So an outage shorter than about two thirds of that does not make a finished job run
+  again. A try without an answer is given up after a quarter of `LockTimeout`, the later ones after half,
+  and made again on another connection. Once the host is stopping there is a third of `LockTimeout` for it,
+  but no more than `ShutdownTimeout` (SQL Server: 5 s), and giving a row back is not repeated: the end of
+  the lease has the same effect.
 - **What counts as an attempt.** The claim counts every delivery. One whose durable flow only waits is
   taken out again: a second after the wait began, or as soon as the subscriber runs another job or flow
   beside it, the row's `attempts` goes back by one, and it goes up again before the flow goes on. Otherwise
@@ -1332,18 +1676,20 @@ are not repeated here except where a transport differs.
   beside it. So a process that dies during a wait costs the flow nothing, and one that dies after it costs
   an attempt. A flow that goes on, and a job that starts right behind a new wait, are held up by these
   writes for 5 s at most; the renewals repeat what has failed. Three more ends of a delivery are no
-  attempt, and its release takes it back: it was never started (*Host stop*), the flow lost the lease of
-  its run while it waited (an outage of the flow store), or the flow is alive under this same job in
-  another process.
+  attempt, and its release takes it back: it was never started (*Host stop*), the flow lost its run while it
+  waited (somebody else has it, or its flow store was down for too long), or the flow is alive under this same
+  job in another process.
 - **Waiting flows do not slow down the claims.** A claim passes over every row in hand that lies ahead of
   the first free one. The rows of flows that wait, hundreds per replica, do not lie there: each renewal
   also moves such a row to the end of its lease in the order of the claims (`available_at`). That is where
   it belongs if its process dies.
-- **After an outage** a replica does not claim what it has in hand. Leases end while the database is away,
-  and the claims are often back before the renewals. So as long as a row in hand has not been renewed for
-  half of `LockTimeout`, the replica's own claims leave it out. The first statement that gets through sends
-  all overdue renewals at once, before a peer claims those rows. A row that a peer has had in between is
-  claimed like any other. Only a claim that was already sent when the outage began, and that the server
+- **After an outage** a replica does not claim what it has in hand. Leases end while the database is
+  away, and the claims are often back before the renewals. So as long as a row in hand has not been
+  renewed for half of `LockTimeout`, the replica's own claims leave it out. The first statement that
+  gets through sends all overdue renewals, before a peer claims those rows, but sixteen at a time, so
+  that they do not take every connection. One that has no answer after a second does not hold up the
+  others: it may be on a connection that died with the old primary. A row that a peer has had in between
+  is claimed like any other. Only a claim that was already sent when the outage began, and that the server
   carries out after it, can still take one row in hand.
 - **Host stop.** A hand-back leaves the delivery **unsettled**: no "failed on attempt" warning, no
   NAK, no dead-letter write of its own; the lease lapses and the row is redelivered. That costs an
@@ -1367,38 +1713,28 @@ are not repeated here except where a transport differs.
   rows also chooses their `attempts`. The claim counts on from any value: a negative one counts as none,
   and the largest integer stays what it is, so the row arrives past its cap and is dead-lettered (MongoDB
   counts on past it, and dead-letters the document because it cannot be read then). The queue goes on.
-- **Dead-lettering is fenced by the same `lock_id`** as the ack and NAK: if a peer re-claimed the
-  row, the burial no-ops and reports failure rather than copying a message still live under its
-  new owner. MongoDB, with no cross-document transaction, writes the DLQ document first under a
-  deterministic id and deliberately **keeps** it when the fenced delete does not match — at worst a
-  spurious, retention-prunable DLQ entry.
-- **The dead-letter queue** is rows/documents in the same table/collection under the
-  `DeadLetterQueue` logical name; nothing consumes it, so set `DeadLetterRetention` if entries
-  should be pruned instead of kept for inspection. The prune runs after a publish, at most once a
-  minute per process (monotonic clock), in bounded batches of 1,000 (SQL Server
-  `DELETE TOP (1000)`, PostgreSQL a `ctid … LIMIT 1000` batch, MongoDB one `deleteMany` over up to
-  1,000 ids) so it never escalates to a table lock or outruns the command timeout; it keeps
-  draining full batches for up to 2 s and warns when it stops with rows remaining. A prune failure
-  (or the publisher's token firing mid-prune) is logged and never fails the already-committed
-  publish. DDL is owned by `AutoCreateSchema` (PostgreSQL, SQL Server) / `AutoCreateIndexes`
-  (MongoDB) — disable when migrations own it.
-- **Publishing in the caller's transaction.** On PostgreSQL and SQL Server a publish inside a
-  `TransactionScope` joins it (under the configured `Enlist`), so the job commits or rolls back with
-  the caller's own writes, as long as the scope has a single connection: close your own before you
-  publish, and use the transport's data source or connection string. A second one needs a two-phase
-  commit, which PostgreSQL refuses after the publish's `NOTIFY` and .NET offers for SQL Server on
-  Windows only. Inside a scope a publish is tried once, whatever `PublishMaxAttempts` says: its
-  failure can mean that the whole transaction is gone already, so the caller gets the error and
-  repeats the whole unit of work. With `Enlist=false` a publish is on its own and retried as usual.
-  See [postgresql.md](postgresql.md#operational-notes) and
-  [sqlserver.md](sqlserver.md#operational-notes).
-- **What stays out of the publisher's transaction.** The dead-letter prune and the startup DDL that
-  may run with a publish never join it: they use connections of their own, so a failed prune cannot
-  abort the caller's transaction and a rollback cannot take the queue table away. The prune does not
-  even run during the transaction: it starts in the background once the transaction has ended,
-  committed or rolled back, so it cannot wait for locks the transaction holds while the publisher
-  waits for the prune. Without an ambient transaction the publish waits for its prune, which skips
-  rows another session has locked.
+- **Dead-lettering is one statement, fenced by the same `lock_id`** as the ack and NAK: the row or document
+  becomes the dead letter where it lies. It keeps its id, which is the one in the log lines, and its payload
+  does not travel. If a peer re-claimed it, nothing changes, because the message is still live under its new
+  owner. Only two kinds of dead letter are written anew, with an id of their own and the original's in
+  `AR-DeadLetter-Source-Id`: the copy of an early-ACKed job, whose row is gone, and that of a MongoDB
+  document which could not be read. (The id of the second one is derived from the original's, so a crash in
+  between leaves no second copy.)
+- **The dead-letter queue** is rows/documents in the same table/collection under the `DeadLetterQueue`
+  logical name; nothing consumes it, so set `DeadLetterRetention` if entries should be pruned instead of
+  kept for inspection. The prune runs after a publish, at most once a minute per process (monotonic clock),
+  in bounded batches of 1,000 (SQL Server `DELETE TOP (1000)`, PostgreSQL a `ctid … LIMIT 1000` batch,
+  MongoDB one `deleteMany` over up to 1,000 ids) so it never escalates to a table lock or outruns the
+  command timeout; it keeps draining full batches for up to 2 s and warns when it stops with rows remaining.
+  It leaves out rows that another session has locked. On SQL Server a lock on a page or on the whole table
+  is in its way: a batch gives up after half a second then and deletes nothing, and the warning names the
+  lock. The publish waits for the prune, except inside a transaction of the caller's: there it begins once
+  that has ended. A prune failure (or the publisher's token firing mid-prune) is logged and never fails the
+  already-committed publish. DDL is owned by `AutoCreateSchema` (PostgreSQL, SQL Server) /
+  `AutoCreateIndexes` (MongoDB) — disable when migrations own it.
+- **Publishing in the caller's transaction.** On PostgreSQL and SQL Server a job that is published inside a
+  `TransactionScope` commits or rolls back with the caller's own writes:
+  [what to know about that](postgresql-and-sqlserver.md#publishing-a-job-in-your-transaction).
 - **The recorded dead-letter reason** (the `AR-DeadLetter-Reason` header and the reason
   column/field) is the exception's message, cut to 4,096 characters, with characters the store
   cannot hold replaced. An exception whose message cannot be read is recorded by its type name.
@@ -1431,26 +1767,23 @@ are not repeated here except where a transport differs.
   subscriber stops is not waited for. If the server grants it after all, the row is released as soon as
   the answer is there, and its attempt is taken back. Only when the process has ended by then does the row
   come back with the end of its lease, one attempt poorer.
-- **After a failover.** PostgreSQL and SQL Server connections that were opened before the server's name
-  moved to the new primary lead to the former one, which takes no writes. The first refused statement
-  clears the connection pool, at most once every 10 s, and the next attempt goes where the name leads by
-  then ([PostgreSQL](postgresql.md#transport-architecture),
-  [SQL Server](sqlserver.md#transport-architecture)). The MongoDB driver finds the new primary by itself.
+- **After a failover** PostgreSQL and SQL Server connections can lead to the former primary, and the
+  transport [empties its pool](postgresql-and-sqlserver.md#outages-and-failover). The MongoDB driver finds
+  the new primary by itself.
 - **MongoDB write concerns.** The transport pins its collection handle to the primary (so a
-  `secondaryPreferred` client cannot route the change-stream wake to a lagging secondary) and
-  writes its inserts — publishes and dead letters — with `w: "majority"` bounded by a `wtimeout`
-  (an inherited `wtimeoutMS` or `journal` is kept; 10 s otherwise), so a failover cannot roll back
-  a publish the caller saw succeed. A lapsed `wtimeout` means the insert was applied on the primary
-  and only the majority acknowledgement timed out: the write counts as done, logs a Warning, and is
-  never retried (a retry could re-create a job a subscriber already ran and deleted). Restore the
-  replica set's secondaries (or remove the arbiter) rather than lowering the write concern. Lease
-  writes (claim, renew, NAK) and deletes (ack, burial, prune) use an explicit `w: 1`, keeping the
-  inherited `journal`: rolling one back only makes the document claimable again, like a lapsed
-  lease. Index creation (`AutoCreateIndexes = true`) uses `w: 1` as well — so do the MongoDB
-  channel's and durable-flow store's: under `w: "majority"` even a `createIndexes` with nothing
-  to build waits for majority acknowledgement, so a host started while the set cannot reach a
-  majority failed every operation until the set recovered. Index DDL is idempotent; a build a
-  failover rolled back reruns at the next start.
+  `secondaryPreferred` client cannot route the change-stream wake to a lagging secondary) and writes its
+  inserts — publishes, and the dead letters that are documents of their own — with `w: "majority"` bounded
+  by a `wtimeout` (an inherited `wtimeoutMS` or `journal` is kept; 10 s otherwise), so a failover cannot
+  roll back a publish the caller saw succeed. A lapsed `wtimeout` means the insert was applied on the
+  primary and only the majority acknowledgement timed out: the write counts as done, logs a Warning, and is
+  never retried (a retry could re-create a job a subscriber already ran and deleted). Restore the replica
+  set's secondaries (or remove the arbiter) rather than lowering the write concern. Lease writes (claim,
+  renew, NAK, burial) and deletes (ack, prune) use an explicit `w: 1`, keeping the inherited `journal`:
+  rolling one back only makes the document claimable again, like a lapsed lease. Index creation
+  (`AutoCreateIndexes = true`) uses `w: 1` as well — so do the MongoDB channel's and durable-flow store's:
+  under `w: "majority"` even a `createIndexes` with nothing to build waits for majority acknowledgement, so
+  a host started while the set cannot reach a majority would fail every operation until the set recovers.
+  Index DDL is idempotent; a build a failover rolled back reruns at the next start.
 - **MongoDB time limits.** The MongoDB driver waits for a reply without a limit unless you configure
   one (`socketTimeoutMS`). On a connection that a firewall dropped without a reset, a call would
   last until the operating system gives up, about 15 minutes on Linux. So the transport limits each
@@ -1460,43 +1793,47 @@ are not repeated here except where a transport differs.
   |---|---|
   | claim | for the server `LockTimeout`, at least 5 s and at most 5 min; the transport waits 5 s longer |
   | publish, dead-letter copy | for the server 30 s plus the `wtimeout` of the write; the transport waits 5 s longer |
-  | ACK, release, removal of a dead-lettered document | a quarter of `LockTimeout` at the first try, half of it at the next ones, at least 5 s and at most 30 s |
+  | ACK, release, burial | a quarter of `LockTimeout` at the first try, half of it at the next ones, at least 5 s and at most 30 s |
   | lease renewal | a third of `LockTimeout`; 30 s for the one that confirms a late claim |
   | next batch of the change stream | 10 s; the server answers a quiet stream about once a second |
   | first use | 35 s plus the `wtimeout` to take the collection, 30 s to wait for its indexes |
   | anything else | 30 s |
 
-  The server is told its limit because it goes on with an operation whose client has gone. A claim
-  that gets no answer is logged (`MongoDB subscriber failed for queue …`) and made again. Whether
-  the server took the first one is unknown; if it did, the document is claimable again when that
-  lease ends, one delivery attempt poorer. A publish is repeated under its id and in the same
-  session. With retryable writes (the driver's default) on a replica set or a sharded cluster the
-  server then refuses an attempt that reaches it after a later one has begun, so it cannot bring
-  back a job that has run since. What is left is what every transport has: an attempt may have been
-  carried out and only its answer lost, and if the job has run and gone by then, the next attempt
-  brings it again. An index build that takes longer than the first use waits for goes on in the
-  background, and so do publishing and consuming. A change stream that says nothing is opened again,
-  and polling goes on meanwhile.
+  The server is told its limit because it goes on with an operation whose client has gone. A claim that gets
+  no answer is logged (`MongoDB subscriber failed for queue …`) and made again. Whether the server took the
+  first one is unknown; if it did, the document is claimable again when that lease ends, one delivery
+  attempt poorer. A publish is repeated under its id, and one that finds it there already has succeeded. It
+  also stays in the same session. With retryable writes (the driver's default) on a replica set or a sharded
+  cluster the server then refuses an attempt that reaches it after a later one has begun, so it cannot bring
+  back a job that has run since. What is left is what every transport has: an attempt may have been carried
+  out and only its answer lost, and if the job has run and gone by then, the next attempt brings it again.
+  An index build that takes longer than the first use waits for goes on in the background, and so do
+  publishing and consuming. A change stream that says nothing is opened again, and polling goes on
+  meanwhile.
+- **MongoDB wake.** A change stream wakes idle subscribers. It has only the `available_at` of each new
+  document, so the payload of a job does not travel to every process. Without one
+  (`UseChangeStreamWake = false`, or a standalone server) they poll every `EmptyPollDelay`.
 - **MongoDB claim order and indexes.** The claim takes documents in the claim index's own order
-  (`queue, available_at, created_at`); immediate publishes stamp `available_at` with the server's
-  `$$NOW`, so a NAKed or delayed document queues by when it became due and a claim walks the index
-  instead of sorting the due backlog in memory. With `AutoCreateIndexes = true` an equivalent index
-  under another name is accepted — unless it is hidden (`hidden: true`): unhide or drop it. With
-  `AutoCreateIndexes = false` a one-time read-only check **warns** when no index leads on `queue`.
-  The claim and the dead-letter prune pin the **simple** (binary) collation, so a collection with a
-  case- or accent-folding default collation cannot let one subscriber claim another logical queue's
-  documents; an index built under a folding collation cannot serve those queries, so the claim scans
-  there. Where a scan takes longer than the claim's limit the server ends it, and the next claim
-  gets twice the time, up to an hour, with a warning that names the missing index. The queue is then
-  consumed only as fast as the collection can be searched.
-- **MongoDB foreign documents.** The claim reads the stamped document as raw BSON: a document the
-  transport cannot read — a driver-generated `ObjectId` `_id`, a `payload` written as an embedded
-  document, any mistyped field — is **dead-lettered on sight** (fenced by `lock_id`,
-  payload/headers kept, reason in `AR-DeadLetter-Reason`) and the claim moves on. Foreign producers
-  should write a `binData` UUID `_id` (subtype 4), a string `payload`, and the `[{k, v}]` header
-  array the transport itself writes. Whoever may insert documents may insert jobs as well, and MongoDB
-  has no rule to prevent it (see [security.md](security.md#secure-your-store-and-transport-first)). The document's instants (`created_at`, `available_at`, `locked_until`) are
-  always read and written as BSON dates, whatever `DateTime` serializer the host registered
-  globally (the MongoDB channel's documents are pinned the same way): under a host-wide `String`
-  representation or a host's own string serializer, every claimed job used to fail to map and was
-  dead-lettered unexecuted, and the channel's sweep never matched a stored response.
+  (`queue, available_at, created_at`); immediate publishes stamp `available_at` with the server's `$$NOW`,
+  so a NAKed or delayed document queues by when it became due and a claim walks the index instead of sorting
+  the due backlog in memory. With `AutoCreateIndexes = true` an equivalent index under another name is
+  accepted — unless it is hidden (`hidden: true`): unhide or drop it. With `AutoCreateIndexes = false`
+  create two: `{ queue: 1, available_at: 1, created_at: 1 }` for the claims, and `{ created_at: 1 }`,
+  without which the prune of the dead letters reads the whole collection. A one-time read-only check
+  **warns** when no index leads on `queue`. The claim and the dead-letter prune pin the **simple** (binary)
+  collation, so a collection with a case- or accent-folding default collation cannot let one subscriber
+  claim another logical queue's documents; an index built under a folding collation cannot serve those
+  queries, so the claim scans there (see *Slow claims*).
+- **MongoDB foreign documents.** The claim takes the stamped document as bytes: a document the transport
+  cannot read — a driver-generated `ObjectId` `_id`, a `payload` that is `null` or an embedded document, a
+  text that is not valid UTF-8 (what a program leaves that cuts strings by bytes), any mistyped field — is
+  **dead-lettered on sight** (fenced by `lock_id`, payload/headers kept, reason in `AR-DeadLetter-Reason`)
+  and the claim moves on. An embedded payload is kept as JSON, and U+FFFD stands for each byte that is no
+  text. Where a dead letter does not fit into MongoDB's 16 MB, it is written without the payload and says
+  so. The same becomes of a document so close to 16 MB that a claim's fields have no room in it. Foreign
+  producers should write a `binData` UUID `_id` (subtype 4), a string `payload`, and the `[{k, v}]` header
+  array the transport itself writes. Whoever may insert documents may insert jobs as well, and MongoDB has
+  no rule to prevent it (see [security.md](security.md#secure-your-store-and-transport-first)). The
+  document's instants (`created_at`, `available_at`, `locked_until`) are always read and written as BSON
+  dates, whatever `DateTime` serializer the host registered globally. The same goes for the documents of the
+  MongoDB channel.

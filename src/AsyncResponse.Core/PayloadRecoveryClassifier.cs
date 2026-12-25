@@ -11,7 +11,8 @@ namespace AsyncResponse;
 /// The recovery route the payload chose (<see cref="IAsyncResponsePayload.OnRecovery"/>),
 /// or <c>null</c> when it could not be classified — a <c>null</c> payload, missing/unresolvable
 /// type information, or a conversion failure. Callers must treat <c>null</c> conservatively as
-/// "do not resume", so a payload that cannot be understood never takes the happy path.
+/// "do not resume", so a payload that cannot be understood never takes the happy path. Nor is it a failure
+/// where the payload is not what is wrong (<see cref="FaultOfThisProcess"/>).
 /// </param>
 /// <param name="MaterializedPayload">
 /// The payload as an <see cref="IAsyncResponsePayload"/> instance of the REGISTERED type,
@@ -29,6 +30,13 @@ internal readonly record struct RecoveryClassification(RecoveryAction? Action, o
     /// dispatcher reports as such.
     /// </summary>
     public bool TypeUnresolved { get; init; }
+
+    /// <summary>
+    /// Whether <see cref="Fault"/> is one of this process, which has no memory left, say, or lacks an assembly
+    /// (<see cref="JsonSafety.IsFaultOfThisProcess"/>). It says nothing about the payload then, which another process may read,
+    /// or this one a moment later.
+    /// </summary>
+    public bool FaultOfThisProcess { get; init; }
 
     /// <summary>
     /// What reading the payload as the registered type threw, or that type's own
@@ -143,7 +151,12 @@ internal static class PayloadRecoveryClassifier
             // A payload that cannot be materialized as the registered type (or whose classifier
             // throws) carries no usable domain state; treat it conservatively as "do not resume".
             // The failure route then carries the raw payload, and the exception, which says why.
-            return new RecoveryClassification(null, null) { Fault = ex, FaultInVerdict = materialized is not null };
+            return new RecoveryClassification(null, null)
+            {
+                Fault = ex,
+                FaultInVerdict = materialized is not null,
+                FaultOfThisProcess = JsonSafety.IsFaultOfThisProcess(ex)
+            };
         }
     }
 

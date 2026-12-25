@@ -52,7 +52,8 @@ public sealed class RelationalVerifierCoverageGapTests
     public static TheoryData<Type> SqlServerTransientAnchors =>
     [
         typeof(SqlServerAsyncResponseChannelOptions),
-        typeof(SqlServerAsyncResponseTransportOptions)
+        typeof(SqlServerAsyncResponseTransportOptions),
+        typeof(SqlServerDurableFlowOptions)
     ];
 
     // ---------------------------------------------------------------------------------------

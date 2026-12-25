@@ -231,9 +231,9 @@ public sealed class DurableFlowStoresCoverageGapTests
             Times.Never);
     }
 
-    /// <summary>With no MaxStateBytes the document is not measured at all; the create goes straight out.</summary>
+    /// <summary>With no MaxStateBytes the document is measured all the same: the growth warning and the size metric judge it.</summary>
     [Fact]
-    public async Task Cosmos_WithoutAStateBudget_CreatesWithoutMeasuring()
+    public async Task Cosmos_WithoutAStateBudget_MeasuresTheDocumentOnce()
     {
         var serializer = new GapCosmosSerializer(seekable: false, honorNames: true);
         using var cosmos = new CosmosGapHarness(serializer: serializer, maxStateBytes: null);
@@ -245,8 +245,8 @@ public sealed class DurableFlowStoresCoverageGapTests
 
         Assert.True(await cosmos.Store.TryCreateAsync("flow", CreateState("flow"), TimeSpan.FromMinutes(5)));
 
-        // Only provisioning's probe went through the serializer — no measurement of the ledger.
-        Assert.Equal(1, serializedBeforeCreate);
+        // The measurement, and provisioning's probe of the serializer.
+        Assert.Equal(2, serializedBeforeCreate);
     }
 
     /// <summary>
@@ -503,8 +503,9 @@ public sealed class DurableFlowStoresCoverageGapTests
         Assert.True(await store.TryCreateAsync("contested", peer, TimeSpan.FromMinutes(5)));
         await database.SetExpiryAsync("contested", new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc));
 
+        // Each attempt asks twice: before its insert, and after the insert has collided.
         races.MissReplaces = 2;
-        races.BeforeExistenceCheck = check => check == 2
+        races.BeforeExistenceCheck = check => check == 4
             ? database.SetExpiryAsync("contested", DateTime.UtcNow.AddHours(1))
             : Task.CompletedTask;
 
@@ -512,7 +513,7 @@ public sealed class DurableFlowStoresCoverageGapTests
         mine.LastMessage = "my run";
         Assert.False(await store.TryCreateAsync("contested", mine, TimeSpan.FromMinutes(5)));
 
-        Assert.Equal(2, races.ExistenceChecks);
+        Assert.Equal(4, races.ExistenceChecks);
         Assert.Equal("peer run", (await store.LoadAsync("contested"))!.LastMessage);
     }
 

@@ -293,17 +293,32 @@ internal static class NatsTransportOptionsValidator
         return time > ShortestSettlementAtStop ? time : ShortestSettlementAtStop;
     }
 
+    /// <summary>
+    /// The most messages that a subscriber may work on, or ask for, at once. The client makes room for twice as many as a
+    /// fetch asks for, and that is a number of 32 bits: <c>int.MaxValue</c>, the usual way to say "no limit", would fail
+    /// every fetch with an error that names no setting.
+    /// </summary>
+    private const int MostAtOnce = 1_000_000;
+
+    private static void EnsureAtMostAtOnce(int value, string name, string role)
+    {
+        if (value > MostAtOnce)
+            throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{name} ({role}) cannot exceed {MostAtOnce}; it is {value}.");
+    }
+
     /// <summary>Validates the supplied options.</summary>
     public static void ValidateSubscriber(NatsSubscriberOptions subscriber, string role)
     {
         if (subscriber.MaxConcurrency < 1)
             throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.MaxConcurrency)} ({role}) must be positive.");
+        EnsureAtMostAtOnce(subscriber.MaxConcurrency, nameof(subscriber.MaxConcurrency), role);
 
         if (subscriber.MaxWaitingJobs < 0)
             throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.MaxWaitingJobs)} ({role}) cannot be negative.");
 
         if (subscriber.BatchSize <= 0)
             throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.BatchSize)} ({role}) must be positive.");
+        EnsureAtMostAtOnce(subscriber.BatchSize, nameof(subscriber.BatchSize), role);
 
         if (subscriber.MaxDeliveryAttempts < 0)
             throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.MaxDeliveryAttempts)} ({role}) cannot be negative.");
@@ -320,6 +335,7 @@ internal static class NatsTransportOptionsValidator
             case NatsAckMode.AckAfterEnqueue:
                 if (subscriber.BackgroundWorkerCount <= 0)
                     throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.BackgroundWorkerCount)} ({role}) must be positive for AckAfterEnqueue.");
+                EnsureAtMostAtOnce(subscriber.BackgroundWorkerCount, nameof(subscriber.BackgroundWorkerCount), role);
                 if (subscriber.BackgroundQueueCapacity <= 0)
                     throw new InvalidOperationException($"{nameof(NatsSubscriberOptions)}.{nameof(subscriber.BackgroundQueueCapacity)} ({role}) must be positive for AckAfterEnqueue.");
                 AsyncResponseChannelOptions.EnsureTimerBacked(subscriber.BackgroundDrainTimeout, nameof(NatsSubscriberOptions), $"{nameof(subscriber.BackgroundDrainTimeout)} ({role})");

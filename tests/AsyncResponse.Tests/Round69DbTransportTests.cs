@@ -219,10 +219,9 @@ public sealed class Round69DbTransportTests
         Assert.Equal(3 * texts.Length, declared.Length);
         Assert.All(declared, static text => Assert.Equal((System.Data.SqlDbType.NVarChar, -1), (text.Type, text.Size)));
 
-        // The burial that deletes the original in the same transaction. The scripted server has no
-        // transactions, so its binding is read from the compiled method.
-        var burial = Decode(AsyncBody(typeof(SqlServerTransportStore), "DeadLetterAsync")).ToArray();
-        foreach (var text in texts)
+        // The burial changes the row where it lies, and leaves the payload alone. Its binding is read from the compiled method.
+        var burial = Decode(AsyncBody(typeof(SqlServerTransportStore), "MakeDeadLetterAsync")).ToArray();
+        foreach (var text in texts[1..])
         {
             var binding = burial
                 .SkipWhile(instruction => instruction.Operand as string != text)
@@ -720,9 +719,7 @@ public sealed class Round69DbTransportTests
             {
                 var server = new PgServer();
                 server.Respond = statement => statement.Contains("FOR UPDATE SKIP LOCKED")
-                    ? Task.FromResult(PgServer.Reply.Rows(
-                        [("id", PgServer.Uuid), ("queue", PgServer.Text), ("payload_json", PgServer.Text), ("headers_json", PgServer.Text), ("attempts", PgServer.Int4)],
-                        [Guid.NewGuid(), "worker", "{}", "{}", 1]))
+                    ? Task.FromResult(DbClaimReply.PostgreSql(statement, new(Guid.NewGuid(), "{}")))
                     : IsSilent(statement.Sql) ? new TaskCompletionSource<PgServer.Reply>().Task : Task.FromResult(PgServer.Reply.Command(statement.Sql));
                 var dataSource = NpgsqlDataSource.Create(server.ConnectionString());
                 var store = new PostgreSqlTransportStore(dataSource, Options.Create(new PostgreSqlAsyncResponseTransportOptions()));
@@ -735,9 +732,7 @@ public sealed class Round69DbTransportTests
             {
                 var server = new TdsServer();
                 server.Respond = statement => statement.Contains("WITH next AS")
-                    ? Task.FromResult(TdsServer.Reply.Rows(
-                        [("id", TdsServer.Type.Guid), ("payload_json", TdsServer.Type.NVarCharMax), ("headers_json", TdsServer.Type.NVarCharMax), ("attempts", TdsServer.Type.Int)],
-                        [Guid.NewGuid(), "{}", "{}", 1]))
+                    ? Task.FromResult(DbClaimReply.SqlServer(statement, new(Guid.NewGuid(), "{}")))
                     : IsSilent(statement.Sql) ? new TaskCompletionSource<TdsServer.Reply>().Task : Task.FromResult(TdsServer.Reply.Affected(1));
                 var store = new SqlServerTransportStore(Options.Create(new SqlServerAsyncResponseTransportOptions { ConnectionString = server.ConnectionString() }));
                 Prelatch(store);
@@ -844,7 +839,7 @@ public sealed class Round69DbTransportTests
     /// The catalog of a schema that holds the queue table as the store wants it, with the index on
     /// <c>created_at</c>, with one that is not valid and ready, or without.
     /// </summary>
-    private static Func<PgServer.Statement, Task<PgServer.Reply>> PostgreSqlCatalog(bool createdIndex, bool createdIndexIsReady = true)
+    internal static Func<PgServer.Statement, Task<PgServer.Reply>> PostgreSqlCatalog(bool createdIndex, bool createdIndexIsReady = true)
     {
         const int TextArray = 1009;
         (string, int)[] relationColumns =
@@ -1019,11 +1014,7 @@ public sealed class Round69DbTransportTests
             if (statement.Contains("sys.objects"))
                 return TdsServer.Reply.Rows([("found", TdsServer.Type.Int)], [0]);
             if (statement.Contains("WITH next AS"))
-            {
-                return TdsServer.Reply.Rows(
-                    [("id", TdsServer.Type.Guid), ("payload_json", TdsServer.Type.NVarCharMax), ("headers_json", TdsServer.Type.NVarCharMax), ("attempts", TdsServer.Type.Int)],
-                    [Guid.NewGuid(), "{}", "{}", 1]);
-            }
+                return DbClaimReply.SqlServer(statement, new(Guid.NewGuid(), "{}"));
 
             if (!statement.Contains("INSERT INTO"))
                 return TdsServer.Reply.Affected(1);

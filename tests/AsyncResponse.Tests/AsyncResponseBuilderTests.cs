@@ -117,6 +117,10 @@ public class AsyncResponseBuilderTests
     [Fact]
     public async Task WaitAsync_WhenTriggerThrows_DisposesWaiterAndPropagates()
     {
+        // No response has come, and the disposal cancels the wait for it.
+        var response = new TaskCompletionSource<OperationResult>();
+        _waiter.SetupGet(w => w.ResponseTask).Returns(response.Task);
+        _waiter.Setup(w => w.DisposeAsync()).Callback(() => response.TrySetCanceled()).Returns(ValueTask.CompletedTask);
         var builder = new AsyncResponseBuilder(_subscriber.Object).For<OperationResult>();
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>

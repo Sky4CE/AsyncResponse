@@ -20,6 +20,16 @@ internal sealed class SqsQueueProvisioningService(
 {
     private const int MaxAttempts = 40;
 
+    /// <summary>The longest that SQS keeps a message, 14 days, in the seconds it counts in.</summary>
+    private const string LongestRetention = "1209600";
+
+    /// <summary>
+    /// What a queue is only created with. <c>FifoQueue</c> cannot be changed afterwards: SetQueueAttributes rejects it with
+    /// InvalidAttributeName, and that would abort the host's startup. For how long an existing dead-letter queue keeps its
+    /// messages is the business of whoever set it up.
+    /// </summary>
+    private static readonly string[] CreateOnly = [QueueAttributeName.FifoQueue, QueueAttributeName.MessageRetentionPeriod];
+
     /// <summary>Creates the configured queues and their dead-letter pairs.</summary>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -57,7 +67,13 @@ internal sealed class SqsQueueProvisioningService(
             ? new Dictionary<string, string>(StringComparer.Ordinal) { [QueueAttributeName.FifoQueue] = "true" }
             : new Dictionary<string, string>(StringComparer.Ordinal);
 
-        var deadLetterQueueUrl = await CreateOrUpdateQueueAsync(deadLetterQueueName, fifoAttributes, cancellationToken)
+        // On a standard queue a message keeps the age it had when it is moved to the dead letters. At the default of four
+        // days it can be gone soon after, and it may be all that tells of a stuck durable flow.
+        var deadLetterAttributes = new Dictionary<string, string>(fifoAttributes, StringComparer.Ordinal)
+        {
+            [QueueAttributeName.MessageRetentionPeriod] = LongestRetention
+        };
+        var deadLetterQueueUrl = await CreateOrUpdateQueueAsync(deadLetterQueueName, deadLetterAttributes, cancellationToken)
             .ConfigureAwait(false);
         var deadLetterQueueArn = await RetryAsync(
             () => client.GetQueueArnAsync(deadLetterQueueUrl, cancellationToken),
@@ -97,16 +113,13 @@ internal sealed class SqsQueueProvisioningService(
             catch (QueueNameExistsException)
             {
                 // The queue exists with different attributes (for example a redrive policy set by an
-                // earlier run against a different DLQ ARN): converge by re-applying the attributes.
-                // Not FifoQueue, which is create-only: SetQueueAttributes rejects it with
-                // InvalidAttributeName, and that would abort the host's startup (at the FIFO
-                // dead-letter queue, which comes first and is created with that attribute alone). The
-                // queue is already FIFO by the fact of its name.
+                // earlier run against a different DLQ ARN): converge by re-applying those that may
+                // change. It is already FIFO, if it has to be, by the fact of its name.
                 var queueUrl = await client.GetQueueUrlAsync(queueName, cancellationToken).ConfigureAwait(false);
                 var updatable = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var attribute in attributes)
                 {
-                    if (!string.Equals(attribute.Key, QueueAttributeName.FifoQueue.Value, StringComparison.Ordinal))
+                    if (!CreateOnly.Contains(attribute.Key, StringComparer.Ordinal))
                         updatable[attribute.Key] = attribute.Value;
                 }
 

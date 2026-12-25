@@ -405,7 +405,7 @@ public class NatsAsyncResponseChannelTests
         await subscribeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         clock.Advance(TimeSpan.FromSeconds(31));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => waiterTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<TimeoutException>(() => waiterTask.EndsAsync());
         Assert.True(_client.SubscriptionLifetime.IsCancellationRequested);
     }
 
@@ -844,7 +844,7 @@ public class NatsAsyncResponseChannelTests
         var channel = CreateChannel();
         await using var waiter = await channel.CreateResponseWaiter<OperationResult>("corr-timeout", timeout: TimeSpan.FromMilliseconds(50));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(2)));
+        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.EndsAsync());
         await Eventually(() => _store.Invocations.Any(i => i.Method.Name == nameof(IRecoveryStateStore.TryDeleteAsync)));
     }
 
@@ -905,7 +905,7 @@ public class NatsAsyncResponseChannelTests
         await using var waiter = await channel.CreateResponseWaiter<OperationResult>("corr-timeout-order", timeout: TimeSpan.FromMinutes(10));
 
         clock.Advance(TimeSpan.FromMinutes(11));
-        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.EndsAsync());
         await Eventually(() => atDelete is not null);
 
         Assert.Equal<(int, bool)?>((0, false), atDelete);
@@ -1153,7 +1153,7 @@ public class NatsAsyncResponseChannelTests
             timeout: TimeSpan.FromSeconds(30));
         time.Advance(TimeSpan.FromSeconds(31));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.EndsAsync());
         Assert.False(logger.HasEntry(LogLevel.Error, "Error handling waiter timeout"));
     }
 

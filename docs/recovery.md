@@ -105,6 +105,8 @@ or the payload does not materialize as it, the response goes to the failure call
 payload attached, as an `AsyncResponseDomainFailureException` whose message says it could not be
 classified. An unresolvable name is also logged at error level and counted on
 `asyncresponse.type_resolution.unresolved` (see [security.md](security.md#type-resolution-for-plugins--assemblyloadcontext)).
+Where the fault may be this process's and not the response's, no callback is run: see
+[below](#when-this-process-cannot-read-the-response).
 
 ## Registering recovery callbacks
 
@@ -137,7 +139,8 @@ compile-time markers substituted with the real values when the callback fires. L
 
 The failure callback receives an `AsyncResponseDomainFailureException` for domain failures (carrying
 the payload JSON, outcome, and correlation id) and the original exception for technical ones —
-pattern-match to tell them apart. A response that cannot be read as the registered payload type takes
+pattern-match to tell them apart. A technical failure has no payload, so `Placeholder.Payload<T>()` passes
+`null` then, or the default value where `T` is a struct. A response that cannot be read as the registered payload type takes
 the same path, even if the remote operation succeeded: the message says so, and `InnerException` is
 what reading it threw. That never quotes the body. For broken JSON it names the position, and for a value
 that the type's own constructor, setter or converter refused it names the types involved.
@@ -190,7 +193,8 @@ A resume may re-trigger a flow whose step is still running remotely, so resume s
 tell the difference. **Register both callbacks** for any flow that must survive redeploys: a failed
 payload with no failure callback is logged and dropped (never resumed) — still a stuck flow. A
 resumable payload for a registration with only a failure callback takes the failure route rather
-than being discarded.
+than being discarded. A callback may wait for the next response itself, but for a long wait it had better
+[start something that does](#a-callback-that-waits).
 
 Recovery callbacks are **at-least-once**. Two publishers racing on one orphaned correlation id can
 each load the registration before either deletes it, and a crash between "callback invoked" and
@@ -204,8 +208,9 @@ anyway. Treat both callbacks as idempotent — key side effects on the correlati
 invocation.
 
 Callbacks for different correlation ids run side by side, up to `ResponseSubscriber.MaxConcurrency` (16)
-of them in one process. If yours share something that cannot stand that, set it to 1. Kafka runs one per
-partition instead, and Google Pub/Sub as many as `MaxOutstandingMessages` allows.
+of them in one process. If yours share something that cannot stand that, set it to 1: then only the waits of
+callbacks overlap. Kafka runs one per partition instead, and Google Pub/Sub as many as
+`MaxOutstandingMessages` allows.
 
 The callback of a wait that has just ended is not called. Once a channel has found that nobody is live,
 it reads the registrations a second time and calls the callbacks of those that are still there. If a new
@@ -213,9 +218,69 @@ wait has replaced one of them, as a re-attached flow step does, the response is 
 instead. (The database channels need no second look: there a response goes either to a waiter or to
 recovery.)
 
+A wait that ends while its channel's store is away cannot delete its registration. Its process repeats the
+delete, after a second at first and every 10 seconds in the end, until the registration is gone or has
+expired, and tries once more when the host stops. Until then a late response can still run the callback of
+the wait that is over. So can one for a wait whose process dies before the store is back, or for the
+oldest ones when more than 10,000 waits end in one outage (a warning says so): their registrations stay
+until they expire.
+
 A callback is done when its method has returned. If a service of its DI scope then throws while it is
 disposed, that is logged at Error and changes nothing: the registration is consumed and the callback
 is not repeated.
+
+A callback that publishes to the correlation id it was called for reaches whoever waits for that id by
+then. If nobody does, the publish is dropped with a Warning: a callback is not called for what it
+publishes itself. The database channels, which otherwise keep a response for a wait that is registered,
+do not keep this one: the only registration is the callback's own, and the callback may wait for that id
+next.
+
+### A callback that waits
+
+A callback runs inside the delivery of the response that it was called for. It can wait for another response
+there (`WaitAsync` of the builder), with the same correlation id or a new one. Meanwhile the delivery gives its
+place in the subscriber to the next response, which may be the one it waits for, and it gets a place again before
+the callback's code goes on. Responses to the id it was called for stay behind it, unless it waits for that very id.
+
+The delivery stays open for the whole wait, though, and when the process dies the callback runs again from its
+beginning, request included. If the wait times out, the callback has failed and is repeated as
+[below](#when-the-failure-callback-cannot-be-invoked). So for a wait of more than a few seconds, enqueue a worker
+job or start a durable flow in the callback, and let that one wait.
+
+- `ResponseSubscriber.MaxWaitingJobs` (default 256) says how many callbacks may wait at once without slowing the
+  others down.
+- On RabbitMQ a callback has to end within the broker's `consumer_timeout`. Past that the broker takes back
+  everything that the subscriber holds, and hands it out again.
+- Google Pub/Sub sends a subscriber nothing more once `ResponseSubscriber.MaxOutstandingMessages` (default 1,000)
+  callbacks wait. And past `MaxTotalAckExtension` (60 minutes) it delivers the response again, and another replica
+  handles it although its callback still waits here.
+- On SQS the visibility of a response is renewed until it is settled, for the 12 hours at most that SQS allows. If the
+  queue itself has a visibility timeout of less than 20 seconds, set `ResponseSubscriber.VisibilityTimeout` to that value. A
+  FIFO queue holds back the next message of a group until the first is settled, so no callback can wait for its own id
+  there. Nor can it on a Pub/Sub subscription with message ordering, when both responses have the same ordering key.
+- A broker that has lost sight of a process delivers the response again while its callback still waits, after a lost
+  connection, say. The replica that has it in hand leaves it alone. Another one publishes it once more, and then it is the
+  next answer to a callback that waits for the id it was called for. Where that can do harm, tell the two apart with
+  `Until`.
+- Some have no place to give away, and whatever called the callback waits along: a Kafka partition, a worker job or
+  a web request that publishes the response, a background worker under early ACK. A Warning says so, once for each
+  callback. On Kafka that rules out a wait for the callback's own id: the next response to it stands behind the first one
+  in the partition.
+
+### A wait that ends during a delivery
+
+A wait can end, by its timeout, a cancellation or its disposal, while a response is being handed to it, its
+`Until` predicate for example is still at work. The end then waits for that delivery, for up to
+`DisposalDrainTimeout` (30 seconds). A delivery that finishes in time counts, and the waiter has its
+response. Else the wait ends with `AsyncResponseIndeterminateDeliveryException`: never with a cancellation
+or a `TimeoutException`, because both would invite the caller to wait again for an answer that may be gone.
+A durable flow sends the request again.
+
+- On the in-memory channel the predicate runs in the publisher's flow. There `SetResponse` returns once the
+  wait is done with the response, and at the latest when the wait has ended.
+- On NATS the end of the subscription and the deletion of the registration get as much time once more. So
+  during an outage a wait can take twice that long to end. The registration that stays behind is deleted
+  when NATS is back.
 
 ### When the failure callback cannot be invoked
 
@@ -226,8 +291,8 @@ backoff of up to 250 ms, 500 ms, then 1 s. If every attempt fails, the publish t
 the broker ingress passes the exception through untouched (no further retry, no `SetException`
 escalation that would call the same failing callback again), and the **transport redelivers the
 message** under its own `MaxDeliveryAttempts`/dead-letter policy. A terminal signal is never
-acknowledged while the flow stays stuck; it waits in the broker until the dependency recovers or an
-operator replays it from the dead-letter destination. On RabbitMQ's default
+acknowledged while the flow stays stuck; it waits in the broker until the dependency recovers, or among the
+[dead letters](dead-letters.md) until an operator puts it back. On RabbitMQ's default
 `MaxDeliveryAttempts = 0` that means unlimited requeue, `RedeliveryDelay` apart (on a quorum queue of
 RabbitMQ 4.0-4.2 only 20 times) — configure a cap and a `DeadLetterExchange`
 as you would for worker jobs. A direct caller of `SetResponse`/`SetException` (an HTTP callback
@@ -240,11 +305,24 @@ redelivers at once would spend all the message's attempts within milliseconds. T
 were served are gone by then, so a repetition reaches only the ones that failed, or a waiter that is
 back. A direct caller has to repeat the publish itself.
 
+Many jobs answer every exception with `SetException`, that of their own `SetResponse` included. When that
+one says that the response could not be delivered, the job has not failed, and `SetException` publishes
+nothing: it throws the exception again, so that the job is repeated. This goes for
+`RecoveryStateUnconfirmedException`, `RecoveryStateUnreadableException` and
+`RecoveryCallbackFailedException` about the same correlation id, and for a channel that was out of reach,
+also inside another exception. To end the wait with a failure all the same, pass an exception of your own
+that does not contain them. So a resume callback whose code fails every time makes such a job run again
+until its delivery attempts are used up, and the failure callback is not called. Where nothing limits the
+attempts, that goes on until the registration expires: on RabbitMQ by default (set
+`WorkerSubscriber.MaxDeliveryAttempts`), on an SQS queue without a redrive policy, and on a Pub/Sub
+subscription without a dead-letter policy.
+
 **Deterministic faults** are logged and acknowledged, because redelivery cannot fix them: an
 unauthorized or unresolvable target, a malformed persisted descriptor (null parameter list, null
 entry, null or blank name), a method that no longer binds, or a persisted argument that no longer
 converts to its parameter type (e.g. a payload that could not be materialized as the registered
-type). The kept registration is what the watchdog surfaces. A deterministic *resume* fault is
+type). All of them are found before the callback's method is entered. What its own code throws is never one of
+them, whatever its type: a native library that is missing here may be there on another replica. The kept registration is what the watchdog surfaces. A deterministic *resume* fault is
 settled on that registration alone: its own failure callback runs at once (no retry ladder) and
 receives the fault and the materialized payload, and a successful invocation consumes the
 registration. Other registrations of the same correlation id are untouched — a sibling whose
@@ -268,14 +346,12 @@ to read every registration (the newer one a rolling upgrade is bringing up) sett
   filtered as expired. A Redis entry without its stamp, a NATS envelope without its shared stamp or
   its registration list, a NATS per-registration expiry list whose length does not match the
   registrations, and a NATS shared stamp earlier than one of the registrations' own are refused as
-  unreadable: a missing stamp used to read as `DateTimeOffset.MinValue`, long expired, so the lookup
-  answered "no registration" (and on NATS deleted the key) while the registrations' own expiries were
-  still in the future. The watchdog scan counts such a record as unreadable (health goes
+  unreadable. Taken for long expired they would mean "no registration", although the registrations in them
+  are still in force. The watchdog scan counts such a record as unreadable (health goes
   `Degraded`), a save onto it throws, a delete leaves it, and nothing rewrites or deletes it as
-  expired; the key's own TTL (Redis) or the bucket's `MaxAge` (NATS) still removes it in the end. A
-  legacy record in a shape an older build wrote — a Redis bare array, a NATS envelope without
-  per-registration expiries — is read as before, and a well-formed record whose stamps have lapsed
-  is still absence.
+  expired; the key's own TTL (Redis) or the bucket's `MaxAge` (NATS) still removes it in the end. The shapes of
+  older builds (a Redis bare array, a NATS envelope without per-registration expiries) can be read, and a
+  well-formed record whose stamps have lapsed is absent.
 - A lookup the store cannot confirm — the MongoDB channel's majority barrier failed (see
   [recovery-state durability](#recovery-state-durability)) — throws
   `RecoveryStateUnconfirmedException` and is handled the same way: nothing dispatched, the
@@ -293,6 +369,33 @@ to read every registration (the newer one a rolling upgrade is bringing up) sett
   of RabbitMQ 4.0-4.2, which has a limit of its own) keeps redelivering, `RedeliveryDelay` apart, until a
   build that can read the registrations consumes it or an operator removes them;
   a capped broker dead-letters it once its delivery count is spent.
+
+### When this process cannot read the response
+
+A response that cannot be read is not always broken. In two cases it may well be a success that another process
+can read, so the publish throws `RecoveryStateUnreadableException` as above and runs no callback of that
+registration:
+
+- The payload type of a **durable flow's** step does not exist in this build. The next version awaits it, for
+  example, or an earlier one did. The engine's failure callback would end the run for good. A callback of your own
+  is called all the same, with the exception, and decides for itself.
+- For any registration: the process **lacks something** that reading the payload needs. It is out of memory; an
+  assembly is missing or has the wrong version, or a type or a member in it; or a static constructor has failed.
+  A name that comes from the payload and stands for nothing is the payload's fault, and takes the failure route.
+
+Before the message goes back, the ledger of a durable flow is asked. If the run has ended, or none of its steps waits for
+that correlation id any more, nobody needs the response: a Warning says so, the message is acknowledged, and its
+registration is removed. Otherwise the message goes back to the transport, and the registration stays. What helps is to
+give every replica that takes responses the build or the assembly that it lacks: the next delivery then goes through, or a
+replay from the [dead-letter queue](dead-letters.md), where the message keeps its payload.
+
+- **Kafka and RabbitMQ** keep to the order of their queue, so there the response goes to the end of it, every five
+  seconds at most, and the ones behind it wait no longer than that. After four minutes it is a dead letter. RabbitMQ has no
+  limit and no dead-letter exchange by default: then it goes round until a replica can read it, nobody waits for it any
+  more, or the registration expires.
+- **The other transports** deliver it again like any message whose handler has failed, as often as their limit allows.
+- An **HTTP endpoint** that publishes the response itself gets the exception, and should answer with a status that the
+  remote system retries.
 
 The complete multi-step recipe built on these rules — a persisted step ledger, re-attach via the
 pending correlation id, subset runs, and compensation — is in [durable-flows.md](durable-flows.md).
@@ -315,18 +418,21 @@ available.
 The recovery watchdog is part of the engine: `AddAsyncResponse()` starts it by default for whichever
 channel you registered (in-memory, Redis, NATS, PostgreSQL, SQL Server, or MongoDB). It
 periodically scans persisted recovery state and warns about entries that are old and have no live
-waiter — flows that are probably stuck. By default it first scans 5 minutes after start, then every
+waiter — flows that are probably stuck. The log names the 20 oldest and says how many more there are. By
+default it first scans 5 minutes after start, then every
 6 hours, and flags entries older than 24 hours; tune it through `AsyncResponseOptions.Watchdog`
-([configuration.md](configuration.md#engine-options-asyncresponseoptions)). When several hosts share
-one store, set `Watchdog.Enabled = false` in all but one so scans and warnings aren't duplicated.
+([configuration.md](configuration.md#engine-options-asyncresponseoptions)). A scan that fails is repeated
+after a minute, then after 2, 4, 8 … minutes, up to the interval. When several hosts share
+one store, set `Watchdog.Enabled = false` in all but one, or let identical replicas all run it: then each scans
+and warns.
 
 `AddAsyncResponseRecoveryCheck()` surfaces the cached findings on your health endpoint, with stats
-and the offending correlation ids (at most ten; each id and payload type name is store-written
+and the offending correlation ids (the ten oldest; each id and payload type name is store-written
 text, so it is reported bounded and with control characters escaped, as the watchdog logs it):
 
 ```csharp
 builder.Services.AddHealthChecks()
-    .AddAsyncResponseRecoveryCheck();              // surface the watchdog on /readyz
+    .AddAsyncResponseRecoveryCheck();              // map it with app.MapHealthChecks("/readyz")
 ```
 
 The check reports at most **`Degraded`** — a stuck *business flow* must never pull a healthy
@@ -334,6 +440,9 @@ The check reports at most **`Degraded`** — a stuck *business flow* must never 
 default). Alert on its warnings or the `Degraded` status; the watchdog also feeds the
 `asyncresponse.recovery.*` gauges ([observability.md](observability.md#instruments)). When a scan
 fails, they keep what the last successful one found, and `asyncresponse.recovery.scan_failed` is `1`.
+
+Whether this host takes jobs and responses at all is the subject of a second check,
+`AddAsyncResponseSubscriberCheck()` ([observability.md](observability.md#health-checks)).
 
 > The description and the data of this check are for operators: they name correlation ids, payload types
 > and the message of a failed scan's exception, which can name hosts and databases. On a route that
@@ -343,9 +452,8 @@ fails, they keep what the last successful one found, and `asyncresponse.recovery
 
 - **idle** — this host deliberately does not scan (`Watchdog.Enabled = false`, or no
   `IRecoveryStateScanner` is available): `Healthy`, with `scanning: false` and a `reason`, since
-  another host attests staleness. With the in-memory channel the scanner is whatever
-  `IRecoveryStateStore` resolves, so a custom store or decorator that does not implement or forward
-  `IRecoveryStateScanner` idles the watchdog.
+  another host attests staleness. The scanner is whatever `IRecoveryStateStore` resolves, so a custom
+  store or decorator that does not implement or forward `IRecoveryStateScanner` idles the watchdog.
 - **armed** — the scan loop runs but is still inside its first-scan budget (`StartupDelay` + 2 ×
   `Interval`): `Healthy`, with `scanning: true` and `firstScanDueByUtc`.
 - **overdue** — armed but past that budget with nothing published: `Degraded`, the same as a loop
@@ -358,12 +466,17 @@ fails, they keep what the last successful one found, and `asyncresponse.recovery
   `IActiveSubscriberProbe` registered) — their staleness is unknown and never flagged stale by
   itself, so the check refuses to attest a clean pass (`unprobeable`);
 - the scan found registrations this build **cannot read** — malformed, an incomplete identity, or a
-  newer schema version (expected briefly during a rolling upgrade). A response for such a
+  newer schema version (expected briefly during a rolling upgrade). On Redis a key of another type under
+  `{KeyPrefix}:recovery:` counts as one. A response for such a
   correlation id is refused and redelivered with its readable siblings undispatched (see
   [above](#when-the-stored-registrations-cannot-be-read)). The count is in the `unreadable` stat and
-  gauge; the store logs a warning for each, with its key or correlation id wherever the record still
-  yields one. Deploy a build that can read them, or remove them;
-- the scan stopped at `MaxScanEntries` (truncated);
+  gauge; the store logs one warning per scan, which quotes the first five, each with its key or
+  correlation id wherever the record still yields one. Deploy a build that can read them, or remove
+  them;
+- the scan stopped at `Watchdog.MaxScanEntries` (100,000). It counts correlation ids, and each registration
+  without one, and guards the memory of the scan, not a number of flows. The findings then cover only what
+  was read: the report says `Truncated`, the gauge `asyncresponse.recovery.scan_truncated` is 1, and a
+  warning is logged;
 - the scan **failed**.
 
 "Could not read part of the store" is a failure, not an empty result. That is a contract on
@@ -397,8 +510,8 @@ own every slot. An ACL must allow `CLUSTER NODES`; the client needs it for its o
 
 **Scan throughput.** The Redis scan streams keys from `SCAN` and reads registration blobs in
 pipelined batches of 128 (individual `GET`s, so a cluster routes each to its shard). The NATS scan
-reads key-value entries in concurrent batches of 128 while the key listing streams; a read that
-fails fails the scan. `Watchdog.ProbeConcurrency` governs the liveness-probe phase that follows.
+reads the bucket's key listing first (`Watchdog.MaxScanEntries` keys at most are in memory) and then the
+entries in concurrent batches of 128; a read that fails fails the scan. `Watchdog.ProbeConcurrency` governs the liveness-probe phase that follows.
 
 ## Recovery-state durability
 
@@ -423,7 +536,7 @@ Recovery state lives in the durable channel's store and survives a redeploy:
   none and is dropped, as one nobody waits for. With `noeviction` the save fails instead, before the
   wait's trigger runs.
 
-  **When a wait is handed over** (its host stops, or its flow has lost its lease) the subscription ends in
+  **When a wait is handed over** (its host stops, it outlasts its message, or its flow has lost its lease) the subscription ends in
   two steps. The channel sends `UNSUBSCRIBE`, and goes on listening until Redis has answered. So a
   response published in that moment is either received by the wait, which it then still completes, or it
   reaches nobody, and its publisher turns to the registration.
@@ -449,6 +562,15 @@ Recovery state lives in the durable channel's store and survives a redeploy:
   notice such a host within `SubscriberHeartbeatTimeout` (30 s). A process that ends or crashes closes
   its connections and is not affected.
 
+  A positive count is wrong as well when a **pub/sub connection breaks with responses in it**. Redis
+  counts a subscriber as soon as the message is in the output buffer of that client's connection. Past
+  `client-output-buffer-limit pubsub` (32 MB, or 8 MB for a minute, by default) it closes the connection
+  and drops the whole buffer. All waits of a process share this connection, so a few large responses at once
+  are enough behind a slow link, and the small ones beside them, for other waits, are lost too. Those
+  waits end with their timeout. The process that has lost the connection logs a warning with the number of its
+  open waits, once a minute at most. Keep large results in a store of your own and send their key, or
+  raise the limit.
+
   A zero is conclusive only once every endpoint that may hold the
   subscription, as far as this process knows, has answered: the primary-flagged ones, and each replica
   that this process has known as a primary (a node that is demoted in place keeps its subscriptions) or
@@ -469,10 +591,13 @@ Recovery state lives in the durable channel's store and survives a redeploy:
     process's connection (a restart, a patch, a failover behind one DNS name) dropped every client's,
     and each re-subscribes on its own reconnect schedule: StackExchange.Redis backs off up to 10 s
     between attempts by default, and a client whose connection died silently needs about 65 s to
-    notice ([one setting](configuration.md#channel-options) shortens that). The process that reconnects
+    notice ([one setting](configuration.md#redis-pubsub-connection) shortens that). The process that reconnects
     first would otherwise publish into that gap, read `PUBLISH 0` and `NUMSUB 0`, and consume a live
     waiter's registration: the recovery callback ran and the waiter, back a moment later, timed out as
-    well. The first connection starts no grace. A waiter-only blip (only the waiter's connection
+    well. A first connection that stands since its first attempt starts no grace. After more attempts Redis was
+    out of reach when the process started, so the 90 seconds run as after any reconnect. They also begin with the
+    channel itself when the multiplexer has been through an outage before that, because it does not say how
+    long ago that was. A waiter-only blip (only the waiter's connection
     dropped) is invisible to the publisher and not covered.
   - A node that is back as a replica keeps the time of its outage instead. Until it has stayed up for
     90 seconds, or a probe has seen a subscriber on it again, it counts as a replica that holds no
@@ -488,18 +613,33 @@ Recovery state lives in the durable channel's store and survives a redeploy:
     the waiter alive. If Redis still does not know it 90 seconds later, it counts as lost like any other: a
     client whose `SUBSCRIBE` is refused does not repeat it. It counts as lost at once when the application
     has ended the subscription itself, with `UnsubscribeAll` on the multiplexer it shares with the library.
-  - Anything less is **unprobeable**: a lost-subscriber publish throws
-    `RecoveryStateUnconfirmedException` for its caller to retry (the transport redelivers it, and the
-    ingress never answers it with a failure for the waiter) instead of consuming a possibly live
-    waiter's registration. Inside the grace a lost response therefore survives only through the
-    response transport's redelivery, whose budget should outlast 90 s. The NATS, PostgreSQL, SQL
-    Server, MongoDB and Azure Service Bus transport defaults (5 attempts × 5 s) do not (on Azure Service
-    Bus a `ResponseSubscriber.RedeliveryDelay` of 25 s does); Kafka and RabbitMQ try such a response again
-    for up to four minutes from the moment the channel is back, without counting its attempts, and let the ones
-    behind it go first ([Kafka](transport-semantics.md#kafka), [RabbitMQ](transport-semantics.md#rabbitmq)).
-    A response still unrecovered when the budget runs out is dead-lettered. That includes a response no waiter is registered for, such as
-    a late duplicate: inside the grace it is retried, and dead-lettered once its delivery budget is spent,
-    instead of dropped.
+  - Anything less is **unprobeable**, and a possibly live waiter's registration is not consumed on it.
+    Where that passes by itself (one of the two graces above, or a waiter of this process that is on its way
+    back) the publish waits, and asks again every second for up to **20 seconds**. A waiter that has
+    subscribed meanwhile gets the response from the same publish. After that, and at once in every
+    other case (a node that has been out of reach for longer, or does not answer), the publish throws
+    `RecoveryStateUnconfirmedException` for its caller to retry. The caller's token and the stop of the
+    host end the wait early.
+
+  What the caller sees after an outage is a `SetResponse` or `SetException` without a waiter that takes up to
+  20 seconds longer. A job that publishes its own response is not run again for that, unless the 20 seconds
+  are not enough. Then five attempts of this length outlast the 90 seconds, so no transport's default has to
+  be raised; with a lower `MaxDeliveryAttempts` (any limit counts as two on a classic RabbitMQ queue) the job can
+  be dead-lettered. On Amazon SQS the visibility timeout of the worker queue has to cover the job and these 20
+  seconds, unless renewal is on.
+
+  The job keeps its place meanwhile, because its own code may be at work beside the publish. By default a worker
+  subscriber has one place, so a few jobs whose caller has gone can hold up a replica's queue for most of the 90
+  seconds. Raise `WorkerSubscriber.MaxConcurrency` where that matters and jobs may run beside each other.
+
+  The ingress publishes a response up to four times per delivery, so each of these publishes waits for 5
+  seconds at most. A delivery takes about 22 seconds then. The responses behind it do not wait for that: it gives
+  its place among `ResponseSubscriber.MaxConcurrency` to the next one meanwhile (on Kafka it holds up its
+  partition). If nobody can tell even then, the transport delivers the response again, and the
+  ingress never answers it with a failure for the waiter. Kafka and RabbitMQ do not count these deliveries, for
+  up to four minutes from the moment the channel is back
+  ([Kafka](transport-semantics.md#kafka), [RabbitMQ](transport-semantics.md#rabbitmq)). All of this includes a
+  response no waiter is registered for, such as a late duplicate.
 
   **A waiter on another node.** The waiter is not always on the node a publish goes to. With a primary
   and replicas, StackExchange.Redis moves its subscription to a connected replica when the primary's
@@ -513,82 +653,95 @@ Recovery state lives in the durable channel's store and survives a redeploy:
   first copy, and an `Until` predicate sees each progress message twice. That includes a response the
   waiter's own process publishes: outside a cluster a replica hands a message to its own clients only, so
   it is published on the primary, where the other waiters of the id are.
-- **NATS** — a JetStream key-value bucket (`RecoveryBucket`), with a per-entry expiry layered over
-  the bucket's `MaxAge`. Updates are revision-conditioned (KV compare-and-set with retries, paced
-  like Redis's), so concurrent registrations for one correlation id all survive. Registrations are keyed by
-  correlation id only, not by `SubjectPrefix`, so deployments sharing one NATS system each need their
-  own `RecoveryBucket`. The bucket is created on first use only if it does not exist; an existing one
-  is used as is, with drift reported when first opened. A bucket that disappears while the process
-  runs (deleted, or lost with a server's storage) is created again by the next operation that needs
-  it, with a warning, because the registrations it held are gone. Every read goes to the bucket stream's
-  **leader** (JetStream's message-get API), not NATS.Net's Direct Get: the client creates KV buckets
-  with Direct Get enabled, and on a replicated bucket any replica may answer one — including a
-  follower that has not yet applied a registration the leader already acknowledged, whose "not
-  found" would let the response be acknowledged with no callback run. A read that cannot reach the
-  leader fails, and the delivery is retried. During a network partition the old leader may keep
-  answering for about ten seconds after the other servers have elected a new one, so on a replicated
-  bucket "no registration" counts only from a leader that still hears from a majority of the
-  replicas; until one answers, the publish throws `RecoveryStateUnconfirmedException` and the response
-  is redelivered. Each completed waiter leaves a KV delete
-  marker, which the watchdog scan purges once it is 30 minutes old (bounded by the marker's own
-  sequence, so it never removes a registration written after it).
+- **NATS** — a JetStream key-value bucket (`RecoveryBucket`), with a per-entry expiry layered over the
+  bucket's `MaxAge`. Updates are revision-conditioned (KV compare-and-set with retries, paced like Redis's),
+  so concurrent registrations for one correlation id all survive. Registrations are keyed by correlation id
+  only, not by `SubjectPrefix`, so deployments sharing one NATS system each need their own `RecoveryBucket`;
+  a warning at the start names a `SubjectPrefix` of your own beside the default bucket. The bucket is
+  created on first use only if it does not exist. An existing one is used as it is, and a warning says when
+  its max age is shorter than `RecoveryStateExpiry` or its number of replicas is not
+  `RecoveryBucketReplicas`. A bucket that disappears while the process runs (deleted, or lost with a
+  server's storage) is created again by the next operation that needs it, with a warning, because the
+  registrations it held are gone. Every read goes to the bucket stream's **leader** (JetStream's message-get
+  API), not NATS.Net's Direct Get: the client creates KV buckets with Direct Get enabled, and on a
+  replicated bucket any replica may answer one — including a follower that has not yet applied a
+  registration the leader already acknowledged, whose "not found" would let the response be acknowledged
+  with no callback run. A read that cannot reach the leader fails, and the delivery is retried. During a
+  network partition the old leader may keep answering for about ten seconds after the other servers have
+  elected a new one, so on a replicated bucket "no registration" counts only from a leader that still hears
+  from a majority of the replicas; until one answers, the publish throws `RecoveryStateUnconfirmedException`
+  and the response is redelivered. Each completed waiter leaves a KV delete marker, which the watchdog scan
+  purges once it is 30 minutes old (bounded by the marker's own sequence, so it never removes a registration
+  written after it). With the watchdog switched off the markers stay until the bucket's max age.
 
   **Nothing but the channel's waiters may listen on `{SubjectPrefix}.response.>`.** NATS answers "no
-  responders" only when nobody at all is subscribed, so any other listener makes a lost response look
-  received, and it is never recovered. There are two kinds:
+  responders" only when nobody at all is subscribed, so while anything else listens nobody can tell that a
+  waiter is gone. Its response is then redelivered (`RecoveryStateUnconfirmedException`) instead of
+  recovered. There are two kinds:
 
   - *A JetStream stream that captures these subjects*, such as an application's stream on `orders.>`
     next to `SubjectPrefix = "orders"`. A host asks for such streams when it starts, for at most
     5 seconds, and does not start while there is one: the `InvalidOperationException` names it. If the
     server cannot be asked, the host starts with a warning. A stream that appears later is noticed by
     its answers and reported once per process at Error. Waits go on working: its acknowledgement never
-    counts as a waiter's, and while it lasts a lost response is redelivered
-    (`RecoveryStateUnconfirmedException`) instead of recovered.
-  - *A plain subscriber*, such as `nats sub ">"` or an audit service. NATS does not tell clients about
-    each other's subscriptions, so this cannot be detected: every lost response counts as delivered
-    after `DeliveryConfirmationTimeout`. A warning names each response that nobody acknowledged (once per
-    correlation id); a busy waiter causes it too. Keep such subscriptions off the response subjects.
+    counts as a waiter's.
+  - *A wildcard subscription*, such as `nats sub ">"` or an audit service. It gives itself away on a subject
+    that no waiter uses, where "no responders" does not come either. The channel asks there when the host
+    starts, and warns, and again before it takes a silent waiter for a busy one, which takes up to 2
+    seconds. It looks the same when this host's NATS user may not subscribe to its
+    [inbox](configuration.md#nats-permissions), and the warning names both. Meanwhile the silence of a
+    waiter that is only busy proves nothing either, so its response is redelivered as well: the waiter gets
+    it up to four times with each delivery, 20 times with five deliveries. If it is still busy after the
+    last one, the response also ends up as a dead letter, although the waiter has it. A job that publishes
+    its own response is run again.
 
-  **Waiter-liveness probing** over NATS Core reports presence, not counts: only a "no responders"
-  answer is a definitive zero (the channel pins `ThrowIfNoResponders` on every request, so a
-  connection configured with `RequestReplyMode = Direct` cannot turn it into an ordinary reply). A
-  probe delivered but not answered within `PresenceProbeTimeout` (2 s default) is **unprobeable**,
-  not dead: the consume loop answers probes serially, behind the previous message's `Until`
-  predicate, so a slow predicate must not make a healthy waiter look gone. The mirror case on
-  publish: a response a subscriber received but did not acknowledge within
-  `DeliveryConfirmationTimeout` counts as delivered and never reaches recovery — including one sent
-  to a waiter whose host died without closing its connection, until the server drops that stale
-  subscription at its ping timeout (see [configuration.md](configuration.md#channel-options)). Before
-  it counts a response as delivered this way, the channel takes up to 2 more seconds to ping the server
-  and to ask once more whether anybody is subscribed. If nobody is, the response goes to recovery after
-  all. If a waiter answers, it may have subscribed only after the response was sent, because another
-  host has taken its step over, so the response is published once more. If this process's own connection
-  was replaced meanwhile or does not answer, the message may never have reached the server: the publish
-  throws `RecoveryStateUnconfirmedException` and the response is redelivered. A waiter that has left one
-  response unacknowledged is probably busy, so the next ones for it wait half a second instead of the
-  whole timeout, until it acknowledges again.
-  For **90 seconds after this process's connection reconnects** (never after the first connect),
-  "no responders" is unprobeable too: the outage that dropped this connection usually dropped the
-  waiters' connections as well, and NATS.Net re-subscribes only once its own reconnect lands, so a
-  publisher back first would otherwise consume a live waiter's registration. A lost-subscriber
-  publish inside the window throws `RecoveryStateUnconfirmedException` and the response survives
-  through the transport's redelivery (the budget note above applies); the ingress never answers it
-  with a failure for the waiter. That includes a response no waiter is registered for, such as a late
-  duplicate: inside the window it is retried, and dead-lettered once its delivery budget is spent,
-  instead of dropped. An idle waiter process whose server vanished without closing the connection can
-  come back later than that; see NATS keep-alive in
-  [configuration.md](configuration.md#channel-options). One server of a cluster restarting while this
-  process stays connected elsewhere gives no client-side signal, so that case is not covered. A waiter
-  timeout longer than `RecoveryStateExpiry` outlives its registration (the bucket's `MaxAge` removes it
-  first), so the tail of such a wait has no recovery; the wait still runs, and the channel logs a
-  warning the first time it sees one. Raise `RecoveryStateExpiry` (recreating the bucket) to cover
-  long waits, including durable-flow steps whose `DefaultStepTimeout` is longer.
-- **PostgreSQL** — `RecoveryStateTable` (default `asyncresponse_recovery_state`), one row per waiter
-  registration; rows expire by `expires_at` and are pruned opportunistically during channel
-  operations.
-- **SQL Server** — `RecoveryStateTable` (default `asyncresponse_recovery_state`), one row per waiter
-  registration; rows expire by database clock (`SYSUTCDATETIME()`) and are pruned opportunistically
-  during channel operations.
+  A subscriber on one wait's own subject cannot be told from its waiter.
+
+  **Waiter-liveness probing** over NATS Core reports presence, not counts: only a "no responders" answer is
+  a definitive zero (the channel pins `ThrowIfNoResponders` on every request, so a connection configured
+  with `RequestReplyMode = Direct` cannot turn it into an ordinary reply). A probe delivered but not
+  answered within `PresenceProbeTimeout` (2 s default) is **unprobeable**, not dead: the consume loop
+  answers probes serially, behind the previous message's `Until` predicate, so a slow predicate must not
+  make a healthy waiter look gone. The mirror case on publish: a response a subscriber received but did not
+  acknowledge within `DeliveryConfirmationTimeout` counts as delivered and never reaches recovery. That
+  includes one sent to a waiter whose host died, or was cut off, without closing its connection, until the
+  server drops that stale subscription at its ping timeout, after about four minutes by default: such a
+  response is lost, and the flow notices when its own wait times out. A warning names each response that
+  counts as delivered this way, once per correlation id. Before that, the channel takes up to 2 more seconds
+  to ping the server and to ask who is there and has read the response. If nobody is, it goes to recovery
+  after all. A waiter that has read it was only slow to acknowledge it. One that has not may have subscribed
+  only after the response was sent, because another host has taken its step over, so the response is
+  published once more. If this process's own connection was lost or replaced meanwhile or does not answer,
+  the message may never have reached the server: the publish throws `RecoveryStateUnconfirmedException` and
+  the response is redelivered. A waiter that has left one response unacknowledged is probably busy, so the
+  next ones for it wait half a second instead of the whole timeout, until it acknowledges again. **While the
+  connection is down** a publish waits up to 25 seconds longer for it, which outlasts the restart of a
+  server, and a ping 5 seconds. Then the publish throws a `TimeoutException`. Looking up registrations gets
+  30 seconds, and so does a wait that begins, which then fails before anything is triggered. The transport
+  delivers the response again, so an outage that is longer than its attempts last makes it a dead letter. A
+  job that publishes its own response fails with the `TimeoutException` and is run again.
+
+  For **90 seconds after this process's connection reconnects**, "no responders" is unprobeable too: the
+  outage that dropped this connection usually dropped the waiters' connections as well, and NATS.Net
+  re-subscribes only once its own reconnect lands, so a publisher back first would otherwise consume a live
+  waiter's registration. As on Redis, a lost-subscriber publish inside the window waits and asks again every
+  second, for up to 20 seconds, or 5 in each of the ingress's four tries. A waiter that is back meanwhile
+  gets the response from the same publish, and once the window has ended the response is recovered. If
+  neither happens in time, or the host stops, the publish throws `RecoveryStateUnconfirmedException` and the
+  response survives through the transport's redelivery (what that means for jobs and brokers is described
+  for Redis above); the ingress never answers it with a failure for the waiter. That includes a response no
+  waiter is registered for, such as a late duplicate. An idle waiter process whose server vanished without
+  closing the connection can come back later than that ([keep-alive](configuration.md#nats-keep-alive)). One
+  server of a cluster restarting while this process stays connected elsewhere gives no client-side signal,
+  so that case is not covered. Nor is an outage that the channel has not seen, because NATS.Net does not
+  tell of it: one from before the channel was created, or one during which the process started. In a host
+  the channel exists from the start; without one, resolve `IAsyncResponsePublisher` when the process starts,
+  not with its first response. A waiter timeout longer than `RecoveryStateExpiry` outlives its registration
+  (the bucket's `MaxAge` removes it first), so the tail of such a wait has no recovery; the wait still runs,
+  and the channel logs a warning the first time it sees one. Raise `RecoveryStateExpiry` (recreating the
+  bucket) to cover long waits, including durable-flow steps whose `DefaultStepTimeout` is longer.
+- **PostgreSQL and SQL Server** — one row per waiter registration in `RecoveryStateTable`
+  ([how it is written and when it expires](postgresql-and-sqlserver.md#recovery-state)).
 - **MongoDB** — `RecoveryStateCollection` (default `asyncresponse_recovery_state`), one document per
   waiter registration; documents expire natively via a TTL index. The lost-subscriber lookup — the
   read whose answer decides whether a response is acknowledged — is **authoritative**: it first
@@ -596,11 +749,9 @@ Recovery state lives in the durable channel's store and survives a redeploy:
   `{MessageCollection}_counters`, under the channel's bounded `wtimeout`), then reads the
   registrations at `majority` read concern in the same causally consistent session, bounded by
   `maxTimeMS` (10 s). A primary that a partition has deposed keeps serving plain reads until it
-  notices, and a publisher that could reach only it used to see none — or only some — of the
-  registrations the new primary had taken, run no callback for the missing ones, and let the
-  transport acknowledge the response. Such a primary cannot acknowledge the barrier, so the lookup
-  now fails with `RecoveryStateUnconfirmedException` (the driver's error inside) and nothing is
-  dispatched (verified against a partitioned three-node replica set); so does a lookup whose majority
+  notices, and may not have the registrations that the new primary has taken. It cannot acknowledge the
+  barrier, so the lookup fails with `RecoveryStateUnconfirmedException` (the driver's error inside) and
+  nothing is dispatched; so does a lookup whose majority
   read fails after an acknowledged barrier (a step-down in between). The broker ingress retries it
   on its ladder — usually enough, since the driver finds the new primary — and then propagates it
   without `SetException` escalation, whose own lookup could otherwise succeed on a set that had just
@@ -614,9 +765,13 @@ Recovery state lives in the durable channel's store and survives a redeploy:
 
 Propagated ambient context (trace id, principal, tenant) is persisted alongside the recovery state
 as a `string`→`string` bag, so it survives the redeploy too. (A durable flow that a recovery resumes runs
-under the context it was started with, which is in its ledger.) Don't set `RecoveryStateExpiry` below
-your longest flow duration — once recovery state is gone, a late response has nothing to route
-against.
+under the context it was started with, which is in its ledger.)
+
+**Don't set `RecoveryStateExpiry` below your longest flow duration**: once recovery state is gone, a late
+response has nothing to route against. Ten years are the limit. While `DefaultTimeout` is not set, this is
+also the timeout of every wait that names none, and then 49.7 days are the limit, the longest that a .NET
+timer can run. So for a longer retention set `DefaultTimeout` as well. A wait with a longer timeout than
+`RecoveryStateExpiry` keeps its registration to its end, except on NATS.
 
 A callback runs under what its registration captured; what your propagators carry is never the
 publisher's. Where the publisher has a value that the registration lacks (a wait armed without a tenant,
@@ -637,13 +792,15 @@ is 20 s by default: two times `SubscriberHeartbeatInterval`, at least 20 s, and 
 waits that time out and counts again every second: the response goes to the waiter as soon as its row is
 back, or to the callback at the end.
 
-What the caller sees is a `SetResponse` or `SetException` that takes up to those 20 seconds longer.
-Its token ends the wait. A job that publishes its own response is therefore not run again for this,
-and a transport's response subscriber spends no delivery attempt; it keeps the response, and one of
-its places, until then. The 20 seconds are one period for the whole process, so all responses that
-wait in it are through at its end. Transports renew their hold on a message for as long as its handler
-runs, except Amazon SQS by default: there the visibility timeout of the response queue (30 s unless you
-configure it) has to be the longer one, or SQS delivers the response a second time.
+What the caller sees is a `SetResponse` or `SetException` that takes up to those 20 seconds longer. Its
+token ends the wait. A job that publishes its own response is therefore not run again for this, and a
+transport's response subscriber spends no delivery attempt. It keeps the response until then, and the
+responses behind it do not wait for that: it gives its place among `ResponseSubscriber.MaxConcurrency` to
+the next one meanwhile (on Kafka it holds up its partition). The 20 seconds are one period for the whole
+process, so all responses that wait in it are through at its end. Transports renew their hold on a message
+for as long as its handler runs. Only jobs on Amazon SQS are not renewed by default: there the visibility
+timeout of the worker queue has to cover the job and these 20 seconds, unless
+`WorkerSubscriber.VisibilityRenewalInterval` is set.
 
 The publish throws `RecoveryStateUnconfirmedException` instead, and the transport delivers the response
 again, when the host stops during that wait, and while the database takes no writes. So it does once a
@@ -653,12 +810,17 @@ they fail at once until a zero counts. The transport's budget has to outlast tha
 the transport runs elsewhere. The watchdog's liveness probe answers "unknown", not "nobody", for as long
 as a zero proves nothing.
 
-Outages in quick succession share one such period, so a database that keeps going away does not put
-callbacks off for ever. One that answers but takes no writes (its disk is full, or it is read-only)
-counts as away from the first write of the process that fails until one works again: no waiter can
-renew its row before that. A process judges by its own store calls: one that made none while the
-database was away runs the callback at once, and one whose first call ever fails, a host restarted
-by the outage, takes that failure for an outage. On PostgreSQL and MongoDB a process that has ever
+Every outage that can cost waiters their rows gives them that time again, however soon it follows the last
+one. So that a database that keeps going away does not put callbacks off for ever, the time comes out of a
+reserve of three such periods. The reserve fills up again by half of the time in which zeros count, so in the
+long run they count for more than half of the time the database answers.
+
+A database that answers but takes no writes (its disk is full, or it is read-only) counts as away from the
+first write of the process that fails until one works again: no waiter can renew its row before that. One
+that stands still fails no call, so calls that hang for 10 s (on defaults) without any of them being answered
+count as an outage as well. A process judges by its own store calls: one that made none while the database was
+away runs the callback at once, and one whose first call ever fails, a host restarted by the outage, takes that
+failure for an outage. On PostgreSQL and MongoDB a process that has ever
 had a waiter keeps watch through its wake listener (`LISTEN`, the change stream): when that fails,
 the channel asks the database with an ordinary call, and the answer to that one counts. A listener
 that never works, as behind a transaction-mode pooler, is therefore no outage. A waiter that is cut
@@ -696,17 +858,20 @@ delivers the response again.
 
 A waiter's claim that does not answer, on a connection that died without a word, is made again beside
 it; what a claim that was sent and never answered did is unknown until another one finds out, and a
-wait that ends before that ends as indeterminate.
+wait that ends before that ends as indeterminate. One that fails is made again too, and the later
+responses of the same wait stay behind it, so that a predicate sees them in the order in which they were
+published.
 
 Each claim also stamps `acked_seq` from a store-side monotonic sequence (PostgreSQL/SQL Server: a
 `SEQUENCE` next to the message table; MongoDB: a counter document in `{messages}_counters`), and
 every waiter registration draws its position from the same sequence. That order separates "acked
 before this waiter registered" (history — a reused correlation id must not replay its
 predecessor's response) from "acked to a fan-out group including this waiter" (delivered), even
-within one server-clock tick. It is exact unless the claim's sequence draw stalled across ticks; a
-stalled draw resolves as history — a missed delivery that recovers through the step timeout, never
-a replayed response. Rows with no `acked_seq` (acked by an older build) fall back to the strict
-server-clock comparison.
+within one server-clock tick. It is exact unless the claim's sequence draw stalled across ticks. A
+stalled draw resolves as history: the waiter misses that delivery (a durable flow's step starts again after its
+timeout, a plain waiter gets a `TimeoutException`), but no response that was taken is ever given out again. Rows
+with no `acked_seq` (acked by an older build) are judged by the server's clock alone. The full reasoning is on
+`IsWithinWatermark` in the source of the database channels.
 
 ## Wire/schema versioning
 
@@ -731,11 +896,8 @@ worker with a shape it does not understand.
 value, and updating one rewrites the whole value. A registration this build cannot interpret (e.g.
 written by a newer host) is carried through those rewrites untouched — pruning it would silently
 delete a live sibling's recovery callback mid-rolling-upgrade. So is a member that a newer host has
-added to a registration this build can read. A read that meets an uninterpretable one, or a whole
-value this build cannot parse — or one whose expiry metadata is missing or inconsistent — fails
-rather than reporting "no registration" or the readable rest, so the terminal response is
-redelivered to a host that can read every registration (see
-[When the stored registrations cannot be read](#when-the-stored-registrations-cannot-be-read)). The
+added to a registration this build can read. A lookup that meets one
+[fails](#when-the-stored-registrations-cannot-be-read) instead of reporting the readable rest. The
 durable-flow ledger applies the same rule (`FlowStateUnreadableException`).
 
 ## Shared-correlation recovery
@@ -753,16 +915,6 @@ but give operations that must each be recovered correlation ids of their own.
 Durable flows clear up after themselves: an execution that takes a step's wait up again stores its own
 registration and then removes the ones that earlier executions of the same run left under the id, and
 nobody else's.
-
-On the database channels a registration and another process's delivery claim can land in the same
-server-clock tick, indistinguishable by timestamp from a finished predecessor reusing the id. The
-monotonic ack sequence ([above](#database-channels-the-delivery-claim)) separates them by integer
-order. The one conservative residual: a claim whose sequence draw stalled into that exact tick
-resolves as history, so the waiter misses that delivery (a durable-flow step faults at its step
-timeout and restarts the idempotent step; a plain waiter surfaces a `TimeoutException`) — it can
-never replay a consumed response. Rows with no sequence (acked by an older build) keep the
-at-most-once server-clock tie resolution. The full reasoning is on `IsWithinWatermark` in the DB
-channel source.
 
 Each registration keeps its own delivery guarantee: a successful callback consumes only its own
 registration.
@@ -794,32 +946,28 @@ option; expired registrations and a re-save of the same registration do not coun
 knowingly, or use a database channel (PostgreSQL, SQL Server, MongoDB), which stores one row per
 registration and has no such bound.
 
-The waiters of a fan-out typically register, and complete, together, so the writes race on that one
-value. A writer that loses pauses for a randomized interval that grows with each loss (full jitter,
-2 ms doubling up to 250 ms, at most 30 attempts, so at most about 6 s of pauses) before retrying; a
-save that still cannot commit throws, and a delete leaves its registration for expiry. Retried at once, as before this pacing,
-only about four writers of a burst ever committed: 25 to 28 of 32 concurrent registrations on one id
-failed against Redis 7 and NATS 2.15. Paced, bursts of 64 and 128 concurrent registrations all
-commit against local servers, and an event simulation of slower servers — 5 to 20 ms from read to
-commit, as over TLS or on a replicated NATS bucket — loses no writer of a 64-way burst either,
-which then takes up to about 2 s. A lone or lightly contended
-writer never waits long: the pause only grows with consecutive losses.
+The waiters of a fan-out typically register, and complete, together, so the writes race on that one value. A
+writer that loses pauses for a randomized interval that grows with each loss (full jitter, 2 ms doubling up
+to 250 ms, at most 30 attempts, so at most about 6 s of pauses) before retrying; a save that still cannot
+commit throws, and a delete leaves its registration for expiry. With these pauses bursts of 64 and 128
+concurrent registrations all commit against local servers (without them only about four of a burst get
+through, measured with Redis 7 and NATS 2.15). On slower ones, with 5 to 20 ms from read to commit as over
+TLS or on a replicated NATS bucket, a simulated burst of 64 loses no writer either and takes up to about 2
+s. A lone writer never waits long: the pause only grows with consecutive losses.
 
-**Any transient callback failure** throws `RecoveryCallbackFailedException` — for a single
-registration too, and for a fan-out in which no callback succeeded. The ingress repeats a failed resume
-for up to about two seconds ([above](#when-the-failure-callback-cannot-be-invoked)) and then propagates
-the exception without `SetException` escalation, so broker redelivery and the dead-letter policy own the
-rest; direct publishers must retry it as well. This matters when `RecoverAsync` has saved a successful
-response but cannot publish its resume job: the registration survives, and the next attempt publishes
-the missing wake-up without repeating the completed remote step.
+**A callback that fails** makes the publish throw, for one registration as for a fan-out in which none
+succeeded, and is [repeated](#when-the-failure-callback-cannot-be-invoked). That also covers a flow whose
+response has been saved but whose wake-up could not be published: the registration survives, and the next
+attempt publishes the wake-up without repeating the remote step.
 
-Classification examines every failed sibling: a transient failure preserves redelivery even when a
+Every failed sibling is looked at: a transient failure preserves redelivery even when a
 deterministic failure came first. Deterministic binding/authorization failures are not wrapped: a
 resume target that cannot be wired up is routed to its own registration's failure callback (see
 above), and a failure callback that cannot be wired up is logged with its registration retained for
 the watchdog — either way the message is acknowledged as far as that registration is concerned. A
 failure callback that exhausted its own retry ladder keeps its `RecoveryCallbackFailedException` and
-attempt count.
+attempt count. A registration whose response [this process cannot read](#when-this-process-cannot-read-the-response)
+preserves redelivery too, with a `RecoveryStateUnreadableException` once the others have been dealt with.
 
 The watchdog reports shared-correlation recovery state once per correlation id, not once per
 registration.

@@ -572,7 +572,7 @@ public sealed class Round69RabbitMqTests
         await consumer.Dispatcher.DisposeAsync();
 
         Assert.Equal(["m1", "m2", "m3", "m4"], consumer.Started);
-        var lost = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Error && entry.Message.Contains("id-m1", StringComparison.Ordinal));
+        var lost = Assert.Single(logger.Entries, entry => IsLoss(entry) && entry.Message.Contains("id-m1", StringComparison.Ordinal));
         Assert.Contains(Queue, lost.Message, StringComparison.Ordinal);
     }
 
@@ -601,6 +601,7 @@ public sealed class Round69RabbitMqTests
         var copy = Assert.Single(channel.Published);
         Assert.Equal(("", "parked"), (copy.Exchange, copy.RoutingKey));
         Assert.DoesNotContain(logger.Entries, IsLoss);
+        Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Error); // about the failure, or else about the end
     }
 
     [Theory]
@@ -618,6 +619,7 @@ public sealed class Round69RabbitMqTests
         var copy = Assert.Single(channel.Published);
         Assert.Equal(("dlx", "rk"), (copy.Exchange, copy.RoutingKey));
         Assert.DoesNotContain(logger.Entries, IsLoss);
+        Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Error);
     }
 
     [Theory]

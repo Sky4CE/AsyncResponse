@@ -8,7 +8,7 @@ namespace AsyncResponse.Internal;
 /// so this mirrors the error numbers Microsoft's own retry guidance and the SqlClient
 /// configurable-retry defaults treat as transient, and adds those of a server that starts, stops or
 /// fails over, severity 17 (out of a resource) and severity ≥ 20 (broken connection).
-/// Source-linked into the SQL Server channel and transport packages (separate packages cannot share
+/// Source-linked into the SQL Server channel, transport and flow-store packages (separate packages cannot share
 /// compiled code), so both retry the same set: a number curated in one copy and not the other would
 /// make the same fault permanent on one side of the same deployment.
 /// </summary>

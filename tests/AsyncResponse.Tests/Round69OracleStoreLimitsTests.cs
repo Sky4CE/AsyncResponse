@@ -42,7 +42,7 @@ public sealed class Round69OracleStoreLimitsTests
 
         foreach (var operation in EveryOperation(store))
         {
-            var lapse = await Assert.ThrowsAsync<TimeoutException>(() => operation().WaitAsync(HangGuard));
+            var lapse = await Assert.ThrowsAsync<TimeoutException>(() => operation().EndsAsync());
             Assert.StartsWith("The Oracle durable-flow store's ", lapse.Message, StringComparison.Ordinal);
         }
     }
@@ -85,7 +85,7 @@ public sealed class Round69OracleStoreLimitsTests
         var connection = new ObservedConnection();
         var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        await Assert.ThrowsAsync<TimeoutException>(() => RunAsync(connection, (_, _) => answer.Task, limit: TimeSpan.FromMilliseconds(50)).WaitAsync(HangGuard));
+        await Assert.ThrowsAsync<TimeoutException>(() => RunAsync(connection, (_, _) => answer.Task, limit: TimeSpan.FromMilliseconds(50)).EndsAsync());
         Assert.False(connection.GivenBack.IsCompleted);
 
         answer.SetResult(true);
@@ -113,7 +113,7 @@ public sealed class Round69OracleStoreLimitsTests
                 },
                 limit: TimeSpan.FromMilliseconds(50)));
 
-            var lapse = await Assert.ThrowsAsync<TimeoutException>(() => run.WaitAsync(HangGuard));
+            var lapse = await Assert.ThrowsAsync<TimeoutException>(() => run.EndsAsync());
             Assert.StartsWith("The store's test did not finish within", lapse.Message, StringComparison.Ordinal);
         }
         finally

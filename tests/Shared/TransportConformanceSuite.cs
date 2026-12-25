@@ -22,6 +22,8 @@ using NATS.Client.Core;
 using NATS.Client.JetStream;
 using Npgsql;
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Transactions;
 using Xunit;
 
@@ -83,6 +85,7 @@ public abstract class TransportConformanceSuite
         var observed = await ExpectAsync(probe.FirstCall.Task, harness, "the worker job");
         Assert.Equal(11, observed.Token);
         Assert.Equal(correlationId, observed.CorrelationId);
+        Assert.Equal(Confidential.Marker, observed.Secret);
 
         // Not twice: one publish put one job on the queue, and one delivery went to one consumer. (An
         // unsettled job comes back much later; Contract_EveryFinishedJobIsSettled waits for that.)
@@ -158,7 +161,7 @@ public abstract class TransportConformanceSuite
         // Sized per transport (see TransportCapabilities.LargePayloadBytes) — the brokers' ceilings
         // differ by two orders of magnitude. Large enough everywhere to catch a transport that
         // truncates, or that base64-inflates a payload past a limit it was told it fits under.
-        var payload = new string('x', Capabilities.LargePayloadBytes);
+        var payload = Confidential.Marker.PadRight(Capabilities.LargePayloadBytes, 'x');
         await EnqueueLargeAsync(harness, harness.Names.NewCorrelationId("large"), payload);
 
         var observed = await ExpectAsync(probe.FirstLargeCall.Task, harness, "the large-payload job");
@@ -284,8 +287,10 @@ public abstract class TransportConformanceSuite
             });
         var probe = harness.Provider.GetRequiredService<TransportProbe>();
         probe.FailNextCalls(int.MaxValue);
+        var correlationId = harness.Names.NewCorrelationId("poison");
+        using var counted = new DeadLetterCount();
 
-        await EnqueueAsync(harness, harness.Names.NewCorrelationId("poison"), token: 99);
+        await EnqueueAsync(harness, correlationId, token: 99);
 
         await EventuallyAsync(() => probe.CallCount >= bound, "the job is retried up to the bound", harness);
 
@@ -318,6 +323,54 @@ public abstract class TransportConformanceSuite
                 $"{Transport}: the exhausted poison job never appeared in the dead-letter destination — " +
                 "it was dropped or acked instead of dead-lettered.");
         }
+
+        // An operator hears of it without looking there: from the counter, wherever it is the library that gives a
+        // message up, and from the log, which says which job it was.
+        if (GivesUpItself)
+        {
+            await EventuallyAsync(() => counted.WorkerJobs >= 1, "the dead letter is counted", harness);
+            Assert.Equal(1, counted.WorkerJobs);
+        }
+
+        Assert.Contains(
+            harness.Diagnostics.Entries,
+            line => line.Contains(nameof(ITransportWorkerService.HandleAsync), StringComparison.Ordinal)
+                && (Transport is MatrixTransport.InMemory || line.Contains(correlationId, StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// Whether the library decides that a message has had its last attempt, and moves it or hands it to the broker for that.
+    /// SQS and Pub/Sub count and move by themselves. The in-memory transport drops the job, under an outcome of its own.
+    /// </summary>
+    private bool GivesUpItself => Transport is not (MatrixTransport.InMemory or MatrixTransport.Sqs or MatrixTransport.GooglePubSub);
+
+    /// <summary>Counts the worker jobs that a transport of this process has reported as dead letters.</summary>
+    private sealed class DeadLetterCount : IDisposable
+    {
+        private readonly MeterListener _listener = new();
+        private long _workerJobs;
+
+        public DeadLetterCount()
+        {
+            _listener.InstrumentPublished = static (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == AsyncResponseDiagnostics.MeterName && instrument.Name == "asyncresponse.transport.dead_lettered")
+                    listener.EnableMeasurementEvents(instrument);
+            };
+            _listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+            {
+                foreach (var tag in tags)
+                {
+                    if (tag is { Key: "role", Value: "worker" })
+                        Interlocked.Add(ref _workerJobs, value);
+                }
+            });
+            _listener.Start();
+        }
+
+        public long WorkerJobs => Interlocked.Read(ref _workerJobs);
+
+        public void Dispose() => _listener.Dispose();
     }
 
     // ----- d. Ack modes -----
@@ -352,6 +405,47 @@ public abstract class TransportConformanceSuite
         var observed = await ExpectAsync(probe.FirstCall.Task, harness, "the early-ACK job");
         Assert.Equal(13, observed.Token);
         Assert.Equal(correlationId, observed.CorrelationId);
+    }
+
+    [Fact]
+    public async Task Contract_AJobThatEarlyAckLoses_IsNotQuotedInTheLog()
+    {
+        if (!Capabilities.EarlyAck)
+            Assert.Skip($"{Transport} has no early-ACK mode.");
+
+        // The harness looks for message bodies in everything that is logged. This goes the ways that no other fact
+        // does: a job that fails for good after its message has been settled, and jobs that a stop leaves behind, in
+        // their handlers and in the queue before them.
+        const int poison = 81;
+        await using var harness = await CreateHarnessAsync(new MatrixTransportTuning
+        {
+            EarlyAck = true,
+            DrainTimeout = TimeSpan.FromSeconds(4),
+            MaxDeliveryAttempts = Math.Clamp(2, Capabilities.MinDeliveryAttempts, Capabilities.MaxCountableDeliveryAttempts ?? int.MaxValue),
+            DeadLetterEnabled = true,
+            RedeliveryDelay = TimeSpan.FromSeconds(1)
+        });
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+        probe.Poison = poison;
+        await EnqueueAsync(harness, harness.Names.NewCorrelationId("poison"), poison);
+        await ExpectAsync(probe.FirstCall.Task, harness, "the job that fails");
+
+        probe.Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            for (var token = poison + 1; token <= poison + 8; token++)
+                await EnqueueAsync(harness, harness.Names.NewCorrelationId($"left{token}"), token);
+            await EventuallyAsync(
+                () => probe.Calls.Where(call => call.Token != poison).DistinctBy(call => call.Token).Count() == 4,
+                "each of the four background workers has a job",
+                harness);
+            await Task.Delay(TimeSpan.FromSeconds(1)); // for the others to get into the queue behind them
+            await harness.DisposeAsync();
+        }
+        finally
+        {
+            probe.Gate.TrySetResult();
+        }
     }
 
     // ----- e. Durability across a consumer outage -----
@@ -743,6 +837,174 @@ public abstract class TransportConformanceSuite
         }
     }
 
+    // ----- Dead letters that go back -----
+
+    /// <summary>
+    /// docs/dead-letters.md prints a statement that puts dead letters back, and an operator runs it while a run or a wait stands
+    /// still. So it is run here as it is printed. The dead letters of both roles lie in one place, and a response that comes among
+    /// the jobs is acknowledged and gone: each has to find its own way back.
+    /// </summary>
+    [Fact]
+    public async Task Contract_DeadLetters_GoBackWhereTheyCameFrom_ByTheDocumentedStatement()
+    {
+        if (Transport == MatrixTransport.InMemory)
+            Assert.Skip($"{Transport} keeps no dead letters.");
+        if (Transport is not (MatrixTransport.PostgreSql or MatrixTransport.SqlServer or MatrixTransport.MongoDb or MatrixTransport.Redis))
+            Assert.Skip($"{Transport}: docs/dead-letters.md names a tool of the broker for this, not a statement for the server.");
+
+        // A single attempt each: a statement that left the count as it was would have the next one refused.
+        var channelIsAway = true;
+        await using var harness = await CreateHarnessAsync(
+            new MatrixTransportTuning { MaxDeliveryAttempts = 1, DeadLetterEnabled = true },
+            configureRegistration: builder =>
+            {
+                builder.Services.Wrap<IAsyncResponseIngress>(ingress => new RefusingIngress(ingress, () => Volatile.Read(ref channelIsAway)));
+                builder.Services
+                    .PostConfigure<PostgreSqlAsyncResponseTransportOptions>(static options => options.ResponseSubscriber.MaxDeliveryAttempts = 1)
+                    .PostConfigure<SqlServerAsyncResponseTransportOptions>(static options => options.ResponseSubscriber.MaxDeliveryAttempts = 1)
+                    .PostConfigure<MongoDbAsyncResponseTransportOptions>(static options => options.ResponseSubscriber.MaxDeliveryAttempts = 1)
+                    .PostConfigure<RedisAsyncResponseTransportOptions>(static options => options.ResponseSubscriber.MaxDeliveryAttempts = 1);
+            });
+        await using var remote = await RemoteSystem.ConnectAsync(harness, Backends);
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+        var asked = harness.Names.NewCorrelationId("asked");
+        var worked = harness.Names.NewCorrelationId("worked");
+        await using var waiter = await harness.Subscriber.CreateResponseWaiter<MatrixResult>(asked, timeout: Generous * 6);
+
+        probe.FailNextCalls(1);
+        await EnqueueAsync(harness, worked, token: 8);
+        await remote.AnswerAsync(asked, MatrixStatus.Completed, "put back");
+        await UntilDeadLettersAsync(harness, 2);
+        Assert.False(waiter.ResponseTask.IsCompleted);
+
+        Volatile.Write(ref channelIsAway, false);
+        await PutBackAsDocumentedAsync(harness);
+
+        Assert.Equal("put back", (await ExpectAsync(waiter.ResponseTask, harness, "the response that was put back")).Message);
+        await EventuallyAsync(() => probe.SuccessCount == 1, "the job that was put back succeeds", harness);
+        Assert.Equal(2, probe.CallCount);
+        Assert.All(probe.Calls, call => Assert.Equal((8, worked), (call.Token, call.CorrelationId)));
+        await UntilDeadLettersAsync(harness, 0);
+    }
+
+    private async Task UntilDeadLettersAsync(MatrixHarness harness, long expected)
+    {
+        var found = -1L;
+        for (var deadline = DateTime.UtcNow + Generous * 2; DateTime.UtcNow < deadline; await Task.Delay(PollInterval))
+        {
+            found = await CountDeadLetteredJobsAsync(harness);
+            if (found == expected)
+                return;
+        }
+
+        Assert.Fail($"{Transport}: {found} dead letters instead of {expected}. Subscriber diagnostics: {harness.Diagnostics.Summary()}.");
+    }
+
+    /// <summary>Puts one of two dead letters back by its id, and then the rest without one, the two ways that the page describes.</summary>
+    private async Task PutBackAsDocumentedAsync(MatrixHarness harness)
+    {
+        switch (Transport)
+        {
+            case MatrixTransport.PostgreSql:
+            {
+                var options = harness.Provider.GetRequiredService<IOptions<PostgreSqlAsyncResponseTransportOptions>>().Value;
+                var table = $"\"{options.SchemaName}\".\"{options.MessageTable}\"";
+                var statement = Documented("PostgreSQL", "sql").Replace("public.asyncresponse_transport_messages", table, StringComparison.Ordinal);
+                await using var dataSource = NpgsqlDataSource.Create(Backends.Require(Backends.PostgreSql, "postgresql"));
+                await using var find = dataSource.CreateCommand($"SELECT id::text FROM {table} WHERE queue = 'deadletter' LIMIT 1;");
+                var id = (string)(await find.ExecuteScalarAsync())!;
+                await using var one = dataSource.CreateCommand(statement.Replace("<id>", id, StringComparison.Ordinal));
+                Assert.Equal(1, await one.ExecuteNonQueryAsync());
+                await using var rest = dataSource.CreateCommand(WithoutTheIdLine(statement));
+                Assert.Equal(1, await rest.ExecuteNonQueryAsync());
+                break;
+            }
+
+            case MatrixTransport.SqlServer:
+            {
+                var options = harness.Provider.GetRequiredService<IOptions<SqlServerAsyncResponseTransportOptions>>().Value;
+                var table = $"[{options.SchemaName}].[{options.MessageTable}]";
+                var statement = Documented("SQL Server", "sql").Replace("dbo.asyncresponse_transport_messages", table, StringComparison.Ordinal);
+                await using var connection = new SqlConnection(Backends.Require(Backends.SqlServer, "sqlserver"));
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = $"SELECT TOP (1) CONVERT(nvarchar(36), id) FROM {table} WHERE queue = N'deadletter';";
+                var id = (string)(await command.ExecuteScalarAsync())!;
+                command.CommandText = statement.Replace("<id>", id, StringComparison.Ordinal);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync());
+                command.CommandText = WithoutTheIdLine(statement);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync());
+                break;
+            }
+
+            case MatrixTransport.MongoDb:
+            {
+                var options = harness.Provider.GetRequiredService<IOptions<MongoDbAsyncResponseTransportOptions>>().Value;
+                var messages = new MongoClient(Backends.Require(Backends.MongoDb, "mongodb")).GetDatabase(options.DatabaseName)
+                    .GetCollection<BsonDocument>(options.MessageCollection);
+                var statement = Documented("MongoDB", "js");
+                var dead = await messages.Find(Builders<BsonDocument>.Filter.Eq("queue", "deadletter")).FirstAsync();
+                var id = dead["_id"].AsBsonBinaryData.ToGuid(GuidRepresentation.Standard).ToString();
+                Assert.Equal(1, await RunUpdateManyAsync(messages, statement.Replace("<id>", id, StringComparison.Ordinal)));
+                Assert.Equal(1, await RunUpdateManyAsync(messages, statement.Replace(", _id: UUID(\"<id>\")", "", StringComparison.Ordinal)));
+                break;
+            }
+
+            case MatrixTransport.Redis:
+            {
+                var options = harness.Provider.GetRequiredService<IOptions<RedisAsyncResponseTransportOptions>>().Value;
+                var script = Documented("Redis Streams", "lua");
+                await using var multiplexer = await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(Backends.Require(Backends.Redis, "redis"));
+                var redis = multiplexer.GetDatabase();
+                var deadLetters = $"{options.KeyPrefix}:transport:deadletter";
+                foreach (var entry in await redis.StreamRangeAsync(deadLetters))
+                {
+                    // Not into another stream, also not by mistake.
+                    await Assert.ThrowsAsync<StackExchange.Redis.RedisServerException>(
+                        () => redis.ScriptEvaluateAsync(script, [deadLetters, $"{options.KeyPrefix}:transport:other"], [entry.Id]));
+                    Assert.Equal(1L, (long)await redis.ScriptEvaluateAsync(script, [deadLetters, entry["sourceStream"].ToString()], [entry.Id]));
+                }
+
+                break;
+            }
+
+            default:
+                throw new InvalidOperationException($"docs/dead-letters.md has no statement for {Transport}.");
+        }
+
+        static string WithoutTheIdLine(string statement)
+            => string.Join('\n', statement.Split('\n').Where(static line => !line.Contains("<id>", StringComparison.Ordinal)));
+    }
+
+    /// <summary>Runs an <c>updateMany</c> that is written for mongosh. The driver reads the notation of its arguments.</summary>
+    private static async Task<long> RunUpdateManyAsync(IMongoCollection<BsonDocument> messages, string statement)
+    {
+        const string call = "db.asyncresponse_transport_messages.updateMany(";
+        statement = System.Text.RegularExpressions.Regex.Replace(statement, "//[^\n]*", "").Trim();
+        Assert.True(statement.StartsWith(call, StringComparison.Ordinal) && statement.EndsWith(')'), $"This is no updateMany: {statement}");
+
+        var arguments = global::MongoDB.Bson.Serialization.BsonSerializer.Deserialize<BsonArray>($"[{statement[call.Length..^1]}]");
+        BsonDocument[] stages = [.. arguments[1].AsBsonArray.Select(static stage => stage.AsBsonDocument)];
+        return (await messages.UpdateManyAsync(arguments[0].AsBsonDocument, Builders<BsonDocument>.Update.Pipeline(stages))).ModifiedCount;
+    }
+
+    /// <summary>The first block of <paramref name="language"/> that docs/dead-letters.md prints in <paramref name="section"/>.</summary>
+    private static string Documented(string section, string language)
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "AsyncResponse.slnx")))
+            root = root.Parent;
+        Assert.True(root is not null, $"No repository above {AppContext.BaseDirectory}.");
+
+        var page = File.ReadAllText(Path.Combine(root.FullName, "docs", "dead-letters.md")).ReplaceLineEndings("\n");
+        var start = page.IndexOf($"\n### {section}\n", StringComparison.Ordinal);
+        Assert.True(start >= 0, $"docs/dead-letters.md has no section '{section}'.");
+        var block = System.Text.RegularExpressions.Regex.Match(
+            page[start..], $"```{language}\n(.*?)\n```", System.Text.RegularExpressions.RegexOptions.Singleline);
+        Assert.True(block.Success, $"docs/dead-letters.md prints no {language} for '{section}'.");
+        return block.Groups[1].Value;
+    }
+
     // ----- g. The publisher's transaction -----
     //
     // An application that publishes a job next to its own database writes does both in one
@@ -1075,6 +1337,24 @@ public abstract class TransportConformanceSuite
         Assert.Equal(sent, received);
     }
 
+    [Fact]
+    public async Task Contract_AnAnswerThatBelongsToNobody_IsNotQuotedInTheLog_AndDoesNotHoldUpTheNext()
+    {
+        SkipWithoutAResponseQueue();
+        await using var harness = await CreateHarnessAsync();
+        await using var remote = await RemoteSystem.ConnectAsync(harness, Backends);
+        var correlationId = harness.Names.NewCorrelationId("next");
+        await using var waiter = await harness.Subscriber.CreateResponseWaiter<MatrixResult>(correlationId, timeout: Generous * 4);
+        var logged = harness.Diagnostics.Entries.Count;
+
+        await remote.SendAsync($$"""{"Account":"{{Confidential.Marker}}","Status":2}""");
+        await remote.SendAsync($"{Confidential.Marker} is no JSON");
+        await remote.AnswerAsync(correlationId, MatrixStatus.Completed);
+
+        await ExpectAsync(waiter.ResponseTask, harness, "the answer behind two that name no wait");
+        await EventuallyAsync(() => harness.Diagnostics.Entries.Count >= logged + 2, "the log says of both that they could not be delivered", harness);
+    }
+
     private void SkipWithoutAResponseQueue()
     {
         if (!Capabilities.ReplyTarget)
@@ -1128,6 +1408,69 @@ public abstract class TransportConformanceSuite
                 withLifetime: true,
                 configureFlows: options => options.TimerInProcessThreshold = TimeSpan.FromSeconds(1),
                 probe: probe);
+    }
+
+    // ----- l. What a host says of itself -----
+
+    [Fact]
+    public async Task Contract_EverySubscriberOfAStartedHost_ReportsThatItReceives()
+    {
+        await using var harness = await CreateHarnessAsync();
+        var states = harness.Provider.GetRequiredService<SubscriberStates>();
+
+        // The harness has seen a job arrive by now, but the response queue is as empty as it was: an answer without a message
+        // has to count as well, or an idle host would look like one that its broker refuses.
+        var deadline = DateTime.UtcNow + Generous;
+        while (!AllReceive())
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"{Transport}: {Report()}. Subscriber diagnostics: {harness.Diagnostics.Summary()}.");
+            await Task.Delay(PollInterval);
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(2));
+        Assert.True(AllReceive(), $"{Transport} while idle: {Report()}. Subscriber diagnostics: {harness.Diagnostics.Summary()}.");
+
+        // The in-process queue has no broker that could refuse it, and no responses come over it.
+        bool AllReceive()
+            => (Transport is MatrixTransport.InMemory || states.All.Select(state => state.Role).Order(StringComparer.Ordinal).SequenceEqual(["response", "worker"]))
+                && states.All.All(state => state.Condition is SubscriberCondition.Receiving);
+
+        string Report()
+            => $"{states.All.Length} subscribers: {string.Join(", ", states.All.Select(state => $"{state.Role} of '{state.Source}' {state.Condition} for {state.InThisConditionFor}"))}";
+    }
+
+    [Fact]
+    public async Task Contract_TheExecutionOfAJob_LeadsBackToTheTraceThatEnqueuedIt()
+    {
+        await using var harness = await CreateHarnessAsync();
+        var probe = harness.Provider.GetRequiredService<TransportProbe>();
+        var executions = new ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == AsyncResponseDiagnostics.ActivitySourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = span =>
+            {
+                if (span.OperationName == "asyncresponse.worker.execute")
+                    executions.Enqueue(span);
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        ActivityTraceId request;
+        using (var activity = new Activity("request").SetIdFormat(ActivityIdFormat.W3C).Start())
+        {
+            request = activity.TraceId;
+            await EnqueueAsync(harness, harness.Names.NewCorrelationId("trace"), token: 31);
+        }
+
+        await ExpectAsync(probe.FirstCall.Task, harness, "the job");
+
+        // In-process the job stays in that trace. Across a broker it has one of its own, and a link.
+        await EventuallyAsync(
+            () => executions.Any(span => span.TraceId == request || span.Links.Any(link => link.Context.TraceId == request)),
+            "the span of the job's execution leads back to the request",
+            harness);
     }
 
     // ----- Harness -----
@@ -1187,9 +1530,9 @@ public abstract class TransportConformanceSuite
         {
             var builder = harness.Provider.GetRequiredService<IAsyncResponseBuilder>();
             if (delay is { } notBefore)
-                await builder.EnqueueWorkerAsync<ITransportWorkerService>(service => service.HandleAsync(token, respond), notBefore);
+                await builder.EnqueueWorkerAsync<ITransportWorkerService>(service => service.HandleAsync(token, respond, Confidential.Marker), notBefore);
             else
-                await builder.EnqueueWorkerAsync<ITransportWorkerService>(service => service.HandleAsync(token, respond));
+                await builder.EnqueueWorkerAsync<ITransportWorkerService>(service => service.HandleAsync(token, respond, Confidential.Marker));
         }
         finally
         {
@@ -1269,7 +1612,7 @@ public abstract class TransportConformanceSuite
 }
 
 /// <summary>What one worker invocation observed. Compared against what the publisher set.</summary>
-public sealed record TransportCall(int Token, string? CorrelationId, string? Tenant, bool InTransaction = false);
+public sealed record TransportCall(int Token, string? CorrelationId, string? Tenant, string Secret, bool InTransaction = false);
 
 /// <summary>
 /// Records worker invocations and can be told to fail the next N of them. For the facts about flows it also
@@ -1319,6 +1662,9 @@ public sealed class TransportProbe
     /// <summary>Makes the next <paramref name="count"/> invocations throw, to drive redelivery.</summary>
     public void FailNextCalls(int count) => Volatile.Write(ref _failuresRemaining, count);
 
+    /// <summary>The token of a job that fails every time.</summary>
+    public int? Poison { get; set; }
+
     internal void Record(TransportCall call)
     {
         _calls.Enqueue(call);
@@ -1326,7 +1672,7 @@ public sealed class TransportProbe
 
         // Decrement-and-test rather than a lock: concurrent subscribers may both be in here, and the
         // only thing that matters is that exactly `count` invocations throw.
-        if (Interlocked.Decrement(ref _failuresRemaining) >= 0)
+        if (call.Token == Poison || Interlocked.Decrement(ref _failuresRemaining) >= 0)
             throw new InvalidOperationException("transport conformance: deliberate handler failure");
 
         Interlocked.Increment(ref _successCount);
@@ -1359,7 +1705,7 @@ public sealed class TransportProbe
 public interface ITransportWorkerService
 {
     /// <summary>Records the invocation, optionally answering over the response channel.</summary>
-    Task HandleAsync(int token, bool respond);
+    Task HandleAsync(int token, bool respond, string secret);
 
     /// <summary>Records a large argument, for the payload-size contract.</summary>
     Task HandleLargeAsync(string payload);
@@ -1373,13 +1719,13 @@ public sealed class TransportWorkerService(TransportProbe probe, IAsyncResponseP
     : ITransportWorkerService
 {
     /// <inheritdoc />
-    public async Task HandleAsync(int token, bool respond)
+    public async Task HandleAsync(int token, bool respond, string secret)
     {
         var correlationId = AsyncResponseContext.CorrelationId;
 
         // Record before responding: the response is what unblocks the waiter, so publishing first
         // would let a fact observe completion before the call was visible to the probe.
-        probe.Record(new TransportCall(token, correlationId, TransportTenantContext.Current, InTransaction()));
+        probe.Record(new TransportCall(token, correlationId, TransportTenantContext.Current, secret, InTransaction()));
         await probe.HoldAtGateAsync();
         probe.Note($"job {token} ended");
 
@@ -1480,6 +1826,22 @@ internal sealed class UnevenIngress(IAsyncResponseIngress inner) : IAsyncRespons
     public bool IsOverInboundBudget(string messageJson) => inner.IsOverInboundBudget(messageJson);
 }
 
+/// <summary>The ingress of a host whose channel takes no response for as long as <paramref name="refuses"/> says so.</summary>
+internal sealed class RefusingIngress(IAsyncResponseIngress inner, Func<bool> refuses) : IAsyncResponseIngress
+{
+    /// <inheritdoc />
+    public Task HandleResponseMessageAsync(string messageJson, string? correlationId)
+        => refuses()
+            ? throw new InvalidOperationException("transport conformance: the channel is away")
+            : inner.HandleResponseMessageAsync(messageJson, correlationId);
+
+    /// <inheritdoc />
+    public Task HandleWorkerMessageAsync(string messageJson) => inner.HandleWorkerMessageAsync(messageJson);
+
+    /// <inheritdoc />
+    public bool IsOverInboundBudget(string messageJson) => inner.IsOverInboundBudget(messageJson);
+}
+
 /// <summary>What an <see cref="AskingFlow"/> does with its question.</summary>
 public sealed class AskingInput
 {
@@ -1491,6 +1853,9 @@ public sealed class AskingInput
 
     /// <summary>How long the flow waits for its answer.</summary>
     public int TimeoutSeconds { get; set; } = NoLimit;
+
+    /// <summary>What must not get into a log.</summary>
+    public string Secret { get; set; } = Confidential.Marker;
 }
 
 /// <summary>Asks a question, waits for the answer, and goes on.</summary>
@@ -1526,6 +1891,9 @@ public sealed class NapInput
 {
     /// <summary>The nap, in seconds.</summary>
     public double Seconds { get; set; }
+
+    /// <summary>What must not get into a log.</summary>
+    public string Secret { get; set; } = Confidential.Marker;
 }
 
 /// <summary>Sleeps, and then has a child do something.</summary>
@@ -1773,9 +2141,14 @@ internal sealed class RemoteSystem : IAsyncDisposable
     /// <param name="status">The answer.</param>
     /// <param name="message">Its text.</param>
     /// <param name="partition">Where it goes on Kafka, whose transport works on one message per partition.</param>
-    public async Task AnswerAsync(string correlationId, MatrixStatus status, string? message = null, int partition = 0)
+    public Task AnswerAsync(string correlationId, MatrixStatus status, string? message = null, int partition = 0)
+        => SendAsync(
+            System.Text.Json.JsonSerializer.Serialize(new { CorrelationId = correlationId, Status = status, Message = message, Secret = Confidential.Marker }),
+            partition);
+
+    /// <summary>Sends whatever this is and returns once the broker has it.</summary>
+    public async Task SendAsync(string body, int partition = 0)
     {
-        var body = System.Text.Json.JsonSerializer.Serialize(new { CorrelationId = correlationId, Status = status, Message = message });
         var deadline = DateTime.UtcNow + ReadyWithin;
         while (true)
         {

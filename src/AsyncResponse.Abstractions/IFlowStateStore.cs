@@ -22,7 +22,7 @@ namespace AsyncResponse;
 /// carries, such as the tenant. A run is looked up, and its lease held, under the context its worker job
 /// brought along, which is that of whoever published the job. It is executed, and its checkpoints are written,
 /// under the context captured at its start (<see cref="FlowState.Context"/>). Both must lead to the same
-/// database: start and resume a run under its tenant, and do not change the tenant in flow code.
+/// database: start, suspend and resume a run under its tenant, and do not change the tenant in flow code.
 /// </para>
 /// </summary>
 public interface IFlowStateStore
@@ -68,8 +68,10 @@ public interface IFlowStateStore
     /// for it where a load's answer lets it acknowledge a delivery WITHOUT writing: a recovered
     /// response that was not checkpointed — it matches no pending step, or the run reads finished —
     /// a failure signal that did not fail the run (no step pending on its correlation id, or a run
-    /// that does not read <see cref="FlowRunStatus.Running"/>), a wake-up or a resume of a run that
-    /// does not read <see cref="FlowRunStatus.Running"/>, a re-attaching awaited step deciding that
+    /// that does not read <see cref="FlowRunStatus.Running"/>), a wake-up of a run that
+    /// does not read <see cref="FlowRunStatus.Running"/>, <see cref="IDurableFlows.ResumeAsync"/> (another
+    /// process may just have suspended the run), <see cref="IDurableFlows.SuspendAsync"/>, a
+    /// re-attaching awaited step deciding that
     /// no recovery completed it, a parked child's ancestor walk deciding an ancestor needs no longer
     /// retention. A parent awaiting a child flow reads the CHILD through it too: the parent validates
     /// what it reads and memoizes a terminal child into its own ledger, and that write's fences cover
@@ -123,7 +125,10 @@ public interface IFlowStateStore
         string? leaseId = null,
         CancellationToken cancellationToken = default);
 
-    /// <summary>Atomically acquires an expired or unowned execution lease.</summary>
+    /// <summary>
+    /// Atomically acquires an execution lease that is expired or unowned, or that <paramref name="leaseId"/> owns
+    /// already: the engine repeats an acquire whose answer was lost.
+    /// </summary>
     Task<bool> TryAcquireLeaseAsync(
         string flowId,
         string leaseId,

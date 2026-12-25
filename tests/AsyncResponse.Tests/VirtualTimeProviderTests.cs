@@ -183,7 +183,7 @@ public class VirtualTimeProviderTests
 
         clock.Advance(TimeSpan.FromMinutes(5));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => wait.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<TimeoutException>(() => wait.EndsAsync());
     }
 
     [Fact]

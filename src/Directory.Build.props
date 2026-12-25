@@ -33,9 +33,10 @@
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
 
-    <!-- Validate the packed public API surface is consistent across target frameworks.
-         PackageValidationBaselineVersion MUST be set to 0.1.0 immediately after the first stable
-         release ships, or binary-compat breaks go undetected. -->
+    <!-- Validate the packed public API surface is consistent across target frameworks. After every stable
+         release PackageValidationBaselineVersion has to name that version, or binary-compat breaks go
+         undetected: docs/operations.md#after-a-release. CI fails while it does not
+         (scripts/tests/workflows.test.sh). -->
     <EnablePackageValidation>true</EnablePackageValidation>
   </PropertyGroup>
 

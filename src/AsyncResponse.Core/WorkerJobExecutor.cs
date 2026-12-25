@@ -1,6 +1,8 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace AsyncResponse;
 
@@ -14,7 +16,8 @@ internal sealed class WorkerJobExecutor(
     IServiceScopeFactory _scopeFactory,
     ILogger<WorkerJobExecutor> _logger,
     IWorkerTransport? _workerTransport = null,
-    TimeProvider? _timeProvider = null)
+    TimeProvider? _timeProvider = null,
+    IHostApplicationLifetime? _hostLifetime = null)
 {
     /// <summary>
     /// Tolerance for early delivery of a due-time-stamped job. Broker delay resolution is one
@@ -39,6 +42,9 @@ internal sealed class WorkerJobExecutor(
     /// keeps the anti-livelock property while a lone anomaly just re-publishes once more.
     /// </summary>
     private const int RedelayStallExecuteThreshold = 2;
+
+    // The hops that this process has published. Enough for what comes back within a visibility or lock timeout.
+    private readonly JobCopies _hops = new(capacity: 16_384);
 
     /// <summary>
     /// Executes the job. Exceptions propagate to the caller — transports decide whether to log,
@@ -97,14 +103,23 @@ internal sealed class WorkerJobExecutor(
         if (!string.IsNullOrWhiteSpace(job.CorrelationId)
             && AsyncResponseChannelOptions.CorrelationIdNotPortable(job.CorrelationId) is { } rejection)
         {
-            // Decided first, logged second, through SafeLog: a logging provider that throws (MEL
-            // rethrows a provider's failure) would turn this documented drop into the very poison
-            // message it exists to prevent.
-            AsyncResponseDiagnostics.RecordWorkerOutcome("rejected");
-            SafeLog.Try((Logger: _logger, Rejection: rejection), static state => state.Logger.LogError(
-                "Worker job carries a correlation id outside the portable contract; it cannot be executed and is acknowledged without dispatch. {Rejection}",
-                state.Rejection));
-            return;
+            if (AsyncResponseContextPropagation.FlowIdOf(job) is null)
+            {
+                // Decided first, logged second, through SafeLog: a logging provider that throws (MEL
+                // rethrows a provider's failure) would turn this documented drop into the very poison
+                // message it exists to prevent.
+                AsyncResponseDiagnostics.RecordWorkerOutcome("rejected");
+                SafeLog.Try((Logger: _logger, job.Call, Rejection: rejection), static state => state.Logger.LogError(
+                    "Worker job {Target}.{Method} carries a correlation id outside the portable contract; it cannot be executed and is acknowledged without dispatch. {Rejection}",
+                    AsyncResponseTypeResolution.DescribeForDiagnostics(state.Call.ServiceInterfaceFullName),
+                    DiagnosticText.EscapedExcerpt(state.Call.MethodName, 256),
+                    state.Rejection));
+                return;
+            }
+
+            // The wake-up of a durable flow publishes no response. It has the id only because the run was started under it, by
+            // an older build that accepted it. Dropped, it would leave a stored run standing still, so it goes on without the id.
+            job.CorrelationId = null;
         }
 
         // Due-time guard, the shared half of delayed delivery (see IDelayedWorkerTransport): a job
@@ -127,8 +142,20 @@ internal sealed class WorkerJobExecutor(
                     // transport cannot re-delay it. Executing early would silently break the due
                     // time; throwing routes it through normal retry/DLQ where it is visible.
                     throw new InvalidOperationException(
-                        $"Worker job for correlationId {job.CorrelationId} is due at {notBeforeUtc:O} ({remaining} from now), but the " +
+                        $"Worker job for correlationId {(job.CorrelationId is { } id ? DiagnosticText.EscapedExcerpt(id, AsyncResponseChannelOptions.MaxCorrelationIdLength) : null)} is due at {notBeforeUtc:O} ({remaining} from now), but the " +
                         $"registered worker transport ({_workerTransport?.GetType().Name ?? "none"}) does not support delayed delivery to re-schedule it.");
+                }
+
+                // Its next hop is out already: this message is back because its acknowledgement was lost.
+                var key = KeyOf(job, notBeforeUtc);
+                if (key is not null && _hops.HasLater(key, notBeforeUtc))
+                {
+                    SafeLog.Try((Logger: _logger, Job: job, NotBeforeUtc: notBeforeUtc), static state => state.Logger.LogDebug(
+                        "Worker job {Target}.{Method}, due at {NotBeforeUtc}, has been delivered again although its next hop is under way already; acknowledging this delivery.",
+                        AsyncResponseTypeResolution.DescribeForDiagnostics(state.Job.Call.ServiceInterfaceFullName), DiagnosticText.EscapedExcerpt(state.Job.Call.MethodName, 256),
+                        state.NotBeforeUtc));
+                    AsyncResponseDiagnostics.RecordWorkerOutcome("redelayed");
+                    return;
                 }
 
                 // Progress check: on transports whose due time is gated by a different clock than
@@ -187,7 +214,7 @@ internal sealed class WorkerJobExecutor(
                     // clock skew and run the job early, and a durable timer would spend the
                     // forced-early marker on it (and fail terminally when more than the timer
                     // ceiling is left).
-                    var next = DurableFlowExecutor.CopyForRedelay(job, notBeforeUtc);
+                    var next = DurableFlowExecutor.CopyForRedelay(job, JobCopies.StampOf(job, notBeforeUtc));
                     next.LastRedelayRemaining = remaining;
                     next.RedelayStallCount = stallCount;
                     var hop = remaining <= delayedTransport.MaxPublishDelay ? remaining : delayedTransport.MaxPublishDelay;
@@ -206,17 +233,15 @@ internal sealed class WorkerJobExecutor(
                         throw;
                     }
 
+                    if (key is not null)
+                        _hops.Note(key, next.NotBeforeUtc!.Value);
                     AsyncResponseDiagnostics.RecordWorkerOutcome("redelayed");
                     return;
                 }
             }
         }
 
-        var activity = AsyncResponseDiagnostics.StartActivity(
-            "asyncresponse.worker.execute",
-            ActivityKind.Consumer,
-            job.CorrelationId,
-            detachParentSpan);
+        var activity = AsyncResponseDiagnostics.StartJobActivity(job, detachParentSpan);
         using var spanStop = AsyncResponseDiagnostics.StopOnExit(activity);
         AsyncResponseDiagnostics.SetReplyTarget(activity, job.ReplyTarget);
         AsyncResponseDiagnostics.SetWorker(activity, job.Call);
@@ -274,8 +299,24 @@ internal sealed class WorkerJobExecutor(
             SafeLog.Try((Logger: _logger, job.Call), static state =>
             {
                 if (state.Logger.IsEnabled(LogLevel.Debug))
-                    state.Logger.LogDebug("Executed worker job {Target}.{Method} successfully.", state.Call.ServiceInterfaceFullName, state.Call.MethodName);
+                {
+                    state.Logger.LogDebug(
+                        "Executed worker job {Target}.{Method} successfully.",
+                        AsyncResponseTypeResolution.DescribeForDiagnostics(state.Call.ServiceInterfaceFullName),
+                        DiagnosticText.EscapedExcerpt(state.Call.MethodName, 256));
+                }
             });
+        }
+        // The engine throws this when the host stops, and only then. A transport that sees the type takes no more jobs, or
+        // gives the message back at once. So where the host goes on working, application code has thrown it, and the job
+        // has failed like any other.
+        catch (DurableFlowInterruptedException ex) when (_hostLifetime is { ApplicationStopping.IsCancellationRequested: false })
+        {
+            var failure = new InvalidOperationException(
+                $"The worker job has thrown {nameof(DurableFlowInterruptedException)}, although the host is not stopping. Only the flow engine may throw it, so the job counts as failed.", ex);
+            AsyncResponseDiagnostics.SetError(activity, failure);
+            AsyncResponseDiagnostics.RecordWorkerOutcome("failed");
+            throw failure;
         }
         // Two exceptions of the flow engine pass through unrecorded, because nothing has failed and the job is not
         // done either. It hands the delivery back at a host stop, and each transport settles that as "not executed".
@@ -292,6 +333,17 @@ internal sealed class WorkerJobExecutor(
             forcedEarly?.Dispose();
         }
     }
+
+    /// <summary>
+    /// What the hops of a job have in common and no other job has; <c>null</c> for a job without an id. By its contract the id alone
+    /// should do. But a producer of one's own may give several jobs the same one, and none of them is to be lost over
+    /// that. So the call belongs to it, and when it is due, by the second: the stamps of the hops are a few ticks apart.
+    /// </summary>
+    private static string? KeyOf(WorkerJobEnvelope job, DateTime notBeforeUtc)
+        => string.IsNullOrEmpty(job.JobId)
+            ? null
+            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                $"{job.JobId}\n{notBeforeUtc.Ticks / TimeSpan.TicksPerSecond}\n{AsyncResponseJson.Serialize(job.Call)}")));
 
     /// <summary>
     /// <see cref="WorkerJobEnvelope.NotBeforeUtc"/> as a UTC instant. The value is wire data, and

@@ -82,10 +82,11 @@ public sealed class Round68RedisTests
     [InlineData(true)] // before: the late failure started a grace
     public async Task TheFirstConnectionsLateEvents_StartNoGrace(bool anEarlierAttemptFailed)
     {
-        // Both events can arrive after the channel was created. Nobody else is reconnecting to a
-        // node that this process has just reached for the first time.
-        var node = new Node("10.0.0.1") { Sockets = 2 };
+        // Both events can arrive after the channel was created, and tell nothing new. With an earlier attempt that
+        // failed the node was out of reach, so the channel begins with a grace; the events must not start another.
+        var node = new Node("10.0.0.1") { Sockets = anEarlierAttemptFailed ? 2 : 1 };
         var channel = CreateChannel(node);
+        _clock.Advance(RedisAsyncResponseChannel.RestoredEndPointGrace);
 
         if (anEarlierAttemptFailed)
             RaiseFailed(node, ConnectionFailureType.UnableToConnect);
@@ -309,9 +310,9 @@ public sealed class Round68RedisTests
 
         await AssertUnknownForOneGraceAsync(channel);
 
-        // Listed again later, it is a node this process connects to for the first time.
+        // Listed again later, it is a node this process connects to for the first time, and the client counts anew.
         oldPrimary.IsConnected = true;
-        oldPrimary.Sockets = 9;
+        oldPrimary.Sockets = 1;
         SetListed(oldPrimary, promoted);
         SetServer(oldPrimary.EndPoint, oldPrimary);
         Assert.Equal(0, await channel.CountActiveSubscribersAsync("corr"));
@@ -325,6 +326,7 @@ public sealed class Round68RedisTests
         var byAddress = new Node("10.0.0.1");
         var byName = new Node("10.0.0.2") { Sockets = 3 };
         var channel = CreateChannel(byAddress, byName);
+        _clock.Advance(RedisAsyncResponseChannel.RestoredEndPointGrace); // the one that the replaced connection has left
 
         SetListed(byName);
         SetServer(byAddress.EndPoint, byName);

@@ -13,6 +13,7 @@ internal abstract class SqlServerSubscriberService : BackgroundService
 {
     private readonly SqlServerTransportStore _store;
     private readonly WorkerIntakeGate? _intakeGate;
+    private readonly int? _maxMessageChars;
     private readonly Channel<bool> _signals = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
     {
         SingleReader = true,
@@ -25,21 +26,28 @@ internal abstract class SqlServerSubscriberService : BackgroundService
     /// <param name="logger">The subscriber's logger.</param>
     /// <param name="intakeGate">The worker subscriber's host-stop intake gate; <c>null</c> for the
     /// response subscriber, which keeps delivering to waiters through host stop.</param>
+    /// <param name="engineOptions">Whose <see cref="AsyncResponseOptions.MaxInboundMessageChars"/> says which messages are too
+    /// large to be fetched; without them there is no limit.</param>
     protected SqlServerSubscriberService(
         IOptions<SqlServerAsyncResponseTransportOptions> options,
         SqlServerTransportStore store,
         ILogger logger,
-        WorkerIntakeGate? intakeGate = null)
+        WorkerIntakeGate? intakeGate = null,
+        IOptions<AsyncResponseOptions>? engineOptions = null)
     {
         Options = options.Value;
         SqlServerTransportOptionsValidator.ValidateCommon(Options);
         _store = store;
         Logger = logger;
         _intakeGate = intakeGate;
+        _maxMessageChars = engineOptions?.Value.MaxInboundMessageChars;
     }
 
     protected SqlServerAsyncResponseTransportOptions Options { get; }
     protected ILogger Logger { get; }
+
+    /// <summary>Where this subscriber reports how it is doing; <c>null</c> outside a host.</summary>
+    protected SubscriberStates? States { get; init; }
 
     protected abstract string Queue { get; }
     protected abstract SqlServerSubscriberOptions SubscriberOptions { get; }
@@ -65,6 +73,10 @@ internal abstract class SqlServerSubscriberService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        using var state = States?.Add("sqlserver", Role is SqlServerSubscriberRole.Worker ? "worker" : "response", Queue);
+        if (_intakeGate is { } gate)
+            await gate.WaitUntilOpenAsync(state, Logger, _store.Clock, stoppingToken).ConfigureAwait(false);
+
         // ONE dispatcher for the service's lifetime, outliving every supervised attempt below; only
         // the host stopping disposes it. In early-ACK mode it owns the queued and running work
         // whose queue items the ACK already deleted, and its DisposeAsync IS the stop-time drain:
@@ -83,16 +95,22 @@ internal abstract class SqlServerSubscriberService : BackgroundService
             Role,
             _store.Clock,
             _intakeGate?.HostStopping ?? CancellationToken.None);
+        if (state is not null && Role is SqlServerSubscriberRole.Worker)
+            (state.CountWaitingFlows, state.WaitingLimit) = (() => dispatcher.Waiting, SubscriberOptions.MaxWaitingJobs);
 
+        var log = new DbSubscriberLog(Logger, "SQL Server", Queue, Role, SubscriberOptions.AckMode, _store.Clock);
+        var terms = new DbClaimTerms(SubscriberOptions.MaxDeliveryAttempts, _maxMessageChars, dispatcher.RowsInDoubt);
         await SubscriberSupervisor.RunAsync(
-            attemptToken => RunSubscriberAsync(dispatcher, attemptToken),
+            attemptToken => RunSubscriberAsync(dispatcher, terms, log, state, attemptToken),
             stoppingToken,
             failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
-            (ex, delay) => Logger.LogWarning(ex, "SQL Server subscriber failed for queue {Queue} ({Role}); retrying in {RetryDelay}.", Queue, Role, delay),
-            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+            log.Failed,
+            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
+            state: state).ConfigureAwait(false);
     }
 
-    private async Task RunSubscriberAsync(SqlServerMessageDispatcher dispatcher, CancellationToken stoppingToken)
+    private async Task RunSubscriberAsync(
+        SqlServerMessageDispatcher dispatcher, DbClaimTerms terms, DbSubscriberLog log, SubscriberState? state, CancellationToken stoppingToken)
     {
         await _store.EnsureCreatedAsync(stoppingToken).ConfigureAwait(false);
 
@@ -105,27 +123,18 @@ internal abstract class SqlServerSubscriberService : BackgroundService
                 _signals.Writer.TryWrite(true);
         };
 
-        // The subscription happens inside the try so ANY escape — a throwing logger provider
-        // included — runs the unsubscribing finally: the store is a singleton, so a handler leaked
-        // by one failed run survives every retry and every later publish invokes it. A -= that the
-        // += never preceded is a harmless no-op.
+        // The subscription happens inside the try so ANY escape runs the unsubscribing finally: the
+        // store is a singleton, so a handler leaked by one failed run survives every retry and every
+        // later publish invokes it. A -= that the += never preceded is a harmless no-op.
         try
         {
             _store.MessagePublished += onPublished;
-
-            // SafeLog: a throwing logging provider here would fail every supervised attempt before
-            // its first claim, and the queue would never be consumed.
-            SafeLog.Try(() => Logger.LogInformation(
-                "SQL Server subscriber started. Queue: {Queue}. Role: {Role}. AckMode: {AckMode}.",
-                Queue,
-                Role,
-                SubscriberOptions.AckMode));
 
             while (!stoppingToken.IsCancellationRequested)
             {
                 // A claim starts the lease of its row and counts as an attempt, so there is one only when there is a
                 // place for it: after a restart of this loop, earlier ones can still be in hand.
-                await dispatcher.WaitForRoomAsync(stoppingToken).ConfigureAwait(false);
+                await SubscriberState.WaitForRoomAsync(state, dispatcher.WaitForRoomAsync(stoppingToken)).ConfigureAwait(false);
 
                 // Worker intake stops at host stop (WorkerIntakeGate): once ApplicationStopping has
                 // fired, claim nothing more (the rows stay in the table for a live replica) and wait
@@ -137,13 +146,17 @@ internal abstract class SqlServerSubscriberService : BackgroundService
                 // run it at once.
                 if (_intakeGate?.IsClosed == true)
                 {
+                    state?.Paused();
                     await ParkAtHostStopAsync(stoppingToken).ConfigureAwait(false);
                     break;
                 }
 
                 var claimed = 0;
-                await foreach (var delivery in _store.ClaimBatchAsync(Queue, SubscriberOptions.BatchSize, Options.LockTimeout, stoppingToken, dispatcher.RowsInDoubt).ConfigureAwait(false))
+                await foreach (var delivery in _store.ClaimBatchAsync(Queue, SubscriberOptions.BatchSize, Options.LockTimeout, stoppingToken, terms).ConfigureAwait(false))
                 {
+                    // Said before the job runs, which can take as long as it likes.
+                    state?.Receiving();
+                    log.Answered();
                     claimed++;
                     await dispatcher.DispatchAsync(delivery, KeyOf, stoppingToken).ConfigureAwait(false);
 
@@ -156,6 +169,8 @@ internal abstract class SqlServerSubscriberService : BackgroundService
                 if (claimed > 0)
                     continue;
 
+                state?.Receiving();
+                log.Answered();
                 await WaitForSignalOrDelayAsync(stoppingToken).ConfigureAwait(false);
             }
         }
@@ -206,23 +221,27 @@ internal sealed class SqlServerWorkerSubscriber : SqlServerSubscriberService
     /// <param name="store">The queue store.</param>
     /// <param name="ingress">The ingress the worker jobs run through.</param>
     /// <param name="logger">The subscriber's logger.</param>
-    /// <param name="hostLifetime">The host lifetime whose <c>ApplicationStopping</c> stops worker
-    /// intake (see <see cref="WorkerIntakeGate"/>); without one the gate never closes.</param>
+    /// <param name="hostLifetime">The host lifetime between whose start and stop worker jobs are taken
+    /// (see <see cref="WorkerIntakeGate"/>); without one the gate is always open.</param>
+    /// <param name="states">Where the subscriber reports how it is doing.</param>
+    /// <param name="engineOptions">The engine's options, for the size limit of a message.</param>
     public SqlServerWorkerSubscriber(
         IOptions<SqlServerAsyncResponseTransportOptions> options,
         SqlServerTransportStore store,
         IAsyncResponseIngress ingress,
         ILogger<SqlServerWorkerSubscriber> logger,
-        IHostApplicationLifetime? hostLifetime = null)
-        : base(options, store, logger, new WorkerIntakeGate(hostLifetime))
-        => _ingress = ingress;
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null,
+        IOptions<AsyncResponseOptions>? engineOptions = null)
+        : base(options, store, logger, new WorkerIntakeGate(hostLifetime, states), engineOptions)
+        => (_ingress, States) = (ingress, states);
 
     protected override string Queue => Options.WorkerQueue;
     protected override SqlServerSubscriberOptions SubscriberOptions => Options.WorkerSubscriber;
     protected override SqlServerSubscriberRole Role => SqlServerSubscriberRole.Worker;
 
     protected override Task HandleMessageAsync(SqlServerTransportDelivery delivery, CancellationToken cancellationToken)
-        => _ingress.HandleWorkerMessageAsync(delivery.Payload);
+        => delivery.TooLarge?.RefuseWorkerJobAsync(_ingress, Logger) ?? _ingress.HandleWorkerMessageAsync(delivery.Payload);
 }
 
 /// <summary>Consumes response rows and feeds them into the AsyncResponse ingress.</summary>
@@ -234,20 +253,21 @@ internal sealed class SqlServerResponseIngressSubscriber : SqlServerSubscriberSe
         IOptions<SqlServerAsyncResponseTransportOptions> options,
         SqlServerTransportStore store,
         IAsyncResponseIngress ingress,
-        ILogger<SqlServerResponseIngressSubscriber> logger)
-        : base(options, store, logger)
-        => _ingress = ingress;
+        ILogger<SqlServerResponseIngressSubscriber> logger,
+        SubscriberStates? states = null,
+        IOptions<AsyncResponseOptions>? engineOptions = null)
+        : base(options, store, logger, engineOptions: engineOptions)
+        => (_ingress, States) = (ingress, states);
 
     protected override string Queue => Options.ResponseQueue;
     protected override SqlServerSubscriberOptions SubscriberOptions => Options.ResponseSubscriber;
     protected override SqlServerSubscriberRole Role => SqlServerSubscriberRole.ResponseIngress;
 
     protected override Task HandleMessageAsync(SqlServerTransportDelivery delivery, CancellationToken cancellationToken)
-        => _ingress.HandleResponseMessageAsync(delivery.Payload, KeyOf(delivery));
+        => delivery.TooLarge?.RefuseResponseAsync(_ingress, KeyOf(delivery), Logger) ?? _ingress.HandleResponseMessageAsync(delivery.Payload, KeyOf(delivery));
 
+    // Without a body, over the budget: a header may have the id all the same, and its waiter is told by it.
     protected override string? KeyOf(SqlServerTransportDelivery delivery)
-        => (delivery.CorrelationId ??= new DbCorrelationId(
-            _ingress.IsOverInboundBudget(delivery.Payload)
-                ? null
-                : SqlServerCorrelationIdExtractor.Extract(delivery.Headers, delivery.Payload, Options))).Value;
+        => (delivery.CorrelationId ??= new DbCorrelationId(SqlServerCorrelationIdExtractor.Extract(
+            delivery.Headers, _ingress.IsOverInboundBudget(delivery.Payload) ? string.Empty : delivery.Payload, Options))).Value;
 }

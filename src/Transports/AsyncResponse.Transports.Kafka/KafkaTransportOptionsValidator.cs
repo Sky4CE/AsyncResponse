@@ -15,6 +15,9 @@ internal static class KafkaTransportOptionsValidator
     /// </summary>
     private static readonly TimeSpan MaxLibrdkafkaInterval = TimeSpan.FromDays(1);
 
+    /// <summary>A waiting flow goes round at half of its topic's retention at the latest, so a shorter one would keep it going round.</summary>
+    private static readonly TimeSpan ShortestRetention = TimeSpan.FromSeconds(1);
+
     /// <summary>Validates a subscriber's <c>max.poll.interval.ms</c> against the librdkafka range.</summary>
     internal static void EnsureMaxPollInterval(TimeSpan value, string optionsName, string name)
     {
@@ -193,6 +196,16 @@ internal static class KafkaTransportOptionsValidator
         }
     }
 
+    /// <summary>
+    /// The client refuses to be built with the settings of this application. Only that tells of settings that exclude each
+    /// other, credentials that are missing and certificate files that are not there.
+    /// </summary>
+    internal static InvalidOperationException NoClientCanBeBuilt(string client, string hook, Exception refusal)
+        => new(
+            $"No Kafka {client} can be built with the settings of this application ({nameof(KafkaAsyncResponseTransportOptions)}, " +
+            $"{nameof(KafkaAsyncResponseTransportOptions)}.{hook}): {refusal.Message}",
+            refusal);
+
     private static InvalidOperationException Refused(string hook, string setting, string consequence)
         => new($"{nameof(KafkaAsyncResponseTransportOptions)}.{hook} sets {setting}, which this transport cannot run with: {consequence}.");
 
@@ -262,6 +275,19 @@ internal static class KafkaTransportOptionsValidator
             // explicit DeadLetterTopic can.
             EnsureDeadLetterNotLive(topics.DeadLetterTopicFor(topics.WorkerTopic), topics);
             EnsureDeadLetterNotLive(topics.DeadLetterTopicFor(topics.ResponseTopic), topics);
+        }
+
+        if (options.WorkerTopicRetention is { } retention && retention < ShortestRetention)
+        {
+            throw new InvalidOperationException(
+                $"{nameof(KafkaAsyncResponseTransportOptions)}.{nameof(options.WorkerTopicRetention)} must be at least {ShortestRetention.TotalSeconds:0} second, " +
+                "or null for a topic that deletes nothing by age (retention.ms = -1).");
+        }
+
+        if (options.FormerResponseConsumerGroups is null || options.FormerResponseConsumerGroups.Any(string.IsNullOrWhiteSpace))
+        {
+            throw new InvalidOperationException(
+                $"{nameof(KafkaAsyncResponseTransportOptions)}.{nameof(options.FormerResponseConsumerGroups)} must not contain a blank name; leave it empty when the group has always had its present name.");
         }
 
         if (options.OffsetCommitInterval <= TimeSpan.Zero || options.OffsetCommitInterval > MaxLibrdkafkaInterval)

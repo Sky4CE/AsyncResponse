@@ -2,6 +2,7 @@ using AsyncResponse.Internal;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using System.Data;
+using System.Numerics;
 using System.Runtime.ExceptionServices;
 
 namespace AsyncResponse.Channels.SqlServer;
@@ -19,7 +20,8 @@ internal readonly record struct SqlServerChannelMessage(
     string? EnvelopeJson,
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset? AckedAtUtc = null,
-    long? AckedSeq = null);
+    long? AckedSeq = null,
+    DateTimeOffset? ExpiresAtUtc = null);
 
 /// <summary>SQL helper for the SQL Server channel tables.</summary>
 internal sealed class SqlServerChannelSql
@@ -35,6 +37,7 @@ internal sealed class SqlServerChannelSql
     private readonly bool _pooled;
     private readonly SqlServerLoginPause _logins;
     private readonly SqlServerFormerPrimary _formerPrimary;
+    private readonly CommandBehavior _textRead;
     private readonly SqlServerAsyncResponseChannelOptions _options;
     private readonly ILogger<SqlServerChannelSql>? _logger;
     private readonly FirstUseGate _ensureGate = new();
@@ -89,6 +92,7 @@ internal sealed class SqlServerChannelSql
         connectionString.LoadBalanceTimeout = connectionString.LoadBalanceTimeout == 60 ? 59 : 60;
         _secondConnectionString = connectionString.ConnectionString;
         _formerPrimary = new SqlServerFormerPrimary(_connectionString, _secondConnectionString);
+        _textRead = SqlServerLargeText.BehaviorFor(_connectionString);
 
         Schema = Quote(_options.SchemaName);
         RecoveryTable = $"{Schema}.{Quote(_options.RecoveryStateTable)}";
@@ -138,6 +142,17 @@ internal sealed class SqlServerChannelSql
 
     private async Task EnsureCreatedCoreAsync(SqlConnection connection, CancellationToken cancellationToken)
     {
+        // The ordinary start: nothing is missing, and the catalog alone says so. The script below
+        // would find nothing to do either, but only once it had the lock that every starting host
+        // queues for, and that a host which stands still in its own start keeps.
+        if ((await ReadObjectsAsync(connection, cancellationToken).ConfigureAwait(false)).IsComplete
+            && await HasEveryIndexAsync(connection, cancellationToken).ConfigureAwait(false))
+        {
+            await VerifyRelationsAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false);
+            _created = true;
+            return;
+        }
+
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
         // Serialize schema creation across processes. The IF-NOT-EXISTS guards are not atomic
@@ -301,7 +316,8 @@ internal sealed class SqlServerChannelSql
                     new("acked_seq", "bigint", Nullable: true),
                     new("recovery_claimed", "bit", Nullable: false, DefaultExpression: "((0))")
                 ],
-                PrimaryKey: ["id"]),
+                PrimaryKey: ["id"])
+                { NoTriggersFor = SqlServerTriggerActions.Insert | SqlServerTriggerActions.Update },
                 new(_options.SubscriberTable, SqlServerObjectKind.Table,
                 [
                     new("correlation_id", "nvarchar(400)", Nullable: false, RequiresBinaryCollation: true),
@@ -321,35 +337,58 @@ internal sealed class SqlServerChannelSql
                     OwningTable: _options.SubscriberTable, KeyColumns: ["expires_at"])
             ];
 
+    /// <summary>What the catalog has of the objects the first statement of every operation needs.</summary>
+    private readonly record struct FoundObjects(bool HasAckedSeq, bool HasAckSequence, IReadOnlyList<string> AbsentTables)
+    {
+        public bool IsComplete => HasAckedSeq && HasAckSequence && AbsentTables.Count == 0;
+    }
+
+    /// <summary>
+    /// Looks the channel's tables, the <c>acked_seq</c> column and the ack sequence up. Any kind of object counts as
+    /// there: the verification says what is wrong with one that is no table.
+    /// </summary>
+    private async Task<FoundObjects> ReadObjectsAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            $"""
+            SELECT
+              CASE WHEN COL_LENGTH(N'{MessageTable}', N'acked_seq') IS NOT NULL THEN 1 ELSE 0 END,
+              CASE WHEN EXISTS (SELECT 1 FROM sys.sequences WHERE name = N'{AckSequenceName}' AND schema_id = SCHEMA_ID(N'{_options.SchemaName}')) THEN 1 ELSE 0 END,
+              CASE WHEN OBJECT_ID(N'{RecoveryTable}') IS NOT NULL THEN 1 ELSE 0 END,
+              CASE WHEN OBJECT_ID(N'{MessageTable}') IS NOT NULL THEN 1 ELSE 0 END,
+              CASE WHEN OBJECT_ID(N'{SubscriberTable}') IS NOT NULL THEN 1 ELSE 0 END;
+            """;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        var absentTables = new List<string>();
+        if (reader.GetInt32(2) == 0)
+            absentTables.Add(RecoveryTable);
+        if (reader.GetInt32(3) == 0)
+            absentTables.Add(MessageTable);
+        if (reader.GetInt32(4) == 0)
+            absentTables.Add(SubscriberTable);
+        return new FoundObjects(reader.GetInt32(0) == 1, reader.GetInt32(1) == 1, absentTables);
+    }
+
+    /// <summary>Whether the four indexes are there, by name like the guards of the script that creates them.</summary>
+    private async Task<bool> HasEveryIndexAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            $"""
+            SELECT COUNT(*) FROM sys.indexes
+            WHERE (object_id = OBJECT_ID(N'{RecoveryTable}') AND name = N'{IndexName(_options.RecoveryStateTable, "expires")}')
+               OR (object_id = OBJECT_ID(N'{MessageTable}') AND name IN (N'{IndexName(_options.MessageTable, "correlation_created")}', N'{IndexName(_options.MessageTable, "expires")}'))
+               OR (object_id = OBJECT_ID(N'{SubscriberTable}') AND name = N'{IndexName(_options.SubscriberTable, "expires")}');
+            """;
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is 4;
+    }
+
     private async Task ValidateManagedSchemaAsync(SqlConnection connection, CancellationToken cancellationToken)
     {
-        bool hasColumn;
-        bool hasSequence;
-        var absentTables = new List<string>();
-        // The probe's command and reader are scoped so they are disposed before the relation
-        // verification below reuses this connection — no MARS, one active command at a time.
-        await using (var command = connection.CreateCommand())
-        {
-            command.CommandText =
-                $"""
-                SELECT
-                  CASE WHEN COL_LENGTH(N'{MessageTable}', N'acked_seq') IS NOT NULL THEN 1 ELSE 0 END,
-                  CASE WHEN EXISTS (SELECT 1 FROM sys.sequences WHERE name = N'{AckSequenceName}' AND schema_id = SCHEMA_ID(N'{_options.SchemaName}')) THEN 1 ELSE 0 END,
-                  CASE WHEN OBJECT_ID(N'{RecoveryTable}') IS NOT NULL THEN 1 ELSE 0 END,
-                  CASE WHEN OBJECT_ID(N'{MessageTable}') IS NOT NULL THEN 1 ELSE 0 END,
-                  CASE WHEN OBJECT_ID(N'{SubscriberTable}') IS NOT NULL THEN 1 ELSE 0 END;
-                """;
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            hasColumn = reader.GetInt32(0) == 1;
-            hasSequence = reader.GetInt32(1) == 1;
-            if (reader.GetInt32(2) == 0)
-                absentTables.Add(RecoveryTable);
-            if (reader.GetInt32(3) == 0)
-                absentTables.Add(MessageTable);
-            if (reader.GetInt32(4) == 0)
-                absentTables.Add(SubscriberTable);
-        }
+        var (hasColumn, hasSequence, absentTables) = await ReadObjectsAsync(connection, cancellationToken).ConfigureAwait(false);
+
         // Before the upgrade message below: the schema was not created yet (or only in part),
         // and that message's ALTER TABLE cannot run on a table that does not exist. SQL Server
         // hides an object from a login without any permission on it, so the two look the same.
@@ -438,9 +477,9 @@ internal sealed class SqlServerChannelSql
                 AddText(command, "@correlation_id", correlationId, CorrelationIdLength);
 
                 var states = new List<string>();
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await using var reader = await command.ExecuteReaderAsync(_textRead, cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                    states.Add(reader.GetString(0));
+                    states.Add(await SqlServerLargeText.ReadAsync(reader, 0, command, cancellationToken).ConfigureAwait(false));
 
                 // Also when there are some: a wait that registered last may be the one that is missing.
                 await EnsureThePrimaryAnsweredAsync(reader, "Which waits are registered", cancellationToken).ConfigureAwait(false);
@@ -500,9 +539,9 @@ internal sealed class SqlServerChannelSql
             WHERE expires_at > SYSUTCDATETIME()
             ORDER BY registered_at;
             """;
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var reader = await command.ExecuteReaderAsync(_textRead, cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            yield return reader.GetString(0);
+            yield return await SqlServerLargeText.ReadAsync(reader, 0, command, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -555,7 +594,10 @@ internal sealed class SqlServerChannelSql
                 }
 
                 if (createdAt is DateTime insertedCreatedAt)
-                    return new SqlServerChannelMessage(id, correlationId, envelopeJson, new DateTimeOffset(insertedCreatedAt, TimeSpan.Zero));
+                {
+                    var stamped = new DateTimeOffset(insertedCreatedAt, TimeSpan.Zero);
+                    return new SqlServerChannelMessage(id, correlationId, envelopeJson, stamped, ExpiresAtUtc: stamped + retention);
+                }
 
                 // Duplicate insert (WHERE NOT EXISTS suppressed it, or the key-violation race lost):
                 // return the original row with its server-stamped created_at AND its settlement
@@ -628,11 +670,11 @@ internal sealed class SqlServerChannelSql
                 //   sorts and cuts that: the same rows in the same order.
                 command.CommandText =
                     $"""
-                    SELECT id, correlation_id, envelope_json, created_at, acked_at, acked_seq
+                    SELECT id, correlation_id, envelope_json, created_at, acked_at, acked_seq, expires_at
                     FROM (
                         SELECT TOP (@limit) WITH TIES
                                id, correlation_id, CASE WHEN acked_at IS NULL AND recovery_claimed = 0 THEN envelope_json END AS envelope_json,
-                               created_at, acked_at, acked_seq
+                               created_at, acked_at, acked_seq, expires_at
                         FROM {MessageTable} WITH (FORCESEEK({Quote(IndexName(_options.MessageTable, "correlation_created"))}(correlation_id, created_at)))
                         WHERE correlation_id = @correlation_id
                           AND created_at >= @since
@@ -723,7 +765,7 @@ internal sealed class SqlServerChannelSql
 
         command.CommandText =
             $"""
-            SELECT id, correlation_id, envelope_json, created_at, acked_at, acked_seq
+            SELECT id, correlation_id, envelope_json, created_at, acked_at, acked_seq, expires_at
             FROM {MessageTable}
             WHERE correlation_id = @correlation_id
               AND id IN ({string.Join(", ", placeholders)})
@@ -734,19 +776,94 @@ internal sealed class SqlServerChannelSql
         return await ReadMessagesAsync(command, count, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task<IReadOnlyList<SqlServerChannelMessage>> ReadMessagesAsync(SqlCommand command, int capacity, CancellationToken cancellationToken)
+    /// <summary>
+    /// Reads the rows of a page. In sequence, for the sake of the envelope (see <see cref="SqlServerLargeText"/>): each
+    /// column once, in the order of the statement, and none of them before it has arrived.
+    /// </summary>
+    private async Task<IReadOnlyList<SqlServerChannelMessage>> ReadMessagesAsync(SqlCommand command, int capacity, CancellationToken cancellationToken)
     {
         var messages = new List<SqlServerChannelMessage>(capacity);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var reader = await command.ExecuteReaderAsync(_textRead, cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             messages.Add(new SqlServerChannelMessage(
-                reader.GetGuid(0),
-                reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
-                new DateTimeOffset(reader.GetDateTime(3), TimeSpan.Zero),
-                reader.IsDBNull(4) ? null : new DateTimeOffset(reader.GetDateTime(4), TimeSpan.Zero),
-                reader.IsDBNull(5) ? null : reader.GetInt64(5)));
+                await reader.GetFieldValueAsync<Guid>(0, cancellationToken).ConfigureAwait(false),
+                await reader.GetFieldValueAsync<string>(1, cancellationToken).ConfigureAwait(false),
+                await reader.IsDBNullAsync(2, cancellationToken).ConfigureAwait(false) ? null : await SqlServerLargeText.ReadAsync(reader, 2, command, cancellationToken).ConfigureAwait(false),
+                new DateTimeOffset(await reader.GetFieldValueAsync<DateTime>(3, cancellationToken).ConfigureAwait(false), TimeSpan.Zero),
+                await reader.IsDBNullAsync(4, cancellationToken).ConfigureAwait(false) ? null : new DateTimeOffset(await reader.GetFieldValueAsync<DateTime>(4, cancellationToken).ConfigureAwait(false), TimeSpan.Zero),
+                await reader.IsDBNullAsync(5, cancellationToken).ConfigureAwait(false) ? null : await reader.GetFieldValueAsync<long>(5, cancellationToken).ConfigureAwait(false),
+                new DateTimeOffset(await reader.GetFieldValueAsync<DateTime>(6, cancellationToken).ConfigureAwait(false), TimeSpan.Zero)));
         return messages;
+    }
+
+    /// <summary>
+    /// The first page of each of many correlation ids in one statement, without the envelopes: the rows created after
+    /// <c>AfterUtc</c>, in sweep order, at most <paramref name="pageSize"/> of an id. How the dispatch sweep finds the few
+    /// waits that have something new (<see cref="LoadMessagesByIdAsync"/> brings the envelopes). The ids travel as those of
+    /// a heartbeat do, two parameters each, so that up to 1,000 fit into a statement; the page of an id is read as
+    /// <see cref="LoadMessagesAsync"/> reads one.
+    /// </summary>
+    /// <returns>One page per request, in the order of the requests.</returns>
+    public async Task<IReadOnlyList<SqlServerChannelMessage>?[]> LoadFirstPagesAsync(
+        IReadOnlyList<(string CorrelationId, DateTimeOffset AfterUtc, bool HasOlderRows)> requests,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
+        await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        return await OnConnectionAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand();
+                // One text for every number up to a power of two (RowsPerStatement says why). Steps of ten would be too
+                // coarse for a statement that is sent on every poll. The rows left over are NULL, and no message has
+                // that correlation id.
+                var asked = new string[Math.Min(1000, (int)BitOperations.RoundUpToPowerOf2((uint)requests.Count))];
+                for (var n = 0; n < asked.Length; n++)
+                {
+                    (string? correlationId, DateTimeOffset? after) = n < requests.Count ? (requests[n].CorrelationId, requests[n].AfterUtc) : default((string?, DateTimeOffset?));
+                    asked[n] = $"({n}, @correlation_id_{n}, @after_{n})";
+                    AddText(command, $"@correlation_id_{n}", correlationId, CorrelationIdLength);
+                    var afterParameter = command.Parameters.Add($"@after_{n}", SqlDbType.DateTime2);
+                    afterParameter.Scale = 7;
+                    afterParameter.Value = (object?)after?.UtcDateTime ?? DBNull.Value;
+                }
+
+                command.CommandText =
+                    $"""
+                    SELECT asked.n, page.id, page.correlation_id, page.created_at, page.acked_at, page.acked_seq, page.expires_at
+                    FROM (VALUES {string.Join(", ", asked)}) AS asked (n, correlation_id, after_created_at)
+                    CROSS APPLY (
+                        SELECT TOP (@limit) WITH TIES id, correlation_id, created_at, acked_at, acked_seq, expires_at
+                        FROM {MessageTable} WITH (FORCESEEK({Quote(IndexName(_options.MessageTable, "correlation_created"))}(correlation_id, created_at)))
+                        WHERE correlation_id = asked.correlation_id
+                          AND created_at > asked.after_created_at
+                          AND expires_at > SYSUTCDATETIME()
+                        ORDER BY created_at
+                    ) AS page
+                    ORDER BY asked.n, page.created_at, page.id;
+                    """;
+                command.Parameters.AddWithValue("@limit", pageSize);
+
+                var pages = Enumerable.Range(0, requests.Count).Select(static _ => new List<SqlServerChannelMessage>()).ToArray();
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    var page = pages[reader.GetInt32(0)];
+                    if (page.Count == pageSize)
+                        continue; // The rest of the last row's clock tick.
+                    page.Add(new SqlServerChannelMessage(
+                        reader.GetGuid(1),
+                        reader.GetString(2),
+                        EnvelopeJson: null,
+                        new DateTimeOffset(reader.GetDateTime(3), TimeSpan.Zero),
+                        reader.IsDBNull(4) ? null : new DateTimeOffset(reader.GetDateTime(4), TimeSpan.Zero),
+                        reader.IsDBNull(5) ? null : reader.GetInt64(5),
+                        new DateTimeOffset(reader.GetDateTime(6), TimeSpan.Zero)));
+                }
+
+                return pages;
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1097,8 +1214,9 @@ internal sealed class SqlServerChannelSql
     /// waiting for somebody else's lock. READPAST leaves out rows another session holds. SQL Server
     /// refuses it under SERIALIZABLE, and a pooled session keeps the isolation level its last user set,
     /// so the batch sets its own (as the transport's do). The hint covers finding the rows, not the
-    /// index entries a delete takes with them, nor a lock on the whole table: for those the wait is
-    /// cut short, and a batch that runs into it (error 1222) is one skipped prune.
+    /// index entries a delete takes with them, nor a lock on a page or on the whole table: for those the
+    /// wait is cut short, and a batch that runs into it is refused (error 1222; see
+    /// <see cref="PruneExpiredBatchAsync"/>).
     /// <para>
     /// The delete finds a row by its entry in the index on <c>expires_at</c> and locks the row itself after
     /// that. A heartbeat that renews an expired row locks them the other way round, so the two can wait for
@@ -1107,6 +1225,10 @@ internal sealed class SqlServerChannelSql
     /// </summary>
     private static string ExpiredPruneBatchSql(string table)
         => $"SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCK_TIMEOUT 500; SET DEADLOCK_PRIORITY LOW; {ExpiredPruneSql(table)} SET DEADLOCK_PRIORITY NORMAL; SET LOCK_TIMEOUT -1;";
+
+    /// <summary>The same batch without the rows that lie behind such a lock.</summary>
+    private static string ExpiredPruneAroundLocksSql(string table, string[] keys)
+        => $"SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET DEADLOCK_PRIORITY LOW; {SqlServerPrune.AroundLocksSql(table, keys, "expires_at", "SYSUTCDATETIME()", OpportunisticPrune.BatchSize)} SET DEADLOCK_PRIORITY NORMAL;";
 
     // Every prune below is opportunistic housekeeping riding on a publish, a waiter registration, a
     // liveness probe, or a recovery load/scan, and goes through OpportunisticPrune: bounded batches
@@ -1124,34 +1246,57 @@ internal sealed class SqlServerChannelSql
 
     private Task PruneExpiredRecoveryAsync(CancellationToken cancellationToken)
         => OpportunisticPrune.DrainQuietlyAsync(
-            token => PruneExpiredBatchAsync(RecoveryTable, token),
+            token => PruneExpiredBatchAsync(RecoveryTable, ["correlation_id", "registration_id"], token),
             _logger,
             "SQL Server channel recovery-state prune",
             cancellationToken);
 
     private Task PruneExpiredMessagesAsync(CancellationToken cancellationToken)
         => OpportunisticPrune.DrainQuietlyAsync(
-            token => PruneExpiredBatchAsync(MessageTable, token),
+            token => PruneExpiredBatchAsync(MessageTable, ["id"], token),
             _logger,
             "SQL Server channel message prune",
             cancellationToken);
 
     private Task PruneExpiredSubscribersAsync(CancellationToken cancellationToken)
         => OpportunisticPrune.DrainQuietlyAsync(
-            token => PruneExpiredBatchAsync(SubscriberTable, token),
+            token => PruneExpiredBatchAsync(SubscriberTable, ["correlation_id", "registration_id"], token),
             _logger,
             "SQL Server channel subscriber prune",
             cancellationToken);
 
-    private Task<int> PruneExpiredBatchAsync(string table, CancellationToken cancellationToken)
-        => OnConnectionAsync(
+    /// <summary>
+    /// Deletes one batch. One that meets a lock on a page or on the table is refused as a whole. The rows that are not behind that
+    /// lock are deleted then, by their <paramref name="keys"/>, and the answer says that some had to stay (see
+    /// <see cref="SqlServerPrune"/>).
+    /// </summary>
+    private async Task<int> PruneExpiredBatchAsync(string table, string[] keys, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await OnConnectionAsync(
+                async connection =>
+                {
+                    await using var command = connection.CreateCommand();
+                    command.CommandText = ExpiredPruneBatchSql(table);
+                    return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlException ex) when (ex.Number == SqlServerPrune.LockRequestTimeout && !cancellationToken.IsCancellationRequested)
+        {
+            // Nothing of the batch was deleted.
+        }
+
+        return await OnConnectionAsync(
             async connection =>
             {
                 await using var command = connection.CreateCommand();
-                command.CommandText = ExpiredPruneBatchSql(table);
-                return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                command.CommandText = ExpiredPruneAroundLocksSql(table, keys);
+                return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int answer ? answer : 0;
             },
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+    }
 
     private const int CorrelationIdLength = AsyncResponseChannelOptions.MaxCorrelationIdLength;
     private const int InstanceIdLength = 200;
@@ -1174,12 +1319,29 @@ internal sealed class SqlServerChannelSql
     /// <summary>
     /// Runs <paramref name="statement"/> on a connection of its own. Every statement of the store runs here,
     /// because any of them may be the first that a former primary refuses, and the pools go on handing that
-    /// server out until they are emptied (see <see cref="SqlServerFormerPrimary"/>). Nothing is repeated here:
-    /// a publish has its own retries, the heartbeat comes back within a second, and the caller of a
-    /// registration learns of the failure before anything has been sent. What nobody else repeats goes through
-    /// <see cref="OnceMoreAfterAFormerPrimaryAsync"/>.
+    /// server out until they are emptied (see <see cref="SqlServerFormerPrimary"/>).
+    /// <para>
+    /// What the server has rolled back as the victim of a deadlock (1205) is run again, a few times at once: nothing of
+    /// it was applied. Taken for a claim whose outcome is unknown, one would hold its waiter's response back.
+    /// </para>
+    /// <para>
+    /// Nothing else is repeated here: a publish has its own retries, the heartbeat comes back within a second, and the
+    /// caller of a registration learns of the failure before anything has been sent. What nobody else repeats goes
+    /// through <see cref="OnceMoreAfterAFormerPrimaryAsync"/>.
+    /// </para>
     /// </summary>
-    private async Task<T> OnConnectionAsync<T>(Func<SqlConnection, Task<T>> statement, CancellationToken cancellationToken)
+    private Task<T> OnConnectionAsync<T>(Func<SqlConnection, Task<T>> statement, CancellationToken cancellationToken)
+        => AsyncResponseRetry.ExecuteAsync(
+            token => OnceOnConnectionAsync(statement, token),
+            static failure => failure is SqlException { Number: DeadlockVictim },
+            maxAttempts: 5,
+            baseDelay: TimeSpan.FromMilliseconds(10),
+            maxDelay: TimeSpan.FromMilliseconds(200),
+            cancellationToken);
+
+    private const int DeadlockVictim = 1205;
+
+    private async Task<T> OnceOnConnectionAsync<T>(Func<SqlConnection, Task<T>> statement, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -1215,7 +1377,7 @@ internal sealed class SqlServerChannelSql
     {
         if (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false)
             && await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            && reader.GetBoolean(0))
+            && await reader.GetFieldValueAsync<bool>(0, cancellationToken).ConfigureAwait(false))
         {
             throw _formerPrimary.Refuse(question);
         }

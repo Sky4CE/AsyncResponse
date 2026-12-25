@@ -30,12 +30,58 @@ internal static class ProcessCrash
 }
 
 /// <summary>
+/// The crash points in the middle of a wait. Where a wait begins the run does not only wait yet: a message that was
+/// delivered before may first be traded in for a fresh one, which ends this execution and begins another, and the
+/// PostgreSQL transport takes a delivery out of its count a second later. So the process dies at the first renewal of the
+/// lease after that.
+/// </summary>
+internal sealed class WaitCrash(CrashWorkerSettings settings)
+{
+    private static readonly TimeSpan IntoTheWait = TimeSpan.FromSeconds(1.5);
+
+    private long _began;
+
+    /// <summary>An execution has come to one of its steps, and waits no longer if it did.</summary>
+    public void StepBegins() => Volatile.Write(ref _began, 0);
+
+    /// <summary>The run waits from here on.</summary>
+    public void WaitBegins(DurableFlowStepEvent step)
+    {
+        var crashPoint = step.Kind switch
+        {
+            DurableFlowStepKind.Awaited => CrashWorkerContract.CrashPoints.WhileAwaiting,
+            DurableFlowStepKind.Timer => CrashWorkerContract.CrashPoints.WhileSleeping,
+            _ => null
+        };
+        if (crashPoint is null)
+            return;
+
+        Console.Out.WriteLine($"{CrashWorkerContract.WaitingMarker} step={step.StepName} flow={step.FlowId}");
+        if (settings.IsArmedFor(crashPoint, step.FlowId))
+            Volatile.Write(ref _began, Stopwatch.GetTimestamp());
+    }
+
+    /// <summary>The store has renewed the lease of a run.</summary>
+    public void LeaseRenewed(string flowId)
+    {
+        if (Volatile.Read(ref _began) is > 0 and var began && Stopwatch.GetElapsedTime(began) >= IntoTheWait)
+            ProcessCrash.Die(settings.CrashPoint, flowId);
+    }
+}
+
+/// <summary>
 /// The step-boundary crash points, on the engine's own observer seam. Observers run synchronously on
 /// the execution path, and <see cref="OnStepCompletedAsync"/> fires only after the step's checkpoint
 /// write returned — so dying here is dying between a persisted checkpoint and the next step.
 /// </summary>
-internal sealed class CrashPointObserver(CrashWorkerSettings settings) : IDurableFlowExecutionObserver
+internal sealed class CrashPointObserver(CrashWorkerSettings settings, WaitCrash wait) : IDurableFlowExecutionObserver
 {
+    public ValueTask OnStepStartingAsync(DurableFlowStepEvent step)
+    {
+        wait.StepBegins();
+        return default;
+    }
+
     public ValueTask OnStepCompletedAsync(DurableFlowStepEvent step)
     {
         if (step.StepName == CrashWorkerContract.Steps.First
@@ -59,6 +105,7 @@ internal sealed class CrashPointObserver(CrashWorkerSettings settings) : IDurabl
             ProcessCrash.Die(settings.CrashPoint, step.FlowId);
         }
 
+        wait.WaitBegins(step);
         return default;
     }
 }
@@ -66,7 +113,8 @@ internal sealed class CrashPointObserver(CrashWorkerSettings settings) : IDurabl
 /// <summary>
 /// Wraps the real flow-state store to journal every execution-lease acquisition and, when armed, to
 /// die the instant the store has granted one — after the lease row is committed, before the executor
-/// has loaded the ledger, bumped <c>Attempts</c>, or started its renewal loop.
+/// has loaded the ledger, bumped <c>Attempts</c>, or started its renewal loop. It also tells
+/// <see cref="WaitCrash"/> of every renewal.
 /// <para>
 /// A <see cref="DispatchProxy"/> rather than a hand-written decorator, on purpose. A decorator that
 /// forgets a member with a default interface implementation still compiles, and silently answers
@@ -81,14 +129,16 @@ internal class CrashingFlowStateStore : DispatchProxy
     private IFlowStateStore _inner = null!;
     private CrashSuiteJournal _journal = null!;
     private CrashWorkerSettings _settings = null!;
+    private WaitCrash _wait = null!;
 
-    public static IFlowStateStore Wrap(IFlowStateStore inner, CrashSuiteJournal journal, CrashWorkerSettings settings)
+    public static IFlowStateStore Wrap(IFlowStateStore inner, CrashSuiteJournal journal, CrashWorkerSettings settings, WaitCrash wait)
     {
         var proxy = Create<IFlowStateStore, CrashingFlowStateStore>();
         var self = (CrashingFlowStateStore)(object)proxy;
         self._inner = inner;
         self._journal = journal;
         self._settings = settings;
+        self._wait = wait;
         return proxy;
     }
 
@@ -115,7 +165,22 @@ internal class CrashingFlowStateStore : DispatchProxy
             return ObserveAcquireAsync(acquiring, flowId);
         }
 
+        if (targetMethod.Name == nameof(IFlowStateStore.TryRenewLeaseAsync)
+            && result is Task<bool> renewing
+            && args is [string renewed, ..])
+        {
+            return ObserveRenewalAsync(renewing, renewed);
+        }
+
         return result;
+    }
+
+    private async Task<bool> ObserveRenewalAsync(Task<bool> renewing, string flowId)
+    {
+        var renewed = await renewing.ConfigureAwait(false);
+        if (renewed)
+            _wait.LeaseRenewed(flowId);
+        return renewed;
     }
 
     private async Task<bool> ObserveAcquireAsync(Task<bool> acquiring, string flowId)

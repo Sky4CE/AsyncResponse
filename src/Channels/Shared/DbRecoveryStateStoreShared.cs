@@ -82,9 +82,10 @@ internal abstract class DbRecoveryStateStoreBase(
         // over the readable subset, and the recovery health check would read Healthy although those
         // registrations cannot be recovered.
         var unreadable = 0;
+        using var log = new RecoveryScanLog(logger);
         await foreach (var json in store.ScanRecoveryStateJsonAsync(cancellationToken).ConfigureAwait(false))
         {
-            var state = DeserializeState(json, correlationId: null, ref unreadable);
+            var state = ReadState(json, correlationId: null, log, ref unreadable);
             if (state is not null)
                 yield return state;
         }
@@ -133,6 +134,13 @@ internal abstract class DbRecoveryStateStoreBase(
     // private protected, not private: the provider test suites reach it by reflection through the
     // derived store types, and reflection over a derived type sees inherited non-private members only.
     private protected RecoveryState? DeserializeState(string json, string? correlationId, ref int unreadable)
+        => ReadState(json, correlationId, logger, ref unreadable);
+
+    /// <summary>
+    /// The registration in <paramref name="json"/>, or <c>null</c> for one that is refused. <paramref name="correlationId"/>
+    /// is the id that was asked for, and <c>null</c> in a scan, whose <paramref name="log"/> makes one line of all it refuses.
+    /// </summary>
+    private RecoveryState? ReadState(string json, string? correlationId, ILogger log, ref int unreadable)
     {
         // Every warning below goes through SafeLog: Microsoft.Extensions.Logging rethrows a provider's
         // failure, and a throwing logger would put its own exception in place of this method's
@@ -159,7 +167,7 @@ internal abstract class DbRecoveryStateStoreBase(
             if (state.RegistrationId == Guid.Empty || string.IsNullOrWhiteSpace(state.CorrelationId))
             {
                 SafeLog.Try(
-                    (Logger: logger, Provider: providerName, CorrelationId: Quoted(correlationId ?? state.CorrelationId)),
+                    (Logger: log, Provider: providerName, CorrelationId: Quoted(correlationId ?? state.CorrelationId)),
                     static s => s.Logger.LogWarning(
                         "{Provider} recovery state for correlationId {CorrelationId} has an incomplete identity; rejecting it.",
                         s.Provider,
@@ -171,7 +179,7 @@ internal abstract class DbRecoveryStateStoreBase(
             if (!RecoveryStateSchema.IsReadable(state.SchemaVersion))
             {
                 SafeLog.Try(
-                    (Logger: logger, Provider: providerName, CorrelationId: Quoted(correlationId ?? state.CorrelationId), state.SchemaVersion),
+                    (Logger: log, Provider: providerName, CorrelationId: Quoted(correlationId ?? state.CorrelationId), state.SchemaVersion),
                     static s => s.Logger.LogWarning(
                         "{Provider} recovery state for correlationId {CorrelationId} has unsupported schema version {SchemaVersion} (current: {Current}); rejecting it instead of risking a misinterpreted recovery.",
                         s.Provider,
@@ -186,7 +194,7 @@ internal abstract class DbRecoveryStateStoreBase(
                 && !string.Equals(state.CorrelationId, correlationId, StringComparison.Ordinal))
             {
                 SafeLog.Try(
-                    (Logger: logger, Provider: providerName, Stored: Quoted(state.CorrelationId), Expected: correlationId),
+                    (Logger: log, Provider: providerName, Stored: Quoted(state.CorrelationId), Expected: correlationId),
                     static s => s.Logger.LogWarning(
                         "{Provider} recovery state has correlationId {StoredCorrelationId}, expected {CorrelationId}; rejecting it.",
                         s.Provider, s.Stored, s.Expected));
@@ -198,7 +206,7 @@ internal abstract class DbRecoveryStateStoreBase(
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
         {
             SafeLog.Try(
-                (Logger: logger, Error: ex, Provider: providerName, CorrelationId: correlationId),
+                (Logger: log, Error: ex, Provider: providerName, CorrelationId: correlationId),
                 static s => s.Logger.LogWarning(s.Error, "Unreadable {Provider} recovery state for correlationId {CorrelationId}; skipping.", s.Provider, s.CorrelationId));
             unreadable++;
             return null;

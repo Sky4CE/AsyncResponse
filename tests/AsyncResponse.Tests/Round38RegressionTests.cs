@@ -305,7 +305,7 @@ public sealed class Round38RegressionTests
 
         var result = typeof(NatsRecoveryStateStore)
             .GetMethod("TryDeserialize", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(store, [json, "recovery-key"]);
+            .Invoke(store, [json, "recovery-key", null]);
 
         Assert.Null(result);
         AssertNothingLeaked(logger);

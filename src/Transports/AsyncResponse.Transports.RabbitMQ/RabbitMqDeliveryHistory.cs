@@ -8,19 +8,26 @@ namespace AsyncResponse.Transports.RabbitMQ;
 /// consumer, not what the consumer starts; and only a quorum queue counts at all. A classic queue just marks
 /// the message as <c>redelivered</c>, after its first return as after its hundredth.
 /// </summary>
-/// <param name="Deaths">How often this queue has dead-lettered the message after a delivery, from <c>x-death</c>.</param>
+/// <param name="Deaths">
+/// How often this queue has dead-lettered the message after a delivery, from <c>x-death</c>; and for a copy what it says of the
+/// time before (<see cref="EarlierDeathsHeader"/>).
+/// </param>
 /// <param name="Deliveries">How often a quorum queue has handed the message out before; 0 on a classic queue.</param>
 /// <param name="Redelivered">It was handed out before without being settled.</param>
 /// <param name="EarlierRuns">What of that is held against it before it runs (<see cref="EarlierRunsHeader"/>).</param>
 /// <param name="IsCopy">It is a copy that this package has made to take the place of a delivery.</param>
-/// <param name="EarlierDeliveries">What the queue had counted before this copy of it was made (<see cref="EarlierDeliveriesHeader"/>).</param>
+/// <param name="EarlierAttempts">
+/// How many attempts it has behind it besides <paramref name="Deaths"/>, where somebody knows better than the queue: a copy
+/// says so (<see cref="EarlierDeliveriesHeader"/>), and so does the process in which those attempts have ended. <c>null</c>
+/// where nobody does.
+/// </param>
 internal readonly record struct RabbitMqDeliveryHistory(
     long Deaths,
     long Deliveries,
     bool Redelivered,
     long EarlierRuns = 0,
     bool IsCopy = false,
-    long EarlierDeliveries = 0)
+    long? EarlierAttempts = null)
 {
     /// <summary>
     /// Set on a copy that takes the place of a delivery, because the broker counts the copy's deliveries from the start: how many
@@ -30,11 +37,22 @@ internal readonly record struct RabbitMqDeliveryHistory(
     internal const string EarlierRunsHeader = "AR-Earlier-Runs";
 
     /// <summary>
-    /// Set on every copy as well: how often the message had been delivered before, the delivery included whose run goes on. A
-    /// handler that has failed is judged by these too (<see cref="Attempt"/>), or each copy would give it all its attempts once
-    /// more. They are not held against a message before it runs: another job may have sent it back each time.
+    /// Set on every copy as well: how many attempts the message had before, the run included that goes on. A handler that has
+    /// failed is judged by these (<see cref="Attempt"/>), or each copy would give it all its attempts once more. They are not
+    /// held against a message before it runs: another job may have sent it back each time.
     /// </summary>
     internal const string EarlierDeliveriesHeader = "AR-Earlier-Deliveries";
+
+    /// <summary>
+    /// Set on every copy of a message that a queue has dead-lettered before: how often, by the name of that queue, because a copy
+    /// may reach the queue of another deployment too. The copy goes without <see cref="DeathsHeader"/>. RabbitMQ 3.13 goes on
+    /// counting from what a publisher has written there, but 4.0 and later begin a new list at the next dead-lettering, and the
+    /// attempts until then would be forgotten.
+    /// </summary>
+    internal const string EarlierDeathsHeader = "AR-Earlier-Deaths";
+
+    /// <summary>The broker's list of the queues that have dead-lettered a message, with how often and why.</summary>
+    internal const string DeathsHeader = "x-death";
 
     /// <summary>The number of earlier deliveries a quorum queue tells; from RabbitMQ 4.3 only of those that failed.</summary>
     internal const string DeliveryCountHeader = "x-delivery-count";
@@ -46,15 +64,20 @@ internal readonly record struct RabbitMqDeliveryHistory(
     internal const string AcquiredCountHeader = "x-acquired-count";
 
     /// <summary>
+    /// How many returns a quorum queue of RabbitMQ 4.0 to 4.2 allows by itself. At the next one it dead-letters the message, or drops
+    /// it, and no consumer hears of that.
+    /// </summary>
+    private const int DefaultDeliveryLimit = 20;
+
+    /// <summary>
     /// From how many returns on a quorum queue's count speaks against a job without any other evidence. The queue
     /// counts what it hands out, not what is started: a deploy or a lost connection returns the jobs still waiting
     /// their turn as well, and a job that kills its process, or runs into <c>consumer_timeout</c>, returns those behind
     /// it, which then move up by one. So a healthy job can collect as many returns as there are places in the prefetch
     /// window, and a few more by deploys. Past that the job itself is the likeliest reason. At most
-    /// twenty, however large the window: that many a quorum queue of RabbitMQ 4.0 to 4.2 allows by itself, and past its own
-    /// limit it drops the message without a word.
+    /// <see cref="DefaultDeliveryLimit"/>, however large the window.
     /// </summary>
-    internal static int ReturnsThatSpeakForThemselves(int prefetchCount) => Math.Clamp(prefetchCount + 2, 10, 20);
+    internal static int ReturnsThatSpeakForThemselves(int prefetchCount) => Math.Clamp(prefetchCount + 2, 10, DefaultDeliveryLimit);
 
     /// <summary>The attempts this very job is known to have had: those it was dead-lettered for, and the last delivery if nobody settled it.</summary>
     private long OwnAttempts => Deaths + (Redelivered ? 1 : 0);
@@ -85,17 +108,42 @@ internal readonly record struct RabbitMqDeliveryHistory(
     public long Returns => Math.Max(Deliveries, Redelivered ? 1 : 0);
 
     /// <summary>
-    /// The 1-based number of this attempt, by which a handler that has failed is judged. A classic queue marks a
-    /// message its consumer never started just like one whose handler died, so behind the dead-letter
-    /// exchange, which counts every failure by itself, that mark is not held against the job.
+    /// The 1-based number of this attempt, by which a handler that has failed is judged. Of a copy only what it says itself
+    /// counts, and what the dead-letter exchange has counted. The queue returns it when its holder's connection is lost or
+    /// its host stops, also when nothing was run under it; and one whose handler has failed goes back as another copy,
+    /// which says so.
     /// </summary>
-    public int Attempt => (int)Math.Min(EarlierDeliveries + Counted + 1, int.MaxValue);
+    public int Attempt => (int)Math.Min((EarlierAttempts + Deaths ?? Counted) + 1, int.MaxValue);
 
-    /// <summary>What the broker counts of the attempts before this one, for this copy alone.</summary>
+    /// <summary>The same for a copy that could not go back as another one: then its returns are all there is to go by.</summary>
+    public int AttemptWithReturns => (int)Math.Min(EarlierAttempts.GetValueOrDefault() + Counted + 1, int.MaxValue);
+
+    /// <summary>
+    /// What the broker counts of the attempts before this one. A classic queue marks a message its consumer never started just
+    /// like one whose handler died, so behind the dead-letter exchange, which counts every failure by itself, that mark is not
+    /// held against the job.
+    /// </summary>
     private long Counted => Deliveries > 0 ? PriorAttempts : Math.Max(Deaths, Redelivered ? 1 : 0);
 
-    /// <summary>What a further copy has to carry (<see cref="EarlierDeliveriesHeader"/>). Not the deaths: <c>x-death</c> goes along with it.</summary>
-    public long DeliveriesForACopy => EarlierDeliveries + Counted - Deaths;
+    /// <summary>
+    /// What a copy made in its place has to carry (<see cref="EarlierDeliveriesHeader"/>). Not the deaths, which go along by
+    /// themselves (<see cref="EarlierDeathsHeader"/>).
+    /// </summary>
+    public long AttemptsForACopy => Attempt - 1 - Deaths;
+
+    /// <summary>
+    /// The same message, with <paramref name="attempts"/> behind it and no more, whatever its queue has counted.
+    /// </summary>
+    public RabbitMqDeliveryHistory WithAttemptsBehind(long attempts) => this with { EarlierAttempts = Math.Max(0, attempts - Deaths) };
+
+    /// <summary>
+    /// Whether the next attempt gets its right number from the queue when this one goes back by <c>basic.nack</c>. Otherwise it
+    /// has to go back as a copy, which carries the number itself.
+    /// </summary>
+    public bool IsCountedByItsQueue => !IsCopy && (EarlierAttempts is not { } known || known == Deliveries);
+
+    /// <summary>Whether its queue may end it when it goes back once more. Nothing tells a consumer what limit a queue has.</summary>
+    public bool MayBeAtItsQueuesLimit => Deliveries >= DefaultDeliveryLimit;
 
     /// <summary>Reads what the broker says about <paramref name="delivery"/>, which came from <paramref name="queue"/>.</summary>
     public static RabbitMqDeliveryHistory Read(RabbitMqDelivery delivery, string queue)
@@ -109,18 +157,19 @@ internal readonly record struct RabbitMqDeliveryHistory(
         var deliveries = redelivered
             ? Math.Max(ReadCount(headers, DeliveryCountHeader), ReadCount(headers, AcquiredCountHeader))
             : 0;
+        var isCopy = headers.ContainsKey(EarlierRunsHeader);
         return new RabbitMqDeliveryHistory(
-            ReadDeaths(headers, queue),
+            ReadDeaths(headers, queue) + ReadEarlierDeaths(headers, queue),
             deliveries,
             redelivered,
             ReadCount(headers, EarlierRunsHeader),
-            headers.ContainsKey(EarlierRunsHeader),
-            ReadCount(headers, EarlierDeliveriesHeader));
+            isCopy,
+            isCopy ? ReadCount(headers, EarlierDeliveriesHeader) : null);
     }
 
     private static long ReadDeaths(IDictionary<string, object?> headers, string queue)
     {
-        if (!headers.TryGetValue("x-death", out var raw) || raw is not IEnumerable entries)
+        if (!headers.TryGetValue(DeathsHeader, out var raw) || raw is not IEnumerable entries)
             return 0;
 
         long deaths = 0;
@@ -141,6 +190,9 @@ internal readonly record struct RabbitMqDeliveryHistory(
 
         return deaths;
     }
+
+    private static long ReadEarlierDeaths(IDictionary<string, object?> headers, string queue)
+        => headers.TryGetValue(EarlierDeathsHeader, out var raw) && raw is IDictionary counts ? ToCount(counts[queue]) : 0;
 
     private static long ReadCount(IDictionary<string, object?> headers, string name)
         => headers.TryGetValue(name, out var raw) ? ToCount(raw) : 0;

@@ -1,3 +1,4 @@
+using AsyncResponse.DurableFlows.Internal;
 using MySqlConnector;
 
 namespace AsyncResponse.DurableFlows.MySql;
@@ -7,6 +8,8 @@ namespace AsyncResponse.DurableFlows.MySql;
 /// Connections opened before the address moved lead to the former primary, which is a replica now. It refuses every
 /// write and keeps answering reads, so the pool takes these connections for good and hands them out again;
 /// MySqlConnector retires none by age. Emptying the pool sends the next connection where the address leads by then.
+/// A Galera node that has dropped out of its cluster is left in the same way: it answers what the client does to a pooled
+/// session before it hands it out, and refuses everything else.
 /// <para>
 /// Every statement of the store goes through <see cref="LeaveOn"/>. Whoever acts on "there is none" asks with
 /// <see cref="RefusesWrites"/> in the same statement whether the server may say so.
@@ -27,22 +30,15 @@ internal sealed class MySqlFormerPrimary(string connectionString)
     /// </summary>
     public const string RefusesWrites = "(CAST(@@global.read_only AS CHAR) NOT IN ('0', 'OFF') OR @@global.innodb_read_only)";
 
-    // What a write is refused with: read_only (or super_read_only) is set, InnoDB is opened read-only (two errors),
-    // the session's transactions are read-only.
-    private const int OptionPreventsStatement = 1290;
-    private const int ReadOnlyMode = 1836;
-    private const int InnodbReadOnly = 1874;
-    private const int ReadOnlyTransaction = 1792;
-
     private readonly Throttle _clears = new(PoolClearInterval);
 
     /// <summary>
-    /// Empties the pool when <paramref name="exception"/> is a write refused as read-only. Always
+    /// Empties the pool when <paramref name="exception"/> is the refusal of a server to leave. Always
     /// <c>false</c>, for an exception filter that passes everything on: <c>catch (Exception ex) when (formerPrimary.LeaveOn(ex)) { throw; }</c>.
     /// </summary>
     public bool LeaveOn(Exception exception)
     {
-        if (exception is MySqlException { Number: OptionPreventsStatement or ReadOnlyMode or InnodbReadOnly or ReadOnlyTransaction })
+        if (exception is MySqlException error && ServerOutages.IsReadOnlyMySql(error.Number))
             Leave();
         return false;
     }

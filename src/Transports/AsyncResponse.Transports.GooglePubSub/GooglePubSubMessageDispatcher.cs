@@ -43,7 +43,7 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
     /// Creates the configured dispatcher. <paramref name="intakeGate"/> is the worker role's
     /// host-stop gate: from <c>ApplicationStopping</c> on, the early-ACK dispatcher holds every new
     /// delivery for the client stop instead of acknowledging it. <paramref name="clock"/> clocks the pauses
-    /// of the ack-after-handler dispatcher.
+    /// of the ack-after-handler dispatcher. <paramref name="order"/> says when it is a response's turn.
     /// </summary>
     public static GooglePubSubMessageDispatcher Create(
         Func<PubsubMessage, CancellationToken, Task> handler,
@@ -53,7 +53,8 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
         string subscriptionId,
         GooglePubSubSubscriberRole role,
         WorkerIntakeGate? intakeGate = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        ResponseOrder? order = null)
     {
         ValidateOptions(transportOptions, subscriberOptions, role);
 
@@ -65,7 +66,8 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
                 logger,
                 subscriptionId,
                 role,
-                clock)
+                clock,
+                order)
             : new QueuedGooglePubSubMessageDispatcher(
                 handler,
                 transportOptions,
@@ -73,8 +75,15 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
                 logger,
                 subscriptionId,
                 role,
-                intakeGate);
+                intakeGate,
+                order);
     }
+
+    /// <summary>The option that holds the subscriber options of <paramref name="role"/>, by its name.</summary>
+    internal static string OptionOf(GooglePubSubSubscriberRole role)
+        => role is GooglePubSubSubscriberRole.Worker
+            ? nameof(GooglePubSubAsyncResponseOptions.WorkerSubscriber)
+            : nameof(GooglePubSubAsyncResponseOptions.ResponseSubscriber);
 
     /// <summary>Validates the supplied options.</summary>
     public static void ValidateOptions(
@@ -82,9 +91,7 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
         GooglePubSubSubscriberOptions subscriberOptions,
         GooglePubSubSubscriberRole role)
     {
-        var optionPath = role is GooglePubSubSubscriberRole.Worker
-            ? $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.WorkerSubscriber)}"
-            : $"{nameof(GooglePubSubAsyncResponseOptions)}.{nameof(GooglePubSubAsyncResponseOptions.ResponseSubscriber)}";
+        var optionPath = $"{nameof(GooglePubSubAsyncResponseOptions)}.{OptionOf(role)}";
 
         GooglePubSubOptionsValidator.ValidateTimeouts(transportOptions);
         GooglePubSubOptionsValidator.ValidateStreamingPull(subscriberOptions, optionPath);
@@ -196,12 +203,43 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
     /// <summary>Handlers running inside an SDK callback right now (for the stop's abandonment log).</summary>
     internal virtual int InFlightCount => 0;
 
+    /// <summary>Counts the durable flows that wait in this process on the messages it holds; <c>null</c> where none can.</summary>
+    public virtual Func<int>? CountWaitingFlows => null;
+
+    /// <summary>
+    /// Another client is about to hand over messages. All its places are free, whatever is still being worked on that an
+    /// earlier one has handed over.
+    /// </summary>
+    public virtual void BeginClient()
+    {
+    }
+
     /// <summary>
     /// Hands back (Nack) every delivery held for the client stop — since
     /// <see cref="DrainInFlightAsync"/> began, handed back by the flow engine, or (early ACK) taken
     /// after the host stop began; called immediately before the subscriber client is stopped.
     /// </summary>
     public void ReleaseHeldDeliveries() => _clientStopping.TrySetResult();
+
+    /// <summary>
+    /// Waits until a response's turn has come. Returns the reply when there is nothing to be handled any more: for the same
+    /// message once more that of its first delivery, or a NACK when <paramref name="noMoreStarts"/> has tripped. The client
+    /// extends the deadline of a message that waits here, as it does for any other in hand.
+    /// </summary>
+    protected async ValueTask<SubscriberClient.Reply?> WaitForTurnAsync(
+        ResponseOrder.Turn turn,
+        CancellationToken noMoreStarts,
+        CancellationToken subscriberCancellationToken)
+    {
+        if (!turn.HasCome)
+        {
+            using var over = CancellationTokenSource.CreateLinkedTokenSource(noMoreStarts, subscriberCancellationToken);
+            if (!await turn.WaitAsync(over.Token).ConfigureAwait(false))
+                return await HoldUntilClientStopAsync(subscriberCancellationToken).ConfigureAwait(false);
+        }
+
+        return turn.ReplyOfFirst;
+    }
 
     /// <summary>
     /// Holds a delivery that must not start — it arrived during the stop's drain, the flow engine
@@ -245,7 +283,7 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
         activity?.SetTag("messaging.destination.name", _subscriptionId);
         activity?.SetTag("messaging.message.id", message.MessageId);
 
-        if (message.Attributes.TryGetValue(_transportOptions.CorrelationIdAttribute, out var correlationId))
+        if (activity is not null && GooglePubSubCorrelationIdExtractor.ReadAttribute(message, _transportOptions) is { } correlationId)
             AsyncResponseDiagnostics.SetCorrelationId(activity, correlationId);
 
         try
@@ -265,9 +303,13 @@ internal abstract class GooglePubSubMessageDispatcher : IAsyncDisposable
             AsyncResponseDiagnostics.SetError(activity, ex);
             if (logFailures)
             {
+                // An Error each time, because any attempt can be the last: no subscriber is told how many a DeadLetterPolicy allows.
                 SafeLog.Try(
                     (Logger, ex, message.MessageId),
-                    static state => state.Logger.LogError(state.ex, "Pub/Sub message handling failed for message {MessageId}.", state.MessageId));
+                    static state => state.Logger.LogError(
+                        state.ex,
+                        "Pub/Sub message handling failed for message {MessageId}. Pub/Sub delivers it again for as often as its subscription allows.",
+                        state.MessageId));
             }
 
             throw;
@@ -338,7 +380,8 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
     ILogger logger,
     string subscriptionId,
     GooglePubSubSubscriberRole role,
-    TimeProvider? clock = null)
+    TimeProvider? clock = null,
+    ResponseOrder? order = null)
     : GooglePubSubMessageDispatcher(handler, transportOptions, subscriberOptions, logger, subscriptionId, role)
 {
     /// <summary>
@@ -353,11 +396,21 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
     /// </summary>
     private readonly TimeSpan _looksFor = subscriberOptions.MaxTotalAckExtension * 0.75;
 
-    /// <summary>Ends the pauses between two looks. Never disposed: without a timer it holds nothing to release.</summary>
-    private readonly CancellationTokenSource _noMoreLooks = new();
+    /// <summary>
+    /// The age at which the wake-up of a waiting flow is to be replaced by a fresh one. Pub/Sub drops a message at the end
+    /// of the subscription's retention, whoever holds it. Nothing tells a subscriber how long that is: 7 days, unless
+    /// somebody has set it. A day leaves room for a shorter one, and for a message that has waited in the queue before; a
+    /// fresh message a day costs nothing.
+    /// </summary>
+    private static readonly TimeSpan MessageLife = TimeSpan.FromDays(1);
+
+    /// <summary>Ends every pause in here. Never disposed: without a timer it holds nothing to release.</summary>
+    private readonly CancellationTokenSource _noMorePauses = new();
 
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly bool _isWorker = role is GooglePubSubSubscriberRole.Worker;
+    private readonly TimeSpan _redeliveryDelay = subscriberOptions.RedeliveryDelay;
+    private readonly DeliveriesInHand _inHand = new(logger, subscriptionId, role, subscriberOptions, clock ?? TimeProvider.System);
 
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _inFlight;
@@ -366,9 +419,63 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
     /// <inheritdoc />
     internal override int InFlightCount => Volatile.Read(ref _inFlight);
 
+    /// <inheritdoc />
+    public override Func<int>? CountWaitingFlows => _isWorker ? _inHand.CountWaiting : null;
+
+    /// <inheritdoc />
+    public override void BeginClient() => _inHand.BeginClient();
+
     /// <summary>Handles the delivered message.</summary>
     public override async Task<SubscriberClient.Reply> HandleAsync(
         PubsubMessage message,
+        CancellationToken subscriberCancellationToken)
+    {
+        var turn = order?.Begin(message);
+        var slot = CreateSlot(message, turn);
+        var size = DeliveriesInHand.SizeOf(message);
+        var client = _inHand.Add(size, slot);
+        var reply = SubscriberClient.Reply.Nack;
+        try
+        {
+            if (turn is not null && await WaitForTurnAsync(turn, _noMorePauses.Token, subscriberCancellationToken).ConfigureAwait(false) is { } settled)
+                return reply = settled;
+
+            return reply = await HandleInHandAsync(message, slot, turn, subscriberCancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            turn?.End(reply);
+            _inHand.Remove(client, size, slot);
+        }
+    }
+
+    /// <summary>
+    /// What the flow engine, or a recovery callback that waits, is to know of the delivery. As a place among others the slot
+    /// has no meaning here, where the client decides how many deliveries run at once.
+    /// </summary>
+    private DeliverySlot CreateSlot(PubsubMessage message, ResponseOrder.Turn? turn)
+    {
+        var places = new DeliverySlots(places: 1, waitingLimit: 1);
+        if (!_isWorker)
+            return new DeliverySlot(places) { LetsNextOfKeyRun = turn is null ? null : turn.LetNextRun };
+
+        // Pub/Sub counts deliveries only where a DeadLetterPolicy limits them, tells the count only then, and lets nobody
+        // set it back: a flow would lose one for every crash of a process it only waits in. Told so, the engine lets the
+        // flow wait under a fresh message. Also one that is alive, whose first delivery is
+        // past MaxTotalAckExtension: nothing takes the message back, and each time it comes again counts.
+        var isRedelivery = message.GetDeliveryAttempt() > 1;
+        return new DeliverySlot(places)
+        {
+            IsRedelivery = isRedelivery,
+            EarlierHoldIsGone = isRedelivery,
+            MessageEndsUtc = message.PublishTime is { } published ? published.ToDateTime() + MessageLife : null
+        };
+    }
+
+    private async Task<SubscriberClient.Reply> HandleInHandAsync(
+        PubsubMessage message,
+        DeliverySlot slot,
+        ResponseOrder.Turn? turn,
         CancellationToken subscriberCancellationToken)
     {
         // Counted BEFORE the stop flag is read (and the stop sets its flag with a full fence
@@ -382,18 +489,11 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
             return await HoldUntilClientStopAsync(subscriberCancellationToken).ConfigureAwait(false);
         }
 
-        // Pub/Sub counts deliveries only where a DeadLetterPolicy limits them, tells the count only then, and lets nobody
-        // set it back: a flow would lose one for every crash of a process it only waits in. The engine hears of it
-        // through a slot, and lets the flow wait under a fresh message. Also one that is alive, whose first delivery is
-        // past MaxTotalAckExtension: nothing takes the message back, and each time it comes again counts. Apart from that
-        // the slot has no meaning here, where the client decides how many deliveries run at once.
-        if (_isWorker && message.GetDeliveryAttempt() > 1)
-        {
-            DeliverySlot.SetCurrent(new DeliverySlot(new DeliverySlots(places: 1, waitingLimit: 1)) { IsRedelivery = true, EarlierHoldIsGone = true });
-            await DeliverySlot.TakeTurnAsync().ConfigureAwait(false);
-        }
+        DeliverySlot.SetCurrent(slot);
+        await DeliverySlot.TakeTurnAsync().ConfigureAwait(false);
 
         var arrived = _clock.GetTimestamp();
+        var failed = false;
         try
         {
             TimeSpan left;
@@ -418,7 +518,7 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
                             state.MessageId));
                 }
             }
-            while (await WaitForAnotherLookAsync(left, subscriberCancellationToken).ConfigureAwait(false));
+            while (await PauseAsync(left < BetweenLooks ? left : BetweenLooks, subscriberCancellationToken).ConfigureAwait(false));
 
             // The stop has begun meanwhile: held below, like a delivery that arrives during the drain.
         }
@@ -439,14 +539,26 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
             // the drain (ASB/SQS stop-receiving parity). Falls through once out of the in-flight
             // count, so the drain never waits for it.
         }
-        catch
+        catch (Exception ex)
         {
-            return SubscriberClient.Reply.Nack;
+            // A flow that is still alive after the last look has not failed. The next delivery looks again for as long.
+            if (IsNotYet(ex))
+                return SubscriberClient.Reply.Nack;
+
+            failed = true;
         }
         finally
         {
+            // A failed one comes back behind the others anyway, so they need not wait for its delay as well.
+            turn?.LetNextRun();
             LeaveInFlight();
         }
+
+        // Without a RetryPolicy Pub/Sub delivers a NACKed message again within milliseconds, and a dependency that is away
+        // for a second would take it through all the attempts of a DeadLetterPolicy. A stop does not wait for the pause:
+        // the message is held then like one that arrives during the drain.
+        if (failed && (_redeliveryDelay == TimeSpan.Zero || await PauseAsync(_redeliveryDelay, subscriberCancellationToken).ConfigureAwait(false)))
+            return SubscriberClient.Reply.Nack;
 
         return await HoldUntilClientStopAsync(subscriberCancellationToken).ConfigureAwait(false);
     }
@@ -457,11 +569,11 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
             _drained.TrySetResult();
     }
 
-    /// <summary><c>false</c> when there is to be none, because the subscriber stops or its client is gone.</summary>
-    private async Task<bool> WaitForAnotherLookAsync(TimeSpan left, CancellationToken subscriberCancellationToken)
+    /// <summary><c>false</c> when the pause has ended early, because the subscriber stops or its client is gone.</summary>
+    private async Task<bool> PauseAsync(TimeSpan pause, CancellationToken subscriberCancellationToken)
     {
-        using var over = CancellationTokenSource.CreateLinkedTokenSource(_noMoreLooks.Token, subscriberCancellationToken);
-        await Task.Delay(left < BetweenLooks ? left : BetweenLooks, _clock, over.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        using var over = CancellationTokenSource.CreateLinkedTokenSource(_noMorePauses.Token, subscriberCancellationToken);
+        await Task.Delay(pause, _clock, over.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         return !over.IsCancellationRequested;
     }
 
@@ -476,7 +588,8 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
     public override async Task DrainInFlightAsync(TimeSpan budget, TimeProvider clock)
     {
         Interlocked.Exchange(ref _stopping, 1);
-        _noMoreLooks.Cancel();
+        _noMorePauses.Cancel();
+        _inHand.StopLooking();
         var inFlight = Volatile.Read(ref _inFlight);
         if (inFlight == 0)
             _drained.TrySetResult();
@@ -504,7 +617,8 @@ internal sealed class AwaitingGooglePubSubMessageDispatcher(
     /// <summary>Releases anything still held, should the client stop never have been reached.</summary>
     public override ValueTask DisposeAsync()
     {
-        _noMoreLooks.Cancel();
+        _noMorePauses.Cancel();
+        _inHand.StopLooking();
         ReleaseHeldDeliveries();
         return ValueTask.CompletedTask;
     }
@@ -519,6 +633,7 @@ internal sealed class QueuedGooglePubSubMessageDispatcher : GooglePubSubMessageD
     private readonly string _subscriptionId;
     private readonly GooglePubSubSubscriberRole _role;
     private readonly WorkerIntakeGate? _intakeGate;
+    private readonly ResponseOrder? _order;
     private int _pendingCount;
     private int _runningCount;
     private int _disposeStarted;
@@ -532,9 +647,11 @@ internal sealed class QueuedGooglePubSubMessageDispatcher : GooglePubSubMessageD
         ILogger logger,
         string subscriptionId,
         GooglePubSubSubscriberRole role,
-        WorkerIntakeGate? intakeGate = null)
+        WorkerIntakeGate? intakeGate = null,
+        ResponseOrder? order = null)
         : base(handler, transportOptions, subscriberOptions, logger, subscriptionId, role)
     {
+        _order = order;
         _drainTimeout = subscriberOptions.BackgroundDrainTimeout;
         _subscriptionId = subscriptionId;
         _role = role;
@@ -570,6 +687,26 @@ internal sealed class QueuedGooglePubSubMessageDispatcher : GooglePubSubMessageD
 
     /// <summary>Handles the delivered message.</summary>
     public override async Task<SubscriberClient.Reply> HandleAsync(
+        PubsubMessage message,
+        CancellationToken subscriberCancellationToken)
+    {
+        // Responses to one id get into the queue in their order.
+        if (_order?.Begin(message) is not { } turn)
+            return await EnqueueAsync(message, subscriberCancellationToken).ConfigureAwait(false);
+
+        var reply = SubscriberClient.Reply.Nack;
+        try
+        {
+            return reply = await WaitForTurnAsync(turn, CancellationToken.None, subscriberCancellationToken).ConfigureAwait(false)
+                ?? await EnqueueAsync(message, subscriberCancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            turn.End(reply);
+        }
+    }
+
+    private async Task<SubscriberClient.Reply> EnqueueAsync(
         PubsubMessage message,
         CancellationToken subscriberCancellationToken)
     {

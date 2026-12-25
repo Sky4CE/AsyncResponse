@@ -33,12 +33,18 @@ internal static class RedisCorrelationIdExtractor
         if (entry.Values is null)
             return null;
 
+        // A name written in another case counts only where the exact one is missing.
+        NameValueEntry? inAnotherCase = null;
         foreach (var value in entry.Values)
         {
-            if (StringComparer.Ordinal.Equals(value.Name.ToString(), fieldName))
+            var name = value.Name.ToString();
+            if (StringComparer.Ordinal.Equals(name, fieldName))
                 return value.Value.ToString();
+
+            if (inAnotherCase is null && StringComparer.OrdinalIgnoreCase.Equals(name, fieldName))
+                inAnotherCase = value;
         }
 
-        return null;
+        return inAnotherCase?.Value.ToString();
     }
 }

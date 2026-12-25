@@ -59,11 +59,22 @@ public sealed class Round68NatsTests
     public async Task ALostSubscriberPublishOnAReplacedConnection_LeavesTheRegistration()
     {
         // Before: the registration of a waiter that was still re-subscribing was consumed.
+        var clock = new VirtualTimeProvider();
         var connection = new ScriptedConnection { ServerInfo = Named("server-1", 7) };
-        var channel = CreateChannel(connection.CreateClient());
+        var channel = CreateChannel(connection.CreateClient(), clock);
         connection.ServerInfo = Named("server-2", 3);
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, PublishKind.Response));
+        // It asks again for 20 seconds before it gives up.
+        var publish = PublishAsync(channel, PublishKind.Response);
+        using var guard = new CancellationTokenSource(HangGuard);
+        while (!publish.IsCompleted)
+        {
+            if (clock.NextTimerDueAt is { } due)
+                clock.AdvanceTo(due);
+            await Task.Delay(1, guard.Token);
+        }
+
+        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => publish);
 
         VerifyDeletes(Times.Never());
     }
@@ -767,6 +778,7 @@ public sealed class Round68NatsTests
         public ScriptedConnection()
         {
             _connection.SetupGet(c => c.ServerInfo).Returns(() => ServerInfo);
+            _connection.SetupGet(c => c.ConnectionState).Returns(NatsConnectionState.Open);
             _connection
                 .Setup(c => c.RequestAsync<string?, string>(
                     It.IsAny<string>(),
@@ -778,7 +790,9 @@ public sealed class Round68NatsTests
                     It.IsAny<NatsSubOpts?>(),
                     It.IsAny<CancellationToken>()))
                 .Returns<string, string?, NatsHeaders?, INatsSerialize<string?>?, INatsDeserialize<string>?, NatsPubOpts?, NatsSubOpts?, CancellationToken>(
-                    (_, _, headers, _, _, _, _, token) => RespondAsync(isProbe: headers is not null && headers.ContainsKey(NatsChannelHeaders.Probe), token));
+                    (subject, _, headers, _, _, _, _, token) => subject.Contains(".nobody-", StringComparison.Ordinal) || subject.StartsWith("nobody-", StringComparison.Ordinal)
+                        ? ValueTask.FromException<NatsMsg<string>>(new NatsNoRespondersException()) // the subject beside the waiters', on which nobody listens
+                        : RespondAsync(isProbe: headers is not null && headers.ContainsKey(NatsChannelHeaders.Probe), token));
             _connection
                 .Setup(c => c.PingAsync(It.IsAny<CancellationToken>()))
                 .Returns<CancellationToken>(token =>

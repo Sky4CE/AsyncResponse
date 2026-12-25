@@ -438,7 +438,7 @@ public sealed class Round69ServiceBusTests
 
         var publishing = transport.PublishAsync(Job());
         await clock.AdvanceToTimerAsync(clock.GetUtcNow() + TimeSpan.FromMinutes(1), "the send waits as long as the SDK does");
-        var failure = await Assert.ThrowsAsync<TimeoutException>(() => publishing.WaitAsync(HangGuard));
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() => publishing.EndsAsync());
 
         Assert.Contains("'workers'", failure.Message, StringComparison.Ordinal);
         Assert.Contains("may have been accepted", failure.Message, StringComparison.Ordinal);
@@ -707,8 +707,8 @@ public sealed class Round69ServiceBusTests
         ingress.Setup(i => i.HandleResponseMessageAsync(It.IsAny<string>(), It.IsAny<string?>())).Returns<string, string?>((body, _) => handler(body));
         logger ??= new CollectingLogger();
         return worker
-            ? new AzureServiceBusWorkerSubscriber(Options.Create(options), queue, ingress.Object, logger.For<AzureServiceBusWorkerSubscriber>()) { Clock = clock }
-            : new AzureServiceBusResponseIngressSubscriber(Options.Create(options), queue, ingress.Object, logger.For<AzureServiceBusResponseIngressSubscriber>()) { Clock = clock };
+            ? new AzureServiceBusWorkerSubscriber(Options.Create(options), queue, ingress.Object, logger.For<AzureServiceBusWorkerSubscriber>()) { Clock = clock, LastReceiveLimit = TimeSpan.Zero }
+            : new AzureServiceBusResponseIngressSubscriber(Options.Create(options), queue, ingress.Object, logger.For<AzureServiceBusResponseIngressSubscriber>()) { Clock = clock, LastReceiveLimit = TimeSpan.Zero };
     }
 
     /// <summary>A call the namespace never answers: only its token ends it.</summary>

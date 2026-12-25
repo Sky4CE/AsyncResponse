@@ -193,14 +193,15 @@ public sealed class Round69RelationalStoresIntegrationTests(DataBatchFixture fix
             Assert.True(await store.TryUpdateAsync(flowId, state, 0, Ttl));
         }
 
-        // Each plan that names this test's table and binds the ledger, by the statement's verb.
-        foreach (var verb in new[] { "MERGE", "UPDATE" })
+        // Each plan that names this test's table and binds the ledger: that of the create, which inserts as well, and that of the checkpoint.
+        foreach (var inserts in new[] { ">", "=" })
         {
             Assert.Equal(1, await database.CountAsync(
                 $"""
                 SELECT COUNT(*)
                 FROM sys.dm_exec_cached_plans AS plans CROSS APPLY sys.dm_exec_sql_text(plans.plan_handle) AS query
-                WHERE CHARINDEX(N'{verb} {database.Table}', query.text) > 0 AND CHARINDEX(N'(@flow_id ', query.text) = 1
+                WHERE CHARINDEX(N'UPDATE {database.Table}', query.text) > 0 AND CHARINDEX(N'(@flow_id ', query.text) = 1
+                  AND CHARINDEX(N'INSERT INTO {database.Table}', query.text) {inserts} 0
                 """));
         }
     }
@@ -657,7 +658,8 @@ public sealed class Round69RelationalStoresIntegrationTests(DataBatchFixture fix
 
     /// <summary>
     /// A database of its own, since only one that allows it has Snapshot isolation, with a pool of a
-    /// single session: the store gets the one the application has used.
+    /// single session: the store gets the one the application has used. It shares the application's pool
+    /// because the string says itself what the store would add to it.
     /// </summary>
     private sealed class SnapshotDatabase : IAsyncDisposable
     {
@@ -670,7 +672,12 @@ public sealed class Round69RelationalStoresIntegrationTests(DataBatchFixture fix
         private SnapshotDatabase(string connectionString)
         {
             _master = new SqlConnectionStringBuilder(connectionString) { InitialCatalog = "master" }.ConnectionString;
-            _application = new SqlConnectionStringBuilder(connectionString) { InitialCatalog = _name, MaxPoolSize = 1 }.ConnectionString;
+            _application = new SqlConnectionStringBuilder(connectionString)
+            {
+                InitialCatalog = _name,
+                MaxPoolSize = 1,
+                PoolBlockingPeriod = PoolBlockingPeriod.NeverBlock
+            }.ConnectionString;
             _other = new SqlConnectionStringBuilder(connectionString) { InitialCatalog = _name, Pooling = false }.ConnectionString;
         }
 

@@ -1214,6 +1214,7 @@ public sealed class Round70FlowEngineTests
         var run = await LetAWakeUpWaitForItsTurnAsync(harness, transport => transport.BackingOffJobs == 1);
         var transport = harness.Engine.Services.GetRequiredService<InMemoryWorkerTransport>();
         var lapses = harness.Engine.SettleBudgetLapses;
+        harness.Engine.SettleGrace = TimeSpan.FromSeconds(10); // no stall of this machine is to be taken for a job that runs
 
         await harness.AdvanceAsync(DurableFlowContext.TurnLimit);
 
@@ -1501,7 +1502,9 @@ public sealed class Round70FlowEngineTests
             NotBeforeUtc = DateTime.UnixEpoch,
             LastRedelayRemaining = TimeSpan.FromSeconds(3),
             RedelayStallCount = 1,
-            JobId = "job"
+            JobId = "job",
+            TraceParent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            TraceState = "vendor=1"
         };
 
         var copy = DurableFlowExecutor.CopyOf(job);
@@ -1514,7 +1517,10 @@ public sealed class Round70FlowEngineTests
         }
     }
 
-    /// <summary>A flow store as one process sees it. Once that is dead, nothing it had begun goes on.</summary>
+    /// <summary>
+    /// A flow store as one process sees it. Once that is dead, nothing it had begun goes on. Only for its lease it gets a
+    /// "no": the renewal loop of a run that waits would otherwise ask for as long as the test's clock moves.
+    /// </summary>
     private sealed class MortalStore(IFlowStateStore inner, VirtualTimeProvider clock) : DelegatingFlowStateStore(inner)
     {
         private volatile bool _dead;
@@ -1543,10 +1549,10 @@ public sealed class Round70FlowEngineTests
             => WhileAlive(() => Inner.TryUpdateAsync(flowId, state, expectedRevision, ttl, leaseId, cancellationToken));
 
         public override Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
-            => WhileAlive(() => HoldAsync(() => Inner.TryAcquireLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken)));
+            => _dead ? Task.FromResult(false) : HoldAsync(() => Inner.TryAcquireLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken));
 
         public override Task<bool> TryRenewLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
-            => WhileAlive(() => HoldAsync(() => Inner.TryRenewLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken)));
+            => _dead ? Task.FromResult(false) : HoldAsync(() => Inner.TryRenewLeaseAsync(flowId, leaseId, leaseDuration, cancellationToken));
 
         public override Task ReleaseLeaseAsync(string flowId, string leaseId, CancellationToken cancellationToken = default)
         {
@@ -1776,13 +1782,17 @@ public sealed class Round70FlowEngineTests
     /// once the answer is there.
     /// </summary>
     [Theory]
-    [InlineData(true, false, false)]
-    [InlineData(true, true, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, false, true)] // its code has caught the failure of a step before, which each execution begins anew
-    [InlineData(true, true, true)]
-    [InlineData(false, true, true)]
-    public async Task AFlowThatOnlyWaits_OutlivesTwentyProcesses(bool tellsRedeliveries, bool canDelay, bool afterAFailedStep)
+    [InlineData(true, false, false, 0)]
+    [InlineData(true, true, false, 0)]
+    [InlineData(false, true, false, 0)]
+    [InlineData(true, false, true, 0)] // its code has caught the failure of a step before, which each execution begins anew
+    [InlineData(true, true, true, 0)]
+    [InlineData(false, true, true, 0)]
+    [InlineData(true, false, false, 120)] // the next process comes when the lease of the last one is over
+    [InlineData(true, true, false, 120)]
+    [InlineData(true, false, true, 120)]
+    [InlineData(true, true, true, 120)]
+    public async Task AFlowThatOnlyWaits_OutlivesTwentyProcesses(bool tellsRedeliveries, bool canDelay, bool afterAFailedStep, int secondsBetween)
     {
         await using var loop = await CrashLoop.StartAsync(tellsRedeliveries, canDelay);
         var requests = new ConcurrentQueue<string>();
@@ -1800,7 +1810,10 @@ public sealed class Round70FlowEngineTests
         };
 
         for (var process = 0; process < 20; process++)
+        {
             Assert.False(await loop.LiveAndDieAsync(process % 3 == 2 && !afterAFailedStep ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(5)));
+            loop.Clock.Advance(TimeSpan.FromSeconds(secondsBetween));
+        }
 
         Assert.InRange(loop.MostDeliveries, 1, 2);
         Assert.True(loop.Script.Runs > 10, $"the flow was entered only {loop.Script.Runs} times");

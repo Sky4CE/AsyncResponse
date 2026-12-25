@@ -29,7 +29,8 @@ namespace AsyncResponse;
 /// would tell the waiter, or run the FAILURE callback, that a response the worker produced
 /// successfully had failed — so the transport redelivers the original response, which settles once
 /// the answer can be confirmed. A direct caller of <c>SetResponse</c>/<c>SetException</c> should
-/// retry the same way.
+/// retry the same way. <c>SetException</c> does not publish this exception for the same correlation id,
+/// also not inside another one: it throws it again.
 /// </para>
 /// </summary>
 public sealed class RecoveryStateUnconfirmedException : InvalidOperationException

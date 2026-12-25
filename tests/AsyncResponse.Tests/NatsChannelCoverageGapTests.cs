@@ -42,25 +42,21 @@ public sealed class NatsChannelCoverageGapTests
 
     /// <summary>
     /// The registration budget lapses while the subscribe is still waiting (a reconnecting
-    /// connection) and the abandoned registration's delete then outlives the drain budget: the
-    /// cleanup waits on it a while longer (Debug), and the subscribe that completes after all is
-    /// disposed rather than left installing orphan interest.
+    /// connection): the subscribe that completes after all is disposed rather than left installing
+    /// orphan interest. Nothing was saved, so nothing is deleted.
     /// </summary>
     [Fact]
-    public async Task RegistrationTimeout_ALateSubscribeIsDisposed_AndADeleteThatOutlivesTheDrainIsWaitedOnLonger()
+    public async Task RegistrationTimeout_ALateSubscribeIsDisposed()
     {
         var clock = new VirtualTimeProvider();
         var subscribeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var subscribeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var deleteGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _client.SubscribeBehavior = async _ =>
         {
             subscribeEntered.TrySetResult();
             await subscribeGate.Task; // ignores its token: completes after the waiter gave up
         };
-        _store.Setup(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
-            .Returns(deleteGate.Task);
-        var channel = CreateChannel(drainTimeout: TimeSpan.FromMilliseconds(100), timeProvider: clock);
+        var channel = CreateChannel(timeProvider: clock);
 
         try
         {
@@ -68,8 +64,7 @@ public sealed class NatsChannelCoverageGapTests
             await subscribeEntered.Task.WaitAsync(HangGuard);
             clock.Advance(TimeSpan.FromSeconds(31));
 
-            await Assert.ThrowsAsync<TimeoutException>(() => waiterTask.WaitAsync(HangGuard));
-            await Eventually(() => _logger.HasEntry(LogLevel.Debug, "the cleanup waits on it a while longer"));
+            await Assert.ThrowsAsync<TimeoutException>(() => waiterTask.EndsAsync());
             Assert.Equal(0, _client.SubscriptionDisposeCount);
 
             subscribeGate.TrySetResult();
@@ -78,10 +73,39 @@ public sealed class NatsChannelCoverageGapTests
         finally
         {
             subscribeGate.TrySetResult();
-            deleteGate.TrySetResult(true);
         }
 
         _store.Verify(s => s.SaveAsync(It.IsAny<string>(), It.IsAny<RecoveryState>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Never);
+        _store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    /// <summary>
+    /// The registration's delete outlives the drain budget of a wait whose subscription has ended
+    /// already, so nothing can be in flight: the wait is not faulted as indeterminate, and the
+    /// cleanup waits on the delete a while longer (Debug).
+    /// </summary>
+    [Fact]
+    public async Task Dispose_ADeleteThatOutlivesTheDrain_IsWaitedOnLonger_WhenTheSubscriptionHasEnded()
+    {
+        var deleteGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _store.Setup(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .Returns(deleteGate.Task);
+        var channel = CreateChannel(drainTimeout: TimeSpan.FromSeconds(1), timeProvider: new VirtualTimeProvider());
+        var waiter = await channel.CreateResponseWaiter<OperationResult>("corr-ended-subscription", timeout: TimeSpan.FromSeconds(30));
+        _client.EndSubscription();
+        await _client.ReadToItsEnd.Task.WaitAsync(HangGuard);
+
+        try
+        {
+            await waiter.DisposeAsync().AsTask().WaitAsync(HangGuard);
+        }
+        finally
+        {
+            deleteGate.TrySetResult(true);
+        }
+
+        Assert.True(_logger.HasEntry(LogLevel.Debug, "the cleanup waits on it a while longer"));
+        Assert.True(waiter.ResponseTask.IsCanceled);
     }
 
     /// <summary>
@@ -237,7 +261,7 @@ public sealed class NatsChannelCoverageGapTests
 
                 return Task.FromException<bool>(new InvalidOperationException("delete failed"));
             });
-        var channel = CreateChannel();
+        var channel = CreateChannel(timeProvider: new VirtualTimeProvider()); // the delete is repeated a second later
 
         var waiterTask = channel.CreateResponseWaiter<OperationResult>("corr-nats-compensate");
         await saveStarted.Task.WaitAsync(HangGuard);
@@ -247,7 +271,7 @@ public sealed class NatsChannelCoverageGapTests
 
         Assert.Equal("settled", (await waiter.ResponseTask).Message);
         Assert.Equal(2, Volatile.Read(ref deletes));
-        Assert.True(_logger.HasEntry(LogLevel.Error, "Post-save recovery-state compensation delete failed for correlationId corr-nats-compensate"));
+        Assert.True(_logger.HasEntry(LogLevel.Error, "Failed to delete recovery state for correlationId corr-nats-compensate"));
     }
 
     [Fact]
@@ -256,7 +280,7 @@ public sealed class NatsChannelCoverageGapTests
         // r3/R3-07: the compensation's LogError was unguarded (Redis wraps it in SafeLog). An
         // overload fault is not a "delivery" (SettledByDelivery is false), so a throwing provider
         // escaped the outer filter and CreateResponseWaiter threw the logger's exception.
-        _logger.ThrowOnMessageContaining = "compensation delete failed";
+        _logger.ThrowOnMessageContaining = "Failed to delete recovery state";
         var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cleanupDeleteIssued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var deletes = 0;
@@ -316,7 +340,7 @@ public sealed class NatsChannelCoverageGapTests
 
         Assert.Equal("early", (await waiter.ResponseTask).Message);
         _store.Verify(s => s.SaveAsync(It.IsAny<string>(), It.IsAny<RecoveryState>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Never);
-        Assert.False(_logger.HasEntry(LogLevel.Error, "Post-save recovery-state compensation delete failed"));
+        Assert.False(_logger.HasEntry(LogLevel.Error, "Failed to delete recovery state"));
     }
 
     [Fact]

@@ -174,12 +174,16 @@ public sealed class KafkaSubscriberOptions
     /// means a single attempt before the message is dead-lettered and surfaced via
     /// <see cref="OnBackgroundFailure"/> (retried for ever, a committed message would hold a
     /// background worker with no record). Attempts are counted per process delivery: a consumer
-    /// restart before the offset commit resets the count. A durable flow's wake-up that finds the
+    /// restart before the offset commit resets the count. Only for a durable flow the ledger counts on, so one whose
+    /// own code ends every process it runs in is dead-lettered as well, after two starts at least; a plain job that does so
+    /// comes back at every start. A durable flow's wake-up that finds the
     /// flow still running on another replica, as after a rebalance, is tried again without counting. So
     /// is, for up to four minutes, a response whose channel is out of reach, or cannot tell yet whether its
     /// waiter is still there, as for a while after an outage. After about ten seconds that response is
     /// written to the end of its partition once more, so that the ones behind it do not wait. An
-    /// application without the right to write to its response topic keeps it where it is instead. Default:
+    /// application without the right to write to its response topic keeps it where it is instead. A response
+    /// that somebody waits for and that this build cannot read goes to the end at once, and is dead-lettered
+    /// after four minutes. Default:
     /// <c>5</c>. How long an outage a message survives depends on <see cref="HandlerRetryBaseDelay"/> as well.
     /// </summary>
     public int MaxDeliveryAttempts { get; set; } = 5;

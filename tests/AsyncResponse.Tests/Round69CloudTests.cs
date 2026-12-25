@@ -420,7 +420,7 @@ public sealed class Round69CloudTests
             "StreamingPull",
             Marshallers.Create(message => message.ToByteArray(), StreamingPullRequest.Parser.ParseFrom),
             Marshallers.Create(message => message.ToByteArray(), StreamingPullResponse.Parser.ParseFrom));
-        using var call = new ScriptedPubSub().Intercept(new RefusedPullInterceptor()).AsyncDuplexStreamingCall(pull, host: null, new CallOptions());
+        using var call = new ScriptedPubSub().Intercept(new SubscriberCallInterceptor()).AsyncDuplexStreamingCall(pull, host: null, new CallOptions());
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => call.RequestStream.WriteAsync(new StreamingPullRequest(), new CancellationToken(canceled: true)));
@@ -441,8 +441,8 @@ public sealed class Round69CloudTests
         var ingress = Ingress(handler);
         logger ??= new CollectingLogger();
         return worker
-            ? new SqsWorkerSubscriber(Options.Create(options), client, ingress, logger.For<SqsWorkerSubscriber>()) { Clock = clock }
-            : new SqsResponseIngressSubscriber(Options.Create(options), client, ingress, logger.For<SqsResponseIngressSubscriber>()) { Clock = clock };
+            ? new SqsWorkerSubscriber(Options.Create(options), client, ingress, logger.For<SqsWorkerSubscriber>()) { Clock = clock, LastReceiveLimit = TimeSpan.Zero }
+            : new SqsResponseIngressSubscriber(Options.Create(options), client, ingress, logger.For<SqsResponseIngressSubscriber>()) { Clock = clock, LastReceiveLimit = TimeSpan.Zero };
     }
 
     private static GooglePubSubWorkerSubscriber PubSubSubscriber(ScriptedPubSub server, Func<string, Task> handler, CollectingLogger logger, Action onClient)

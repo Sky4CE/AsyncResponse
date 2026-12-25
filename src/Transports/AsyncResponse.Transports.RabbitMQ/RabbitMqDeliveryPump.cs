@@ -12,7 +12,8 @@ namespace AsyncResponse.Transports.RabbitMQ;
 /// wait for that loop too.
 /// <para>
 /// The queue needs no bound of its own: every delivery in it is still unacknowledged, so it never
-/// holds more than the consumer's prefetch count.
+/// holds more than the consumer's prefetch count. One pump serves the consumer for as long as its channel lasts, also when it
+/// is registered anew for another prefetch window.
 /// </para>
 /// </summary>
 internal sealed class RabbitMqDeliveryPump
@@ -25,9 +26,19 @@ internal sealed class RabbitMqDeliveryPump
     private readonly CancellationTokenSource _revoked = new();
 
     private volatile bool _holdsOnlyCopies;
+    private volatile RabbitMqWindow? _window;
+    private volatile RabbitMqDelivery? _handedOver;
+    private volatile TaskCompletionSource _askedFor = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private long _received;
+    private int _watched;
 
-    /// <summary>The deliveries the handler has been given and nobody has settled. Locked for every access, to <see cref="_setAside"/> as well.</summary>
+    /// <summary>
+    /// The deliveries the handler has been given and nobody has settled. Locked for every access, to the two below as well.
+    /// </summary>
     private readonly HashSet<RabbitMqDelivery> _unsettled = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>How many of them have come under each consumer tag.</summary>
+    private readonly Dictionary<string, int> _heldUnder = new(StringComparer.Ordinal);
 
     /// <summary>Those of them that are set aside (<see cref="TrySetAside"/>).</summary>
     private readonly HashSet<RabbitMqDelivery> _setAside = new(ReferenceEqualityComparer.Instance);
@@ -70,14 +81,89 @@ internal sealed class RabbitMqDeliveryPump
         }
     }
 
-    /// <summary>How many deliveries the handler has been given and nobody has settled: each holds one of the consumer's prefetch count.</summary>
-    public int Unsettled
+    /// <summary>
+    /// The prefetch window that the broker fills now (<see cref="IRabbitMqChannel.RenewWindowAsync"/>). <c>null</c> while there
+    /// has been only one: then every delivery is in it.
+    /// </summary>
+    public RabbitMqWindow? Window
+    {
+        get => _window;
+        set => _window = value;
+    }
+
+    /// <summary>How many deliveries the handler has been given and nobody has settled, from every window.</summary>
+    public int Held
     {
         get
         {
             lock (_unsettled)
                 return _unsettled.Count;
         }
+    }
+
+    /// <summary>How many of them take one of the prefetch count each that the broker goes by now.</summary>
+    public int HeldInWindow
+    {
+        get
+        {
+            lock (_unsettled)
+                return _window is { } window ? _heldUnder.GetValueOrDefault(window.Tag) : _unsettled.Count;
+        }
+    }
+
+    /// <summary>How many deliveries have come in so far.</summary>
+    public long Received => Interlocked.Read(ref _received);
+
+    /// <summary>
+    /// Whether the broker sends nothing more before something is settled. <paramref name="prefetchCount"/> is the size of the first
+    /// window.
+    /// </summary>
+    public bool IsWindowFull(int prefetchCount) => HeldInWindow >= (_window?.Size ?? prefetchCount);
+
+    /// <summary>Whether the window is smaller than <paramref name="prefetchCount"/>, as it is meant to be for a time only.</summary>
+    public bool IsWindowNarrow(int prefetchCount) => _window is { } window && window.Size < prefetchCount;
+
+    /// <summary>
+    /// Whether a delivery that counts as held is on its way to the handler, which has not taken note of it yet (<see cref="Keep"/>).
+    /// </summary>
+    public bool IsHandingOver => _handedOver is not null;
+
+    /// <summary>
+    /// <c>true</c> for the one who is to watch the window from here on (<see cref="EndWatch"/>). When there is one already, that one
+    /// hears of it (<see cref="WhenAskedFor"/>).
+    /// </summary>
+    public bool TryWatch()
+    {
+        if (Interlocked.Exchange(ref _watched, 1) == 0)
+            return true;
+
+        _askedFor.TrySetResult();
+        return false;
+    }
+
+    /// <summary>
+    /// For the one who watches the window: completes when somebody else wants it looked at. To be called before each look, which then
+    /// sees everything that was the case by an earlier call of <see cref="TryWatch"/>.
+    /// </summary>
+    public Task WhenAskedFor()
+    {
+        if (_askedFor.Task.IsCompleted)
+            _askedFor = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        return _askedFor.Task;
+    }
+
+    /// <summary>
+    /// Ends the watch unless the window is full or narrow. Returns <c>false</c> when it goes on. Asked again behind the end:
+    /// whoever has filled the window meanwhile has found it watched.
+    /// </summary>
+    public bool EndWatch(int prefetchCount)
+    {
+        if (IsWindowFull(prefetchCount) || IsWindowNarrow(prefetchCount))
+            return false;
+
+        Volatile.Write(ref _watched, 0);
+        Interlocked.MemoryBarrier();
+        return !IsWindowFull(prefetchCount) || !TryWatch();
     }
 
     /// <summary>
@@ -89,6 +175,7 @@ internal sealed class RabbitMqDeliveryPump
     {
         delivery.ArrivedAt = Stopwatch.GetTimestamp();
         delivery.Context = ExecutionContext.Capture();
+        Interlocked.Increment(ref _received);
         _queue.Writer.TryWrite(delivery);
     }
 
@@ -122,15 +209,34 @@ internal sealed class RabbitMqDeliveryPump
 
     /// <summary>
     /// For a handler whose task completes before it has settled <paramref name="delivery"/>, because the next one may run
-    /// beside it: the delivery counts as held until <see cref="Release"/>. Called before the handler first awaits.
+    /// beside it: the delivery counts as held until <see cref="Release"/>. Called when the handler has taken note of it.
     /// </summary>
-    public void Keep(RabbitMqDelivery delivery) => delivery.IsKept = true;
+    public void Keep(RabbitMqDelivery delivery)
+    {
+        delivery.IsKept = true;
+        _handedOver = null; // one at a time
+    }
 
     /// <summary>The delivery has been settled, or left to the broker.</summary>
     public void Release(RabbitMqDelivery delivery)
     {
         lock (_unsettled)
-            _unsettled.Remove(delivery);
+            LetGo(delivery);
+    }
+
+    private void Hold(RabbitMqDelivery delivery)
+    {
+        if (_unsettled.Add(delivery))
+            _heldUnder[delivery.ConsumerTag] = _heldUnder.GetValueOrDefault(delivery.ConsumerTag) + 1;
+    }
+
+    private void LetGo(RabbitMqDelivery delivery)
+    {
+        if (!_unsettled.Remove(delivery))
+            return;
+
+        if (--_heldUnder[delivery.ConsumerTag] == 0)
+            _heldUnder.Remove(delivery.ConsumerTag);
     }
 
     /// <summary>
@@ -186,7 +292,7 @@ internal sealed class RabbitMqDeliveryPump
                 return;
 
             foreach (var delivery in _setAside)
-                _unsettled.Remove(delivery);
+                LetGo(delivery);
             _setAside.Clear();
         }
 
@@ -212,7 +318,10 @@ internal sealed class RabbitMqDeliveryPump
         {
             delivery.IsKept = false;
             lock (_unsettled)
-                _unsettled.Add(delivery);
+            {
+                _handedOver = delivery;
+                Hold(delivery);
+            }
 
             try
             {
@@ -225,6 +334,7 @@ internal sealed class RabbitMqDeliveryPump
                 // unacknowledged, unhandled, for as long as the channel lives.
             }
 
+            _handedOver = null;
             if (!delivery.IsKept)
                 Release(delivery);
         }
@@ -240,3 +350,8 @@ internal sealed class RabbitMqDeliveryPump
         return running!;
     }
 }
+
+/// <summary>The deliveries that a consumer may hold under one registration.</summary>
+/// <param name="Tag">What the broker calls the registration.</param>
+/// <param name="Size">How many they may be.</param>
+internal sealed record RabbitMqWindow(string Tag, int Size);

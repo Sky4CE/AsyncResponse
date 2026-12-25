@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MongoDB.Bson;
+using MongoDB.Bson.IO;
 using MongoDB.Bson.Serialization;
 using MongoDB.Bson.Serialization.Attributes;
 using MongoDB.Bson.Serialization.Serializers;
@@ -45,12 +46,25 @@ internal sealed record MongoDbTransportDelivery(
 
     /// <summary>A response's correlation id, once somebody has asked for it.</summary>
     public DbCorrelationId? CorrelationId { get; set; }
+
+    /// <summary>Never set: a document has 16 MB at most, and a claim always brings all of it.</summary>
+    public DbOversizedMessage? TooLarge => null;
 }
 
 /// <summary>Small document adapter for the MongoDB transport queue collection.</summary>
 internal sealed class MongoDbTransportStore : IDisposable
 {
+    /// <summary>The largest document MongoDB takes.</summary>
+    private const int MaxDocumentBytes = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// From how many characters on a payload, or the headers together, can be what makes a document too large. With both
+    /// below, no dead letter comes near the limit.
+    /// </summary>
+    private const int LargePart = 1_000_000;
+
     private readonly IMongoCollection<MongoTransportMessageDocument> _messages;
+    private readonly IMongoCollection<MongoTransportMessageDocument> _watchedMessages;
     private readonly IMongoCollection<MongoTransportMessageDocument> _leaseMessages;
     private readonly IMongoCollection<BsonDocument> _rawLeaseMessages;
     private readonly MongoDbAsyncResponseTransportOptions _options;
@@ -104,11 +118,9 @@ internal sealed class MongoDbTransportStore : IDisposable
         // w=1 the primary would acknowledge a job, or a durable flow's wake-up, that a failover
         // then rolls back, and a publish the caller saw succeed would simply be gone.
         //
-        // Everything else, the LEASE writes (claim, renew, NAK) and the DELETES (ack, burial,
-        // prune), pins w=1 and keeps the inherited journal. Majority buys them nothing: one that is
-        // rolled back only makes a document claimable again, as a lapsed lease does. (A burial that
-        // comes back buries onto the same deterministic dead-letter id. That insert is majority and
-        // comes first, so it cannot be rolled back without the delete after it.) While replication
+        // Everything else, the LEASE writes (claim, renew, NAK, burial) and the DELETES (ack, prune),
+        // pins w=1 and keeps the inherited journal. Majority buys them nothing: one that is
+        // rolled back only makes a document claimable again, as a lapsed lease does. While replication
         // stalls, majority would do harm:
         // - A claim whose wtimeout lapses has stamped attempts+1 on the primary, but throws before
         //   any delivery exists. A stall of a few LockTimeouts would dead-letter (or, with the DLQ
@@ -125,12 +137,15 @@ internal sealed class MongoDbTransportStore : IDisposable
         var majority = MongoWriteConcerns.BoundedMajority(database);
         _leaseMessages = primaryMessages.WithWriteConcern(MongoWriteConcerns.PrimaryAcknowledged(database));
         _messages = primaryMessages.WithWriteConcern(majority);
+        // A change stream reads at majority or not at all: the server raises a concern that nobody has named, and
+        // refuses any other that the application's connection string names.
+        _watchedMessages = primaryMessages.WithReadConcern(ReadConcern.Majority);
         // The server may answer such a write only once its replication wait has lapsed, and that answer says
         // the write is done (see InsertAsync): no limit must come before it.
         _writeTimeLimit = CommandTimeLimit + majority.WTimeout.GetValueOrDefault();
         // The same namespace, untyped, for the claim and the unreadable-document delete only: the
-        // claim reads the stamped document as raw BSON and maps it inside a try (see
-        // ClaimAsync), so a document no class map can read is buried instead of throwing from
+        // claim takes the stamped document as it is, as bytes, and maps it inside a try (see
+        // ClaimAsync), so a document that cannot be read is buried instead of throwing from
         // inside findOneAndUpdate.
         _rawLeaseMessages = database.GetCollection<BsonDocument>(_options.MessageCollection)
             .WithReadPreference(ReadPreference.Primary)
@@ -461,6 +476,9 @@ internal sealed class MongoDbTransportStore : IDisposable
         Func<IReadOnlyCollection<Guid>?>? exceptFor,
         CancellationToken stopping)
     {
+        // Set for a claim that takes the first due document which has no room for its fields, and empties it.
+        var emptiesIt = false;
+        var inVain = 0;
         while (true)
         {
             await WaitForAWritableServerAsync(ClaimTimeLimit(lockTimeout, cutShort: 0) + AnswerGrace).ConfigureAwait(false);
@@ -485,14 +503,14 @@ internal sealed class MongoDbTransportStore : IDisposable
             var cutShort = Volatile.Read(ref _claimsCutShort);
             var timeLimit = ClaimTimeLimit(lockTimeout, cutShort);
             var started = Clock.GetTimestamp();
-            BsonDocument? raw;
+            RawBsonDocument? raw;
             try
             {
                 raw = await CallAsync(
                     token => _rawLeaseMessages.FindOneAndUpdateAsync(
-                        BuildClaimFilter(queue, exceptFor?.Invoke()),
-                        BuildClaimUpdate(lockId, lockTimeout),
-                        new FindOneAndUpdateOptions<BsonDocument>
+                        BuildClaimFilter(queue, exceptFor?.Invoke(), withoutRoom: emptiesIt),
+                        BuildClaimUpdate(lockId, lockTimeout, emptiesIt),
+                        new FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>
                         {
                             Sort = ClaimSort,
                             ReturnDocument = ReturnDocument.After,
@@ -521,36 +539,152 @@ internal sealed class MongoDbTransportStore : IDisposable
                     state.Next));
                 continue;
             }
+            catch (MongoCommandException ex) when (IsTooLarge(ex) && inVain < 3)
+            {
+                // The first document that is due is so large that what a claim writes into it takes it past the limit,
+                // and no claim of the queue would get past it. The next one empties it. If that does not help either,
+                // its _id alone is that large.
+                if (emptiesIt)
+                    await RemoveOneWithoutRoomAsync(queue, exceptFor?.Invoke(), ex).ConfigureAwait(false);
+                emptiesIt = !emptiesIt;
+                inVain++;
+                continue;
+            }
 
             var took = Clock.GetElapsedTime(started);
             if (cutShort > 0 && took < ClaimTimeLimit(lockTimeout, cutShort: 0))
                 Interlocked.CompareExchange(ref _claimsCutShort, 0, cutShort);
             if (raw is null)
-                return null;
+            {
+                if (!emptiesIt)
+                    return null;
+
+                emptiesIt = false; // A peer was faster.
+                continue;
+            }
 
             // Mapped HERE, inside a try, not by the driver inside findOneAndUpdate. Queue documents
             // can be written by foreign producers (the documented reply-target contract), and the
             // class map cannot read every field one may hold: a driver-generated ObjectId _id
-            // (every Mongo driver's default), a payload written as an embedded document. The driver
-            // would throw FormatException AFTER the server has stamped attempts+1/lock_id and
+            // (every Mongo driver's default), a payload written as an embedded document, a text that was
+            // cut in the middle of a character. The driver
+            // would throw AFTER the server has stamped attempts+1/lock_id and
             // before any delivery exists: the document could never reach the failure handler or the
             // dead-letter queue, and would be re-claimed every LockTimeout for ever, faulting the
             // subscriber each time. It cannot succeed on any attempt, so it is buried on sight —
             // fenced by the lock_id this claim just stamped, which needs no typed _id — and the
             // claim moves on to the next document.
-            MongoTransportMessageDocument claimed;
-            try
+            using (raw)
             {
-                claimed = BsonSerializer.Deserialize<MongoTransportMessageDocument>(raw);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                await BuryUnreadableAsync(raw, lockId, lockTimeout, queue, ex).ConfigureAwait(false);
-                continue;
-            }
+                MongoTransportMessageDocument claimed;
+                try
+                {
+                    claimed = emptiesIt
+                        ? throw new FormatException("It is so large that it had no room for the fields of a claim, and was emptied for that.")
+                        : Read(raw);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    (emptiesIt, inVain) = (false, 0);
+                    await BuryUnreadableAsync(raw, lockId, lockTimeout, queue, ex).ConfigureAwait(false);
+                    continue;
+                }
 
-            return ToDelivery(claimed, queue, lockId, lockTimeout, took);
+                return ToDelivery(claimed, queue, lockId, lockTimeout, took);
+            }
         }
+    }
+
+    /// <summary>Maps a claimed document, strictly: text that is not valid UTF-8 has lost a part, and what is left of it is no message.</summary>
+    private static MongoTransportMessageDocument Read(RawBsonDocument raw)
+    {
+        using var stream = new ByteBufferStream(raw.Slice, ownsBuffer: false);
+        using var reader = new BsonBinaryReader(stream);
+        var message = BsonSerializer.Deserialize<MongoTransportMessageDocument>(reader);
+        return message.Payload is null
+            ? throw new FormatException("Its payload is null.")
+            : message;
+    }
+
+    /// <summary>The same document for the dead letters: every value as it is, with U+FFFD for what is not valid in a text.</summary>
+    private static BsonDocument ReadLeniently(RawBsonDocument raw)
+    {
+        using var stream = new ByteBufferStream(raw.Slice, ownsBuffer: false);
+        using var reader = new BsonBinaryReader(stream, Lenient());
+        return BsonDocumentSerializer.Instance.Deserialize(
+            BsonDeserializationContext.CreateRoot(reader, static builder => builder.AllowDuplicateElementNames = true));
+    }
+
+    private static BsonBinaryReaderSettings Lenient() => new() { Encoding = new UTF8Encoding(false, throwOnInvalidBytes: false) };
+
+    /// <summary>
+    /// The document <c>{ _id: … }</c> with the bytes that <paramref name="raw"/> has there. Its text need not be valid, and
+    /// two documents whose texts differ only in what is not must not end as one dead letter.
+    /// </summary>
+    private static byte[] IdOf(RawBsonDocument raw)
+    {
+        using var stream = new ByteBufferStream(raw.Slice, ownsBuffer: false);
+        using var reader = new BsonBinaryReader(stream, Lenient());
+        reader.ReadStartDocument();
+        while (true)
+        {
+            var begins = (int)stream.Position;
+            if (reader.ReadBsonType() is BsonType.EndOfDocument)
+                return new BsonDocument("_id", BsonNull.Value).ToBson();
+
+            var isId = reader.ReadName() == "_id";
+            reader.SkipValue();
+            if (!isId)
+                continue;
+
+            // The length of the whole, the element, and a zero.
+            var length = (int)stream.Position - begins;
+            var document = new byte[4 + length + 1];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(document, document.Length);
+            raw.Slice.GetBytes(begins, document, 4, length);
+            return document;
+        }
+    }
+
+    /// <summary>
+    /// Whether a change was refused because its document would have come out larger than MongoDB allows. The server has several codes for
+    /// that, and the driver, which checks what it sends, an exception with no type of its own.
+    /// </summary>
+    private static bool IsTooLarge(Exception exception) => exception switch
+    {
+        MongoCommandException { Result: not null } command => IsSizeCode(command.Code),
+        MongoWriteException { WriteError: { } error } => IsSizeCode(error.Code),
+        FormatException format => format.Message.Contains("MaxDocumentSize", StringComparison.Ordinal),
+        _ => false
+    };
+
+    private static bool IsSizeCode(int code) => code is 10334 or 16493 or 17419 or 17420;
+
+    /// <summary>Removes the first due document that cannot be claimed even when it is emptied, and says so. No dead letter can hold its <c>_id</c>.</summary>
+    private async Task RemoveOneWithoutRoomAsync(string queue, IReadOnlyCollection<Guid>? exceptFor, MongoCommandException refusal)
+    {
+        var removed = await CallAsync(
+            token => _rawLeaseMessages.FindOneAndDeleteAsync(
+                BuildClaimFilter(queue, exceptFor, withoutRoom: true),
+                new FindOneAndDeleteOptions<BsonDocument, RawBsonDocument>
+                {
+                    Sort = ClaimSort,
+                    Projection = new BsonDocument { ["_id"] = 0, ["created_at"] = 1 },
+                    Collation = Collation.Simple,
+                    MaxTime = CommandTimeLimit
+                },
+                token),
+            CommandTimeLimit + AnswerGrace,
+            "The MongoDB transport's removal of a document without room",
+            CancellationToken.None).ConfigureAwait(false);
+        if (removed is null)
+            return;
+
+        removed.Dispose();
+        SafeLog.Try((Logger: _logger, Error: refusal, Queue: queue), static state => state.Logger?.LogError(
+            state.Error,
+            "A MongoDB transport document on queue {Queue} had an _id so large that it could neither be claimed nor be dead-lettered. It was removed without being run, since no claim of the queue got past it.",
+            state.Queue));
     }
 
     /// <summary>
@@ -628,22 +762,31 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// (<c>$$NOW</c>) so publisher/consumer clock skew never fences messages in or out.
     /// A missing <c>locked_until</c> compares as null and therefore as expired.
     /// </summary>
-    internal static FilterDefinition<BsonDocument> BuildClaimFilter(string queue, IReadOnlyCollection<Guid>? exceptFor = null)
-        => Builders<BsonDocument>.Filter.Eq("queue", queue)
-           & (exceptFor is null
-               ? FilterDefinition<BsonDocument>.Empty
-               : Builders<BsonDocument>.Filter.Nin("_id", exceptFor.Select(static id => new BsonBinaryData(id, GuidRepresentation.Standard))))
-           & new BsonDocumentFilterDefinition<BsonDocument>(new BsonDocument(
-               "$expr",
-               new BsonDocument("$and", new BsonArray
-               {
-                   new BsonDocument("$lte", new BsonArray { "$available_at", "$$NOW" }),
-                   new BsonDocument("$or", new BsonArray
-                   {
-                       new BsonDocument("$eq", new BsonArray { "$locked_until", BsonNull.Value }),
-                       new BsonDocument("$lte", new BsonArray { "$locked_until", "$$NOW" })
-                   })
-               })));
+    /// <param name="queue">The queue.</param>
+    /// <param name="exceptFor">Documents to leave alone.</param>
+    /// <param name="withoutRoom">
+    /// Only the documents that the fields of a claim, less than a hundred bytes, can take past the largest size.
+    /// </param>
+    internal static FilterDefinition<BsonDocument> BuildClaimFilter(string queue, IReadOnlyCollection<Guid>? exceptFor = null, bool withoutRoom = false)
+    {
+        var conditions = new BsonArray
+        {
+            new BsonDocument("$lte", new BsonArray { "$available_at", "$$NOW" }),
+            new BsonDocument("$or", new BsonArray
+            {
+                new BsonDocument("$eq", new BsonArray { "$locked_until", BsonNull.Value }),
+                new BsonDocument("$lte", new BsonArray { "$locked_until", "$$NOW" })
+            })
+        };
+        if (withoutRoom)
+            conditions.Add(new BsonDocument("$gte", new BsonArray { new BsonDocument("$bsonSize", "$$ROOT"), MaxDocumentBytes - 1024 }));
+
+        return Builders<BsonDocument>.Filter.Eq("queue", queue)
+               & (exceptFor is null
+                   ? FilterDefinition<BsonDocument>.Empty
+                   : Builders<BsonDocument>.Filter.Nin("_id", exceptFor.Select(static id => new BsonBinaryData(id, GuidRepresentation.Standard))))
+               & new BsonDocumentFilterDefinition<BsonDocument>(new BsonDocument("$expr", new BsonDocument("$and", conditions)));
+    }
 
     /// <remarks>
     /// <c>attempts</c> goes through <c>$convert</c> (onError/onNull 0), not a bare <c>$add</c>: with a
@@ -652,52 +795,78 @@ internal sealed class MongoDbTransportStore : IDisposable
     /// on it. A negative count is taken for none, or it would never reach its cap; one past the largest
     /// int makes the document unreadable, and it is buried for that.
     /// </remarks>
-    internal static UpdateDefinition<BsonDocument> BuildClaimUpdate(Guid lockId, TimeSpan lockTimeout)
-        => Builders<BsonDocument>.Update.Pipeline(new[]
+    /// <param name="lockId">The claim's own id.</param>
+    /// <param name="lockTimeout">The lease.</param>
+    /// <param name="emptiesIt">
+    /// Leaves nothing of the document but its place in the queue and headers of ordinary size. Without a payload it is no
+    /// message any more, for whoever claims it next as well, and is buried for that.
+    /// </param>
+    internal static UpdateDefinition<BsonDocument> BuildClaimUpdate(Guid lockId, TimeSpan lockTimeout, bool emptiesIt = false)
+    {
+        var claim = new BsonDocument
         {
-            new BsonDocument("$set", new BsonDocument
+            ["attempts"] = new BsonDocument("$add", new BsonArray
             {
-                ["attempts"] = new BsonDocument("$add", new BsonArray
+                new BsonDocument("$max", new BsonArray
                 {
-                    new BsonDocument("$max", new BsonArray
+                    0,
+                    new BsonDocument("$convert", new BsonDocument
                     {
-                        0,
-                        new BsonDocument("$convert", new BsonDocument
-                        {
-                            ["input"] = "$attempts",
-                            ["to"] = "int",
-                            ["onError"] = 0,
-                            ["onNull"] = 0
-                        })
-                    }),
-                    1
+                        ["input"] = "$attempts",
+                        ["to"] = "int",
+                        ["onError"] = 0,
+                        ["onNull"] = 0
+                    })
                 }),
-                ["locked_until"] = new BsonDocument("$add", new BsonArray { "$$NOW", lockTimeout.TotalMilliseconds }),
-                ["lock_id"] = new BsonBinaryData(lockId, GuidRepresentation.Standard)
-            })
-        });
+                1
+            }),
+            ["locked_until"] = new BsonDocument("$add", new BsonArray { "$$NOW", lockTimeout.TotalMilliseconds }),
+            ["lock_id"] = new BsonBinaryData(lockId, GuidRepresentation.Standard)
+        };
+        if (!emptiesIt)
+            return Builders<BsonDocument>.Update.Pipeline(new[] { new BsonDocument("$set", claim) });
+
+        var headersAreOrdinary = new BsonDocument("$lt", new BsonArray { new BsonDocument("$bsonSize", new BsonDocument("headers", "$headers")), LargePart });
+        var emptied = new BsonDocument
+        {
+            ["_id"] = "$_id",
+            ["queue"] = "$queue",
+            ["payload"] = BsonNull.Value,
+            ["headers"] = new BsonDocument("$cond", new BsonArray { headersAreOrdinary, "$headers", new BsonArray() }),
+            ["created_at"] = "$created_at",
+            ["available_at"] = "$available_at"
+        };
+        return Builders<BsonDocument>.Update.Pipeline(new[] { new BsonDocument("$replaceWith", emptied.Merge(claim)) });
+    }
 
     /// <summary>
-    /// Buries a claimed document the class map cannot read (see <see cref="ClaimAsync"/>) and
-    /// removes it under the <c>lock_id</c> this claim stamped. The dead-letter copy keeps what can
-    /// be kept — the payload (as-is when it is a string, as JSON otherwise), the headers (read
-    /// leniently), the reason, and the raw <c>_id</c> — under an id derived from the raw
-    /// <c>_id</c>, so a crash between the insert and the delete re-buries onto the same document
-    /// (the same insert-first idempotency as <see cref="DeadLetterAsync"/>). Settlement runs on
-    /// <see cref="CancellationToken.None"/>: burying a poison document must not be abandoned
-    /// half-done by a shutdown. A failure propagates like any claim failure; the lease lapses and
-    /// the next claim buries it again. The Error is logged after the burial, through a guard: a
-    /// throwing logging provider must not abort a burial half-done. A burial that fails logs the
-    /// document and why it could not be read before the failure propagates, so a burial that
-    /// fails on every claim (a dead-letter copy over the document size limit) still names it.
+    /// Buries a claimed document that cannot be read (see <see cref="ClaimAsync"/>) and removes it under the
+    /// <c>lock_id</c> this claim stamped. The dead letter is a document of its own, which can be read, and keeps what can
+    /// be kept — the payload (as-is when it is a string, as JSON otherwise), the headers (read leniently), the reason,
+    /// and the raw <c>_id</c> — under an id derived from the raw <c>_id</c>, so a crash between the insert and the
+    /// delete re-buries onto the same document. Settlement runs on <see cref="CancellationToken.None"/>: burying a poison
+    /// document must not be abandoned half-done by a shutdown. The Error is logged after the burial, through a guard: a
+    /// throwing logging provider must not abort a burial half-done.
+    /// <para>
+    /// A burial that fails names the document in the log, and why it could not be read. A failure of the database
+    /// propagates like any claim failure, and the next claim after the lease buries it again. Any other one is the
+    /// document's own, and the claim moves on: it must not keep the queue from the messages behind it.
+    /// </para>
     /// </summary>
-    private async Task BuryUnreadableAsync(BsonDocument raw, Guid lockId, TimeSpan lockTimeout, string queue, Exception error)
+    private async Task BuryUnreadableAsync(RawBsonDocument raw, Guid lockId, TimeSpan lockTimeout, string queue, Exception error)
     {
-        var rawId = raw.GetValue("_id", BsonNull.Value);
-        var loggedId = LoggedId(rawId);
+        var loggedId = "";
         try
         {
-            await BuryUnreadableCoreAsync(raw, rawId, loggedId, lockId, lockTimeout, queue, error).ConfigureAwait(false);
+            var (document, idDocument) = (ReadLeniently(raw), IdOf(raw));
+            var sourceId = TextOf(document.GetValue("_id", BsonNull.Value));
+
+            // Its writer chose the _id, so for a log line it is escaped and cut: it can hold line breaks and be as long as a
+            // document. The dead letter has all of it.
+            loggedId = DiagnosticText.EscapedExcerpt(sourceId, LoggedTextLength);
+            if (_options.DeadLetterEnabled)
+                await InsertUnreadableAsync(document, UnreadableDeadLetterId(idDocument), sourceId, queue, error).ConfigureAwait(false);
+            await RemoveUnreadableAsync(document, idDocument, lockId, lockTimeout, queue).ConfigureAwait(false);
         }
         catch (Exception buryFailure)
         {
@@ -709,92 +878,114 @@ internal sealed class MongoDbTransportStore : IDisposable
                     state.DocumentId,
                     state.Queue,
                     state.ReadError));
-            throw;
+            if (MongoTransientFaults.IsTransient(buryFailure) || buryFailure is OperationCanceledException)
+                throw;
+            return;
         }
-    }
-
-    private const int LoggedTextLength = 256;
-
-    /// <summary>
-    /// The <c>_id</c> of a document that could not be read, as it may stand in a log line. Its writer chose it, so it
-    /// is escaped and cut: it can hold line breaks and be as long as a document. The dead-letter copy has all of it.
-    /// </summary>
-    private static string LoggedId(BsonValue rawId) => DiagnosticText.EscapedExcerpt(rawId.ToString() ?? "", LoggedTextLength);
-
-    private async Task BuryUnreadableCoreAsync(BsonDocument raw, BsonValue rawId, string loggedId, Guid lockId, TimeSpan lockTimeout, string queue, Exception error)
-    {
-        var reason = $"The document could not be read as a transport message: {DbDeadLetterReason.For(error)}";
 
         if (_options.DeadLetterEnabled)
+            AsyncResponseDiagnostics.RecordDeadLettered("mongodb", string.Equals(queue, _options.WorkerQueue, StringComparison.Ordinal) ? "worker" : "response");
+        SafeLog.Try((Logger: _logger, Error: error, DocumentId: loggedId, Queue: queue, _options.DeadLetterEnabled), static state =>
         {
-            var payload = raw.GetValue("payload", BsonNull.Value) switch
+            if (state.DeadLetterEnabled)
             {
-                { IsString: true } text => text.AsString,
-                { IsBsonNull: true } => "",
-                var other => other.ToJson()
-            };
-
-            // Indexer copy: case-variant duplicate keys are legal BSON (see ClaimAsync).
-            var deadHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (LenientTransportHeaderSerializer.Materialize(raw.GetValue("headers", BsonNull.Value)) is { } headers)
-            {
-                foreach (var pair in headers)
-                    deadHeaders[pair.Key] = pair.Value;
-            }
-
-            deadHeaders["AR-DeadLetter-Reason"] = Sanitize(reason);
-            deadHeaders["AR-DeadLetter-Source-Queue"] = queue;
-            deadHeaders["AR-DeadLetter-Source-Id"] = rawId.ToString() ?? "";
-            await InsertAsync(UnreadableDeadLetterId(rawId), _options.DeadLetterQueue, payload, deadHeaders, reason, CancellationToken.None).ConfigureAwait(false);
-        }
-
-        // By _id, the one of the two that is indexed: a delete on lock_id alone would read the whole
-        // collection, dead letters kept for good included, for every unreadable document. lock_id
-        // is the fence.
-        await CallAsync(
-            token => _rawLeaseMessages.DeleteOneAsync(
-                new BsonDocument
-                {
-                    ["_id"] = rawId,
-                    ["lock_id"] = new BsonBinaryData(lockId, GuidRepresentation.Standard)
-                },
-                token),
-            new DbSettlementLimits(lockTimeout).Next(),
-            "The MongoDB transport's removal of an unreadable document",
-            CancellationToken.None).ConfigureAwait(false);
-
-        SafeLog.Try(() =>
-        {
-            if (_options.DeadLetterEnabled)
-            {
-                _logger?.LogError(
-                    error,
+                state.Logger?.LogError(
+                    state.Error,
                     "MongoDB transport document {DocumentId} on queue {Queue} could not be read as a transport message; dead-lettered it without executing it.",
-                    loggedId,
-                    queue);
+                    state.DocumentId,
+                    state.Queue);
             }
             else
             {
-                _logger?.LogError(
-                    error,
+                state.Logger?.LogError(
+                    state.Error,
                     "MongoDB transport document {DocumentId} on queue {Queue} could not be read as a transport message; removed it without executing it (DeadLetterEnabled is false, so no dead-letter copy was written).",
-                    loggedId,
-                    queue);
+                    state.DocumentId,
+                    state.Queue);
             }
         });
     }
 
+    private const int LoggedTextLength = 256;
+
+    /// <summary>A value of any type as text; a document as JSON, however deeply it is nested. The driver stops at 100 levels, and the server takes more.</summary>
+    internal static string TextOf(BsonValue value)
+    {
+        if (value is not (BsonDocument or BsonArray))
+            return value.ToString() ?? "";
+
+        var settings = JsonWriterSettings.Defaults.Clone();
+        settings.MaxSerializationDepth = 1_000;
+        return value.ToJson(settings);
+    }
+
+    private Task InsertUnreadableAsync(BsonDocument document, Guid deadLetterId, string sourceId, string queue, Exception error)
+    {
+        var payload = document.GetValue("payload", BsonNull.Value) switch
+        {
+            { IsString: true } text => text.AsString,
+            { IsBsonNull: true } => "",
+            var other => TextOf(other)
+        };
+
+        // Indexer copy: case-variant duplicate keys are legal BSON (see ToDelivery).
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (LenientTransportHeaderSerializer.Materialize(document.GetValue("headers", BsonNull.Value)) is { } found)
+        {
+            foreach (var pair in found)
+                headers[pair.Key] = pair.Value;
+        }
+
+        return InsertDeadLetterAsync(
+            deadLetterId,
+            payload,
+            headers,
+            $"The document could not be read as a transport message: {DbDeadLetterReason.For(error)}",
+            queue,
+            sourceId,
+            CancellationToken.None);
+    }
+
+    private async Task RemoveUnreadableAsync(BsonDocument document, byte[] idDocument, Guid lockId, TimeSpan lockTimeout, string queue)
+    {
+        // By _id, the one of the two that is indexed: a delete on lock_id alone would read the whole
+        // collection, dead letters kept for good included, for every unreadable document. lock_id
+        // is the fence. An _id that the driver cannot write as it was cannot be asked for; then the queue narrows the search.
+        var rawId = document.GetValue("_id", BsonNull.Value);
+        var claimed = CanBeWritten(rawId, idDocument) ? new BsonDocument("_id", rawId) : new BsonDocument("queue", queue);
+        claimed["lock_id"] = new BsonBinaryData(lockId, GuidRepresentation.Standard);
+        await CallAsync(
+            token => _rawLeaseMessages.DeleteOneAsync(claimed, token),
+            new DbSettlementLimits(lockTimeout).Next(),
+            "The MongoDB transport's removal of an unreadable document",
+            CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>Not one with a text that is not valid, nor one that is nested more deeply than the driver writes.</summary>
+    private static bool CanBeWritten(BsonValue rawId, byte[] idDocument)
+    {
+        try
+        {
+            return idDocument.AsSpan().SequenceEqual(new BsonDocument("_id", rawId).ToBson());
+        }
+        catch (BsonSerializationException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Deterministic dead-letter id for an UNREADABLE source document, derived from its raw
-    /// <c>_id</c> bytes (whatever their BSON type) — the counterpart of <see cref="DeadLetterId"/>.
+    /// <c>_id</c> bytes, whatever their BSON type.
     /// </summary>
-    internal static Guid UnreadableDeadLetterId(BsonValue rawId)
+    internal static Guid UnreadableDeadLetterId(BsonValue rawId) => UnreadableDeadLetterId(new BsonDocument("_id", rawId).ToBson());
+
+    private static Guid UnreadableDeadLetterId(byte[] idDocument)
     {
         var prefix = Encoding.UTF8.GetBytes("asyncresponse:deadletter:raw:");
-        var idBytes = new BsonDocument("_id", rawId).ToBson();
-        var input = new byte[prefix.Length + idBytes.Length];
+        var input = new byte[prefix.Length + idDocument.Length];
         prefix.CopyTo(input, 0);
-        idBytes.CopyTo(input, prefix.Length);
+        idDocument.CopyTo(input, prefix.Length);
         return new Guid(SHA256.HashData(input).AsSpan(0, 16));
     }
 
@@ -915,20 +1106,13 @@ internal sealed class MongoDbTransportStore : IDisposable
         string? deadLetterReason,
         TimeSpan? delay)
     {
-        var headerArray = new BsonArray();
-        if (headers is not null)
-        {
-            foreach (var pair in headers)
-                headerArray.Add(new BsonDocument { ["k"] = pair.Key, ["v"] = pair.Value });
-        }
-
         return Builders<MongoTransportMessageDocument>.Update.Pipeline(new[]
         {
             new BsonDocument("$set", new BsonDocument
             {
                 ["queue"] = new BsonDocument("$literal", queue),
                 ["payload"] = new BsonDocument("$literal", payload),
-                ["headers"] = new BsonDocument("$ifNull", new BsonArray { "$headers", new BsonDocument("$literal", headerArray) }),
+                ["headers"] = new BsonDocument("$ifNull", new BsonArray { "$headers", new BsonDocument("$literal", HeaderArray(headers)) }),
                 ["created_at"] = new BsonDocument("$ifNull", new BsonArray { "$created_at", "$$NOW" }),
                 ["available_at"] = new BsonDocument("$ifNull", new BsonArray
                 {
@@ -946,6 +1130,9 @@ internal sealed class MongoDbTransportStore : IDisposable
             })
         });
     }
+
+    private static BsonArray HeaderArray(IReadOnlyDictionary<string, string>? headers)
+        => new((headers ?? EmptyHeaders).Select(static pair => (BsonValue)new BsonDocument { ["k"] = pair.Key, ["v"] = pair.Value }));
 
     private async ValueTask AckAsync(Guid id, Guid lockId, DbSettlementLimits limits)
         => await CallAsync(
@@ -1024,19 +1211,13 @@ internal sealed class MongoDbTransportStore : IDisposable
         }
 
         var reason = DbDeadLetterReason.For(exception);
-        var deadHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
-        {
-            ["AR-DeadLetter-Reason"] = Sanitize(reason),
-            ["AR-DeadLetter-Source-Queue"] = sourceQueue
-        };
-
         try
         {
             if (!deleteOriginal)
             {
                 var copyId = Guid.NewGuid();
                 await DbDeadLetterCopy.WriteAsync(
-                    () => InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, CancellationToken.None),
+                    () => InsertDeadLetterAsync(copyId, payload, headers, reason, sourceQueue, id.ToString(), CancellationToken.None),
                     MongoTransientFaults.IsTransient,
                     CopyPatience,
                     _options,
@@ -1049,35 +1230,13 @@ internal sealed class MongoDbTransportStore : IDisposable
                 return true;
             }
 
-            // MongoDB has no cross-document transaction we can rely on here (the transport must also
-            // work on standalone servers), so the DLQ insert uses an id derived deterministically
-            // from the source document: if a crash lands between the insert and the delete, the
-            // redelivered message dead-letters onto the same id and the duplicate-key insert is
-            // swallowed — the DLQ never accumulates copies of one poison message. Insert stays
-            // FIRST for that reason: delete-first would lose the message outright in the same window.
-            var deadLetterId = DeadLetterId(id);
-            await InsertAsync(deadLetterId, _options.DeadLetterQueue, payload, deadHeaders, reason, cancellationToken).ConfigureAwait(false);
-
-            // ...but the burial only counts if the fenced delete matched. A stale claim (the lease
-            // lapsed and a peer re-claimed the document) must no-op here exactly as the fenced ack
-            // and NAK do. The DLQ copy written a moment ago is deliberately NOT compensated away:
-            // the id is deterministic, so a peer that also reached the cap buries into the SAME
-            // document, and deleting it here would erase the peer's burial and leave the message in
-            // neither the live queue nor the DLQ. The worst a kept copy can be is a spurious DLQ
-            // entry for a message whose new owner later succeeds — visible, prunable by dead-letter
-            // retention, and strictly better than losing the only record. (The SQL siblings avoid
-            // the dilemma by making delete+insert one atomic statement; standalone MongoDB has no
-            // equivalent.)
-            var removed = await CallAsync(
-                token => _leaseMessages.DeleteOneAsync(ClaimedBy(id, lockId), token),
-                limits.Next(),
-                "The MongoDB transport's removal of a dead-lettered document",
-                CancellationToken.None).ConfigureAwait(false);
-
-            if (removed.DeletedCount == 0)
+            // A claim whose lease has lapsed and whose document a peer has taken buries nothing, exactly as its ACK and its
+            // release do nothing: that message is live and may yet succeed. Reported as no burial, so that the caller
+            // does not log one; its release does nothing either.
+            if (!await BuryAsync(id, lockId, limits, payload, headers, reason, sourceQueue).ConfigureAwait(false))
             {
                 SafeLog.Try(() => _logger?.LogWarning(
-                    "MongoDB dead-letter for message {MessageId} from queue {SourceQueue} no-opped: the claim's lease had lapsed and the document was re-claimed. The dead-letter copy is kept in case the burial raced a peer's.",
+                    "MongoDB dead-letter for message {MessageId} from queue {SourceQueue} no-opped: the claim's lease had lapsed and the document was re-claimed.",
                     id,
                     sourceQueue));
                 return false;
@@ -1100,6 +1259,107 @@ internal sealed class MongoDbTransportStore : IDisposable
     }
 
     /// <summary>
+    /// Makes a claimed document a dead letter where it lies. The dead letter has the message's own id, and its payload does not
+    /// travel for that. Only if there is no room for the reason beside it, the payload goes. It is the only one there is, so
+    /// no other refusal may have it dropped.
+    /// </summary>
+    /// <returns>Whether the document was still this claim's.</returns>
+    private async Task<bool> BuryAsync(
+        Guid id, Guid lockId, DbSettlementLimits limits, string payload, IReadOnlyDictionary<string, string> headers, string reason, string sourceQueue)
+    {
+        try
+        {
+            return await UpdateAsync(BuildBurial(_options.DeadLetterQueue, DeadLetterHeaders(headers, reason, sourceQueue), reason)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsTooLarge(ex))
+        {
+            var (kept, shortened) = WithoutLargeParts(payload, headers, reason);
+            return await UpdateAsync(BuildBurial(_options.DeadLetterQueue, DeadLetterHeaders(kept, shortened, sourceQueue), shortened, keepsPayload: false)).ConfigureAwait(false);
+        }
+
+        // The queue is there for a collection that is sharded by it, which takes a new value only from a statement that names the old one.
+        async Task<bool> UpdateAsync(UpdateDefinition<MongoTransportMessageDocument> burial)
+            => (await CallAsync(
+                token => _leaseMessages.UpdateOneAsync(
+                    ClaimedBy(id, lockId) & Builders<MongoTransportMessageDocument>.Filter.Eq(item => item.Queue, sourceQueue), burial, options: null, token),
+                limits.Next(),
+                "The MongoDB transport's burial",
+                CancellationToken.None).ConfigureAwait(false)).MatchedCount > 0;
+    }
+
+    /// <summary>What <see cref="BuryAsync"/> writes. <c>created_at</c> is the time of the burial, which is what <c>DeadLetterRetention</c> counts from.</summary>
+    internal static UpdateDefinition<MongoTransportMessageDocument> BuildBurial(
+        string deadLetterQueue, IReadOnlyDictionary<string, string> headers, string reason, bool keepsPayload = true)
+    {
+        var set = new BsonDocument
+        {
+            ["queue"] = new BsonDocument("$literal", deadLetterQueue),
+            ["headers"] = new BsonDocument("$literal", HeaderArray(headers)),
+            ["dead_letter_reason"] = new BsonDocument("$literal", reason),
+            ["created_at"] = "$$NOW",
+            ["available_at"] = "$$NOW",
+            ["locked_until"] = BsonNull.Value,
+            ["lock_id"] = BsonNull.Value,
+            ["attempts"] = 0
+        };
+        if (!keepsPayload)
+            set["payload"] = "";
+        return Builders<MongoTransportMessageDocument>.Update.Pipeline(new[] { new BsonDocument("$set", set) });
+    }
+
+    /// <summary>
+    /// Writes a dead letter as a document of its own. It is larger than its message, so one that MongoDB does not take whole
+    /// is written without the payload.
+    /// </summary>
+    private async Task InsertDeadLetterAsync(
+        Guid id, string payload, IReadOnlyDictionary<string, string> headers, string reason, string sourceQueue, string sourceId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await InsertAsync(id, _options.DeadLetterQueue, payload, DeadLetterHeaders(headers, reason, sourceQueue, sourceId), reason, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (MayBeForItsSize(ex, payload, headers, sourceId))
+        {
+            var (kept, shortened) = WithoutLargeParts(payload, headers, reason);
+            if (sourceId.Length >= LargePart)
+                sourceId = PortableText.TruncateWellFormed(sourceId, LoggedTextLength);
+            await InsertAsync(id, _options.DeadLetterQueue, "", DeadLetterHeaders(kept, shortened, sourceQueue, sourceId), shortened, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Whether a dead letter was refused for good and has a part that can be the reason. The driver and the server each
+    /// check the size in more than one place, with an error of its own, so the error does not tell.
+    /// </summary>
+    private static bool MayBeForItsSize(Exception exception, string payload, IReadOnlyDictionary<string, string> headers, string sourceId = "")
+        => (payload.Length >= LargePart || sourceId.Length >= LargePart || LengthOf(headers) >= LargePart)
+           && exception is not OperationCanceledException
+           && !MongoTransientFaults.IsTransient(exception);
+
+    private static long LengthOf(IReadOnlyDictionary<string, string> headers)
+        => headers.Sum(static header => (long)header.Key.Length + header.Value.Length);
+
+    private static (IReadOnlyDictionary<string, string> Headers, string Reason) WithoutLargeParts(string payload, IReadOnlyDictionary<string, string> headers, string reason)
+    {
+        var keepsHeaders = LengthOf(headers) < LargePart;
+        return (
+            keepsHeaders ? headers : EmptyHeaders,
+            $"{reason} (This dead letter did not fit into a document with the message's payload of {payload.Length} characters{(keepsHeaders ? "" : " and with its headers")}, and was written without.)");
+    }
+
+    private static Dictionary<string, string> DeadLetterHeaders(IReadOnlyDictionary<string, string> headers, string reason, string sourceQueue, string? sourceId = null)
+    {
+        var deadHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
+        {
+            ["AR-DeadLetter-Reason"] = Sanitize(reason),
+            ["AR-DeadLetter-Source-Queue"] = sourceQueue
+        };
+        if (sourceId is not null)
+            deadHeaders["AR-DeadLetter-Source-Id"] = sourceId;
+        return deadHeaders;
+    }
+
+    /// <summary>
     /// Watches the queue collection with a change stream and invokes
     /// <paramref name="onNotification"/> whenever a document is inserted into
     /// <paramref name="queue"/>. Runs until cancellation or a stream error; callers treat the wake
@@ -1112,7 +1372,7 @@ internal sealed class MongoDbTransportStore : IDisposable
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         using var cursor = await CallAsync(
-            token => _messages.WatchAsync(BuildQueueWatchPipeline(queue), cancellationToken: token),
+            token => _watchedMessages.WatchAsync(BuildQueueWatchPipeline(queue), cancellationToken: token),
             CommandTimeLimit,
             "The opening of the MongoDB transport's change stream",
             cancellationToken).ConfigureAwait(false);
@@ -1238,16 +1498,6 @@ internal sealed class MongoDbTransportStore : IDisposable
                    "$created_at",
                    new BsonDocument("$subtract", new BsonArray { "$$NOW", retention.TotalMilliseconds })
                })));
-
-    /// <summary>
-    /// Deterministic dead-letter document id for a source message: the same poison message always
-    /// maps to the same DLQ id, making the insert-then-delete pair idempotent under crash-redelivery.
-    /// </summary>
-    internal static Guid DeadLetterId(Guid sourceId)
-    {
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"asyncresponse:deadletter:{sourceId:N}"));
-        return new Guid(hash.AsSpan(0, 16));
-    }
 
     private static string Sanitize(string value) => value.Replace('\r', ' ').Replace('\n', ' ');
 
@@ -1376,7 +1626,7 @@ internal sealed class LenientTransportHeaderSerializer : SerializerBase<Dictiona
     {
         BsonType.String => value.AsString,
         BsonType.Null or BsonType.Undefined => null,
-        BsonType.Document or BsonType.Array => value.ToJson(),
+        BsonType.Document or BsonType.Array => MongoDbTransportStore.TextOf(value),
         // The scalar ToString overrides are JSON-flavored and culture-free ("1.5", "123", "true",
         // ISO-8601 dates — raw epoch millis when out of DateTime range), and none of them throws.
         _ => value.ToString() ?? ""

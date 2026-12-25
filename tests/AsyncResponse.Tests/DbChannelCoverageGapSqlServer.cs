@@ -59,6 +59,9 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
         public object? this[string name] => Parameters.TryGetValue(name, out var value) ? value : null;
     }
 
+    /// <summary>Whether an attention (cancel) packet gets no answer, as on a connection that is dead.</summary>
+    public bool IgnoresAttention { get; set; }
+
     /// <summary>Column type of a scripted result set.</summary>
     public enum Type
     {
@@ -158,6 +161,9 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
                         var message = await ReadMessageAsync(stream, token).ConfigureAwait(false);
                         if (message.Type == 0x06)
                         {
+                            if (IgnoresAttention)
+                                continue;
+
                             bool acknowledgeNow;
                             lock (state)
                             {

@@ -345,6 +345,7 @@ public sealed partial class DbChannelSharedCoverageTests
             for (var cycle = 1; cycle <= 3; cycle++)
             {
                 await harness.Logger.WaitForAsync("PostgreSQL LISTEN loop failed", occurrences: cycle);
+                await UntilAsync(() => !store.IsAsked); // The question to the store that the failure has set off.
                 store.Passes(10); // About what a cycle takes on the real clock.
             }
 
@@ -1122,7 +1123,7 @@ public sealed partial class DbChannelSharedCoverageTests
 
             try
             {
-                await Assert.ThrowsAsync<TimeoutException>(() => PassOverAsync(harness, "corr").WaitAsync(HangGuard));
+                await Assert.ThrowsAsync<TimeoutException>(() => PassOverAsync(harness, "corr").EndsAsync());
 
                 Assert.Null(ScanOf(harness, "corr").GetType().GetField("LateRead")!.GetValue(ScanOf(harness, "corr")));
                 Assert.Equal(8, harness.ChannelField("_lateReads"));
@@ -1139,6 +1140,8 @@ public sealed partial class DbChannelSharedCoverageTests
         [InlineData(5d, 1, 7.5d)]
         [InlineData(5d, 4, 77.5d)]
         [InlineData(5d, 100, 77.5d)]
+        [InlineData(10d, 0, 7.5d)] // The loop waits for 2.5 seconds at most.
+        [InlineData(40d, 0, 37.5d)]
         [InlineData(1d, 0, 0d)] // The loop itself waits as long as the drivers do.
         public void LateReadLimit_GivesAPageTheWholeConfirmationTimeout(double confirmationSeconds, int lapsedReads, double expectedSeconds)
             => Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), LateReadLimit(TimeSpan.FromSeconds(confirmationSeconds), lapsedReads));
@@ -1552,7 +1555,7 @@ public sealed partial class DbChannelSharedCoverageTests
             harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromSeconds(2), pollInterval: TimeSpan.FromMilliseconds(50));
             var pass = PassOverAsync(harness, "corr");
             harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromHours(1), pollInterval: TimeSpan.FromMilliseconds(50));
-            await Assert.ThrowsAsync<TimeoutException>(() => pass.WaitAsync(HangGuard));
+            await Assert.ThrowsAsync<TimeoutException>(() => pass.EndsAsync());
         }
 
         /// <summary>The correlation id's dispatch scan (its cursor state), which exists once a pass has visited it.</summary>

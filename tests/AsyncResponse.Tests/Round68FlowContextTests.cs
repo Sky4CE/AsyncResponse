@@ -171,12 +171,15 @@ public sealed class Round68FlowContextTests
     /// A wait that ends because the lease is lost leaves the step pending for the next execution, which
     /// re-attaches to the same correlation id. It deleted its recovery registration all the same, and a
     /// response landing before the re-attach was dropped. Before, the first two rows read "deleted". The
-    /// other three pin where the registration still goes: the caller gave the wait up, the wait itself
-    /// failed and the step restarts under a new id, or the answer is here.
+    /// others pin where the registration still goes, once that is stored: the wait has ended with a message in doubt, or the
+    /// trigger has thrown, so nobody is asked under this id, the
+    /// caller gave the wait up, the wait itself failed and the step restarts under a new id, or the answer is here.
     /// </summary>
     [Theory]
     [InlineData("lease lost while waiting", "kept")]
     [InlineData("lease lost while sending", "kept")]
+    [InlineData("lease lost while waiting, with a message in doubt", "deleted")]
+    [InlineData("lease lost while sending, which fails", "deleted")]
     [InlineData("caller cancelled", "deleted")]
     [InlineData("timed out", "deleted")]
     [InlineData("answered", "deleted")]
@@ -185,30 +188,37 @@ public sealed class Round68FlowContextTests
         var clock = new VirtualTimeProvider();
         var options = new DurableFlowOptions();
         var waiter = new ScriptedWaiter();
+        var channel = new ScriptedRecovery(waiter);
         using var caller = new CancellationTokenSource();
         await using var run = await StartAsync(
             new NoRenewalStore(new InMemoryFlowStateStore(clock)),
             "r68-registration",
             clock,
-            new ScriptedSubscriber(() => waiter),
-            options: options);
+            recoverable: channel,
+            options: options,
+            recoveryStates: channel);
 
         var awaiting = run.Context.AwaitStepAsync<OperationResult>(
             "remote",
             _ =>
             {
-                if (end != "lease lost while sending")
-                    return Task.CompletedTask;
-
-                clock.Advance(options.ExecutionLeaseDuration);
-                return Task.FromException(new HttpRequestException("connection reset"));
+                if (end.StartsWith("lease lost while sending", StringComparison.Ordinal))
+                    clock.Advance(options.ExecutionLeaseDuration);
+                return end.EndsWith("fails", StringComparison.Ordinal)
+                    ? Task.FromException(new HttpRequestException("connection reset"))
+                    : Task.CompletedTask;
             },
             timeout: TimeSpan.FromHours(1),
             cancellationToken: caller.Token);
         switch (end)
         {
             case "lease lost while waiting":
-                clock.Advance(options.ExecutionLeaseDuration);
+                // Another worker has the run, by the store's word. (Time alone does not end a wait.)
+                run.Lease.MarkLost();
+                break;
+            case "lease lost while waiting, with a message in doubt":
+                waiter.EndsInDoubt = true;
+                run.Lease.MarkLost();
                 break;
             case "caller cancelled":
                 await caller.CancelAsync();
@@ -224,18 +234,18 @@ public sealed class Round68FlowContextTests
         var outcome = await Record.ExceptionAsync(() => awaiting.WaitAsync(Guard));
 
         Assert.Equal(registration, waiter.Registration);
-        if (registration == "kept")
+        if (end.StartsWith("lease lost", StringComparison.Ordinal))
         {
             Assert.IsType<DurableFlowLeaseLostException>(outcome);
             var step = (await run.PersistedAsync()).Steps!["remote"];
             Assert.NotNull(step.PendingCorrelationId);
-            Assert.False(step.Faulted);
+            Assert.Equal(registration == "deleted", step.Faulted);
         }
     }
 
     /// <summary>
-    /// The same on the real channel, from the response's side: the flow store is unreachable for longer
-    /// than the lease, and the answer lands before anything re-attaches. Before, it found neither a
+    /// The same on the real channel, from the response's side: the execution has lost the run, and the answer lands before
+    /// anything re-attaches. Before, it found neither a
     /// waiter nor a registration, and the step stayed pending on an id that was never answered again.
     /// </summary>
     [Fact]
@@ -246,7 +256,7 @@ public sealed class Round68FlowContextTests
         await using var provider = BuildProvider(transport, clock);
         var options = new DurableFlowOptions();
         await using var run = await StartAsync(
-            new NoRenewalStore(provider.GetRequiredService<IFlowStateStore>()),
+            provider.GetRequiredService<IFlowStateStore>(),
             "r68-late-response",
             clock,
             recoverable: provider.GetRequiredService<IRecoverableAsyncResponseSubscriber>(),
@@ -262,7 +272,7 @@ public sealed class Round68FlowContextTests
             timeout: TimeSpan.FromHours(1));
         var correlationId = await sent.Task.WaitAsync(Guard);
 
-        clock.Advance(options.ExecutionLeaseDuration);
+        run.Lease.MarkLost();
         await Assert.ThrowsAsync<DurableFlowLeaseLostException>(() => awaiting.WaitAsync(Guard));
         await provider.GetRequiredService<IAsyncResponsePublisher>()
             .SetResponse(new OperationResult { Status = OperationStatus.Completed, Message = "landed in between" }, correlationId)
@@ -1210,7 +1220,8 @@ public sealed class Round68FlowContextTests
         Action<FlowState>? shape = null,
         IDurableFlowExecutionObserver? observer = null,
         ILogger? logger = null,
-        CancellationToken hostStopping = default)
+        CancellationToken hostStopping = default,
+        IRecoveryStateStore? recoveryStates = null)
     {
         TimeProvider time = clock ?? new VirtualTimeProvider();
         DurableFlowOptions settings = options ?? Options();
@@ -1233,7 +1244,8 @@ public sealed class Round68FlowContextTests
             lease,
             time,
             hostStopping: hostStopping,
-            observers: observers);
+            observers: observers,
+            recoveryStates: () => recoveryStates);
 
         return new Run(store, flowId, lease, contextOver, contextOver(state));
     }
@@ -1349,7 +1361,7 @@ public sealed class Round68FlowContextTests
         public override async Task<bool> TryUpdateAsync(string flowId, FlowState state, long expectedRevision, TimeSpan ttl, string? leaseId = null, CancellationToken cancellationToken = default)
         {
             await beforeItFails();
-            throw new TimeoutException("the store does not answer");
+            throw new InvalidOperationException("the store refuses the save"); // no outage, which would be repeated
         }
     }
 
@@ -1451,6 +1463,48 @@ public sealed class Round68FlowContextTests
             => Task.FromResult((IAsyncResponseWaiter<T>)(object)next());
     }
 
+    /// <summary>
+    /// A channel whose one wait is registered for recovery, and the store with that registration, where the engine can take it
+    /// away once the wait has left it behind.
+    /// </summary>
+    private sealed class ScriptedRecovery(ScriptedWaiter waiter) : IRecoverableAsyncResponseSubscriber, IRecoveryStateStore
+    {
+        private ReflectionCallDto? _resumeCallback;
+
+        public Task<IAsyncResponseWaiter<T>> CreateRecoverableResponseWaiter<T>(
+            string correlationId,
+            ReflectionCallDto? resumeCallback = null,
+            ReflectionCallDto? failureCallback = null,
+            Func<T, ValueTask<bool>>? completionPredicate = null,
+            TimeSpan? timeout = null) where T : IAsyncResponsePayload
+        {
+            _resumeCallback = resumeCallback;
+            return Task.FromResult((IAsyncResponseWaiter<T>)(object)waiter);
+        }
+
+        public Task<IReadOnlyList<RecoveryState>> GetAllAsync(string correlationId, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult<IReadOnlyList<RecoveryState>>(waiter.Registration == "deleted"
+                ? []
+                : [new RecoveryState { CorrelationId = correlationId, RegistrationId = Guid.NewGuid(), ResumeCallback = _resumeCallback }]);
+        }
+
+        public Task<bool> TryDeleteAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            waiter.LoseRegistration();
+            return Task.FromResult(true);
+        }
+
+        public Task SaveAsync(string correlationId, RecoveryState state, TimeSpan ttl, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public Task<IAsyncResponseWaiter<T>> CreateResponseWaiter<T>(string correlationId, Func<T, ValueTask<bool>>? completionPredicate = null, TimeSpan? timeout = null)
+            where T : IAsyncResponsePayload
+            => throw new NotSupportedException();
+    }
+
     private sealed class ScriptedWaiter : IAsyncResponseWaiter<OperationResult>, IRecoveryRetainingWaiter
     {
         public static ScriptedWaiter Answered()
@@ -1471,9 +1525,17 @@ public sealed class Round68FlowContextTests
 
         public ValueTask DisposeKeepingRecoveryAsync() => End("kept");
 
+        /// <summary>Somebody has deleted it in the store.</summary>
+        public void LoseRegistration() => Registration = "deleted";
+
+        /// <summary>Whether a delivery is still at work when the wait ends, so that nobody can tell what it has got.</summary>
+        public bool EndsInDoubt { get; set; }
+
         private ValueTask End(string registration)
         {
             Registration ??= registration;
+            if (EndsInDoubt)
+                Response.TrySetException(new AsyncResponseIndeterminateDeliveryException("r68-in-doubt", TimeSpan.FromSeconds(30)));
             Response.TrySetCanceled();
             return ValueTask.CompletedTask;
         }

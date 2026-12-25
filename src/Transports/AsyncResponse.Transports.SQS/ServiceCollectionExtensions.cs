@@ -55,7 +55,14 @@ public static class SqsAsyncResponseServiceCollectionExtensions
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == SqsAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(SqsAsyncResponseOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == SqsAckMode.AckAfterEnqueue,
-                ResponseAckModePath = $"{nameof(SqsAsyncResponseOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}"
+                ResponseAckModePath = $"{nameof(SqsAsyncResponseOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}",
+                // A name and a URL that share the queue's name are taken for one queue: that is what a partner in another
+                // account is given.
+                UnreadReplyTargets = AsyncResponseTransportMarker.NotRead(
+                    options.ReplyTargets,
+                    static target => target.Queue,
+                    target => options.ResponseQueue is { } responses
+                        && (SqsQueueAddress.SameQueue(target.Queue!, responses) || SqsQueueAddress.MayBeSameQueue(target.Queue!, responses)))
             };
         });
 

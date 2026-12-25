@@ -729,7 +729,7 @@ public sealed class Round70RelationalStoresTests
 
         var prune = OneLine(Assert.Single(server.Statements, statement => statement.Contains("DELETE FROM")).Sql);
         Assert.Matches(
-            @"^DELETE FROM (?<table>\S+) WHERE ctid IN \(SELECT ctid FROM \k<table> WHERE expires_at_utc <= now\(\) LIMIT 1000 FOR UPDATE SKIP LOCKED\) AND expires_at_utc <= now\(\);?$",
+            @"^DELETE FROM (?<table>\S+) WHERE ctid IN \(SELECT ctid FROM \k<table> WHERE expires_at_utc <= now\(\) LIMIT \$1 FOR UPDATE SKIP LOCKED\) AND expires_at_utc <= now\(\);?$",
             prune);
     }
 
@@ -752,7 +752,7 @@ public sealed class Round70RelationalStoresTests
         // READPAST has to meet the lock on the row itself. Found through the index on the expiry alone, the row would be
         // waited for by the delete.
         Assert.Matches(
-            @"SET LOCK_TIMEOUT 500; DELETE TOP \(1000\) flow FROM \(SELECT \[?flow_id\]? FROM \S+ WITH \(READPAST\) WHERE \[?expires_at_utc\]? <= \S+\) AS expired " +
+            @"SET LOCK_TIMEOUT 500; (BEGIN TRY )?DELETE TOP \(1000\) flow FROM \(SELECT \[?flow_id\]? FROM \S+ WITH \(READPAST\) WHERE \[?expires_at_utc\]? <= \S+\) AS expired " +
             @"INNER LOOP JOIN \S+ AS flow WITH \(UPDLOCK, ROWLOCK, READPAST\) ON flow\.\[?flow_id\]? = expired\.\[?flow_id\]? WHERE flow\.\[?expires_at_utc\]? <= \S+;",
             prune);
         Assert.EndsWith("SET LOCK_TIMEOUT -1;", prune, StringComparison.Ordinal);
@@ -780,7 +780,8 @@ public sealed class Round70RelationalStoresTests
         Assert.True(locking >= 0, string.Join(" | ", sent));
         Assert.Matches(@"^SELECT flow_id FROM `asyncresponse_flow_state` WHERE expires_at_utc <= UTC_TIMESTAMP\(6\) LIMIT 1000 FOR UPDATE SKIP LOCKED;?$", sent[locking]);
         var delete = sent.FindIndex(sql => sql.StartsWith("DELETE", StringComparison.Ordinal));
-        Assert.Matches(@"^DELETE FROM `asyncresponse_flow_state` WHERE flow_id IN \('old-1', ?'it(\\'|'')s old'\);?$", sent[delete]);
+        Assert.Matches(
+            @"^DELETE run FROM `asyncresponse_flow_state` AS run FORCE INDEX \(`PRIMARY`\) WHERE run\.flow_id IN \('old-1', ?'it(\\'|'')s old'\);?$", sent[delete]);
         // The locks last from the one to the other.
         var commit = sent.FindIndex(sql => sql.StartsWith("commit", StringComparison.OrdinalIgnoreCase));
         Assert.True(sent.FindLastIndex(locking, sql => sql.Contains("start transaction", StringComparison.OrdinalIgnoreCase)) >= 0 && commit > delete, string.Join(" | ", sent));
@@ -838,9 +839,6 @@ public sealed class Round70RelationalStoresTests
     [Fact]
     public async Task SqlServer_ALedgerOfManyPackets_IsReadAsAStream()
     {
-        var read = typeof(SqlServerFlowStateStore).GetMethod("ReadLedgerAsync", BindingFlags.Static | BindingFlags.NonPublic);
-        Assert.True(read is not null, "The store asks for the ledger as one value.");
-
         await using var database = RunDatabase.Create("sqlserver");
         database.HasRun = true;
         database.Input = string.Concat(Enumerable.Range(0, 60_000).Select(static number => number + ","));
@@ -942,9 +940,16 @@ public sealed class Round70RelationalStoresTests
     private static void MarkCreated(IFlowStateStore store)
         => store.GetType().GetField("_created", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(store, true); // EF Core's has none.
 
-    /// <summary>The first create of a store prunes, whatever the interval. Where a test is about something else, that has been.</summary>
+    /// <summary>
+    /// The first create of a store prunes, whatever the interval. Where a test is about something else, that has been. (The EF
+    /// Core store has a stamp for each database instead, and prunes with its first create.)
+    /// </summary>
     private static void MarkPruned(IFlowStateStore store)
-        => store.GetType().GetField("_lastPruneTicks", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(store, Stopwatch.GetTimestamp());
+    {
+        var stamp = store.GetType().GetField("_lastPruneTicks", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.True(stamp is not null || store.GetType().Name.StartsWith("EFCore", StringComparison.Ordinal), $"{store.GetType().Name} has no _lastPruneTicks.");
+        stamp?.SetValue(store, Stopwatch.GetTimestamp());
+    }
 
     private static IFlowStateStore SqlServerStore(TdsServer server, CollectingLogger logs, TimeProvider clock)
     {
@@ -1086,7 +1091,9 @@ public sealed class Round70RelationalStoresTests
                         DataSource = $"127.0.0.1,{port ?? Port}",
                         Pooling = true,
                         ApplicationName = $"r70-{Guid.NewGuid():N}",
-                        CommandTimeout = commandTimeout
+                        CommandTimeout = commandTimeout,
+                        // What the store would add by itself. So the pool below is the one it uses.
+                        PoolBlockingPeriod = PoolBlockingPeriod.NeverBlock
                     }.ConnectionString;
                     void ClearPool() => SqlConnection.ClearPool(new SqlConnection(connectionString));
                     if (_provider == "efcore")

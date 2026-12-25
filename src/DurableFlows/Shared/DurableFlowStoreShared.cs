@@ -46,7 +46,11 @@ internal static class DurableFlowStoreShared
     /// unaffected" while that create is being cancelled.
     /// </para>
     /// </summary>
-    /// <param name="pruneBatch">Deletes one batch and returns the rows it deleted.</param>
+    /// <param name="pruneBatch">
+    /// Deletes one batch and returns the rows it deleted. -2 - n says that it has deleted n and had to leave others behind a lock
+    /// that covers more than them, a page's or the table's. It is worth another try then: SQL Server takes such locks itself,
+    /// for a moment, where it clears deleted rows away. (-1 is what a driver answers that was given no count.)
+    /// </param>
     /// <param name="budget">Wall-clock budget for batches after the first.</param>
     /// <param name="providerName">Metric/log tag for the store ("PostgreSQL", "SQL Server", …).</param>
     /// <param name="logger">The store's logger when DI supplied one.</param>
@@ -60,10 +64,12 @@ internal static class DurableFlowStoreShared
         {
             while (true)
             {
-                var batchDeleted = await pruneBatch().ConfigureAwait(false);
+                var answer = await pruneBatch().ConfigureAwait(false);
+                var metALock = answer < -1;
+                var batchDeleted = metALock ? -2 - answer : answer;
                 batches++;
                 deleted += Math.Max(batchDeleted, 0);
-                if (batchDeleted < PruneBatchSize)
+                if (batchDeleted < PruneBatchSize && !metALock)
                     break;
 
                 if (Stopwatch.GetElapsedTime(started) >= budget)
@@ -73,9 +79,12 @@ internal static class DurableFlowStoreShared
                     // SafeLog, here and in the catch below, because MEL passes on what a logging
                     // provider throws. From the catch it would fail the create that the prune rides
                     // on. From here, inside the try, it would count as a failed prune.
-                    SafeLog.Try((Logger: logger, Provider: providerName, Deleted: deleted, Batches: batches, Budget: budget), static state => state.Logger?.LogWarning(
-                        "{Provider} durable-flow prune deleted {Deleted} expired rows in {Batches} batches and stopped at its {Budget} PruneBudget with expired rows remaining; the backlog is outgrowing the prune — raise PruneBudget or shorten PruneInterval.",
-                        state.Provider, state.Deleted, state.Batches, state.Budget));
+                    var advice = metALock
+                        ? "another session holds a lock on their page or on the whole table. The next PruneInterval tries again; if this goes on, look for a long transaction or a report on the flow table."
+                        : "the backlog is outgrowing the prune — raise PruneBudget or shorten PruneInterval.";
+                    SafeLog.Try((Logger: logger, Provider: providerName, Deleted: deleted, Batches: batches, Budget: budget, Advice: advice), static state => state.Logger?.LogWarning(
+                        "{Provider} durable-flow prune deleted {Deleted} expired rows in {Batches} batches and stopped at its {Budget} PruneBudget with expired rows remaining; {Advice}",
+                        state.Provider, state.Deleted, state.Batches, state.Budget, state.Advice));
                     break;
                 }
             }
@@ -374,8 +383,7 @@ internal static class DurableFlowStoreShared
     /// operation; found by the first of them, the job of the first start has been published by then.
     /// </summary>
     /// <remarks>The message carries what the client objects to, never the string itself, which holds the password.</remarks>
-    public static TBuilder ParseConnectionString<TBuilder>(string connectionString, string optionsTypeName, string clientName, Func<string, TBuilder> parse)
-        where TBuilder : DbConnectionStringBuilder
+    public static T ParseConnectionString<T>(string connectionString, string optionsTypeName, string clientName, Func<string, T> parse)
     {
         try
         {
@@ -393,6 +401,34 @@ internal static class DurableFlowStoreShared
         if (maxStateBytes is <= 0)
             throw new InvalidOperationException($"{optionsTypeName}.MaxStateBytes must be positive when configured.");
     }
+
+    /// <summary>
+    /// The same for a provider with a limit of its own: a budget above that never refuses a ledger, and the one that
+    /// counts would be named nowhere.
+    /// </summary>
+    /// <param name="maxStateBytes">The budget; <c>null</c> leaves the limit to the provider.</param>
+    /// <param name="optionsTypeName">The options, for the message.</param>
+    /// <param name="providerLimit">How much the provider takes, in bytes.</param>
+    /// <param name="providerTakes">Ends the sentence "above the N bytes that …".</param>
+    public static void ValidateMaxStateBytes(long? maxStateBytes, string optionsTypeName, long providerLimit, string providerTakes)
+    {
+        ValidateMaxStateBytes(maxStateBytes, optionsTypeName);
+        if (maxStateBytes > providerLimit)
+        {
+            throw new InvalidOperationException(
+                $"{optionsTypeName}.MaxStateBytes ({maxStateBytes}) is above the {providerLimit} bytes that {providerTakes}. " +
+                "Lower it, or set it to null, which leaves the limit to the service.");
+        }
+    }
+
+    /// <summary>
+    /// Says that an option has no effect because the application has registered a client of its own. The ledgers are in
+    /// another place than the option names then, and nothing else would tell.
+    /// </summary>
+    public static void WarnOptionIgnored(ILogger? logger, string option, string service)
+        => SafeLog.Try((Logger: logger, Option: option, Service: service), static state => state.Logger?.LogWarning(
+            "{Option} is set, but the application has registered its own {Service}, which is used instead.",
+            state.Option, state.Service));
 
     /// <summary>
     /// A <c>LedgerSizeWarningBytes</c> the application set must sit below <c>MaxStateBytes</c> when
@@ -493,7 +529,7 @@ internal static class DurableFlowStoreShared
     /// Reported as failed, a checkpoint ends its execution, and the step it was to record runs again.
     /// </summary>
     /// <param name="operation">One operation, its connection included. Whatever it sends has to be repeatable once the last statement was rolled back.</param>
-    /// <param name="wasRolledBack">Whether an exception is the server's word that nothing was applied. A connection that broke is not.</param>
+    /// <param name="wasRolledBack">Whether an exception is the server's word that nothing was applied. A connection that broke is not (but see <see cref="CallProgress"/>).</param>
     /// <param name="cancellationToken">The caller's token.</param>
     public static Task<T> RepeatRolledBackAsync<T>(Func<CancellationToken, Task<T>> operation, Func<Exception, bool> wasRolledBack, CancellationToken cancellationToken)
         => AsyncResponseRetry.ExecuteAsync(
@@ -503,6 +539,30 @@ internal static class DurableFlowStoreShared
             baseDelay: TimeSpan.FromMilliseconds(10),
             maxDelay: TimeSpan.FromMilliseconds(200),
             cancellationToken);
+
+    /// <summary>
+    /// How far a call has come whose connection fails, for the decision whether it may start over. It may as long as the
+    /// connection was not open yet, because nothing has been sent by then; a call that <paramref name="mayRunTwice"/> also
+    /// after that.
+    /// <para>
+    /// Only for a moment. A proxy or a load balancer that accepts a connection and closes it again does so at once, and so
+    /// does a server that is just starting. What has taken longer has run into a time limit, and an outage is for the
+    /// caller to wait out.
+    /// </para>
+    /// </summary>
+    public sealed class CallProgress(bool mayRunTwice, TimeProvider clock)
+    {
+        /// <summary>How long after its beginning a call may start over.</summary>
+        internal static readonly TimeSpan Moment = TimeSpan.FromSeconds(5);
+
+        private readonly long _startedAt = clock.GetTimestamp();
+
+        /// <summary>Whether the connection of the current attempt is open.</summary>
+        public bool IsOpen { private get; set; }
+
+        /// <summary>Whether the call may start over when its connection has failed now.</summary>
+        public bool MayStartOver => (mayRunTwice || !IsOpen) && clock.GetElapsedTime(_startedAt) < Moment;
+    }
 
     /// <summary>
     /// Whether <paramref name="flowId"/> ends in a space, for the servers that do not see one there: SQL Server and

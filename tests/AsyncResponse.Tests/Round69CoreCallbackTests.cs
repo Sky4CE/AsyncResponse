@@ -326,20 +326,38 @@ public sealed class Round69CoreCallbackTests
     /// A rule may look at the ambient tenant, and a message carries a tenant of its own. The question
     /// about the resolved service is asked before that one is in force, like the question about the name.
     /// </summary>
-    [Fact]
-    public async Task ARuleThatReadsTheAmbientTenant_IsNotAnsweredByTheTenantTheMessageBrings()
+    [Theory]
+    [InlineData("worker job")]
+    [InlineData("resume callback")]
+    [InlineData("failure callback")]
+    public async Task ARuleThatReadsTheAmbientTenant_IsNotAnsweredByTheTenantTheMessageBrings(string target)
     {
         var jobs = new Jobs();
+        var flow = new FlowCallbacks();
         await using var provider = BuildProvider(
-            services => AddJobs(services, jobs),
+            services => AddJobs(services.AddSingleton<IFlowCallbacks>(flow), jobs),
             builder => builder
                 .WithContextPropagator<TenantPropagator>()
                 .AuthorizeCallbacks(new CustomAuthorizer((service, _) => service != typeof(IAdminJobs).FullName || TenantPropagator.Tenant.Value == "root")));
+        var call = Call($"{typeof(IAdminJobs).FullName}, {ThisAssembly}", nameof(IAdminJobs.WipeAsync));
+        var context = new Dictionary<string, string> { ["tenant"] = "root" };
 
-        await Assert.ThrowsAnyAsync<InvalidOperationException>(() => RunJobAsync(
-            provider,
-            Call($"{typeof(IAdminJobs).FullName}, {ThisAssembly}", nameof(IAdminJobs.WipeAsync)),
-            new Dictionary<string, string> { ["tenant"] = "root" }));
+        switch (target)
+        {
+            case "worker job":
+                await Assert.ThrowsAnyAsync<InvalidOperationException>(() => RunJobAsync(provider, call, context));
+                break;
+            case "resume callback":
+                await RegisterAsync(provider, resume: call, FailureCallback(), context);
+                await PublishCompletedAsync(provider);
+                Assert.Contains("not authorized", Assert.Single(flow.Failed).Message, StringComparison.Ordinal);
+                break;
+            default:
+                await RegisterAsync(provider, resume: null, failure: call, context);
+                await provider.GetRequiredService<IAsyncResponsePublisher>().SetException(new TimeoutException(), CorrelationId);
+                Assert.Equal(1, await RegistrationsLeftAsync(provider));
+                break;
+        }
 
         Assert.Equal(0, jobs.Wipes);
     }

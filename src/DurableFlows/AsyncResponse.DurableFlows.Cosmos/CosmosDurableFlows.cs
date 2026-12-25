@@ -37,7 +37,11 @@ namespace Microsoft.Extensions.DependencyInjection
 
                 var shared = provider.GetService<CosmosClient>();
                 if (shared is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(options.Value.ConnectionString))
+                        DurableFlowStoreShared.WarnOptionIgnored(logger, $"{nameof(CosmosDurableFlowOptions)}.{nameof(CosmosDurableFlowOptions.ConnectionString)}", nameof(CosmosClient));
                     return new CosmosFlowStateStore(shared, options, logger: logger);
+                }
 
                 if (string.IsNullOrWhiteSpace(options.Value.ConnectionString))
                     throw new InvalidOperationException($"{nameof(CosmosDurableFlowOptions)}.{nameof(CosmosDurableFlowOptions.ConnectionString)} must be configured when no CosmosClient is registered.");
@@ -77,9 +81,9 @@ public sealed class CosmosDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
     /// time) as its <c>stateJson</c> string and the sibling fields beside it. Cosmos caps the item
     /// as a whole at 2 MB, not the ledger inside it: a ledger whose own JSON is well under the
     /// budget can escape into a document over it, so the budget is enforced on what is actually
-    /// sent. Oversized ledgers fail fast with an actionable error instead of the raw Cosmos 413
-    /// the executor would retry into the dead-letter queue. Default: 1.9 MB (headroom under the
-    /// item cap); <c>null</c> disables the guard.
+    /// sent. Oversized ledgers fail fast with an actionable error, before they are sent. Default: 1.9 MB
+    /// (headroom under the item cap); <c>null</c> leaves the limit to the service, whose refusal is
+    /// reported as the same <see cref="FlowStateTooLargeException"/>. At most 2 MB (2,097,152).
     /// </summary>
     public long? MaxStateBytes { get; set; } = 1_900_000;
 
@@ -130,13 +134,13 @@ public sealed class CosmosDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
         }
         if (Throughput is <= 0)
             throw new InvalidOperationException($"{nameof(CosmosDurableFlowOptions)}.{nameof(Throughput)} must be positive when configured.");
-        DurableFlowStoreShared.ValidateMaxStateBytes(MaxStateBytes, nameof(CosmosDurableFlowOptions));
+        DurableFlowStoreShared.ValidateMaxStateBytes(MaxStateBytes, nameof(CosmosDurableFlowOptions), CosmosFlowStateStore.MaxItemBytes, "Cosmos DB takes in an item");
         DurableFlowStoreShared.ValidateLedgerWarningBelowCap(this, MaxStateBytes, nameof(CosmosDurableFlowOptions));
     }
 }
 
 /// <summary>Azure Cosmos DB implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IDisposable
+public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IFlowStoreFaults, IDisposable
 {
     // Time authority: this store keeps the app clock (DateTime.UtcNow) for expiry and lease
     // comparisons. Cosmos conditional writes (ETag preconditions) evaluate client-supplied
@@ -152,6 +156,9 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     private volatile bool _created;
     private int _sessionConsistentReads; // 0 = not yet known, 1 = yes, 2 = no
     private int _unsafeConfigurationWarned;
+
+    /// <summary>The service's limit for an item, as UTF-8 JSON.</summary>
+    internal const long MaxItemBytes = 2 * 1024 * 1024;
 
     /// <param name="client">The Cosmos client the store runs on.</param>
     /// <param name="options">Store options; validated here.</param>
@@ -191,7 +198,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     private async Task<FlowState?> LoadCoreAsync(string flowId, bool current, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
-        var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
+        var container = await GetContainerAsync(flowId, cancellationToken).ConfigureAwait(false);
 
         if (current && !await ExistsOnWritePathAsync(container, flowId, cancellationToken).ConfigureAwait(false))
             return null;
@@ -256,7 +263,12 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         if (string.IsNullOrEmpty(document.StateJson))
             throw new FlowStateUnreadableException(flowId, "its stored document has no state JSON");
 
-        return DurableFlowStoreShared.ReadState(flowId, document.StateJson, revision);
+        // By the same measure as a write, or every execution of a ledger that is over the warning's threshold as a
+        // document and under it as JSON would warn anew.
+        var state = DurableFlowStoreShared.ReadState(flowId, document.StateJson, revision);
+        if (state is not null && MayReachTheWarning(document.StateJson))
+            FlowStateSize.Record(state, MeasureDocumentBytes(document));
+        return state;
     }
 
     /// <summary>
@@ -532,19 +544,30 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     public void ValidateCreate(string flowId, FlowState state, TimeSpan ttl)
     {
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
-        var stateJson = DurableFlowStoreShared.PreflightBounded(flowId, state, _options.MaxStateBytes, "Cosmos DB");
-        ThrowIfDocumentTooLarge(flowId, CreateDocument(flowId, stateJson, state.Revision, ttl, DateTime.UtcNow));
+        RefuseUnaddressableId(flowId);
+        // Also without a budget: a ledger that cannot be serialized is refused before anything is published.
+        var stateJson = SerializeForWrite(flowId, state);
+        if (_options.MaxStateBytes is not null)
+            _ = MeasureBounded(flowId, CreateDocument(flowId, stateJson, state.Revision, ttl, DateTime.UtcNow));
     }
 
     public async Task<bool> TryCreateAsync(string flowId, FlowState state, TimeSpan ttl, CancellationToken cancellationToken = default)
     {
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
-        var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "Cosmos DB");
         var revision = state.Revision;
-        var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
-        return await RideOutRefusalsAsync(
-            () => CreateLedgerAsync(container, flowId, stateJson, revision, ttl, cancellationToken),
-            cancellationToken).ConfigureAwait(false);
+        var document = CreateDocument(flowId, SerializeForWrite(flowId, state), revision, ttl, DateTime.UtcNow);
+        MeasureWrite(flowId, state, document);
+        var container = await GetContainerAsync(flowId, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await RideOutRefusalsAsync(
+                () => CreateLedgerAsync(container, flowId, document.StateJson, revision, ttl, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.RequestEntityTooLarge)
+        {
+            throw OverTheServicesLimit(flowId, document);
+        }
     }
 
     private async Task<bool> CreateLedgerAsync(
@@ -569,8 +592,6 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
 
             var now = DateTime.UtcNow;
             var document = CreateDocument(flowId, stateJson, revision, ttl, now);
-            if (attempt == 0)
-                ThrowIfDocumentTooLarge(flowId, document);
             try
             {
                 await container.CreateItemAsync(document, new PartitionKey(flowId), cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -629,15 +650,26 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         CancellationToken cancellationToken = default)
     {
         DurableFlowStoreShared.ValidateUpdate(flowId, state, expectedRevision, ttl);
-        var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "Cosmos DB");
         // Taken with the JSON that carries it: the passes below can be seconds apart, and a ledger
         // whose stored revision differs from the one inside its JSON cannot be loaded again.
         var revision = state.Revision;
-        var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
+        var now = DateTime.UtcNow;
+        var document = CreateDocument(flowId, SerializeForWrite(flowId, state), revision, ttl, now);
+        if (leaseId is not null)
+            (document.LeaseId, document.LeaseExpiresAtUtc) = (leaseId, now);
+        MeasureWrite(flowId, state, document);
+        var container = await GetContainerAsync(flowId, cancellationToken).ConfigureAwait(false);
         var sent = new StrongBox<bool>();
-        return await RideOutRefusalsAsync(
-            () => ReplaceLedgerAsync(container, flowId, stateJson, revision, expectedRevision, ttl, leaseId, sent, cancellationToken),
-            cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await RideOutRefusalsAsync(
+                () => ReplaceLedgerAsync(container, flowId, document.StateJson, revision, expectedRevision, ttl, leaseId, sent, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.RequestEntityTooLarge)
+        {
+            throw OverTheServicesLimit(flowId, document);
+        }
     }
 
     /// <summary>
@@ -683,7 +715,6 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 document.UpdatedAtUtc = now;
                 document.Revision = revision;
                 document.Ttl = CosmosTtlSeconds(ttl);
-                ThrowIfDocumentTooLarge(flowId, document);
                 sent.Value = true;
                 await container.ReplaceItemAsync(
                     document,
@@ -816,7 +847,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
 
     public async Task ReleaseLeaseAsync(string flowId, string leaseId, CancellationToken cancellationToken = default)
     {
-        var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
+        var container = await GetContainerAsync(flowId, cancellationToken).ConfigureAwait(false);
         for (var attempt = 0; attempt < 4; attempt++)
         {
             try
@@ -861,7 +892,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     public async Task<FlowLeaseObservation?> ObserveLeaseAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
-        var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
+        var container = await GetContainerAsync(flowId, cancellationToken).ConfigureAwait(false);
 
         // The same projecting point query the lease writes read through, so stateJson never
         // crosses the wire — and, unlike them, nothing here is compared with a clock: an expired
@@ -990,11 +1021,10 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     {
         using var iterator = container.GetItemQueryIterator<CosmosLeaseProjection>(
             new QueryDefinition(LeaseProjectionSql).WithParameter("@id", flowId),
-            // EnableScanInQuery: the filter is on `id`, which is only auto-indexed under the
-            // Consistent indexing mode. A container provisioned as a pure key-value store
-            // (IndexingMode.None) refuses the filtered query with a 400 unless scans are allowed:
-            // every acquire, renewal, release and observation would fail while point reads keep
-            // working. The scan covers one document in one partition.
+            // The filter is on `id`, which consistent mode always indexes, and TTL admits no container
+            // without an index. Scans are allowed all the same (EnableScanInQuery): one would cover a
+            // single document, and a query that is refused would fail every acquire, renewal, release
+            // and observation.
             requestOptions: new QueryRequestOptions { PartitionKey = new PartitionKey(flowId), MaxItemCount = 1, EnableScanInQuery = true });
         while (iterator.HasMoreResults)
         {
@@ -1036,10 +1066,19 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             new PatchItemRequestOptions { IfMatchEtag = etag, EnableContentResponseOnWrite = false },
             cancellationToken);
 
+    /// <summary>Whether the backend is away or cannot take a call now: the engine waits for it then (see <c>FlowStoreOutages</c>).</summary>
+    bool IFlowStoreFaults.IsOutage(Exception error) => error switch
+    {
+        CosmosException { StatusCode: HttpStatusCode.RequestTimeout or HttpStatusCode.Gone or HttpStatusCode.TooManyRequests or (HttpStatusCode)449 or >= HttpStatusCode.InternalServerError } => true,
+        CosmosException { StatusCode: HttpStatusCode.NotFound, SubStatusCode: 1002 } => true, // the region has not caught up with the session
+        CosmosException { StatusCode: HttpStatusCode.Forbidden, SubStatusCode: 3 or 1008 } => true, // the account's write region is moving
+        _ => error is HttpRequestException or OperationCanceledException // a cancellation is the client's own time limit
+    };
+
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
-        var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
+        var container = await GetContainerAsync(flowId, cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -1055,8 +1094,41 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         }
     }
 
-    private async Task<Container> GetContainerAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Refuses an id that a client in gateway mode cannot address. The SDK puts the id into the request's path without
+    /// escaping it once more, so the service reads <c>%2F</c> as the character it stands for, and <c>..</c> as a step
+    /// back in the path. A create has the id in its body and goes through: the run would exist, and every other request
+    /// would ask for something else. "No such run", or an error about the account's keys, is what comes back.
+    /// </summary>
+    private void RefuseUnaddressableId(string flowId)
     {
+        if (_client.ClientOptions?.ConnectionMode != ConnectionMode.Gateway || !IsChangedInAPath(flowId))
+            return;
+
+        throw new ArgumentException(
+            $"Flow id {DurableFlowStoreShared.Quoted(flowId)} cannot be used with a CosmosClient in gateway mode: '%' before two hexadecimal digits, and the ids '.' and '..', " +
+            "mean something else in the address of a request, so the run could be created and never read again. Use another id, or a client in direct mode.",
+            nameof(flowId));
+    }
+
+    private static bool IsChangedInAPath(string flowId)
+    {
+        if (flowId is "." or "..")
+            return true;
+
+        for (var at = flowId.IndexOf('%'); at >= 0 && at + 2 < flowId.Length; at = flowId.IndexOf('%', at + 1))
+        {
+            if (char.IsAsciiHexDigit(flowId[at + 1]) && char.IsAsciiHexDigit(flowId[at + 2]))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>The container, for a request about one run. Every request goes through here, so none is sent about another.</summary>
+    private async Task<Container> GetContainerAsync(string flowId, CancellationToken cancellationToken)
+    {
+        RefuseUnaddressableId(flowId);
         if (!_created)
             await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
@@ -1081,7 +1153,15 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             // DefaultTimeToLive = -1 enables per-item TTL without a container-wide default.
             var properties = new ContainerProperties(_options.ContainerName, _options.PartitionKeyPath)
             {
-                DefaultTimeToLive = -1
+                DefaultTimeToLive = -1,
+                // No property is indexed: every write would pay for that, and nothing asks for one. This is the
+                // policy for a container that needs TTL alone, which mode None does not admit.
+                IndexingPolicy = new IndexingPolicy
+                {
+                    IndexingMode = IndexingMode.Consistent,
+                    Automatic = true,
+                    ExcludedPaths = { new ExcludedPath { Path = "/*" } }
+                }
             };
             var response = await database.Database.CreateContainerIfNotExistsAsync(
                 properties,
@@ -1199,7 +1279,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     {
         DurableFlowStoreShared.ValidateLeaseArgs(flowId, leaseId, leaseDuration);
 
-        var container = await GetContainerAsync(cancellationToken).ConfigureAwait(false);
+        var container = await GetContainerAsync(flowId, cancellationToken).ConfigureAwait(false);
         CosmosException? lostRace = null;
         for (var attempt = 0; attempt < MaxLeaseWriteAttempts; attempt++)
         {
@@ -1279,24 +1359,52 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     private const int MaxLeaseWriteAttempts = 4;
 
     /// <summary>
+    /// The ledger's JSON for a write, refused when it is over the budget by itself: a cheap first check, since the
+    /// document can only be larger. The size of the write is recorded by <see cref="MeasureWrite"/>.
+    /// </summary>
+    private string SerializeForWrite(string flowId, FlowState state)
+        => DurableFlowStoreShared.PreflightBounded(flowId, state, _options.MaxStateBytes, "Cosmos DB");
+
+    /// <summary>
+    /// Measures a write as the document that Cosmos will receive, once for all its passes: refuses one over the budget,
+    /// and records the size for the ledger-growth warning and the checkpoint metric. All three have to judge the same
+    /// bytes. By the ledger's own JSON the warning would come after the refusal, and an operator would set the budget by
+    /// a metric that is too small. What the document can still differ by is a few digits of its instants.
+    /// </summary>
+    private void MeasureWrite(string flowId, FlowState state, CosmosFlowStateDocument document)
+    {
+        var size = MeasureBounded(flowId, document);
+        FlowStateSize.Record(state, size);
+        if (AsyncResponseDiagnostics.FlowStateCheckpointsMeasured)
+            AsyncResponseDiagnostics.RecordFlowStateCheckpoint("Cosmos DB", size);
+    }
+
+    /// <summary>
+    /// Whether the document of this ledger can be large enough for the growth warning: a serializer writes six bytes at
+    /// most for one byte of it (<c>\u0022</c> for a quote). Small ledgers, which most are, need no measurement at a load.
+    /// </summary>
+    private bool MayReachTheWarning(string stateJson)
+        => _options.EffectiveLedgerSizeWarningBytes is { } threshold && stateJson.Length * 6L + 16 * 1024 >= threshold;
+
+    /// <summary>The service has refused a ledger that the budget lets through, or that no budget holds. The engine knows by the type that no retry helps.</summary>
+    private FlowStateTooLargeException OverTheServicesLimit(string flowId, CosmosFlowStateDocument document)
+        => new(flowId, MeasureDocumentBytes(document), MaxItemBytes, "Cosmos DB service's own limit for an item, which works like a");
+
+    /// <summary>
     /// Enforces <see cref="CosmosDurableFlowOptions.MaxStateBytes"/> on the document as Cosmos
-    /// will receive it. <see cref="DurableFlowStoreShared.SerializeBounded"/> already refused a
-    /// ledger whose own JSON is over the budget — a cheap first check, since the document can only
-    /// be larger — but the ledger travels inside the document as a string value, so every quote
+    /// will receive it. The ledger travels inside the document as a string value, so every quote
     /// and backslash in it is escaped again: a 1.2 MB ledger made of escaped quotes is a 2.4 MB
-    /// document, accepted by the inner check and refused by Cosmos's 2 MB item cap on every
-    /// retry. Measured through the host's own serializer when one is registered (its escaping
+    /// document, accepted by the check of the ledger alone and refused by Cosmos's 2 MB item cap on
+    /// every retry. Measured through the host's own serializer when one is registered (its escaping
     /// and property naming are what go on the wire), else through the SDK default's
     /// Newtonsoft-based shape.
     /// </summary>
-    private void ThrowIfDocumentTooLarge(string flowId, CosmosFlowStateDocument document)
+    private long MeasureBounded(string flowId, CosmosFlowStateDocument document)
     {
-        if (_options.MaxStateBytes is not { } limit)
-            return;
-
         var size = MeasureDocumentBytes(document);
-        if (size > limit)
-            throw new FlowStateTooLargeException(flowId, size, limit, "Cosmos DB");
+        return size > _options.MaxStateBytes
+            ? throw new FlowStateTooLargeException(flowId, size, _options.MaxStateBytes.Value, "Cosmos DB")
+            : size;
     }
 
     private long MeasureDocumentBytes(CosmosFlowStateDocument document)
@@ -1330,7 +1438,7 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     // document. JsonTextWriter preserves Newtonsoft's escaping/date rules without IL2026/3050.
     internal static long MeasureDefaultDocumentBytes(CosmosFlowStateDocument document, CosmosSerializationOptions? options = null)
     {
-        using var text = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+        using var text = new Utf8Counter();
         using var writer = new JsonTextWriter(text) { Formatting = options?.Indented == true ? Formatting.Indented : Formatting.None };
         writer.WriteStartObject();
         writer.WritePropertyName("id"); writer.WriteValue(document.Id);
@@ -1356,7 +1464,34 @@ public sealed class CosmosFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         }
         writer.WriteEndObject();
         writer.Flush();
-        return Encoding.UTF8.GetByteCount(text.ToString());
+        return text.Bytes;
+    }
+
+    /// <summary>Counts what is written to it as UTF-8 and keeps none of it: a large ledger is measured at every write and load.</summary>
+    private sealed class Utf8Counter() : TextWriter(System.Globalization.CultureInfo.InvariantCulture)
+    {
+        public long Bytes { get; private set; }
+
+        public override Encoding Encoding => Encoding.UTF8;
+
+        public override void Write(char value) => Write(new ReadOnlySpan<char>(in value));
+
+        public override void Write(char[] buffer, int index, int count) => Write(buffer.AsSpan(index, count));
+
+        public override void Write(string? value) => Write(value.AsSpan());
+
+        public override void Write(ReadOnlySpan<char> buffer)
+        {
+            if (Ascii.IsValid(buffer))
+            {
+                Bytes += buffer.Length;
+                return;
+            }
+
+            // One by one, because a pair of surrogates may come in two pieces: each half stands for two of its four bytes.
+            foreach (var c in buffer)
+                Bytes += c < 0x80 ? 1 : c < 0x800 || char.IsSurrogate(c) ? 2 : 3;
+        }
     }
 
     private static CosmosFlowStateDocument CreateDocument(string flowId, string stateJson, long revision, TimeSpan ttl, DateTime now)

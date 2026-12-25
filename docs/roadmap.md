@@ -99,8 +99,8 @@ is documented in [durable-flows.md](durable-flows.md#storage-where-flow-state-li
 
 ### 3.2 Flow operations API + observability pack 🟠
 
-Operating flows in production today means querying the store by hand. `IDurableFlows` exposes
-only `StartAsync`, `ResumeAsync`, and `GetStateAsync`.
+Finding flows in production today means querying the store by hand. `IDurableFlows` works on one run whose id is known:
+`StartAsync`, `SuspendAsync`, `ResumeAsync`, and `GetStateAsync`.
 
 - **Operations surface** — list/query runs by status, flow type, and age, and cancel a run. This
   is the API the sample's endpoints and any future dashboard would sit on.

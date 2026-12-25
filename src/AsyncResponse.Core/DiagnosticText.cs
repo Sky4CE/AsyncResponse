@@ -20,9 +20,6 @@ namespace AsyncResponse;
 /// </summary>
 internal static class DiagnosticText
 {
-    private const char LineSeparator = (char)0x2028;
-    private const char ParagraphSeparator = (char)0x2029;
-
     /// <summary>
     /// The first <paramref name="maxLength"/> UTF-16 code units of <paramref name="value"/> (cut
     /// through <see cref="PortableText.TruncateWellFormed"/>, so a whole surrogate pair is never
@@ -86,21 +83,9 @@ internal static class DiagnosticText
         => char.IsHighSurrogate(text[index]) && index + 1 < text.Length && char.IsLowSurrogate(text[index + 1]);
 
     // Reached only for a unit that is NOT part of a well-formed pair, so any surrogate seen here
-    // is unpaired. The line and paragraph separators are not control characters to char.IsControl,
-    // but they are line breaks to the viewers and parsers that matter for log forging. The
-    // backslash is escaped so every backslash-u in the output is one of ours. The bidi controls
-    // are an explicit list, NOT all of Unicode's format category: that also holds the zero-width
-    // joiner, which composed emoji — a valid id shape — are made of.
+    // is unpaired. The line and paragraph separators, which PortableText.IsControl includes, are
+    // line breaks to the viewers and parsers that matter for log forging. The backslash is escaped
+    // so every backslash-u in the output is one of ours.
     private static bool IsUnsafe(char unit)
-        => char.IsControl(unit)
-           || char.IsSurrogate(unit)
-           || unit is LineSeparator or ParagraphSeparator or '\\'
-           || IsBidiControl(unit);
-
-    // U+061C ARABIC LETTER MARK, U+200E/U+200F LRM/RLM, U+202A-U+202E the embeddings and
-    // overrides, U+2066-U+2069 the isolates.
-    private static bool IsBidiControl(char unit)
-        => unit is (char)0x061C or (char)0x200E or (char)0x200F
-           or >= (char)0x202A and <= (char)0x202E
-           or >= (char)0x2066 and <= (char)0x2069;
+        => PortableText.IsControl(unit) || char.IsSurrogate(unit) || unit is '\\';
 }

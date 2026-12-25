@@ -29,7 +29,8 @@ public sealed class Round70SettlementRetryTests
             "The settlement",
             stopping,
             _clock,
-            (Action<Exception, TimeSpan>)((_, failing) => _told.Add(failing))
+            (Action<Exception, TimeSpan>)((_, failing) => _told.Add(failing)),
+            null
         ])!;
 
     /// <summary>Moves the clock in small steps until <paramref name="task"/> has ended, and returns how far it went.</summary>

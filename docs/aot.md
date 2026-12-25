@@ -56,6 +56,9 @@ internal sealed partial class MyAppJsonContext : JsonSerializerContext;
 Non-trimmed (JIT) apps need neither: unregistered types fall back to reflection-based
 `System.Text.Json`, and an unregistered flow resolves by its persisted type name through DI.
 
+With the PostgreSQL packages on a data source from `NpgsqlSlimDataSourceBuilder`, Npgsql's builder for
+trimmed apps, also call `EnableArrays()` on the builder.
+
 ## How it works
 
 - **Library wire types** (envelopes, `FlowState`, `RecoveryState`, `WorkerJobEnvelope`, callback
@@ -114,7 +117,8 @@ One serialization note: the recovery health check reports its `Data` payload thr
 types `AsyncResponseRecoveryStats` and `AsyncResponseStaleRecoveryEntry` (JSON property names are
 pinned on the types). An AOT app that renders health reports as JSON registers those two types
 (plus `List<AsyncResponseStaleRecoveryEntry>`) in its own context — the sample's
-`SampleHttpJsonContext` shows the pattern.
+`SampleHttpJsonContext` shows the pattern. The data of the subscriber health check is plain text and needs
+no registration.
 
 ## Vendor SDK compatibility
 

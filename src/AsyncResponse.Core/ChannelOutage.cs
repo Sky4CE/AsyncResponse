@@ -1,3 +1,6 @@
+using Microsoft.Extensions.Logging;
+using System.Runtime.CompilerServices;
+
 namespace AsyncResponse;
 
 /// <summary>
@@ -11,14 +14,19 @@ namespace AsyncResponse;
 /// the transport instead, which delivers the response again.
 /// </para>
 /// <para>
-/// A mark on the exception, not a type of its own: whoever publishes directly keeps catching what the
+/// A mark beside the exception, not a type of its own: whoever publishes directly keeps catching what the
 /// client library throws. And set where the channel does its I/O, not judged by type in the ingress:
 /// a resume callback that runs inside the publish may fail with the same type for reasons of its own.
+/// </para>
+/// <para>
+/// Beside it and not in its <see cref="Exception.Data"/>: a client library may hand the same instance to several
+/// callers, and SqlClient copies the data of the one it keeps for its login pause at the same moment.
 /// </para>
 /// </summary>
 internal static class ChannelOutage
 {
-    private const string Marker = "asyncresponse.channel_outage";
+    private static readonly ConditionalWeakTable<Exception, object> _marked = new();
+    private static readonly object _mark = new();
 
     /// <summary>
     /// Marks <paramref name="exception"/> and returns <c>false</c>, so it can end an exception filter
@@ -27,29 +35,18 @@ internal static class ChannelOutage
     /// </summary>
     public static bool Mark(Exception exception)
     {
-        try
-        {
-            exception.Data[Marker] = true;
-        }
-        catch
-        {
-            // An exception type that refuses the mark (Data overridden, or read-only) is treated as an
-            // unmarked one.
-        }
-
+        _marked.AddOrUpdate(exception, _mark);
         return false;
     }
 
     /// <summary>Whether <paramref name="exception"/> carries the mark.</summary>
-    public static bool IsMarked(Exception exception)
-    {
-        try
-        {
-            return exception.Data.Contains(Marker);
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    public static bool IsMarked(Exception exception) => _marked.TryGetValue(exception, out _);
+
+    /// <summary>
+    /// The level of the line which says that a wait could not begin: an error, but an outage only as often as
+    /// <paramref name="reports"/> lets it pass. While its channel is out of reach, a durable flow tries again every few
+    /// seconds, and hundreds of them may wait.
+    /// </summary>
+    public static LogLevel LevelOfFailedWait(Exception exception, Throttle reports)
+        => IsMarked(exception) && !reports.TryPass() ? LogLevel.Debug : LogLevel.Error;
 }

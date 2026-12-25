@@ -662,11 +662,12 @@ public sealed class EFCoreDurableFlowStateStoreTests
         Assert.True(await store.TryCreateAsync("pruned-flow", CreateState("pruned-flow"), TimeSpan.FromMinutes(5)));
         await database.ExpireAsync("pruned-flow");
         capture.MissNextReplace = true;
-        capture.BeforeNextExistenceCheck = () => database.ExecuteSqlAsync("DELETE FROM asyncresponse_flow_state WHERE flow_id = 'pruned-flow';");
+        capture.BeforeExistenceCheckAfterInsert = () => database.ExecuteSqlAsync("DELETE FROM asyncresponse_flow_state WHERE flow_id = 'pruned-flow';");
 
         var replacement = CreateState("pruned-flow");
         replacement.LastMessage = "second run";
         Assert.True(await store.TryCreateAsync("pruned-flow", replacement, TimeSpan.FromMinutes(5)));
+        Assert.Null(capture.BeforeExistenceCheckAfterInsert);
         Assert.Equal("second run", (await store.LoadAsync("pruned-flow"))!.LastMessage);
     }
 
@@ -686,7 +687,8 @@ public sealed class EFCoreDurableFlowStateStoreTests
 
         public bool MissNextReplace { get; set; }
 
-        public Func<Task>? BeforeNextExistenceCheck { get; set; }
+        /// <summary>Runs once, before the check that follows an INSERT. The create also looks before it inserts.</summary>
+        public Func<Task>? BeforeExistenceCheckAfterInsert { get; set; }
 
         public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
             System.Data.Common.DbCommand command,
@@ -720,10 +722,11 @@ public sealed class EFCoreDurableFlowStateStoreTests
             InterceptionResult<System.Data.Common.DbDataReader> result,
             CancellationToken cancellationToken = default)
         {
+            var isAfterInsert = Commands.LastOrDefault()?.StartsWith("INSERT", StringComparison.OrdinalIgnoreCase) == true;
             Commands.Enqueue(command.CommandText);
-            if (BeforeNextExistenceCheck is { } peer && command.CommandText.Contains("EXISTS", StringComparison.OrdinalIgnoreCase))
+            if (BeforeExistenceCheckAfterInsert is { } peer && isAfterInsert && command.CommandText.Contains("EXISTS", StringComparison.OrdinalIgnoreCase))
             {
-                BeforeNextExistenceCheck = null;
+                BeforeExistenceCheckAfterInsert = null;
                 await peer();
             }
 

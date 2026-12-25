@@ -77,7 +77,11 @@ public static class AsyncResponseDiagnostics
     // MaxStateBytes from the distribution their own workload produces, not from a guess.
     private static readonly Histogram<long> FlowStateCheckpointSize =
         Meter.CreateHistogram<long>("asyncresponse.flow_state.checkpoint.size", unit: "By",
-            description: "Serialized size (UTF-8 bytes) of each durable-flow ledger a store serialized for a write — a create or a checkpoint, whether or not the write then won its revision check — tagged by provider. Every write serializes the whole ledger: the sum is the cumulative serialization cost, the count the number of writes.");
+            description: "Serialized size (UTF-8 bytes) of each durable-flow ledger a store serialized for a write — a create or a checkpoint, whether or not the write then won its revision check — tagged by provider. Every write serializes the whole ledger: the sum is the cumulative serialization cost, the count the number of writes.",
+            tags: null,
+            // The buckets OpenTelemetry takes by itself end at 10,000, where the ledgers worth looking at begin. These reach
+            // the default warning (512 KiB) and the largest limit a store has (16 MiB, a MongoDB document).
+            advice: new InstrumentAdvice<long> { HistogramBucketBoundaries = [1024, 4096, 16384, 65536, 262144, 524288, 1048576, 4194304, 16777216] });
 
     private static readonly Counter<long> OverloadedWaitsCounter =
         Meter.CreateCounter<long>("asyncresponse.channel.overloaded_waits", unit: "{wait}",
@@ -94,6 +98,14 @@ public static class AsyncResponseDiagnostics
     private static readonly Counter<long> FlowOwnJobRedeliveries =
         Meter.CreateCounter<long>("asyncresponse.flow.own_job_redeliveries", unit: "{delivery}",
             description: "Durable-flow wake-ups that found the execution lease held for their OWN job: the broker redelivered a job whose handler is still running, i.e. a broker in-flight ceiling lapsed under it, or whose process has died. Never acknowledged as duplicates; tagged by resolution (redelayed: re-published as the same job, due after the lease, then acknowledged; waiting: its holder is alive, and it is kept with the transport).");
+
+    private static readonly Counter<long> DeadLetteredCounter =
+        Meter.CreateCounter<long>("asyncresponse.transport.dead_lettered", unit: "{message}",
+            description: "Messages a transport of this library has given up on and moved to its dead letters (or handed to the broker for them), tagged by transport and role (worker/response). For a durable flow that is the wake-up of a run which nothing else continues.");
+
+    // Every subscriber that runs in this process, for the two gauges about them. Kept from its start to its end.
+    private static readonly List<SubscriberState> _subscribers = [];
+    private static int _subscriberGaugesRegistered;
 
     // Every live in-memory transport in the process, for the overflow-depth gauge: the meter is
     // static and a process may host several transports (test harnesses, host-per-tenant workers),
@@ -192,6 +204,70 @@ public static class AsyncResponseDiagnostics
             Emit(InMemoryDelayedRejections, 1);
     }
 
+    /// <summary>Records one message that a transport has moved to its dead letters.</summary>
+    /// <param name="transport">The transport as in its other instruments: <c>nats</c>, <c>rabbitmq</c>.</param>
+    /// <param name="role"><c>worker</c> or <c>response</c>.</param>
+    internal static void RecordDeadLettered(string transport, string role)
+    {
+        if (DeadLetteredCounter.Enabled)
+            Emit(DeadLetteredCounter, 1, new TagList { { "transport", transport }, { "role", role } });
+    }
+
+    /// <summary>
+    /// Counts <paramref name="state"/> in the gauges <c>asyncresponse.subscriber.connected</c> and
+    /// <c>asyncresponse.worker.waiting_flows</c>, until <see cref="Untrack"/>.
+    /// </summary>
+    internal static void Track(SubscriberState state)
+    {
+        lock (_subscribers)
+            _subscribers.Add(state);
+
+        if (Interlocked.Exchange(ref _subscriberGaugesRegistered, 1) != 0)
+            return;
+
+        Meter.CreateObservableGauge("asyncresponse.subscriber.connected", MeasureConnected, unit: "{subscriber}",
+            description: "1 while the subscriber's broker answers it, 0 while it does not (it goes on trying, or has given up), tagged by transport and role. A subscriber that asks for nothing is left out: before the application has started, while it stops, and after a failed attempt for as long as every place is taken by work. With several hosts in one process the lowest value counts.");
+        Meter.CreateObservableGauge("asyncresponse.worker.waiting_flows", MeasureWaitingFlows, unit: "{flow}",
+            description: "Durable flows that wait in this process for an answer, a timer or their turn, each with its message in hand, tagged by transport. Compare it with the subscriber's MaxWaitingJobs.");
+    }
+
+    /// <summary>Takes <paramref name="state"/> out of the gauges.</summary>
+    internal static void Untrack(SubscriberState state)
+    {
+        lock (_subscribers)
+            _subscribers.Remove(state);
+    }
+
+    private static List<Measurement<int>> MeasureConnected()
+    {
+        SubscriberState[] all;
+        lock (_subscribers)
+            all = [.. _subscribers];
+
+        var measured = new List<Measurement<int>>();
+        foreach (var same in all.Where(static s => s.Condition is not SubscriberCondition.Paused).GroupBy(static s => (s.Transport, s.Role)))
+        {
+            measured.Add(new Measurement<int>(
+                same.All(static s => s.Condition is SubscriberCondition.Receiving) ? 1 : 0,
+                new KeyValuePair<string, object?>("transport", same.Key.Transport),
+                new KeyValuePair<string, object?>("role", same.Key.Role)));
+        }
+
+        return measured;
+    }
+
+    private static List<Measurement<int>> MeasureWaitingFlows()
+    {
+        SubscriberState[] all;
+        lock (_subscribers)
+            all = [.. _subscribers];
+
+        var measured = new List<Measurement<int>>();
+        foreach (var same in all.Where(static s => s.CountWaitingFlows is not null).GroupBy(static s => s.Transport))
+            measured.Add(new Measurement<int>(same.Sum(static s => s.CountWaitingFlows!()), new KeyValuePair<string, object?>("transport", same.Key)));
+        return measured;
+    }
+
     /// <summary>
     /// Registers a transport with the <c>asyncresponse.worker.inmemory_overflow_depth</c> and
     /// <c>asyncresponse.worker.inmemory_delayed_jobs</c> gauges (created once, process-wide, on
@@ -241,7 +317,8 @@ public static class AsyncResponseDiagnostics
         string name,
         ActivityKind kind = ActivityKind.Internal,
         string? correlationId = null,
-        bool detachParent = false)
+        bool detachParent = false,
+        ActivityLink[]? links = null)
     {
         if (!ActivitySource.HasListeners())
             return null;
@@ -252,8 +329,8 @@ public static class AsyncResponseDiagnostics
         {
             // The hierarchical id format has no context to take over, so there the parent stays attached.
             activity = detachParent && ambient is { IdFormat: ActivityIdFormat.W3C }
-                ? StartDetached(name, kind, ambient)
-                : ActivitySource.StartActivity(name, kind);
+                ? StartDetached(name, kind, ambient, links)
+                : ActivitySource.StartActivity(name, kind, parentContext: default, tags: null, links);
         }
         catch
         {
@@ -296,11 +373,11 @@ public static class AsyncResponseDiagnostics
     /// <see cref="Activity"/> holds its parent object, and that one its own parent: a chain of jobs, each
     /// started under the span that enqueued it, keeps all their spans in memory for as long as it goes on.
     /// </summary>
-    private static Activity? StartDetached(string name, ActivityKind kind, Activity parent)
+    private static Activity? StartDetached(string name, ActivityKind kind, Activity parent, ActivityLink[]? links)
     {
         // Created before anything ambient is touched: when nobody samples it, the parent stays the
         // current span and its trace id goes on reaching the job's log lines.
-        var activity = ActivitySource.CreateActivity(name, kind, parent.Context);
+        var activity = ActivitySource.CreateActivity(name, kind, parent.Context, tags: null, links);
         if (activity is null)
             return null;
 
@@ -314,6 +391,43 @@ public static class AsyncResponseDiagnostics
         Activity.Current = null;
         return activity.Start();
     }
+
+    /// <summary>
+    /// Starts the span of a job's execution, with a link to the span that enqueued the job. A link and no parent: the job may
+    /// start a flow, which goes on for weeks after the request has ended.
+    /// </summary>
+    internal static Activity? StartJobActivity(WorkerJobEnvelope job, bool detachParent)
+        => StartActivity("asyncresponse.worker.execute", ActivityKind.Consumer, job.CorrelationId, detachParent, LinkToPublisher(job));
+
+    /// <summary>
+    /// <c>null</c> when nobody listens or <paramref name="job"/> names no span. The members come off the worker stream, so
+    /// what is no valid pair of ids is no link. Nor is there one within the same trace, where the in-memory transport runs
+    /// its jobs.
+    /// </summary>
+    private static ActivityLink[]? LinkToPublisher(WorkerJobEnvelope job)
+        => job.TraceParent is { } traceParent
+            && ActivitySource.HasListeners()
+            && ActivityContext.TryParse(traceParent, PortableTraceState(job.TraceState), isRemote: true, out var publisher)
+            && Activity.Current?.TraceId != publisher.TraceId
+                ? [new ActivityLink(publisher)]
+                : null;
+
+    /// <summary>Notes on <paramref name="job"/> which span enqueues it. Nothing without one, or with one in the hierarchical id format.</summary>
+    internal static void StampPublisher(WorkerJobEnvelope job)
+    {
+        if (Activity.Current is not { IdFormat: ActivityIdFormat.W3C } publisher)
+            return;
+
+        job.TraceParent = publisher.Id;
+        job.TraceState = PortableTraceState(publisher.TraceStateString);
+    }
+
+    /// <summary>
+    /// <paramref name="traceState"/> if everybody has to accept it: at most 512 characters of printable ASCII, which is what
+    /// the W3C recommendation asks for. It allows to drop the rest, and the link is complete without it.
+    /// </summary>
+    private static string? PortableTraceState(string? traceState)
+        => traceState is { Length: > 0 and <= 512 } && !traceState.AsSpan().ContainsAnyExceptInRange(' ', '~') ? traceState : null;
 
     /// <summary>
     /// Ends an operation's span when the scope that started it exits, through
@@ -364,8 +478,8 @@ public static class AsyncResponseDiagnostics
     /// validation (the response ingress tags the id as extracted, ahead of its routability check;
     /// the worker ingress tags the envelope's id, which only the executor checks later), so it is
     /// bounded and escaped like the worker names below: never megabytes of raw text or its line
-    /// breaks copied into a trace backend. A portable id without backslashes or bidi controls is
-    /// tagged unchanged, without allocating.
+    /// breaks copied into a trace backend. A portable id without backslashes is tagged unchanged,
+    /// without allocating.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void SetCorrelationId(Activity? activity, string? correlationId)

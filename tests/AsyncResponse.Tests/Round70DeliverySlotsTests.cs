@@ -167,8 +167,160 @@ public sealed class Round70DeliverySlotsTests
         Assert.Equal("new", order.ElementAt(1));
     }
 
+    /// <summary>
+    /// Past the limit a wait keeps its place only while another place is at work. What it waits for may be a job that is
+    /// still in the queue, so waits must never keep every place.
+    /// </summary>
     [Fact]
-    public async Task AsManyAsMayWait_WaitWithoutAPlace_TheNextOneKeepsItsPlaceUntilOneOfThemGoesOn()
+    public async Task PastTheLimit_AWaitKeepsItsPlace_OnlyWhileAnotherPlaceIsAtWork()
+    {
+        var told = new ConcurrentQueue<int>();
+        var slots = new DeliverySlots(places: 2, waitingLimit: 1, told.Enqueue);
+        var working = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answers = Enumerable.Range(0, 5).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        var waits = Enumerable.Range(0, 5).Select(_ => new TaskCompletionSource<DeliverySlot>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+
+        async Task WaitForAsync(int index)
+        {
+            await DeliverySlot.TakeTurnAsync();
+            var slot = DeliverySlot.Current!;
+            slot.Leave();
+            waits[index].SetResult(slot);
+            await answers[index].Task;
+            await slot.ReturnAsync(CancellationToken.None);
+        }
+
+        await slots.RunAsync(async () =>
+        {
+            await DeliverySlot.TakeTurnAsync();
+            await working.Task;
+        }).WaitAsync(HangGuard);
+        await slots.RunAsync(() => WaitForAsync(0)).WaitAsync(HangGuard);
+        Assert.Equal(DeliverySlotState.Away, (await waits[0].Task.WaitAsync(HangGuard)).State);
+        Assert.Empty(told);
+
+        // The second wait is one too many. A job is at work beside it, so it stays where it is.
+        var second = slots.RunAsync(() => WaitForAsync(1));
+        var kept = await waits[1].Task.WaitAsync(HangGuard);
+        Assert.Equal(DeliverySlotState.Idle, kept.State);
+        Assert.False(second.IsCompleted);
+        Assert.Equal(2, slots.Waiting);
+        Assert.Equal([2], told);
+
+        // That job ends. One place is free, and the next wait fills it: now waits have every place, and the oldest lets go.
+        working.SetResult();
+        await second.WaitAsync(HangGuard);
+        await slots.RunAsync(() => WaitForAsync(2)).WaitAsync(HangGuard);
+        Assert.Equal(DeliverySlotState.Idle, (await waits[2].Task.WaitAsync(HangGuard)).State);
+        Assert.Equal(DeliverySlotState.Away, kept.State);
+        Assert.Equal(1, slots.Room);
+
+        // And so on: there is always one for the next delivery.
+        await slots.RunAsync(() => WaitForAsync(3)).WaitAsync(HangGuard);
+        await slots.RunAsync(() => WaitForAsync(4)).WaitAsync(HangGuard);
+        await waits[4].Task.WaitAsync(HangGuard);
+        Assert.Equal(1, slots.Room);
+        Assert.Equal(5, slots.Waiting);
+        Assert.Equal([2, 4], told); // each time their number has doubled
+
+        foreach (var answer in answers)
+            answer.SetResult();
+        await slots.WhenAllEndedAsync().WaitAsync(HangGuard);
+        Assert.Equal(2, slots.Room);
+        Assert.Equal(0, slots.Waiting);
+    }
+
+    /// <summary>The report is due again once the waits have gone down to half of the limit.</summary>
+    [Fact]
+    public async Task ManyWaits_AreReportedAnew_AfterMostOfThemHaveEnded()
+    {
+        var told = new ConcurrentQueue<int>();
+        var slots = new DeliverySlots(places: 1, waitingLimit: 2, told.Enqueue);
+        for (var round = 0; round < 2; round++)
+        {
+            var answers = Enumerable.Range(0, 3).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+            foreach (var answer in answers)
+            {
+                await slots.RunAsync(async () =>
+                {
+                    await DeliverySlot.TakeTurnAsync();
+                    var slot = DeliverySlot.Current!;
+                    slot.Leave();
+                    await answer.Task;
+                    await slot.ReturnAsync(CancellationToken.None);
+                }).WaitAsync(HangGuard);
+            }
+
+            foreach (var answer in answers)
+                answer.SetResult();
+            await slots.WhenAllEndedAsync().WaitAsync(HangGuard);
+        }
+
+        Assert.Equal([3, 3], told);
+    }
+
+    /// <summary>
+    /// With a limit of zero every wait keeps its place, as the application wants it: the next delivery comes only when it has
+    /// ended.
+    /// </summary>
+    [Fact]
+    public async Task WithALimitOfZero_AWaitKeepsTheOnlyPlace()
+    {
+        var slots = new DeliverySlots(places: 1, waitingLimit: 0);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waits = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = slots.RunAsync(async () =>
+        {
+            await DeliverySlot.TakeTurnAsync();
+            var slot = DeliverySlot.Current!;
+            slot.Leave();
+            waits.SetResult();
+            await answer.Task;
+            await slot.ReturnAsync(CancellationToken.None);
+        });
+
+        await waits.Task.WaitAsync(HangGuard);
+        Assert.Equal(0, slots.Room);
+        Assert.False(first.IsCompleted);
+        answer.SetResult();
+        await first.WaitAsync(HangGuard);
+        await slots.WhenAllEndedAsync().WaitAsync(HangGuard);
+    }
+
+    /// <summary>
+    /// A recovery callback that waits for the next response to its own id: that response is the next delivery of the key, and
+    /// must not wait for the callback to end.
+    /// </summary>
+    [Fact]
+    public async Task ADeliveryThatWaitsForTheNextOneOfItsKey_LetsItRun()
+    {
+        var slots = new DeliverySlots(places: 1, waitingLimit: 8);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var order = new ConcurrentQueue<string>();
+        await slots.RunAsync(async () =>
+        {
+            await DeliverySlot.TakeTurnAsync();
+            var slot = DeliverySlot.Current!;
+            slot.LetNextOfKeyRun();
+            slot.Leave();
+            await answer.Task;
+            await slot.ReturnAsync(CancellationToken.None);
+            order.Enqueue("callback");
+        }, "order-1").WaitAsync(HangGuard);
+
+        await slots.RunAsync(async () =>
+        {
+            await DeliverySlot.TakeTurnAsync();
+            order.Enqueue("its answer");
+            answer.SetResult();
+        }, "order-1").WaitAsync(HangGuard);
+
+        await slots.WhenAllEndedAsync().WaitAsync(HangGuard);
+        Assert.Equal(["its answer", "callback"], order);
+    }
+
+    [Fact]
+    public async Task AsManyAsMayWait_WaitWithoutAPlace_AndTheNextOneIsReported()
     {
         var told = new ConcurrentQueue<int>();
         var slots = new DeliverySlots(places: 1, waitingLimit: 2, told.Enqueue);
@@ -187,20 +339,15 @@ public sealed class Round70DeliverySlotsTests
         await slots.RunAsync(() => WaitForAsync(1)).WaitAsync(HangGuard);
         Assert.Empty(told);
 
-        var third = slots.RunAsync(() => WaitForAsync(2));
-        Assert.False(third.IsCompleted);
-        Assert.Equal(0, slots.Room);
-        Assert.Equal([2], told);
+        await slots.RunAsync(() => WaitForAsync(2)).WaitAsync(HangGuard);
+        Assert.Equal(1, slots.Room);
+        Assert.Equal([3], told);
 
-        // One of them goes on: it needs the place, and the third may give it away now.
-        answers[0].SetResult();
-        await third.WaitAsync(HangGuard);
-
-        answers[1].SetResult();
-        answers[2].SetResult();
+        foreach (var answer in answers)
+            answer.SetResult();
         await slots.WhenAllEndedAsync().WaitAsync(HangGuard);
         Assert.Equal(1, slots.Room);
-        Assert.Equal([2], told);
+        Assert.Equal([3], told);
     }
 
     [Fact]

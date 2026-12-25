@@ -2168,35 +2168,39 @@ public class KafkaDispatcherTests
     // ---------- Fixpoint round 2 (G9) ----------
 
     [Fact]
-    public async Task DeadLetter_ARecordThatLeavesNoRoomForTheBurialHeaders_FailsNamingTheSize_WithoutAProduce()
+    public async Task DeadLetter_AWorkerJobThatLeavesNoRoomForTheBurialHeaders_FailsNamingTheSize_WithoutAProduce()
     {
         // Regression (r2 S7#4): only the two exception headers were cut to fit message.max.bytes;
-        // the fixed burial headers were not. A record within ~270 bytes of the limit (a foreign
-        // one, or one published with a larger limit) produced a copy librdkafka rejects locally on
+        // the fixed burial headers were not. A job within ~270 bytes of the limit (published by a
+        // process with a larger one) produced a copy librdkafka rejects locally on
         // every attempt, so its partition never got past it — and the error told the operator to
-        // "fix the dead-letter topic", which cannot help. It now fails before the produce with the
+        // "fix the dead-letter topic", which cannot help. It fails before the produce with the
         // size cause and the ConfigureProducer remedy (the stall itself is the standing
-        // position-commit design). Observed through the malformed-message discard, the burial that
-        // still reports its failure by throwing.
+        // position-commit design). Any other message is buried without its payload instead
+        // (Round71KafkaTests).
         var options = KafkaTestData.NewOptions();
         options.ConfigureProducer = config => config.MessageMaxBytes = 10_000;
         var producer = new FakeKafkaProducerClient();
+        var logger = new CollectingLogger();
+        using var stop = new CancellationTokenSource();
         await using var dispatcher = CreateDispatcher(
-            (_, _) => Task.CompletedTask,
+            (_, _) => Task.FromException(new InvalidOperationException("boom")),
             FastRetries(new KafkaSubscriberOptions { MaxDeliveryAttempts = 1 }),
             options: options,
-            producer: producer);
+            producer: producer,
+            logger: logger);
 
-        var ex = await Assert.ThrowsAsync<KafkaDeadLetterPublishFailedException>(() => dispatcher.DiscardUnprocessableAsync(
-            KafkaTestData.Message(Topic, offset: 1, payload: new string('p', 9_900)),
-            new InvalidDataException("boom"),
-            CancellationToken.None));
+        var handling = dispatcher.HandleAsync(KafkaTestData.Delivery(Topic, offset: 1, payload: new string('p', 9_900)), stop.Token);
+        await logger.WaitForAsync("Failed to dead-letter Kafka message");
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => handling);
 
-        var tooLarge = Assert.IsType<KafkaDeadLetterTooLargeException>(ex.InnerException);
+        var (message, failure) = logger.Entries.First(entry => entry.Message.StartsWith("Failed to dead-letter Kafka message", StringComparison.Ordinal));
+        var tooLarge = Assert.IsType<KafkaDeadLetterTooLargeException>(failure);
         Assert.Equal(10_000, tooLarge.MessageMaxBytes);
         Assert.True(tooLarge.RequiredBytes > 10_000);
-        Assert.Contains("ConfigureProducer", ex.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("fix the dead-letter topic", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("ConfigureProducer", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("fix the dead-letter topic", message, StringComparison.Ordinal);
         Assert.Empty(producer.Publishes);
     }
 

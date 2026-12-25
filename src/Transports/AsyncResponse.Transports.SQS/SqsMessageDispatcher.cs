@@ -50,6 +50,60 @@ internal abstract class SqsMessageDispatcher : IAsyncDisposable
     protected ILogger Logger { get; }
     protected TimeSpan? RedeliveryDelay => _subscriberOptions.RedeliveryDelay;
 
+    private int _maxReceiveCount;
+
+    /// <summary>How many receives the queue's redrive policy allows; zero while that is not known.</summary>
+    public int MaxReceiveCount
+    {
+        get => Volatile.Read(ref _maxReceiveCount);
+        set => Volatile.Write(ref _maxReceiveCount, value);
+    }
+
+    /// <summary>
+    /// Counts a message as a dead letter that has just failed on the last receive its queue allows. SQS moves it by itself,
+    /// when somebody next asks for messages after its visibility has ended, and tells nobody.
+    /// </summary>
+    protected void CountIfDeadLetter(SqsTransportDelivery delivery)
+    {
+        if (WasLastReceive(delivery))
+            AsyncResponseDiagnostics.RecordDeadLettered("aws_sqs", _role is SqsSubscriberRole.Worker ? "worker" : "response");
+    }
+
+    /// <summary>Whether the queue lets <paramref name="delivery"/>'s message be received no more. Not known until the queue has been asked.</summary>
+    private bool WasLastReceive(SqsTransportDelivery delivery)
+        => MaxReceiveCount is > 0 and var most && delivery.ReceiveCount >= most;
+
+    /// <summary>
+    /// Says that an attempt has failed, at the level that an alert goes by: a Warning when the message comes again and its
+    /// last attempt will be an Error, and else an Error. While the queue's bound is not known any attempt can be the last.
+    /// </summary>
+    private void LogFailedAttempt(SqsTransportDelivery delivery, Exception failure)
+        => SafeLog.Try(
+            (Logger, failure, delivery.MessageId, delivery.ReceiveCount, MaxReceiveCount),
+            static state =>
+            {
+                if (state.MaxReceiveCount <= 0)
+                    state.Logger.LogError(
+                        state.failure,
+                        "SQS message handling failed for message {MessageId} on receive {ReceiveCount}. SQS delivers it again for as often as its queue allows.",
+                        state.MessageId,
+                        state.ReceiveCount);
+                else if (state.ReceiveCount >= state.MaxReceiveCount)
+                    state.Logger.LogError(
+                        state.failure,
+                        "SQS message handling failed for message {MessageId} on receive {ReceiveCount}, the last of the {MaxReceiveCount} that its queue allows. SQS moves it to the dead-letter queue.",
+                        state.MessageId,
+                        state.ReceiveCount,
+                        state.MaxReceiveCount);
+                else
+                    state.Logger.LogWarning(
+                        state.failure,
+                        "SQS message handling failed for message {MessageId} on receive {ReceiveCount} of {MaxReceiveCount}. SQS delivers it again.",
+                        state.MessageId,
+                        state.ReceiveCount,
+                        state.MaxReceiveCount);
+            });
+
     /// <summary>The Generic Host's default stop budget, the hand-back bound when HostShutdownTimeout is validated externally.</summary>
     private static readonly TimeSpan DefaultHostShutdownTimeout = TimeSpan.FromSeconds(30);
 
@@ -170,9 +224,7 @@ internal abstract class SqsMessageDispatcher : IAsyncDisposable
             AsyncResponseDiagnostics.SetError(activity, ex);
             if (logFailures)
             {
-                SafeLog.Try(
-                    (Logger, ex, delivery.MessageId),
-                    static state => state.Logger.LogError(state.ex, "SQS message handling failed for message {MessageId}.", state.MessageId));
+                LogFailedAttempt(delivery, ex);
             }
 
             throw;
@@ -356,12 +408,13 @@ internal sealed class AwaitingSqsMessageDispatcher(
             // SQS has no explicit NACK or dead-letter call: leaving the message undeleted lets it
             // reappear when its visibility timeout expires, ApproximateReceiveCount increments, and
             // the queue's redrive policy dead-letters it after maxReceiveCount receives.
+            CountIfDeadLetter(delivery);
             if (RedeliveryDelay is { } redeliveryDelay)
                 await TryChangeVisibilityAsync(delivery, redeliveryDelay).ConfigureAwait(false);
             return SqsDispatchOutcome.Processed;
         }
 
-        // The delete sits outside the handler's try/catch: a transient DeleteMessage failure after
+        // The delete sits outside the handler's try/catch: a DeleteMessage that failed for good after
         // a successful handler must not be misread as a handler failure — shortening visibility
         // here would hasten a duplicate of work whose side effects already completed and burn
         // receives toward the redrive policy. Swallow and log instead; the message reappears when

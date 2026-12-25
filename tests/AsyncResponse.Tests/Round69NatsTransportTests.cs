@@ -193,7 +193,7 @@ public sealed class Round69NatsTransportTests
         Assert.DoesNotContain("s3cret", delivery.DecodeError.ToString(), StringComparison.Ordinal);
         Assert.Equal("NATS/1.0\r\nX-Token : s3cret\r\n\r\n", delivery.Payload);
         Assert.NotNull(delivery.ReadStoredBodyAsync);
-        Assert.Equal(body, await delivery.ReadStoredBodyAsync(CancellationToken.None));
+        Assert.Equal(body, Encoding.UTF8.GetString(await delivery.ReadStoredBodyAsync(CancellationToken.None)));
     }
 
     [Fact]
@@ -460,7 +460,8 @@ public sealed class Round69NatsTransportTests
         };
         var logger = new CollectingLogger();
 
-        var waited = await FailInBackgroundAsync(jetStream, logger);
+        // With CreateStreams a missing stream is created, and the copy goes there.
+        var waited = await FailInBackgroundAsync(jetStream, logger, options: new NatsAsyncResponseTransportOptions { CreateStreams = refusal != "missing" });
 
         Assert.Single(jetStream.Attempts);
         Assert.Equal(TimeSpan.Zero, waited); // the report came at once, too
@@ -624,18 +625,28 @@ public sealed class Round69NatsTransportTests
 
         await StopAsync(busy, routed: () => Volatile.Read(ref busy.Reported) == 3);
 
-        Assert.Equal(["queued-1", "queued-2", "queued-3"], jetStream.Stored.Select(copy => copy.Payload).ToArray());
+        Assert.Equal(["queued-1", "queued-2", "queued-3"], jetStream.Stored.Select(copy => copy.Payload).Order().ToArray());
         busy.Release.TrySetResult();
     }
 
     [Fact]
     public async Task CopiesThatAreWritten_MayTakeTheWholeReserve()
     {
-        // Only refusals are cut short for the reports: a copy that gets written is worth more than a report.
-        var jetStream = new ScriptedJetStream { OnPublish = (_, token) => Task.Delay(TimeSpan.FromMilliseconds(400), _clock, token) };
+        // Only refusals are cut short for the reports: a copy that gets written is worth more than a report. The first
+        // copy goes ahead, and the others follow side by side.
+        var underWay = 0;
+        var jetStream = new ScriptedJetStream
+        {
+            OnPublish = (_, token) =>
+            {
+                var writing = Task.Delay(TimeSpan.FromSeconds(2), _clock, token);
+                Interlocked.Increment(ref underWay);
+                return writing;
+            }
+        };
         var busy = await BusyDispatcherAsync(jetStream, running: 1, queued: 10);
 
-        await StopAsync(busy, routed: () => Volatile.Read(ref busy.Reported) == 10, refusalsLapse: () => !jetStream.Stored.IsEmpty);
+        await StopAsync(busy, routed: () => Volatile.Read(ref busy.Reported) == 10, refusalsLapse: () => Volatile.Read(ref underWay) == 10);
 
         Assert.Equal(10, jetStream.Stored.Count); // 4 s of 5
         Assert.Equal(10, Volatile.Read(ref busy.Reported));
@@ -713,16 +724,21 @@ public sealed class Round69NatsTransportTests
     }
 
     [Fact]
-    public async Task AJobLargerThanTheLimitItself_IsStillNaked()
+    public async Task AJobLargerThanTheLimitItself_IsDeadLettered_WithoutItsBody()
     {
+        // The server's limit has been lowered since the job was published. The refusal stays the same however often the
+        // job comes back.
         var jetStream = new ScriptedJetStream { MaxPayload = 500 };
         var rec = new RecordingDelivery();
         await using var dispatcher = CreateDispatcher(jetStream, (_, _) => throw new InvalidOperationException("boom"), new NatsSubscriberOptions { MaxDeliveryAttempts = 1 });
 
         await dispatcher.HandleAsync(rec.Create(new string('x', 1000), numDelivered: 1), CancellationToken.None);
 
-        Assert.Empty(jetStream.Stored);
-        Assert.Equal((0, 1), (rec.Terms, rec.Naks.Count));
+        var copy = Assert.Single(jetStream.Stored);
+        Assert.Empty(copy.Payload);
+        Assert.Contains("1000 bytes", copy.Headers[Reason], StringComparison.Ordinal);
+        Assert.Contains("boom", copy.Headers[Reason], StringComparison.Ordinal);
+        Assert.Equal((1, 0), (rec.Terms, rec.Naks.Count));
     }
 
     // ---------------------------------------------------------------- the end of the drain
@@ -807,7 +823,8 @@ public sealed class Round69NatsTransportTests
     /// Runs one early-ACKed job whose handler fails until its burial is over, one way or the other, and
     /// returns how long that took.
     /// </summary>
-    private async Task<TimeSpan> FailInBackgroundAsync(ScriptedJetStream jetStream, ILogger logger, NatsJobDelivery? delivery = null, Exception? failure = null)
+    private async Task<TimeSpan> FailInBackgroundAsync(
+        ScriptedJetStream jetStream, ILogger logger, NatsJobDelivery? delivery = null, Exception? failure = null, NatsAsyncResponseTransportOptions? options = null)
     {
         var over = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var subscriber = new NatsSubscriberOptions
@@ -818,7 +835,7 @@ public sealed class Round69NatsTransportTests
                 return ValueTask.CompletedTask;
             }
         }.UseAckAfterEnqueue(backgroundWorkerCount: 1, backgroundQueueCapacity: 4);
-        await using var dispatcher = CreateDispatcher(jetStream, (_, _) => throw failure ?? new InvalidOperationException("boom"), subscriber, logger);
+        await using var dispatcher = CreateDispatcher(jetStream, (_, _) => throw failure ?? new InvalidOperationException("boom"), subscriber, logger, options);
 
         await dispatcher.HandleAsync(delivery ?? new RecordingDelivery().Create("payload", numDelivered: 1), CancellationToken.None);
         return await LetTimePassAsync(over.Task);
@@ -903,16 +920,15 @@ public sealed class Round69NatsTransportTests
 
     /// <summary>
     /// Stops <paramref name="busy"/>. Its reserve runs out once <paramref name="routed"/> says that nothing
-    /// is left to do in it, and the half of it that refused copies may take, never before then, unless
-    /// <paramref name="refusalsLapse"/> says so.
+    /// is left to do in it. So does the half of it that may go by without a copy being written, unless
+    /// <paramref name="refusalsLapse"/> says that none is.
     /// </summary>
     private Task<TimeSpan> StopAsync(BusyDispatcher busy, Func<bool> routed, Func<bool>? refusalsLapse = null)
     {
         var refusalsEnd = _clock.GetUtcNow() + TimeSpan.FromSeconds(17.5);
-        var reserveEnds = _clock.GetUtcNow() + TimeSpan.FromSeconds(20);
         return LetTimePassAsync(
             busy.Dispatcher.DisposeAsync().AsTask(),
-            due => !busy.DrainLapsed || routed() || (due == refusalsEnd ? refusalsLapse?.Invoke() == true : due != reserveEnds));
+            due => !busy.DrainLapsed || routed() || due < refusalsEnd || refusalsLapse?.Invoke() == true);
     }
 
     /// <summary>The first delivery of a message whose headers the client could not parse.</summary>
@@ -920,7 +936,7 @@ public sealed class Round69NatsTransportTests
         => recording.Create("the header lines", numDelivered: 1) with
         {
             DecodeError = new InvalidDataException("The NATS client could not decode this message."),
-            ReadStoredBodyAsync = readStoredBody
+            ReadStoredBodyAsync = async token => Encoding.UTF8.GetBytes(await readStoredBody(token))
         };
 
     private static NatsMsg<string> Undecodable(string body, string headers = "NATS/1.0\r\nX-Token : s3cret\r\n\r\n", INatsDeserialize<string>? deserializer = null)

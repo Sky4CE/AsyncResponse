@@ -201,10 +201,10 @@ public sealed class MatrixHarness : IAsyncDisposable
         // loop inside a catch-log-retry-with-backoff, so a subscriber that cannot start at all fails
         // silently and every fact then dies on its own timeout with nothing to explain it — which is
         // exactly how a CI-only failure became undiagnosable from the logs. Diagnostics surfaces what
-        // was logged when an assertion times out.
+        // was logged when an assertion times out. The other levels are on for the look at message bodies.
         services.AddSingleton(Diagnostics);
         services.AddSingleton<ILoggerProvider>(new MatrixLoggerProvider(Diagnostics));
-        services.AddLogging(logging => logging.SetMinimumLevel(LogLevel.Warning));
+        services.AddLogging(logging => logging.SetMinimumLevel(LogLevel.Trace));
         if (Lifetime is not null)
             services.AddSingleton<IHostApplicationLifetime>(Lifetime);
 
@@ -223,6 +223,7 @@ public sealed class MatrixHarness : IAsyncDisposable
             options.Watchdog.StartupDelay = TimeSpan.FromHours(1);
             options.Watchdog.Interval = TimeSpan.FromHours(1);
         });
+        builder.WithContextPropagator<ConfidentialPropagator>();
 
         AddChannel(builder, backends);
         AddTransport(builder, backends);
@@ -249,6 +250,14 @@ public sealed class MatrixHarness : IAsyncDisposable
             // held back, which is what "no consumer is running" means.
             if (!StartSubscribers && hosted.GetType().Name.Contains("Subscriber", StringComparison.Ordinal))
                 continue;
+
+            if (!Tuning.WaitsForLastReceive)
+            {
+                if (hosted is SqsSubscriberService sqs)
+                    sqs.LastReceiveLimit = TimeSpan.Zero;
+                else if (hosted is AzureServiceBusSubscriberService serviceBus)
+                    serviceBus.LastReceiveLimit = TimeSpan.Zero;
+            }
 
             await hosted.StartAsync(cancellationToken);
             _started.Add(hosted);
@@ -534,7 +543,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                     if (Tuning.MaxDeliveryAttempts is { } attempts)
                         options.WorkerSubscriber.MaxDeliveryAttempts = attempts;
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.RedeliveryDelay is { } redisRedelivery)
                     {
                         // Redis redelivery is XAUTOCLAIM of pending entries idle for at least
@@ -566,7 +575,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                     if (Tuning.MaxDeliveryAttempts is { } attempts)
                         options.WorkerSubscriber.MaxDeliveryAttempts = attempts;
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.RedeliveryDelay is { } natsRedelivery)
                         options.WorkerSubscriber.RedeliveryDelay = natsRedelivery;
                     if (Tuning.UnsettledRedeliveryHorizon is { } natsHorizon)
@@ -586,7 +595,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                     if (Tuning.MaxDeliveryAttempts is { } attempts)
                         options.WorkerSubscriber.MaxDeliveryAttempts = attempts;
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.RedeliveryDelay is { } postgresqlRedelivery)
                         options.WorkerSubscriber.RedeliveryDelay = postgresqlRedelivery;
                     if (Tuning.UnsettledRedeliveryHorizon is { } pgHorizon)
@@ -606,7 +615,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                     if (Tuning.MaxDeliveryAttempts is { } attempts)
                         options.WorkerSubscriber.MaxDeliveryAttempts = attempts;
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.RedeliveryDelay is { } sqlserverRedelivery)
                         options.WorkerSubscriber.RedeliveryDelay = sqlserverRedelivery;
                     if (Tuning.UnsettledRedeliveryHorizon is { } sqlHorizon)
@@ -626,7 +635,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                     if (Tuning.MaxDeliveryAttempts is { } attempts)
                         options.WorkerSubscriber.MaxDeliveryAttempts = attempts;
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.RedeliveryDelay is { } mongodbRedelivery)
                         options.WorkerSubscriber.RedeliveryDelay = mongodbRedelivery;
                     if (Tuning.UnsettledRedeliveryHorizon is { } mongoHorizon)
@@ -650,7 +659,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                     if (Tuning.MaxDeliveryAttempts is { } attempts)
                         options.WorkerSubscriber.MaxDeliveryAttempts = attempts;
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.RedeliveryDelay is { } kafkaRedelivery)
                     {
                         // Retried in the process, so this is the pause between two attempts. Capped like the in-memory one.
@@ -686,7 +695,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                         options.DeadLetterRoutingKey = $"{Names.RabbitBase}.dead";
                     }
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.RedeliveryDelay is { } rabbitRedelivery)
                         options.WorkerSubscriber.RedeliveryDelay = rabbitRedelivery;
                     if (Tuning.HostShutdownTimeout is { } rabbitShutdown)
@@ -708,8 +717,10 @@ public sealed class MatrixHarness : IAsyncDisposable
                     // timeout and its redrive policy, so the attempt count lands on MaxReceiveCount.
                     if (Tuning.MaxDeliveryAttempts is { } attempts)
                         options.MaxReceiveCount = attempts;
+                    if (Tuning.RedeliveryDelay is { } sqsRedelivery)
+                        options.WorkerSubscriber.RedeliveryDelay = sqsRedelivery;
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.UnsettledRedeliveryHorizon is { } sqsHorizon)
                     {
                         // Renewed while the handler runs, so only an abandoned message reappears.
@@ -761,7 +772,7 @@ public sealed class MatrixHarness : IAsyncDisposable
                     if (Tuning.MaxDeliveryAttempts is { } attempts)
                         options.WorkerSubscriber.MaxDeliveryAttempts = attempts;
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.RedeliveryDelay is { } busRedelivery)
                         options.WorkerSubscriber.RedeliveryDelay = busRedelivery;
                     if (Tuning.HostShutdownTimeout is { } busShutdown)
@@ -779,8 +790,10 @@ public sealed class MatrixHarness : IAsyncDisposable
                     options.ResponseSubscriptionId = $"{Names.PubSubBase}-response-sub";
                     // Pub/Sub redelivery is the subscription's ack deadline plus its dead-letter
                     // policy — there is no library-side attempt bound to tune here.
+                    if (Tuning.RedeliveryDelay is { } pubSubRedelivery)
+                        options.WorkerSubscriber.RedeliveryDelay = pubSubRedelivery;
                     if (Tuning.EarlyAck)
-                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256);
+                        options.WorkerSubscriber.UseAckAfterEnqueue(backgroundWorkerCount: 4, backgroundQueueCapacity: 256, Tuning.DrainTimeout);
                     if (Tuning.HostShutdownTimeout is { } pubSubShutdown)
                         options.HostShutdownTimeout = pubSubShutdown;
                 });
@@ -1021,21 +1034,25 @@ public sealed class MatrixHarness : IAsyncDisposable
     private static async Task DrainAzureServiceBusQueuePairAsync(string connectionString, AzureServiceBusQueueLease lease)
     {
         await using var client = new Azure.Messaging.ServiceBus.ServiceBusClient(connectionString);
-        foreach (var queue in new[] { lease.WorkerQueue, lease.ResponseQueue })
+
+        // Side by side: each of the four takes a silence of 400 ms, and that for every cell.
+        await Task.WhenAll(
+            from queue in new[] { lease.WorkerQueue, lease.ResponseQueue }
+            from subQueue in new[] { Azure.Messaging.ServiceBus.SubQueue.None, Azure.Messaging.ServiceBus.SubQueue.DeadLetter }
+            select DrainAsync(queue, subQueue));
+
+        async Task DrainAsync(string queue, Azure.Messaging.ServiceBus.SubQueue subQueue)
         {
-            foreach (var subQueue in new[] { Azure.Messaging.ServiceBus.SubQueue.None, Azure.Messaging.ServiceBus.SubQueue.DeadLetter })
+            await using var receiver = client.CreateReceiver(queue, new Azure.Messaging.ServiceBus.ServiceBusReceiverOptions
             {
-                await using var receiver = client.CreateReceiver(queue, new Azure.Messaging.ServiceBus.ServiceBusReceiverOptions
-                {
-                    SubQueue = subQueue,
-                    ReceiveMode = Azure.Messaging.ServiceBus.ServiceBusReceiveMode.ReceiveAndDelete
-                });
-                while (true)
-                {
-                    var drained = await receiver.ReceiveMessagesAsync(50, TimeSpan.FromMilliseconds(400));
-                    if (drained.Count == 0)
-                        break;
-                }
+                SubQueue = subQueue,
+                ReceiveMode = Azure.Messaging.ServiceBus.ServiceBusReceiveMode.ReceiveAndDelete
+            });
+            while (true)
+            {
+                var drained = await receiver.ReceiveMessagesAsync(50, TimeSpan.FromMilliseconds(400));
+                if (drained.Count == 0)
+                    break;
             }
         }
     }
@@ -1096,6 +1113,9 @@ public sealed class MatrixHarness : IAsyncDisposable
         // of them at all.
         if (Diagnostics.Report() is { Length: > 0 } logged)
             TestContext.Current.TestOutputHelper?.WriteLine($"{Cell} logged:{Environment.NewLine}{logged}");
+
+        if (Diagnostics.Bodies.Verdict() is { } leak)
+            failures.Add(leak);
 
         foreach (var failure in failures)
             CleanupFailures.Add($"{Cell}: {failure}");
@@ -1322,8 +1342,11 @@ public sealed record MatrixTransportTuning
     /// </summary>
     public bool? DeadLetterEnabled { get; init; }
 
-    /// <summary>Runs the worker subscriber in <c>AckAfterEnqueue</c> mode.</summary>
+    /// <summary>Runs the worker subscriber in <c>AckAfterEnqueue</c> mode, with four background workers.</summary>
     public bool EarlyAck { get; init; }
+
+    /// <summary>How long a stop waits for the jobs that <see cref="EarlyAck"/> has settled already (<c>BackgroundDrainTimeout</c>).</summary>
+    public TimeSpan? DrainTimeout { get; init; }
 
     /// <summary>
     /// How long a failed message waits before its next delivery. The redelivery facts set this low so
@@ -1331,13 +1354,15 @@ public sealed record MatrixTransportTuning
     /// rather than each transport's default latency, which varies by two orders of magnitude (Redis
     /// reclaims pending stream entries after a 30-second idle window; the database queues reschedule
     /// in seconds).
-    /// <para>
-    /// Where the wait is the broker's rather than the library's — SQS visibility timeout, Service Bus
-    /// lock duration, Pub/Sub ack deadline, RabbitMQ requeue — there is nothing to set and the fact
-    /// simply gets a budget long enough for the real thing.
-    /// </para>
     /// </summary>
     public TimeSpan? RedeliveryDelay { get; init; }
+
+    /// <summary>
+    /// Whether a stop gives the receive that is under way the time to end, as it does for a user (SQS and Service Bus: about a
+    /// second for each subscriber). The cells of the cross product go without it. Their queues are empty by then, and it
+    /// would be ten minutes over all of them.
+    /// </summary>
+    public bool WaitsForLastReceive { get; init; } = true;
 
     /// <summary>Shortens the transport's shutdown budget so a drain assertion does not wait it out.</summary>
     public TimeSpan? HostShutdownTimeout { get; init; }
@@ -1372,6 +1397,9 @@ public sealed record MatrixTransportTuning
 public sealed class MatrixDiagnostics
 {
     private readonly System.Collections.Concurrent.ConcurrentQueue<string> _entries = new();
+
+    /// <summary>Has seen every line the host logged, at every level.</summary>
+    internal BodyWatch Bodies { get; } = new();
 
     /// <summary>Everything logged at warning or above, oldest first.</summary>
     public IReadOnlyList<string> Entries => [.. _entries];
@@ -1443,7 +1471,7 @@ internal sealed class ReportCleanupFailuresAttribute : BeforeAfterTestAttribute
     }
 }
 
-/// <summary>Routes warning-and-above log entries into <see cref="MatrixDiagnostics"/>.</summary>
+/// <summary>Routes warning-and-above log entries into <see cref="MatrixDiagnostics"/>, and shows it every other one.</summary>
 internal sealed class MatrixLoggerProvider(MatrixDiagnostics diagnostics) : ILoggerProvider
 {
     /// <inheritdoc />
@@ -1456,9 +1484,13 @@ internal sealed class MatrixLoggerProvider(MatrixDiagnostics diagnostics) : ILog
 
     private sealed class MatrixLogger(string category, MatrixDiagnostics diagnostics) : ILogger
     {
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+        {
+            diagnostics.Bodies.LookAtScope(category, state);
+            return null;
+        }
 
-        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+        public bool IsEnabled(LogLevel logLevel) => true;
 
         public void Log<TState>(
             LogLevel logLevel,
@@ -1467,10 +1499,11 @@ internal sealed class MatrixLoggerProvider(MatrixDiagnostics diagnostics) : ILog
             Exception? exception,
             Func<TState, Exception?, string> formatter)
         {
-            if (!IsEnabled(logLevel))
+            var message = formatter(state, exception);
+            diagnostics.Bodies.Look(category, logLevel, message, state, exception);
+            if (logLevel < LogLevel.Warning)
                 return;
 
-            var message = formatter(state, exception);
             diagnostics.Add(exception is null
                 ? $"{logLevel} {category}: {message}"
                 : $"{logLevel} {category}: {message} -> {exception.GetType().Name}: {exception.Message}");

@@ -412,7 +412,7 @@ public sealed class Round70DbTransportTurnTests
         await rig.EventuallyAsync(() => rig.Started.Length == 1, "the first delivery is worked on");
         var second = rig.DispatchAsync("second", key: "wait");
 
-        await rig.WalkAsync(() => rig.Elapsed >= TimeSpan.FromSeconds(120), upTo: TimeSpan.FromSeconds(125));
+        await rig.WalkAsync(() => rig.Elapsed >= TimeSpan.FromSeconds(120), upTo: TimeSpan.FromSeconds(140)); // a beat is up to 10 s
         Assert.True(rig.Elapsed >= TimeSpan.FromSeconds(120), $"Nothing due any more after {rig.Elapsed}.");
         Assert.Equal(["first"], rig.Started);
         first.SetResult();
@@ -479,14 +479,14 @@ public sealed class Round70DbTransportTurnTests
     }
 
     /// <summary>
-    /// Past the limit a waiting flow keeps its place, and the operator hears of it once. With a limit of zero that is
-    /// what was asked for, and nothing is said.
+    /// Past the limit the operator hears that more flows wait than were meant to. The queue goes on: what they wait for may
+    /// be a job in it. With a limit of zero a wait holds up the queue, as was asked for, and nothing is said.
     /// </summary>
     [Theory]
     [InlineData(Provider.PostgreSql, "PostgreSQL")]
     [InlineData(Provider.SqlServer, "SQL Server")]
     [InlineData(Provider.MongoDb, "MongoDB")]
-    public async Task AJobPastTheWaitingLimit_HoldsUpTheQueue_AndSaysSo(Provider provider, string name)
+    public async Task MoreWaitsThanTheLimit_AreReported_AndOnlyALimitOfZeroHoldsUpTheQueue(Provider provider, string name)
     {
         await WaitPastTheLimitAsync(limit: 2, static (rig, name) => Assert.Contains(
             name, Assert.Single(rig.Log.Messages, static message => message.Contains("MaxWaitingJobs", StringComparison.Ordinal)), StringComparison.Ordinal));
@@ -513,7 +513,10 @@ public sealed class Round70DbTransportTurnTests
             try
             {
                 await rig.EventuallyAsync(() => Volatile.Read(ref waiting) == limit + 1, "the last job waits as well");
-                Assert.False(last.IsCompleted);
+                if (limit > 0)
+                    await last.WaitAsync(DbQueueRig.HangGuard);
+                else
+                    Assert.False(last.IsCompleted);
                 check(rig, name);
             }
             finally
@@ -653,7 +656,9 @@ public sealed class Round70DbTransportTurnTests
     public async Task CopiesThatGetNowhereAtAStop_LeaveTimeToReportEveryJob()
     {
         var end = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var rig = new DbDispatcherRig(Provider.PostgreSql, _ => end.Task, new() { EarlyAck = true, QueueCapacity = 8, DrainTimeout = TimeSpan.FromSeconds(8) })
+
+        // In real time: an eighth of it is for the reports. That is two seconds, for what takes 150 ms on a machine with nothing else to do.
+        await using var rig = new DbDispatcherRig(Provider.PostgreSql, _ => end.Task, new() { EarlyAck = true, QueueCapacity = 8, DrainTimeout = TimeSpan.FromSeconds(16) })
         {
             Bury = static (_, _, _) => new ValueTask<bool>(new TaskCompletionSource<bool>().Task),
             Reporting = static () => Task.Delay(50)
@@ -770,7 +775,7 @@ public sealed class Round70DbTransportFailoverTests
 
         await rig.PublishAsync();
 
-        Assert.Equal(1, servers.Refused);
+        Assert.InRange(servers.Refused, 1, 2); // the row, and on PostgreSQL the NOTIFY that goes with it
         Assert.Equal(1, rig.Published);
     }
 
@@ -883,23 +888,18 @@ public sealed class Round70DbTransportFailoverTests
 
         public PgServer.Reply RefuseByPostgreSql() => PgServer.Reply.Error("25006", RefusedByPostgreSql);
 
-        public TdsServer.Reply RefuseBySqlServer(bool isClaim) => LagsBehind
-            ? new TdsServer.Reply(TdsServer.ReplyKind.Results)
-            {
-                Results = isClaim
-                    ?
-                    [
-                        new(DbQueueRig.TdsClaim, [], 0),
-                        new([("read_only", TdsServer.Type.Bit)], [[true]], 1)
-                    ]
-                    :
+        public TdsServer.Reply RefuseBySqlServer(TdsServer.Statement? claim)
+            => !LagsBehind ? TdsServer.Reply.Error(3906, RefusedBySqlServer)
+                : claim is not null ? DbClaimReply.SqlServer(claim, null, out _, readOnly: true)
+                : new TdsServer.Reply(TdsServer.ReplyKind.Results)
+                {
+                    Results =
                     [
                         new([], [], 0),
                         new([("rows", TdsServer.Type.Int)], [[0]], 1),
                         new([("read_only", TdsServer.Type.Bit)], [[true]], 1)
                     ]
-            }
-            : TdsServer.Reply.Error(3906, RefusedBySqlServer);
+                };
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -912,12 +912,6 @@ public sealed class Round70DbTransportFailoverTests
 internal sealed class DbQueueRig : IAsyncDisposable
 {
     internal static readonly TimeSpan HangGuard = TimeSpan.FromSeconds(30);
-
-    private static readonly (string, int)[] PgClaim =
-        [("id", PgServer.Uuid), ("queue", PgServer.Text), ("payload_json", PgServer.Text), ("headers_json", PgServer.Text), ("attempts", PgServer.Int4)];
-
-    internal static readonly (string, TdsServer.Type)[] TdsClaim =
-        [("id", TdsServer.Type.Guid), ("payload_json", TdsServer.Type.NVarCharMax), ("headers_json", TdsServer.Type.NVarCharMax), ("attempts", TdsServer.Type.Int)];
 
     private readonly List<Func<ValueTask>> _resources = [];
     private readonly ConcurrentQueue<(Guid Id, string Name, string Payload)> _queue = new();
@@ -1122,7 +1116,7 @@ internal sealed class DbQueueRig : IAsyncDisposable
             if (!statement.Contains("LISTEN") && _settings.Server?.IsFormer(statement.Session, isClaim) == true)
                 return _settings.Server.RefuseByPostgreSql();
             if (isClaim)
-                return _queue.TryDequeue(out var row) ? PgServer.Reply.Rows(PgClaim, [row.Id, "worker", row.Payload, "{}", 1]) : PgServer.Reply.Rows(PgClaim);
+                return DbClaimReply.PostgreSql(statement, _queue.TryDequeue(out var row) ? new(row.Id, row.Payload) : null);
             if (statement.Contains("INSERT INTO"))
                 Interlocked.Increment(ref _published);
             else if (statement.Contains("DELETE FROM") && statement.Contains("lock_id"))
@@ -1180,8 +1174,7 @@ internal sealed class DbQueueRig : IAsyncDisposable
             server.DisposeAsync,
             () =>
             {
-                using var anyOfThePool = new SqlConnection(connectionString.ConnectionString);
-                SqlConnection.ClearPool(anyOfThePool);
+                ClearPools(connectionString.ConnectionString);
                 return ValueTask.CompletedTask;
             }
         ]);
@@ -1192,12 +1185,12 @@ internal sealed class DbQueueRig : IAsyncDisposable
             if (isClaim)
                 await CountAClaimAsync();
             if (_settings.Server?.IsFormer(Volatile.Read(ref connection), isClaim) == true)
-                return _settings.Server.RefuseBySqlServer(isClaim);
+                return _settings.Server.RefuseBySqlServer(isClaim ? statement : null);
             if (isClaim)
-                return _queue.TryDequeue(out var row) ? TdsServer.Reply.Rows(TdsClaim, [row.Id, row.Payload, "{}", 1]) : TdsServer.Reply.Rows(TdsClaim);
-            if (statement.Contains("@source_id"))
+                return DbClaimReply.SqlServer(statement, _queue.TryDequeue(out var row) ? new(row.Id, row.Payload) : null);
+            if (statement.Contains("@source_id") || statement.Contains("SET queue ="))
             {
-                Settle("bury", (Guid)statement["source_id"]!);
+                Settle("bury", (Guid)(statement["source_id"] ?? statement["id"])!);
                 return Rows(1);
             }
 
@@ -1252,26 +1245,20 @@ internal sealed class DbQueueRig : IAsyncDisposable
                 if (!update.Render(arguments).ToString()!.Contains("lock_id", StringComparison.Ordinal))
                     return new UpdateResult.Acknowledged(RenewalFinds(Interlocked.Increment(ref _renewals)) ? 1 : 0, 0, BsonNull.Value);
 
-                Settle("release", filter.Render(arguments)["_id"].AsGuid);
+                Settle(update.Render(arguments).ToString()!.Contains("dead_letter_reason", StringComparison.Ordinal) ? "bury" : "release", filter.Render(arguments)["_id"].AsGuid);
                 return new UpdateResult.Acknowledged(1, 1, BsonNull.Value);
             });
         var database = new Mock<IMongoDatabase>(MockBehavior.Loose).WithTestNamespace();
         database
             .Setup(db => db.GetCollection<MongoTransportMessageDocument>(It.IsAny<string>(), It.IsAny<MongoCollectionSettings>()))
             .Returns(messages.Object);
-        database.WithRawTransportMessages()
-            .Setup(collection => collection.FindOneAndUpdateAsync(
-                It.IsAny<FilterDefinition<BsonDocument>>(),
-                It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
-                It.IsAny<CancellationToken>()))
-            .Returns(async () =>
-            {
-                await CountAClaimAsync();
-                return _queue.TryDequeue(out var row)
-                    ? new MongoTransportMessageDocument { Id = row.Id, Queue = "worker", Payload = row.Payload, Attempts = 1 }.ToBsonDocument()
-                    : null!;
-            });
+        database.WithRawTransportMessages().AnswersClaims(async (_, _) =>
+        {
+            await CountAClaimAsync();
+            return _queue.TryDequeue(out var row)
+                ? new MongoTransportMessageDocument { Id = row.Id, Queue = "worker", Payload = row.Payload, Attempts = 1 }.ToBson()
+                : null;
+        });
 
         var options = Options.Create(new MongoDbAsyncResponseTransportOptions
         {
@@ -1313,6 +1300,19 @@ internal sealed class DbQueueRig : IAsyncDisposable
     }
 
     private void Settle(string how, Guid id) => _settled.Enqueue($"{how} {_names.GetValueOrDefault(id, "?")}");
+
+    /// <summary>
+    /// Closes the idle connections of a connection string, and of the pools that the store keeps for itself: SqlClient tells
+    /// pools apart by the text.
+    /// </summary>
+    internal static void ClearPools(string connectionString)
+    {
+        foreach (var text in SqlServerTransportStore.PoolsOf(connectionString).Append(connectionString))
+        {
+            using var anyOfThePool = new SqlConnection(text);
+            SqlConnection.ClearPool(anyOfThePool);
+        }
+    }
 
     internal static void Prelatch(object store)
         => store.GetType().GetField("_created", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(store, true);
@@ -1376,6 +1376,9 @@ internal sealed class DbDispatcherRig : IAsyncDisposable
         public bool Responses { get; init; }
         public int MaxConcurrency { get; init; } = 1;
         public int MaxWaitingJobs { get; init; } = 256;
+
+        /// <summary>What the header of every delivery says.</summary>
+        public string? CorrelationId { get; init; }
     }
 
     public DbDispatcherRig(Provider provider, Func<Task> handler, Settings? settings = null)
@@ -1391,6 +1394,8 @@ internal sealed class DbDispatcherRig : IAsyncDisposable
         settings ??= new Settings();
         _started = Clock.GetUtcNow();
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (settings.CorrelationId is { } correlationId)
+            headers["AR-Correlation-Id"] = correlationId;
         Task Handle(string name)
         {
             _names.Enqueue(name);
@@ -1420,12 +1425,12 @@ internal sealed class DbDispatcherRig : IAsyncDisposable
                     Clock,
                     _hostStop.Token);
                 _dispatcher = dispatcher;
-                _handle = (name, attempt, token) => dispatcher.HandleAsync(Delivery(name, attempt), token);
-                _dispatch = (name, key, token) => dispatcher.DispatchAsync(Delivery(name, 1), _ => KeyOf(key), token);
+                _handle = (name, attempt, token) => dispatcher.HandleAsync(Delivery(MessageId, name, attempt), token);
+                _dispatch = (name, key, token) => dispatcher.DispatchAsync(Delivery(Guid.NewGuid(), name, 1), _ => KeyOf(key), token);
                 break;
 
-                PostgreSqlTransportDelivery Delivery(string name, int attempt)
-                    => new(Guid.NewGuid(), "worker", name, headers, attempt, () => AckAsync(name), delay => ReleaseAsync(name, delay), BuryAsync, token => RenewAsync(name, token));
+                PostgreSqlTransportDelivery Delivery(Guid id, string name, int attempt)
+                    => new(id, "worker", name, headers, attempt, () => AckAsync(name), delay => ReleaseAsync(name, delay), BuryAsync, token => RenewAsync(name, token)) { TooLarge = IsTooLarge(name) ? new(100_000_000, 2) : null };
             }
 
             case Provider.SqlServer:
@@ -1448,12 +1453,12 @@ internal sealed class DbDispatcherRig : IAsyncDisposable
                     Clock,
                     _hostStop.Token);
                 _dispatcher = dispatcher;
-                _handle = (name, attempt, token) => dispatcher.HandleAsync(Delivery(name, attempt), token);
-                _dispatch = (name, key, token) => dispatcher.DispatchAsync(Delivery(name, 1), _ => KeyOf(key), token);
+                _handle = (name, attempt, token) => dispatcher.HandleAsync(Delivery(MessageId, name, attempt), token);
+                _dispatch = (name, key, token) => dispatcher.DispatchAsync(Delivery(Guid.NewGuid(), name, 1), _ => KeyOf(key), token);
                 break;
 
-                SqlServerTransportDelivery Delivery(string name, int attempt)
-                    => new(Guid.NewGuid(), "worker", name, headers, attempt, () => AckAsync(name), delay => ReleaseAsync(name, delay), BuryAsync, token => RenewAsync(name, token));
+                SqlServerTransportDelivery Delivery(Guid id, string name, int attempt)
+                    => new(id, "worker", name, headers, attempt, () => AckAsync(name), delay => ReleaseAsync(name, delay), BuryAsync, token => RenewAsync(name, token)) { TooLarge = IsTooLarge(name) ? new(100_000_000, 2) : null };
             }
 
             default:
@@ -1476,12 +1481,12 @@ internal sealed class DbDispatcherRig : IAsyncDisposable
                     Clock,
                     _hostStop.Token);
                 _dispatcher = dispatcher;
-                _handle = (name, attempt, token) => dispatcher.HandleAsync(Delivery(name, attempt), token);
-                _dispatch = (name, key, token) => dispatcher.DispatchAsync(Delivery(name, 1), _ => KeyOf(key), token);
+                _handle = (name, attempt, token) => dispatcher.HandleAsync(Delivery(MessageId, name, attempt), token);
+                _dispatch = (name, key, token) => dispatcher.DispatchAsync(Delivery(Guid.NewGuid(), name, 1), _ => KeyOf(key), token);
                 break;
 
-                MongoDbTransportDelivery Delivery(string name, int attempt)
-                    => new(Guid.NewGuid(), "worker", name, headers, attempt, () => AckAsync(name), delay => ReleaseAsync(name, delay), BuryAsync, token => RenewAsync(name, token));
+                MongoDbTransportDelivery Delivery(Guid id, string name, int attempt)
+                    => new(id, "worker", name, headers, attempt, () => AckAsync(name), delay => ReleaseAsync(name, delay), BuryAsync, token => RenewAsync(name, token));
             }
         }
     }
@@ -1489,6 +1494,9 @@ internal sealed class DbDispatcherRig : IAsyncDisposable
     public VirtualTimeProvider Clock { get; } = new();
 
     public CollectingLogger Log { get; } = new();
+
+    /// <summary>The id of the message that <see cref="HandleAsync"/> hands over.</summary>
+    public Guid MessageId { get; } = Guid.NewGuid();
 
     /// <summary>The lines of <see cref="Log"/> that somebody is meant to see.</summary>
     public string[] Warnings => [.. _warnings];
@@ -1503,6 +1511,9 @@ internal sealed class DbDispatcherRig : IAsyncDisposable
 
     /// <summary>A renewal by the name of its delivery; instead of <see cref="Renew"/>.</summary>
     public Func<string, ValueTask<bool>>? RenewOf { get; set; }
+
+    /// <summary>PostgreSQL and SQL Server: whether a delivery has come without its payload, since that is too large to be taken in.</summary>
+    public Func<string, bool> IsTooLarge { get; set; } = static _ => false;
 
     /// <summary>What the subscriber finds out about the key it is given.</summary>
     public Func<string?, string?> KeyOf { get; set; } = static key => key;

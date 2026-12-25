@@ -18,6 +18,10 @@ internal sealed class NatsSubjectSchema(string _subjectPrefix)
     /// <summary>Stands for every response subject: they differ in the last token only.</summary>
     public string AnyResponseSubject => $"{_subjectPrefix}.response.*";
 
+    /// <summary>A subject beside <paramref name="responseSubject"/> that no waiter uses, a new one each time.</summary>
+    public static string UnusedBeside(string responseSubject)
+        => $"{responseSubject.AsSpan(0, responseSubject.LastIndexOf('.') + 1)}nobody-{Guid.NewGuid():N}";
+
     /// <summary>
     /// Whether <paramref name="captured"/>, a subject of a stream's configuration, covers everything
     /// <paramref name="subject"/> stands for. In both, <c>*</c> stands for exactly one token; a

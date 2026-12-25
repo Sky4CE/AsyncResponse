@@ -35,7 +35,11 @@ namespace AsyncResponse.DurableFlows.SqlServer
 /// <summary>Options for the SQL Server durable-flow state store.</summary>
 public sealed class SqlServerDurableFlowOptions : DurableFlowOptions, IFlowStateSizeCap
 {
-    /// <summary>SQL Server connection string. Required.</summary>
+    /// <summary>
+    /// SQL Server connection string. Required. The store opens it with connection pools of its own, unless the string sets
+    /// <c>Pool Blocking Period</c> to <c>AlwaysBlock</c> or <c>NeverBlock</c>: a login that the server refuses is tried ever
+    /// more rarely, and a server that is back after an outage is found at once.
+    /// </summary>
     public string? ConnectionString { get; set; }
 
     /// <summary>Database schema that contains the durable-flow table. Default: <c>dbo</c>.</summary>
@@ -92,11 +96,12 @@ public sealed class SqlServerDurableFlowOptions : DurableFlowOptions, IFlowState
 }
 
 /// <summary>SQL Server implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe
+public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IFlowStoreFaults
 {
     private readonly ILogger<SqlServerFlowStateStore>? _logger;
 
     private readonly SqlServerDurableFlowOptions _options;
+    private readonly SqlServerConnections _connections;
     private readonly SqlServerFormerPrimary _formerPrimary;
     private readonly CommandBehavior _ledgerRead;
     private readonly ExpiryIndexUpkeep _expiryIndex;
@@ -109,17 +114,17 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         _options = options.Value;
         _options.Validate();
         _logger = logger;
-        _formerPrimary = new SqlServerFormerPrimary(_options.ConnectionString!);
 
-        // SqlClient decrypts a column (Always Encrypted) only for a reader that takes it as a whole, and throws for one
-        // that streams it.
-        _ledgerRead = new SqlConnectionStringBuilder(_options.ConnectionString).ColumnEncryptionSetting == SqlConnectionColumnEncryptionSetting.Enabled
-            ? CommandBehavior.Default
-            : CommandBehavior.SequentialAccess;
+        _connections = new SqlServerConnections(_options.ConnectionString!);
+        _formerPrimary = new SqlServerFormerPrimary(_connections.Pools);
+        _ledgerRead = SqlServerLargeText.BehaviorFor(_options.ConnectionString!);
         _expiryIndex = new ExpiryIndexUpkeep("SQL Server", $"{_options.SchemaName}.{_options.TableName}", IndexName, logger);
     }
 
-    /// <summary>The clock of the pause between two attempts at a missing expiry index (test seam).</summary>
+    /// <summary>
+    /// The clock of the pause between two attempts at a missing expiry index and of <see cref="DurableFlowStoreShared.CallProgress"/>
+    /// (test seam).
+    /// </summary>
     internal TimeProvider Clock
     {
         get => _expiryIndex.Clock;
@@ -158,7 +163,7 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
             var revision = 0L;
             if (await reader.ReadAsync(token).ConfigureAwait(false))
             {
-                stateJson = await ReadLedgerAsync(reader, command, token).ConfigureAwait(false);
+                stateJson = await SqlServerLargeText.ReadAsync(reader, 0, command, token).ConfigureAwait(false);
                 revision = await reader.GetFieldValueAsync<long>(1, token).ConfigureAwait(false);
             }
 
@@ -166,50 +171,7 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
                 throw _formerPrimary.Refuse($"The state of durable flow {DurableFlowStoreShared.Quoted(flowId)}");
 
             return stateJson is null ? null : DurableFlowStoreShared.ReadState(flowId, stateJson, revision);
-        }, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Reads the ledger of the current row, its first column, as a stream. Asked for the value at once, SqlClient
-    /// starts over with every packet of it that arrives, and the time grows with the square of the ledger's size.
-    /// </summary>
-    internal static async Task<string> ReadLedgerAsync(SqlDataReader reader, SqlCommand command, CancellationToken cancellationToken)
-    {
-        // The stream does not take the token. What the client does for a value it reads as a whole, and as quietly.
-        await using var stop = cancellationToken.UnsafeRegister(
-            static state =>
-            {
-                try
-                {
-                    ((SqlCommand)state!).Cancel();
-                }
-                catch (Exception)
-                {
-                    // The command has ended meanwhile, or its connection has.
-                }
-            },
-            command);
-        using var text = reader.GetTextReader(0);
-        var ledger = new StringBuilder();
-        var buffer = ArrayPool<char>.Shared.Rent(8 * 1024);
-        try
-        {
-            int read;
-            while ((read = await text.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
-                ledger.Append(buffer, 0, read);
-        }
-        catch (IOException ex) when (ex.InnerException is SqlException failure)
-        {
-            // Without the stream's wrapping, as every other statement of the store fails.
-            ExceptionDispatchInfo.Throw(failure);
-        }
-        finally
-        {
-            ArrayPool<char>.Shared.Return(buffer);
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        return ledger.ToString();
+        }, cancellationToken, mayRunTwice: true).ConfigureAwait(false);
     }
 
     /// <summary>Goes on to the answer of <see cref="SqlServerFormerPrimary.IsReadOnlySql"/>, the next result set.</summary>
@@ -290,7 +252,7 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
 
         // A lease that is somebody else's by now is no failure. One that a former primary does not know is: the
         // run's next wake-up would wait for its end.
-        await ChangeRowAsync(flowId, ReleaseSql, command => AddText(command, "@lease_id", leaseId), cancellationToken).ConfigureAwait(false);
+        await ChangeRowAsync(flowId, ReleaseSql, command => AddText(command, "@lease_id", leaseId), cancellationToken, mayRunTwice: true).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -325,8 +287,15 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
             return await RefusesWritesAsync(reader, token).ConfigureAwait(false)
                 ? throw _formerPrimary.Refuse($"The lease of durable flow {DurableFlowStoreShared.Quoted(flowId)}")
                 : observed;
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, mayRunTwice: true).ConfigureAwait(false);
     }
+
+    /// <summary>Whether the backend is away or cannot take a call now: the engine waits for it then (see <c>FlowStoreOutages</c>).</summary>
+    bool IFlowStoreFaults.IsOutage(Exception error) => SqlServerTransientFaults.IsTransient(error);
+
+    /// <summary>The refusal that <c>LeaveOn</c> empties the pool for.</summary>
+    bool IFlowStoreFaults.IsRefusedAsReadOnly(Exception error)
+        => error is SqlException refused && refused.Errors.Cast<SqlError>().Any(static one => one.Number == SqlServerFormerPrimary.ReadOnlyDatabase);
 
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
@@ -343,7 +312,7 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
     /// counts only from a server that takes writes. SQL Server refuses a write to a read-only database when it comes
     /// to a row, so one that came to none may pass there without an error, and "no" to a renewal gives a healthy lease up.
     /// </summary>
-    private Task<bool> ChangeRowAsync(string flowId, string sql, Action<SqlCommand> addParameters, CancellationToken cancellationToken)
+    private Task<bool> ChangeRowAsync(string flowId, string sql, Action<SqlCommand> addParameters, CancellationToken cancellationToken, bool mayRunTwice = false)
         => RunAsync(async (connection, token) =>
         {
             await using var command = connection.CreateCommand();
@@ -354,7 +323,7 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
             if (changed == 0 && refusesWrites)
                 throw _formerPrimary.Refuse($"A change of durable flow {DurableFlowStoreShared.Quoted(flowId)}");
             return changed > 0;
-        }, cancellationToken);
+        }, cancellationToken, mayRunTwice);
 
     /// <summary>Runs a statement that ends in <see cref="Outcome"/> and reads what that says.</summary>
     private static async Task<(int Changed, bool RefusesWrites)> ExecuteChangeAsync(SqlCommand command, CancellationToken cancellationToken)
@@ -390,13 +359,29 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
     // unbatched DELETE over a large expired backlog holds row locks and bloats one
     // transaction for the unlucky create that triggered the prune. Loads already filter on
     // expiry, so any backlog beyond the budget just waits for the next interval.
-    private Task<int> PruneExpiredAsync(CancellationToken cancellationToken)
-        => RunAsync(async (connection, token) =>
+    //
+    // A batch that meets a lock on a page or on the table is refused as a whole. The rows that are not behind that lock are
+    // deleted then, and the answer says that some had to stay (see SqlServerPrune).
+    private async Task<int> PruneExpiredAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await PruneAsync(PruneSql).ConfigureAwait(false);
+        }
+        catch (SqlException ex) when (ex.Number == SqlServerPrune.LockRequestTimeout && !cancellationToken.IsCancellationRequested)
+        {
+            // Nothing of the batch was deleted.
+        }
+
+        return await PruneAsync(PruneAroundLocksSql).ConfigureAwait(false);
+
+        Task<int> PruneAsync(string sql) => RunAsync(async (connection, token) =>
         {
             await using var command = connection.CreateCommand();
-            command.CommandText = PruneSql;
+            command.CommandText = sql;
             return (await ExecuteChangeAsync(command, token).ConfigureAwait(false)).Changed;
         }, cancellationToken);
+    }
 
     /// <summary>
     /// The table's shape while the host starts (see <see cref="IFlowStateStoreStartupProbe"/>): what the
@@ -413,8 +398,9 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
 
     private async Task CheckExistingTableAsync(CancellationToken cancellationToken)
     {
-        // Not from the pool. After a connection that failed to open, SqlClient refuses every other caller
-        // of the same pool for five seconds and more, and at host start those are the application's.
+        // Not from the pool. Where the connection string has a blocking period of its own, SqlClient refuses every other
+        // caller of the same pool for five seconds and more after a login that failed, and at host start those are the
+        // application's.
         var connectionString = new SqlConnectionStringBuilder(_options.ConnectionString) { Pooling = false }.ConnectionString;
         await using var connection = await DurableFlowStoreShared.OpenConnectionAsync<SqlConnection>(connectionString, cancellationToken).ConfigureAwait(false);
         await SetReadCommittedAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -426,7 +412,7 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         => _created ? Task.CompletedTask : _ensureGate.RunAsync(() => _created, EnsureCreatedCoreAsync, cancellationToken);
 
     private async Task EnsureCreatedCoreAsync(CancellationToken cancellationToken)
-        => _created = await OnConnectionAsync(async (connection, token) =>
+        => _created = await RunAsync(async (connection, token) =>
         {
             await SetReadCommittedAsync(connection, token).ConfigureAwait(false);
 
@@ -676,7 +662,7 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         {
             AddText(command, "@lease_id", leaseId);
             command.Parameters.AddWithValue("@lease_ms", DurableFlowStoreShared.ServerClockTtlMilliseconds(leaseDuration));
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, mayRunTwice: true).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -689,7 +675,7 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
 
     /// <summary>
     /// Opens every statement of the store, reads included. A pooled session keeps the isolation level its
-    /// last user set, and the store shares the application's pool. At SNAPSHOT a checkpoint that meets the
+    /// last user set, and the application may share the store's pool. At SNAPSHOT a checkpoint that meets the
     /// run's own lease renewal fails with an update conflict (error 3960), which costs the run its lease
     /// and runs the finished step again; at READ UNCOMMITTED a load can answer with a checkpoint that
     /// never commits; at SERIALIZABLE every statement adds range locks that the others wait for. Sent in
@@ -700,22 +686,44 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
     internal string LoadSql =>
         ReadCommitted + $"SELECT state_json, revision FROM {Table} WHERE flow_id = @flow_id AND expires_at_utc > SYSUTCDATETIME();\n" + SqlServerFormerPrimary.IsReadOnlySql;
 
+    /// <summary>
+    /// Creates a run: over one that has expired, in place and in one statement, or where there is none. "No" is said of a run
+    /// that was live when this began. The look ahead of the INSERT spares the server an error at the second start of a run,
+    /// and the CATCH takes the duplicate of two that meet behind it; one of any other unique key stays an error.
+    /// <para>
+    /// No lock hint does that instead, and no MERGE, which needs one: for an id that is not there HOLDLOCK locks the next one, and
+    /// the create would wait for whoever has that run open.
+    /// </para>
+    /// </summary>
     internal string CreateSql =>
         ReadCommitted +
         $"""
-        MERGE {Table} WITH (HOLDLOCK) AS target
-        USING (SELECT @flow_id AS flow_id) AS source ON target.flow_id = source.flow_id
-        WHEN MATCHED AND target.expires_at_utc <= SYSUTCDATETIME() THEN
-            UPDATE SET state_json = @state_json,
-                       expires_at_utc = {AddMilliseconds("@ttl_ms")},
-                       updated_at_utc = SYSUTCDATETIME(),
-                       revision = @revision,
-                       lease_id = NULL,
-                       lease_expires_at_utc = NULL
-        WHEN NOT MATCHED THEN
-            INSERT (flow_id, state_json, expires_at_utc, updated_at_utc, revision)
-            VALUES (@flow_id, @state_json, {AddMilliseconds("@ttl_ms")}, SYSUTCDATETIME(), @revision);
-        """ + Outcome;
+        UPDATE {Table}
+        SET state_json = @state_json,
+            expires_at_utc = {AddMilliseconds("@ttl_ms")},
+            updated_at_utc = SYSUTCDATETIME(),
+            revision = @revision,
+            lease_id = NULL,
+            lease_expires_at_utc = NULL
+        WHERE flow_id = @flow_id AND expires_at_utc <= SYSUTCDATETIME();
+        DECLARE @changed int = @@ROWCOUNT;
+        IF @changed = 0
+        BEGIN
+            BEGIN TRY
+                IF NOT EXISTS (SELECT 1 FROM {Table} WHERE flow_id = @flow_id)
+                BEGIN
+                    INSERT INTO {Table} (flow_id, state_json, expires_at_utc, updated_at_utc, revision)
+                    VALUES (@flow_id, @state_json, {AddMilliseconds("@ttl_ms")}, SYSUTCDATETIME(), @revision);
+                    SET @changed = @@ROWCOUNT;
+                END;
+            END TRY
+            BEGIN CATCH
+                IF ERROR_NUMBER() NOT IN (2627, 2601) OR NOT EXISTS (SELECT 1 FROM {Table} WHERE flow_id = @flow_id) THROW;
+            END CATCH;
+        END;
+        SELECT @changed;
+
+        """ + SqlServerFormerPrimary.IsReadOnlySql;
 
     internal string UpdateSql =>
         ReadCommitted +
@@ -741,8 +749,8 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
     /// it rides on waiting too, up to the command timeout. The hint covers finding the rows, and the index on the
     /// expiry finds one without looking at the row itself; the delete would then wait for it. So the expired rows are
     /// looked up by their key once more, and the hint meets the lock there. Index entries that a delete takes with it,
-    /// and a lock on the whole table, are not covered: for those the wait is cut short, and a batch that runs into it
-    /// (error 1222) is one skipped prune.
+    /// and a lock on a page or on the whole table, are not covered: for those the wait is cut short, and a batch that runs
+    /// into it is refused (error 1222; see <see cref="PruneAroundLocksSql"/>).
     /// </summary>
     internal string PruneSql =>
         ReadCommitted +
@@ -755,6 +763,10 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         SELECT @@ROWCOUNT;
         SET LOCK_TIMEOUT -1;
         """;
+
+    /// <summary>The same batch without the rows that lie behind such a lock.</summary>
+    internal string PruneAroundLocksSql =>
+        ReadCommitted + SqlServerPrune.AroundLocksSql(Table, ["flow_id"], "expires_at_utc", "SYSUTCDATETIME()", DurableFlowStoreShared.PruneBatchSize);
 
     // Lease fencing runs entirely on the database clock: acquire steals only leases the database
     // considers expired, and renew/extend stays relative to SYSUTCDATETIME(), so worker clock skew
@@ -770,26 +782,48 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         """ + Outcome;
 
     /// <summary>
-    /// Runs one operation on a run, and again when the server has chosen it as the victim of a deadlock (see
-    /// <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>).
+    /// Runs one operation, and again where that can do nothing twice: when the server has chosen it as the victim of a
+    /// deadlock (see <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>), and when its connection could not be
+    /// opened for the moment, or was lost under a call that <paramref name="mayRunTwice"/> (see
+    /// <see cref="DurableFlowStoreShared.CallProgress"/>). Reads may, and so may all that is done to a lease: a lease taken,
+    /// extended or given back twice under one id is the same lease. What became of a create, a checkpoint or a delete whose
+    /// connection was lost is for the caller to find out.
     /// </summary>
-    private Task<T> RunAsync<T>(Func<SqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
-        => DurableFlowStoreShared.RepeatRolledBackAsync(
-            token => OnConnectionAsync(operation, token),
-            static failure => failure is SqlException { Number: DeadlockVictim },
+    private Task<T> RunAsync<T>(Func<SqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken, bool mayRunTwice = false)
+    {
+        var progress = new DurableFlowStoreShared.CallProgress(mayRunTwice, Clock);
+        return DurableFlowStoreShared.RepeatRolledBackAsync(
+            token => OnConnectionAsync(operation, token, progress),
+            failure => failure is SqlException { Number: DeadlockVictim } || (progress.MayStartOver && IsPassingFailure(failure)),
             cancellationToken);
+    }
 
     private const int DeadlockVictim = 1205;
+
+    /// <summary>
+    /// Whether a call failed over its connection or the state the server is in, not over what it asked for. The refusal of a
+    /// server that takes no writes is not meant: it empties the pool, but only every so often, and a connection opened at once
+    /// may lead to the same server and fill the pool with it again.
+    /// </summary>
+    private static bool IsPassingFailure(Exception failure)
+        => SqlServerTransientFaults.IsTransient(failure)
+            && failure is not ReadOnlyServerException
+            && !(failure is SqlException refused && refused.Errors.Cast<SqlError>().Any(static error => error.Number == SqlServerFormerPrimary.ReadOnlyDatabase));
 
     /// <summary>
     /// Opens a connection and runs <paramref name="operation"/> on it. Every statement of the store goes through here:
     /// one that a former primary refuses has to empty the pool (see <see cref="SqlServerFormerPrimary"/>).
     /// </summary>
-    private async Task<T> OnConnectionAsync<T>(Func<SqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+    private async Task<T> OnConnectionAsync<T>(
+        Func<SqlConnection, CancellationToken, Task<T>> operation, CancellationToken cancellationToken, DurableFlowStoreShared.CallProgress? progress = null)
     {
         try
         {
+            if (progress is not null)
+                progress.IsOpen = false;
             await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            if (progress is not null)
+                progress.IsOpen = true;
             return await operation(connection, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (_formerPrimary.LeaveOn(ex))
@@ -798,8 +832,12 @@ public sealed class SqlServerFlowStateStore : IFlowStateStore, IFlowStateStoreSt
         }
     }
 
-    private Task<SqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
-        => DurableFlowStoreShared.OpenConnectionAsync<SqlConnection>(_options.ConnectionString, cancellationToken);
+    // Outside the caller's transaction, like every connection of the store.
+    private async Task<SqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
+    {
+        using var outside = DurableFlowStoreShared.LeaveAmbientTransaction();
+        return await _connections.OpenAsync(cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// <see cref="ReadCommitted"/> for the whole session, ahead of the startup DDL and the catalog reads:

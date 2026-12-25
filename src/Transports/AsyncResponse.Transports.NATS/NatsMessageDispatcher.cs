@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging;
 using NATS.Client.JetStream;
 using System.Diagnostics;
+using System.Globalization;
+using System.Text;
 using System.Threading.Channels;
 
 namespace AsyncResponse.Transports.NATS;
@@ -44,18 +46,33 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
     private readonly TimeSpan _settlementTimeAtStop;
     private readonly StopBudget? _sharedStopBudget;
 
+    // The same time once more, counted from this subscriber's own stop. That is where its drain budget begins, and for a
+    // worker it can be long after the host's stop, with which the other clock begins.
+    private readonly StopBudget? _sinceOwnStop;
+    private readonly CancellationTokenRegistration _ownStop;
+
     // One line for all deliveries that cannot be settled at the moment: an outage meets them all.
     private readonly Throttle _stillFailing = new(TimeSpan.FromMinutes(1));
 
     // Early ACK: messages a background worker has taken and not yet dealt with, one way or another.
     private int _running;
 
+    // Trips when the drain of an early-ACK dispatcher begins.
+    private readonly CancellationTokenSource _draining = new();
+
     // Whether a dead-letter copy was tried again for the whole CopyRetryWindow in vain, and none was
     // written since.
     private volatile bool _copiesRefused;
 
+    // How often the server is asked whether the dead-letter stream exists, for messages that come again anyway: no
+    // answer may take as long as the publish did, and the message holds its place meanwhile.
+    private readonly Throttle _looksForTheStream = new(TimeSpan.FromSeconds(30));
+
     // When a body could not be read back from the stream; 0 while it can, as far as anybody knows.
     private long _bodiesUnreadableSince;
+
+    // How often the connection was lost, or could not be replaced.
+    private int _outages;
 
     /// <summary>Runs the NatsMessageDispatcher operation.</summary>
     public NatsMessageDispatcher(
@@ -68,7 +85,8 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         NatsSubscriberRole role,
         string consumer,
         WorkerIntakeGate? intakeGate = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        CancellationToken subscriberStopping = default)
     {
         NatsTransportOptionsValidator.ValidateSubscriber(options, subscriberOptions, role.ToString());
 
@@ -87,6 +105,8 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         if (subscriberOptions.AckMode is NatsAckMode.AckAfterEnqueue)
         {
             _sharedStopBudget = new StopBudget(_settlementTimeAtStop, _timeProvider);
+            _sinceOwnStop = new StopBudget(_settlementTimeAtStop, _timeProvider);
+            _ownStop = subscriberStopping.UnsafeRegister(static budget => ((StopBudget)budget!).Remaining(), _sinceOwnStop);
             _backgroundQueue = Channel.CreateBounded<NatsJobDelivery>(new BoundedChannelOptions(subscriberOptions.BackgroundQueueCapacity)
             {
                 SingleReader = false,
@@ -120,8 +140,23 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
     /// </summary>
     public bool IntakeClosed => HandBackSignalled || (_intakeGate?.IsClosed ?? false);
 
-    /// <summary>Handles the delivered message.</summary>
+    /// <summary>
+    /// To be called when the connection is lost, and when an attempt to replace it has failed. What is repeated for a
+    /// limited time gets that time anew after an outage: a call waits for the connection however long that takes, and a
+    /// server that has just come back may have no leader yet for the stream or the consumer.
+    /// </summary>
+    public void NoteOutage() => Interlocked.Increment(ref _outages);
+
+    /// <summary>Handles the delivered message, and completes when it is settled.</summary>
     public async Task HandleAsync(NatsJobDelivery delivery, CancellationToken cancellationToken)
+        => await (await TakeAsync(delivery, cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+
+    /// <summary>
+    /// Handles the delivered message, and completes when the next one may be taken. That is when this one is settled,
+    /// but for early ACK: there the result is the message's ACK, a round trip to the server that the next message need
+    /// not wait for. The result never fails.
+    /// </summary>
+    public async Task<Task> TakeAsync(NatsJobDelivery delivery, CancellationToken cancellationToken)
     {
         var stop = NewStopBudget();
 
@@ -133,26 +168,28 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         // forever after each AckWait, killing each replica in turn, and never be dead-lettered.
         //
         // A message the client could not decode goes the same way at its first delivery, whatever the
-        // cap: the client will make the same of the same bytes. The handler would see an empty message,
+        // cap: the client will make the same of the same bytes. The handler would see an empty message.
         var cap = _subscriberOptions.MaxDeliveryAttempts;
         if (delivery.DecodeError is not null || (cap > 0 && delivery.NumDelivered > cap))
         {
             if (delivery.DecodeError is null)
             {
-                SafeLog.Try((Logger: _logger, delivery.Subject, Role: _role, delivery.NumDelivered, Cap: cap), static state => state.Logger.LogError(
-                    "Message on subject {Subject} ({Role}) arrived on delivery {NumDelivered} with a cap of {MaxDeliveryAttempts}; dead-lettering without executing it.",
-                    state.Subject,
-                    state.Role,
-                    state.NumDelivered,
+                SafeLog.Try((Self: this, Delivery: delivery, Cap: cap), static state => state.Self._logger.LogError(
+                    "Message {Message} on subject {Subject} ({Role}) arrived on delivery {NumDelivered} with a cap of {MaxDeliveryAttempts}; dead-lettering without executing it.",
+                    state.Self.NameOf(state.Delivery),
+                    state.Delivery.Subject,
+                    state.Self._role,
+                    state.Delivery.NumDelivered,
                     state.Cap));
             }
             else
             {
-                SafeLog.Try((Logger: _logger, delivery.Subject, Role: _role, Error: delivery.DecodeError), static state => state.Logger.LogError(
-                    state.Error,
-                    "Message on subject {Subject} ({Role}) cannot be decoded, so it is not executed and leaves the queue.",
-                    state.Subject,
-                    state.Role));
+                SafeLog.Try((Self: this, Delivery: delivery), static state => state.Self._logger.LogError(
+                    state.Delivery.DecodeError,
+                    "Message {Message} on subject {Subject} ({Role}) cannot be decoded, so it is not executed and leaves the queue.",
+                    state.Self.NameOf(state.Delivery),
+                    state.Delivery.Subject,
+                    state.Self._role));
                 delivery = await WithStoredBodyAsync(delivery, cancellationToken).ConfigureAwait(false);
             }
 
@@ -163,14 +200,11 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
             else
                 await NakQuietlyAsync(delivery, stop, cancellationToken).ConfigureAwait(false);
 
-            return;
+            return Task.CompletedTask;
         }
 
         if (_subscriberOptions.AckMode is NatsAckMode.AckAfterEnqueue)
-        {
-            await HandleEarlyAckAsync(delivery, stop, cancellationToken).ConfigureAwait(false);
-            return;
-        }
+            return await HandleEarlyAckAsync(delivery, stop, cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -191,10 +225,11 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
             await _handedBack.CancelAsync().ConfigureAwait(false);
             await NakQuietlyAsync(delivery, stop, cancellationToken, TimeSpan.Zero).ConfigureAwait(false);
             SafeLog.Try(() => _logger.LogInformation(
-                "Handler for message on subject {Subject} ({Role}) was interrupted because the host is stopping; handed the delivery back for immediate redelivery to a live peer.",
+                "Handler for message {Message} on subject {Subject} ({Role}) was interrupted because the host is stopping; handed the delivery back for immediate redelivery to a live peer.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role));
-            return;
+            return Task.CompletedTask;
         }
         catch (DurableFlowLeaseContendedException ex) when (ex.IsHeldByOwnJob)
         {
@@ -208,30 +243,19 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
                 state.Subject,
                 state.NumDelivered,
                 state.FlowId));
-            return;
+            return Task.CompletedTask;
         }
         catch (Exception ex)
         {
             await HandleFailureAsync(delivery, ex, stop, cancellationToken).ConfigureAwait(false);
-            return;
+            return Task.CompletedTask;
         }
 
         // The ACK sits outside the handler's try/catch: a transient ack failure after a successful
         // handler must not be misread as a handler failure — NAK/dead-letter here would redeliver
-        // (or bury) work whose side effects already completed. One that does not get through after all is
-        // only logged: the ack window lapses on its own and at-least-once redelivery applies.
-        try
-        {
-            await SettleAsync(delivery.AckAsync, "The ACK of a NATS message", delivery.Subject, stop, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            SafeLog.Try(() => _logger.LogWarning(
-                ex,
-                "Failed to ACK NATS message on subject {Subject} ({Role}) after a successful handler; it may be redelivered.",
-                delivery.Subject,
-                _role));
-        }
+        // (or bury) work whose side effects already completed.
+        await AckQuietlyAsync(delivery, "a successful handler", stop, cancellationToken).ConfigureAwait(false);
+        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -263,23 +287,30 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
             headers[MessageIdHeader] = Guid.NewGuid().ToString("N");
             using var stopSignal = StopSignal(stopping);
             await stop.SettleAsync(
-                new ValueTask(_jetStream.PublishAsync(delivery.Subject, delivery.Payload, headers, CancellationToken.None)),
+                new ValueTask(NatsOwnCancellation.CallAsync(token => PublishAsync(delivery.Subject, delivery, headers, token), CancellationToken.None)),
                 "Publishing the wake-up of a flow anew",
                 stopSignal.Token).ConfigureAwait(false);
-            await SettleAsync(delivery.AckAsync, "The ACK of a NATS message", delivery.Subject, stop, stopping).ConfigureAwait(false);
+            await SettleAsync(delivery.AckAsync, "The ACK of a NATS message", delivery, stop, stopping).ConfigureAwait(false);
             return true;
         }
         catch (Exception ex)
         {
-            SafeLog.Try((Logger: _logger, Error: ex, delivery.Subject, delivery.NumDelivered, Cap: cap), static state => state.Logger.LogWarning(
+            SafeLog.Try((Self: this, Error: ex, Delivery: delivery, Cap: cap), static state => state.Self._logger.LogWarning(
                 state.Error,
-                "The wake-up of a durable flow on subject {Subject} is at delivery {NumDelivered} of {MaxDeliveryAttempts} although the flow is alive, and could not be published anew. If it is delivered once more after the flow's process has ended, it is dead-lettered.",
-                state.Subject,
-                state.NumDelivered,
+                "The wake-up of a durable flow, message {Message} on subject {Subject}, is at delivery {NumDelivered} of {MaxDeliveryAttempts} although the flow is alive, and could not be published anew. If it is delivered once more after the flow's process has ended, it is dead-lettered.",
+                state.Self.NameOf(state.Delivery),
+                state.Delivery.Subject,
+                state.Delivery.NumDelivered,
                 state.Cap));
             return false;
         }
     }
+
+    /// <summary>Publishes what <paramref name="delivery"/> brought, byte for byte.</summary>
+    private Task<string> PublishAsync(string subject, NatsJobDelivery delivery, Dictionary<string, string> headers, CancellationToken cancellationToken)
+        => delivery.Body is { } body
+            ? _jetStream.PublishAsync(subject, body, headers, cancellationToken)
+            : _jetStream.PublishAsync(subject, delivery.Payload, headers, cancellationToken);
 
     /// <summary>After a body could not be read back, the messages that follow are buried without theirs for so long.</summary>
     private static readonly TimeSpan UnreadableBodyPause = TimeSpan.FromMinutes(1);
@@ -309,17 +340,18 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
                     cancellationToken,
                     _timeProvider).ConfigureAwait(false);
                 Volatile.Write(ref _bodiesUnreadableSince, 0);
-                return delivery with { Payload = body };
+                return delivery with { Body = body };
             }
             // A stop says nothing about the body: the message stays on the stream, for another host.
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 Volatile.Write(ref _bodiesUnreadableSince, _timeProvider.GetTimestamp());
-                SafeLog.Try((Logger: _logger, Error: ex, delivery.Subject, Role: _role), static state => state.Logger.LogWarning(
+                SafeLog.Try((Self: this, Error: ex, Delivery: delivery), static state => state.Self._logger.LogWarning(
                     state.Error,
-                    "The body of a message on subject {Subject} ({Role}) that the NATS client could not decode could not be read back from its stream. Such messages are dead-lettered without their bodies for the next minute.",
-                    state.Subject,
-                    state.Role));
+                    "The body of message {Message} on subject {Subject} ({Role}), which the NATS client could not decode, could not be read back from its stream. Such messages are dead-lettered without their bodies for the next minute.",
+                    state.Self.NameOf(state.Delivery),
+                    state.Delivery.Subject,
+                    state.Self._role));
             }
         }
 
@@ -365,7 +397,7 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         }
     }
 
-    private async Task HandleEarlyAckAsync(NatsJobDelivery delivery, StopBudget stop, CancellationToken cancellationToken)
+    private async Task<Task> HandleEarlyAckAsync(NatsJobDelivery delivery, StopBudget stop, CancellationToken cancellationToken)
     {
         // Accept into the background queue and ACK. If the queue is saturated, wait for a worker to
         // free a slot instead of NAKing: the wait blocks the consume loop, so the subscriber stops
@@ -404,7 +436,7 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
                     if (IntakeClosed)
                     {
                         await NakQuietlyAsync(delivery, stop, cancellationToken, TimeSpan.Zero).ConfigureAwait(false);
-                        return;
+                        return Task.CompletedTask;
                     }
                 }
                 while (!_backgroundQueue.Writer.TryWrite(delivery));
@@ -417,26 +449,15 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
                 // AckWait lapses to the same effect.
                 SafeLog.Try(() => _logger.LogDebug("Background queue unavailable for {Role} during shutdown; NAKing message for redelivery.", _role));
                 await NakQuietlyAsync(delivery, stop, cancellationToken, TimeSpan.Zero).ConfigureAwait(false);
-                return;
+                return Task.CompletedTask;
             }
         }
 
         // The ACK sits outside the enqueue try/catch, and never NAKs or escapes: the delivery is
         // already owned by a background worker, so a NAK would redeliver a job that is being
         // executed, and a thrown ack failure would unwind the consume loop and rebuild the whole
-        // subscriber. One that does not get through is only logged; at-least-once redelivery applies.
-        try
-        {
-            await SettleAsync(delivery.AckAsync, "The ACK of a NATS message", delivery.Subject, stop, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            SafeLog.Try(() => _logger.LogWarning(
-                ex,
-                "Failed to ACK NATS message on subject {Subject} ({Role}) after enqueueing it for background execution; it may be redelivered.",
-                delivery.Subject,
-                _role));
-        }
+        // subscriber.
+        return AckQuietlyAsync(delivery, "enqueueing it for background execution", stop, cancellationToken);
     }
 
     private async Task BackgroundWorkerLoopAsync(CancellationToken cancellationToken)
@@ -477,12 +498,12 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
                 // that the wake-up is lost. With dead-lettering disabled no copy is attempted (the
                 // burial would only log it as dropped).
                 await _handedBack.CancelAsync().ConfigureAwait(false);
-                var copied = _options.DeadLetterEnabled
-                    && await DeadLetterAsync(delivery, ex, CancellationToken.None, HandedBackAfterCommitReason, CopyRetryTime).ConfigureAwait(false);
+                var copied = _options.DeadLetterEnabled && await DeadLetterFailedAsync(delivery, ex, HandedBackAfterCommitReason).ConfigureAwait(false);
                 if (copied)
                 {
                     SafeLog.Try(() => _logger.LogWarning(
-                        "NATS background handler for already-ACKed message on subject {Subject} ({Role}) was handed back by the flow engine because the host is stopping; JetStream will not redeliver it. Dead-lettered a copy ({Reason}) and surfacing via OnBackgroundFailure.",
+                        "NATS background handler for already-ACKed message {Message} on subject {Subject} ({Role}) was handed back by the flow engine because the host is stopping; JetStream will not redeliver it. Dead-lettered a copy ({Reason}) and surfacing via OnBackgroundFailure.",
+                        NameOf(delivery),
                         delivery.Subject,
                         _role,
                         HandedBackAfterCommitReason));
@@ -492,7 +513,8 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
                     // No copy exists: the wake-up is lost unless the report records it, so say so at Error.
                     var why = _options.DeadLetterEnabled ? "the dead-letter write failed" : "no dead-letter destination is configured";
                     SafeLog.Try(() => _logger.LogError(
-                        "NATS background handler for already-ACKed message on subject {Subject} ({Role}) was handed back by the flow engine because the host is stopping; JetStream will not redeliver it, and {Why}, so the wake-up is lost unless OnBackgroundFailure records it (resume the flow explicitly).",
+                        "NATS background handler for already-ACKed message {Message} on subject {Subject} ({Role}) was handed back by the flow engine because the host is stopping; JetStream will not redeliver it, and {Why}, so the wake-up is lost unless OnBackgroundFailure records it (resume the flow explicitly).",
+                        NameOf(delivery),
                         delivery.Subject,
                         _role,
                         why));
@@ -506,15 +528,16 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
                 // JetStream will not redeliver it, so surface the drop through OnBackgroundFailure
                 // instead of dead-lettering a never-run job as a handler failure.
                 SafeLog.Try(() => _logger.LogWarning(
-                    "NATS background handler for already-ACKed message on subject {Subject} ({Role}) was canceled during dispatcher shutdown; surfacing via OnBackgroundFailure.",
+                    "NATS background handler for already-ACKed message {Message} on subject {Subject} ({Role}) was canceled during dispatcher shutdown; surfacing via OnBackgroundFailure.",
+                    NameOf(delivery),
                     delivery.Subject,
                     _role));
                 await InvokeBackgroundFailureAsync(delivery, ex).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                SafeLog.Try(() => _logger.LogError(ex, "Background handler failed for {Role} on subject {Subject} after early ACK.", _role, delivery.Subject));
-                await DeadLetterAsync(delivery, ex, CancellationToken.None, retryFor: CopyRetryTime).ConfigureAwait(false);
+                SafeLog.Try(() => _logger.LogError(ex, "Background handler failed for {Role} on message {Message} of subject {Subject} after early ACK.", _role, NameOf(delivery), delivery.Subject));
+                await DeadLetterFailedAsync(delivery, ex).ConfigureAwait(false);
                 await InvokeBackgroundFailureAsync(delivery, ex).ConfigureAwait(false);
             }
             finally
@@ -525,10 +548,29 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
     }
 
     /// <summary>
+    /// Writes the copy of an already-ACKed job whose handler has failed. Once the host stops, that is waited for only
+    /// for so long, and for the next ones hardly at all when it was in vain: the jobs behind may need no server, and
+    /// what is left of the drain is all the time they have.
+    /// </summary>
+    private async Task<bool> DeadLetterFailedAsync(NatsJobDelivery delivery, Exception exception, string? reasonCode = null)
+    {
+        var atStop = new StopBudget(_copiesRefused && _settlementTimeAtStop > CopyTimeAfterOneInVain ? CopyTimeAfterOneInVain : _settlementTimeAtStop, _timeProvider);
+        return await DeadLetterAsync(
+            delivery,
+            exception,
+            CancellationToken.None,
+            reasonCode,
+            CopyRetryTime,
+            copy => atStop.SettleAsync(new ValueTask(copy), "Writing a dead-letter copy", _draining.Token)).ConfigureAwait(false);
+    }
+
+    private static readonly TimeSpan CopyTimeAfterOneInVain = TimeSpan.FromSeconds(1);
+
+    /// <summary>
     /// Buries an already-ACKed entry the drain budget left unstarted, then reports it: JetStream
     /// will never redeliver it, so the dead-letter copy and the OnBackgroundFailure report are its
-    /// only record. For a worker that came free after the drain lapsed; the dispose reserve buries
-    /// everything first and reports afterwards, each report bounded (see <see cref="DisposeAsync"/>).
+    /// only record. For a worker that came free just as the drain lapsed; the stop itself takes everything
+    /// that is queued then, buries it first and reports it afterwards (see <see cref="DisposeAsync"/>).
     /// </summary>
     private async Task RouteUndrainedAsync(NatsJobDelivery delivery, CancellationToken cancellationToken)
     {
@@ -551,7 +593,8 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         if (!_options.DeadLetterEnabled)
         {
             SafeLog.Try(() => _logger.LogError(
-                "NATS background handler for already-ACKed message on subject {Subject} ({Role}) was not started: the drain budget had lapsed. JetStream will not redeliver it, and no dead-letter destination is configured, so the job is lost unless OnBackgroundFailure records it.",
+                "NATS background handler for already-ACKed message {Message} on subject {Subject} ({Role}) was not started: the drain budget had lapsed. JetStream will not redeliver it, and no dead-letter destination is configured, so the job is lost unless OnBackgroundFailure records it.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role));
             return false;
@@ -562,14 +605,16 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         if (buried)
         {
             SafeLog.Try(() => _logger.LogWarning(
-                "NATS background handler for already-ACKed message on subject {Subject} ({Role}) was not started: the drain budget had lapsed. Dead-lettered it; surfacing via OnBackgroundFailure.",
+                "NATS background handler for already-ACKed message {Message} on subject {Subject} ({Role}) was not started: the drain budget had lapsed. Dead-lettered it; surfacing via OnBackgroundFailure.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role));
         }
         else
         {
             SafeLog.Try(() => _logger.LogError(
-                "NATS background handler for already-ACKed message on subject {Subject} ({Role}) was not started: the drain budget had lapsed, and its dead-letter copy could not be written. JetStream will not redeliver it, so the job is lost unless OnBackgroundFailure records it.",
+                "NATS background handler for already-ACKed message {Message} on subject {Subject} ({Role}) was not started: the drain budget had lapsed, and its dead-letter copy could not be written. JetStream will not redeliver it, so the job is lost unless OnBackgroundFailure records it.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role));
         }
@@ -584,7 +629,8 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         {
             SafeLog.Try(() => _logger.LogError(
                 exception,
-                "Message on subject {Subject} ({Role}) failed after {Attempts} attempts; dead-lettering.",
+                "Message {Message} on subject {Subject} ({Role}) failed after {Attempts} attempts; dead-lettering.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role,
                 delivery.NumDelivered));
@@ -597,7 +643,8 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
             {
                 SafeLog.Try(() => _logger.LogWarning(
                     exception,
-                    "Dead-letter publish failed for subject {Subject} ({Role}); NAKing so the message can be retried.",
+                    "Dead-letter publish failed for message {Message} on subject {Subject} ({Role}); NAKing so the message can be retried.",
+                    NameOf(delivery),
                     delivery.Subject,
                     _role));
                 await NakQuietlyAsync(delivery, stop, cancellationToken).ConfigureAwait(false);
@@ -605,9 +652,12 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         }
         else
         {
-            SafeLog.Try(() => _logger.LogWarning(
+            // Alerts go by the level. Without a limit no attempt is the last one, so each is an Error.
+            SafeLog.Try(() => _logger.Log(
+                maxAttempts > 0 ? LogLevel.Warning : LogLevel.Error,
                 exception,
-                "Message on subject {Subject} ({Role}) failed on attempt {Attempt}; NAKing for redelivery.",
+                "Message {Message} on subject {Subject} ({Role}) failed on attempt {Attempt}; NAKing for redelivery.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role,
                 delivery.NumDelivered));
@@ -626,53 +676,95 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         => CancellationTokenSource.CreateLinkedTokenSource(stopping, _intakeGate?.HostStopping ?? CancellationToken.None);
 
     /// <summary>
-    /// Makes one settlement call, and repeats it while the connection does not take it: a job that is done must not
-    /// run again over one lost write. That goes on for as long as an ack wait, while the heartbeat holds the
-    /// message, and at a stop only while <paramref name="stop"/> lasts. Then the last failure is thrown.
+    /// Makes one settlement call, and repeats it while it does not get through: a job that is done must not
+    /// run again over one lost write. That goes on for as long as an ack wait (<see cref="LongestSettlement"/>
+    /// at most), while the heartbeat holds the message, and at a stop only while <paramref name="stop"/> lasts.
+    /// Then the last failure is thrown.
     /// </summary>
-    private Task SettleAsync(Func<ValueTask> settle, string what, string subject, StopBudget stop, CancellationToken stopping)
+    private Task SettleAsync(Func<ValueTask> settle, string what, NatsJobDelivery delivery, StopBudget stop, CancellationToken stopping)
     {
-        // On a healthy connection the call only hands the client a line to write, and is done at once.
+        // A NAK is a line that the client takes at once on a healthy connection. An ACK or a TERM is a round trip.
         var first = settle();
         if (!first.IsCompletedSuccessfully)
-            return RepeatAsync(first.AsTask(), settle, what, subject, stop, stopping);
+            return RepeatAsync(first.AsTask(), settle, what, delivery, stop, stopping);
 
         first.GetAwaiter().GetResult();
         return Task.CompletedTask;
     }
 
-    private async Task RepeatAsync(Task? first, Func<ValueTask> settle, string what, string subject, StopBudget stop, CancellationToken stopping)
+    private async Task RepeatAsync(Task? first, Func<ValueTask> settle, string what, NatsJobDelivery delivery, StopBudget stop, CancellationToken stopping)
     {
         using var stopSignal = StopSignal(stopping);
-        var stopped = stopSignal.Token;
-        await SettlementRetry.RunAsync(
-            () =>
+        var limit = _options.AckWait < LongestSettlement ? _options.AckWait : LongestSettlement;
+        while (true)
+        {
+            var outages = Volatile.Read(ref _outages);
+            try
             {
-                var call = first ?? settle().AsTask();
-                first = null;
-                return stop.SettleAsync(new ValueTask(call), what, stopped).AsTask();
-            },
-            // A cancellation is the client's own here: it gives up a write that has waited too long for the connection.
-            ex => (ex is OperationCanceledException || NatsTransportRetry.IsTransient(ex)) && !(stopped.IsCancellationRequested && stop.Remaining() == TimeSpan.Zero),
-            budget: _options.AckWait,
-            stopBudget: _settlementTimeAtStop,
-            what,
-            stopped,
-            _timeProvider,
-            (ex, failing) =>
-            {
-                if (!_stillFailing.TryPass())
-                    return;
-
-                SafeLog.Try(() => _logger.LogWarning(
-                    ex,
-                    "{Settlement} on subject {Subject} ({Role}) has been failing for {Failing}. It is tried again for as long as the server waits for it ({AckWait}).",
+                await SettlementRetry.RunAsync(
+                    () =>
+                    {
+                        var call = first ?? settle().AsTask();
+                        first = null;
+                        return NatsTransportRetry.CallAsync(call);
+                    },
+                    NatsTransportRetry.IsTransient,
+                    budget: limit,
+                    stopBudget: _settlementTimeAtStop,
                     what,
-                    subject,
-                    _role,
-                    failing,
-                    _options.AckWait));
-            }).ConfigureAwait(false);
+                    stopSignal.Token,
+                    _timeProvider,
+                    (ex, failing) =>
+                    {
+                        if (!_stillFailing.TryPass())
+                            return;
+
+                        SafeLog.Try(() => _logger.LogWarning(
+                            ex,
+                            "{Settlement}, {Message} on subject {Subject} ({Role}), has been failing for {Failing}. It is tried again until that is {Limit}.",
+                            what,
+                            NameOf(delivery),
+                            delivery.Subject,
+                            _role,
+                            failing,
+                            limit));
+                    },
+                    leftAtStop: stop.Remaining).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (Volatile.Read(ref _outages) != outages && NatsTransportRetry.IsTransient(ex) && !stopSignal.IsCancellationRequested)
+            {
+                // The time went by while the connection was away.
+            }
+        }
+    }
+
+    /// <summary>
+    /// How long a settlement is repeated on a connection that works, whatever the ack wait. A leader is elected within
+    /// seconds. A consumer that has been deleted never answers, and is set up again only once its messages are let go.
+    /// </summary>
+    private static readonly TimeSpan LongestSettlement = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// The ACK of a message that is done with, or that a background worker owns by now. One that does not get through
+    /// after all is only logged: the ack window lapses on its own and at-least-once redelivery applies. Never throws.
+    /// </summary>
+    private async Task AckQuietlyAsync(NatsJobDelivery delivery, string after, StopBudget stop, CancellationToken stopping)
+    {
+        try
+        {
+            await SettleAsync(delivery.AckAsync, "The ACK of a NATS message", delivery, stop, stopping).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            SafeLog.Try((Self: this, Error: ex, Delivery: delivery, Step: after), static state => state.Self._logger.LogWarning(
+                state.Error,
+                "Failed to ACK NATS message {Message} on subject {Subject} ({Role}) after {Step}; it may be redelivered.",
+                state.Self.NameOf(state.Delivery),
+                state.Delivery.Subject,
+                state.Self._role,
+                state.Step));
+        }
     }
 
     /// <summary>
@@ -683,13 +775,14 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
     {
         try
         {
-            await SettleAsync(() => delivery.NakAsync(delay ?? _subscriberOptions.RedeliveryDelay), "The NAK of a NATS message", delivery.Subject, stop, stopping).ConfigureAwait(false);
+            await SettleAsync(() => delivery.NakAsync(delay ?? _subscriberOptions.RedeliveryDelay), "The NAK of a NATS message", delivery, stop, stopping).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             SafeLog.Try(() => _logger.LogWarning(
                 ex,
-                "Failed to NAK NATS message on subject {Subject} ({Role}); redelivery falls back to AckWait.",
+                "Failed to NAK NATS message {Message} on subject {Subject} ({Role}); redelivery falls back to AckWait.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role));
         }
@@ -703,13 +796,14 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
     {
         try
         {
-            await SettleAsync(delivery.TermAsync, "The TERM of a NATS message", delivery.Subject, stop, stopping).ConfigureAwait(false);
+            await SettleAsync(delivery.TermAsync, "The TERM of a NATS message", delivery, stop, stopping).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             SafeLog.Try(() => _logger.LogWarning(
                 ex,
-                "Failed to TERM NATS message on subject {Subject} ({Role}) after dead-lettering; it may redeliver and be dead-lettered again.",
+                "Failed to TERM NATS message {Message} on subject {Subject} ({Role}) after dead-lettering; it may redeliver and be dead-lettered again.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role));
         }
@@ -727,13 +821,14 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         {
             try
             {
-                await SettleAsync(() => delivery.NakAsync(TimeSpan.Zero), "The NAK of a NATS message", delivery.Subject, stop, stopping).ConfigureAwait(false);
+                await SettleAsync(() => delivery.NakAsync(TimeSpan.Zero), "The NAK of a NATS message", delivery, stop, stopping).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 SafeLog.Try(() => _logger.LogDebug(
                     ex,
-                    "Failed to hand back an unstarted NATS message on subject {Subject} ({Role}); it redelivers when its AckWait lapses.",
+                    "Failed to hand back an unstarted NATS message ({Message}) on subject {Subject} ({Role}); it redelivers when its AckWait lapses.",
+                    NameOf(delivery),
                     delivery.Subject,
                     _role));
             }
@@ -779,28 +874,119 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
     private const string RoleHeader = "AR-DeadLetter-Role";
 
     /// <summary>
-    /// What a copy does without when it is too large, in this order. Its own headers make it larger
-    /// than the message was, and a message may fill the server's limit to the last byte. Without them
-    /// it is never larger.
-    /// </summary>
-    private static readonly string[][] ExpendableHeaders = [[ReasonHeader], [SourceSubjectHeader, RoleHeader], [MessageIdHeader]];
-
-    /// <summary>
     /// The headers of a message for another publish of it, without every <c>Nats-*</c> one. Those are directives for the
     /// first publish and metadata of the server, and it would apply them again: with the same <c>Nats-Msg-Id</c> a copy
     /// inside the duplicate window is dropped, and <c>Nats-Expected-*</c>, <c>Nats-Rollup</c> or <c>Nats-TTL</c> of a
-    /// producer make the stream refuse it.
+    /// producer make the stream refuse it. Also without those whose names the client reads but does not write: it would
+    /// refuse the whole message for one of them.
     /// </summary>
     private static Dictionary<string, string> SendersHeaders(NatsJobDelivery delivery)
     {
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (name, value) in delivery.Headers)
         {
-            if (!name.StartsWith("Nats-", StringComparison.OrdinalIgnoreCase))
+            if (!name.StartsWith("Nats-", StringComparison.OrdinalIgnoreCase) && NatsTransportRetry.IsWritableHeaderName(name))
                 headers[name] = value;
         }
 
         return headers;
+    }
+
+    /// <summary>
+    /// A dead-letter copy on its way, and what it does without when NATS refuses it for its size. With its own headers it
+    /// is larger than the message was, and a message may fill the server's limit to the last byte. Without them it can
+    /// still be too large: the client writes headers with more bytes than it has read, and a limit may be lower by now,
+    /// or lower for the dead letters. The refusal would be the same at every try, and the message would come back for ever.
+    /// </summary>
+    private sealed class DeadLetterCopy
+    {
+        private readonly NatsJobDelivery _delivery;
+        private readonly string _reason;
+        private readonly string _role;
+        private readonly string _correlationIdHeader;
+        private readonly string? _id;
+        private int _partsLeftOut;
+
+        /// <param name="delivery">The message.</param>
+        /// <param name="reason">Why it is dead.</param>
+        /// <param name="role">The subscriber's role.</param>
+        /// <param name="correlationIdHeader">The one header of the sender that is kept to the last.</param>
+        /// <param name="id">
+        /// One id for every attempt: a copy whose confirmation was lost is not stored twice. <c>null</c> for a message
+        /// that JetStream still holds, whose second burial may be that of a second message.
+        /// </param>
+        public DeadLetterCopy(NatsJobDelivery delivery, string reason, string role, string correlationIdHeader, string? id)
+        {
+            (_delivery, _reason, _role, _correlationIdHeader, _id) = (delivery, reason, role, correlationIdHeader, id);
+            Headers = SendersHeaders(delivery);
+            Content = delivery;
+            AddOwnHeaders();
+        }
+
+        public Dictionary<string, string> Headers { get; private set; }
+
+        /// <summary>Whose body the copy has.</summary>
+        public NatsJobDelivery Content { get; private set; }
+
+        /// <summary>What of the message had to be left out; <c>null</c> while it is all there.</summary>
+        public string? LeftOut { get; private set; }
+
+        private void AddOwnHeaders()
+        {
+            // Capped (RabbitMQ/Kafka parity) so an arbitrarily long exception message does not cost a
+            // large message its reason; surrogate-aware (see PortableText.TruncateWellFormed).
+            var reason = LeftOut is null ? _reason : $"The copy is without {LeftOut}. {_reason}";
+            Headers[ReasonHeader] = SanitizeHeaderValue(PortableText.TruncateWellFormed(reason, MaxDeadLetterReasonLength));
+            Headers[SourceSubjectHeader] = _delivery.Subject;
+            Headers[RoleHeader] = _role;
+            if (_id is not null)
+                Headers[MessageIdHeader] = _id;
+        }
+
+        /// <summary>
+        /// Leaves something out, what is worth least first: the copy's own headers, one after the other, and then, with
+        /// these back in place, a part of the message. <c>false</c> when nothing is left that could go.
+        /// </summary>
+        public bool MakeSmaller(Exception refusal)
+        {
+            if (Headers.Remove(ReasonHeader) || Headers.Remove(SourceSubjectHeader) | Headers.Remove(RoleHeader) || Headers.Remove(MessageIdHeader))
+                return true;
+
+            switch (_partsLeftOut++)
+            {
+                case 0 when NatsTransportRetry.AreHeadersTooLarge(refusal):
+                    LeaveOutHeaders();
+                    LeftOut = "the headers of the message, which are more than NATS accepts";
+                    break;
+                case 0:
+                    LeaveOutBody(_delivery.ReadStoredBodyAsync is null ? string.Empty : _delivery.Payload);
+                    LeftOut = $"the body of the message, whose {Size(_delivery)} bytes are more than NATS accepts";
+                    break;
+                case 1:
+                    LeaveOutHeaders();
+                    LeaveOutBody(instead: string.Empty);
+                    LeftOut = $"the headers and the body ({Size(_delivery)} bytes) of the message, which are more than NATS accepts";
+                    break;
+                default:
+                    return false;
+            }
+
+            AddOwnHeaders();
+            return true;
+        }
+
+        private static int Size(NatsJobDelivery delivery) => delivery.Body?.Length ?? Encoding.UTF8.GetByteCount(delivery.Payload);
+
+        private void LeaveOutHeaders()
+        {
+            var id = _delivery.Headers.TryGetValue(_correlationIdHeader, out var value) && value.Length <= MaxDeadLetterReasonLength ? value : null;
+            Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (id is not null)
+                Headers[_correlationIdHeader] = id;
+        }
+
+        /// <param name="instead">What takes its place: the header lines where the client could not parse them, as when the body cannot be read back.</param>
+        private void LeaveOutBody(string instead) => Content = _delivery with { Body = null, Payload = instead };
     }
 
     /// <summary>
@@ -821,53 +1007,66 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
         {
             SafeLog.Try(() => _logger.LogError(
                 exception,
-                "Message on subject {Subject} ({Role}) is unprocessable and dead-lettering is disabled; it will be dropped.",
+                "Message {Message} on subject {Subject} ({Role}) is unprocessable and dead-lettering is disabled; it will be dropped.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role));
             return true;
         }
 
-        var headers = SendersHeaders(delivery);
-
-        // Capped (RabbitMQ/Kafka parity) so an arbitrarily long exception message does not cost a
-        // large message its reason (see ExpendableHeaders); surrogate-aware (see
-        // PortableText.TruncateWellFormed).
         // The Message getter is user code (a custom exception can throw or return null); a burial
         // must not depend on it, or the worker faults / the consume loop unwinds with no settlement.
         var message = SafeMessage(exception);
-        var reason = reasonCode is null ? message : $"{reasonCode}: {message}";
-        headers[ReasonHeader] = SanitizeHeaderValue(PortableText.TruncateWellFormed(reason, MaxDeadLetterReasonLength));
-        headers[SourceSubjectHeader] = delivery.Subject;
-        headers[RoleHeader] = _role.ToString();
-
-        // One id for every attempt: a copy whose confirmation was lost is not stored twice. Not for a
-        // message JetStream still holds, whose second burial may be a second message (see above).
-        if (retryFor is not null)
-            headers[MessageIdHeader] = Guid.NewGuid().ToString("N");
-
+        var copy = new DeadLetterCopy(
+            delivery,
+            reasonCode is null ? message : $"{reasonCode}: {message}",
+            _role.ToString(),
+            _options.CorrelationIdHeader,
+            retryFor is null ? null : Guid.NewGuid().ToString("N"));
+        string sequence;
         try
         {
-            var copy = WriteCopyAsync(delivery.Payload, headers, retryFor ?? TimeSpan.Zero, cancellationToken);
-            await (wait?.Invoke(copy) ?? new ValueTask(copy)).ConfigureAwait(false);
+            var writing = WriteCopyAsync(copy, retryFor, cancellationToken);
+            await (wait?.Invoke(writing) ?? new ValueTask(writing)).ConfigureAwait(false);
+            sequence = await writing.ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             // Not for a refusal of this copy alone (too large, say), which the next one may not meet.
             if (retryFor > TimeSpan.Zero && NatsTransportRetry.IsUnanswered(ex) && !cancellationToken.IsCancellationRequested)
                 _copiesRefused = true;
-            SafeLog.Try(() => _logger.LogError(ex, "Failed to dead-letter message from subject {Subject} ({Role}).", delivery.Subject, _role));
+            SafeLog.Try(() => _logger.LogError(ex, "Failed to dead-letter message {Message} from subject {Subject} ({Role}).", NameOf(delivery), delivery.Subject, _role));
             return false;
         }
 
         _copiesRefused = false;
+        AsyncResponseDiagnostics.RecordDeadLettered("nats", _role is NatsSubscriberRole.Worker ? "worker" : "response");
 
         // Logged after the outcome, outside the try: inside it a provider that throws would read as a failed burial.
-        SafeLog.Try(() => _logger.LogInformation("Dead-lettered message from subject {Subject} ({Role}) to {DeadLetterSubject}.", delivery.Subject, _role, _schema.DeadLetterSubject));
-        if (!headers.ContainsKey(ReasonHeader))
+        SafeLog.Try(() => _logger.LogInformation(
+            "Dead-lettered message {Message} from subject {Subject} ({Role}) to {DeadLetterSubject}, as message {Sequence} of stream {Stream}.",
+            NameOf(delivery),
+            delivery.Subject,
+            _role,
+            _schema.DeadLetterSubject,
+            sequence,
+            _schema.DeadLetterStream));
+        if (copy.LeftOut is { } leftOut)
         {
             SafeLog.Try(() => _logger.LogWarning(
                 exception,
-                "The dead-letter copy of a message from subject {Subject} ({Role}) carries no reason, because with it the copy exceeds the size NATS accepts. The reason is this error.",
+                "The dead-letter copy of message {Message} from subject {Subject} ({Role}) is without {LeftOut}. The server or the dead-letter stream allows less than the message has.",
+                NameOf(delivery),
+                delivery.Subject,
+                _role,
+                leftOut));
+        }
+        else if (!copy.Headers.ContainsKey(ReasonHeader))
+        {
+            SafeLog.Try(() => _logger.LogWarning(
+                exception,
+                "The dead-letter copy of message {Message} from subject {Subject} ({Role}) carries no reason, because with it the copy exceeds the size NATS accepts. The reason is this error.",
+                NameOf(delivery),
                 delivery.Subject,
                 _role));
         }
@@ -876,45 +1075,46 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
     }
 
     /// <summary>
-    /// Publishes the copy, without some of its own headers if it is too large with them, and tries it again
-    /// while nobody answers, until <paramref name="retryFor"/> has passed since the first failure. (Not
-    /// since the first attempt: an attempt made while the connection is down waits for it, and a server
-    /// that has just come back is the one whose streams have no leader yet.) A refusal that will not pass
-    /// ends it at once.
+    /// Publishes the copy and returns its number in the dead-letter stream. It leaves something out while the copy is too
+    /// large, creates the stream when that is missing, and tries again while nobody answers, until
+    /// <paramref name="retryFor"/> has passed since the first failure, or the first one after an outage
+    /// (see <see cref="NoteOutage"/>). A refusal that will not pass ends it at once.
     /// </summary>
-    private async Task WriteCopyAsync(string payload, Dictionary<string, string> headers, TimeSpan retryFor, CancellationToken cancellationToken)
+    private async Task<string> WriteCopyAsync(DeadLetterCopy copy, TimeSpan? retryFor, CancellationToken cancellationToken)
     {
         long? failingSince = null;
-        var givenUp = 0;
-        var askedForTheStream = false;
-        await AsyncResponseRetry.ExecuteAsync(
+        var outages = Volatile.Read(ref _outages);
+        var lookForTheStream = true;
+        return await AsyncResponseRetry.ExecuteAsync(
             async token =>
             {
                 while (true)
                 {
                     try
                     {
-                        return await _jetStream.PublishAsync(_schema.DeadLetterSubject, payload, headers, token).ConfigureAwait(false);
+                        return await NatsOwnCancellation.CallAsync(
+                            attempt => PublishAsync(_schema.DeadLetterSubject, copy.Content, copy.Headers, attempt), token).ConfigureAwait(false);
                     }
-                    catch (Exception ex) when (givenUp < ExpendableHeaders.Length && NatsTransportRetry.IsTooLarge(ex))
+                    catch (Exception ex) when (NatsTransportRetry.IsTooLarge(ex))
                     {
-                        foreach (var name in ExpendableHeaders[givenUp++])
-                            headers.Remove(name);
+                        if (!copy.MakeSmaller(ex))
+                            throw;
                     }
-                    catch (NatsJSPublishNoResponseException) when (retryFor > TimeSpan.Zero && !askedForTheStream)
+                    catch (NatsJSPublishNoResponseException) when (lookForTheStream)
                     {
                         // Nobody answers while a stream elects its leader, nor when there is no stream.
-                        askedForTheStream = true;
-                        if (await _jetStream.IsStreamMissingAsync(_schema.DeadLetterStream, token).ConfigureAwait(false))
-                            throw new InvalidOperationException($"The NATS dead-letter stream '{_schema.DeadLetterStream}' does not exist.");
-                        throw;
+                        (lookForTheStream, var created) = await LookForTheStreamAsync(retryFor, token).ConfigureAwait(false);
+                        if (!created)
+                            throw;
                     }
                 }
             },
             ex =>
             {
+                if (Volatile.Read(ref _outages) is var now && now != outages)
+                    (outages, failingSince) = (now, null);
                 failingSince ??= _timeProvider.GetTimestamp();
-                return NatsTransportRetry.IsUnanswered(ex) && _timeProvider.GetElapsedTime(failingSince.Value) < retryFor;
+                return NatsTransportRetry.IsUnanswered(ex) && _timeProvider.GetElapsedTime(failingSince.Value) < (retryFor ?? TimeSpan.Zero);
             },
             maxAttempts: int.MaxValue,
             _options.PublishRetryBaseDelay,
@@ -923,20 +1123,68 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
             _timeProvider).ConfigureAwait(false);
     }
 
-    private async Task InvokeBackgroundFailureAsync(NatsJobDelivery delivery, Exception exception)
+    /// <summary>
+    /// After a copy that nobody has answered: asks whether the dead-letter stream exists, and creates it when it does not
+    /// (<c>CreateStreams</c>). An operator may have deleted it since the subscriber began, to clear it or to have it
+    /// created anew. Returns whether to ask again after another such answer, and whether the stream has been created.
+    /// </summary>
+    private async Task<(bool AskAgain, bool Created)> LookForTheStreamAsync(TimeSpan? retryFor, CancellationToken cancellationToken)
+    {
+        // For the only record of a job the question is always worth its time. But a message that JetStream still holds
+        // comes again, and a copy that gets one attempt only follows others that nobody answered.
+        if (retryFor is not { Ticks: > 0 } && !_looksForTheStream.TryPass())
+            return (false, false);
+
+        var stream = _schema.DeadLetterStream;
+        if (!await _jetStream.IsStreamMissingAsync(stream, cancellationToken).ConfigureAwait(false))
+            return (false, false);
+
+        if (!_options.CreateStreams)
+            throw new InvalidOperationException($"The NATS dead-letter stream '{stream}' does not exist.");
+
+        try
+        {
+            await _jetStream.EnsureDeadLetterStreamAsync(stream, _schema.DeadLetterSubject, _options.DeadLetterStreamMaxMessages, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (NatsTransportRetry.IsTransient(ex))
+        {
+            return (true, false); // JetStream elects a leader of its own, say
+        }
+
+        SafeLog.Try((Logger: _logger, Stream: stream), static state => state.Logger.LogWarning(
+            "The NATS dead-letter stream {Stream} did not exist any more, and has been created again.", state.Stream));
+        return (false, true);
+    }
+
+    /// <summary>
+    /// What a log line calls a message: its number in its stream, by which <c>nats stream get</c> finds it, and the
+    /// correlation id when it has a header with one. That is the sender's text, so it is quoted short and escaped.
+    /// </summary>
+    private string NameOf(NatsJobDelivery delivery)
+    {
+        var number = delivery.StoredAs is { } stored ? stored.Sequence.ToString(CultureInfo.InvariantCulture) : "?";
+        return delivery.Headers.TryGetValue(_options.CorrelationIdHeader, out var id) && id.Length > 0
+            ? $"{number} (correlation id {DiagnosticText.EscapedExcerpt(id, 255)})"
+            : number;
+    }
+
+    /// <summary>Makes one report, and returns whether the callback ran to its end. Never throws.</summary>
+    private async Task<bool> InvokeBackgroundFailureAsync(NatsJobDelivery delivery, Exception exception)
     {
         if (_subscriberOptions.OnBackgroundFailure is null)
-            return;
+            return false;
 
         try
         {
             delivery.Headers.TryGetValue(_options.CorrelationIdHeader, out var correlationId);
             var context = new NatsBackgroundFailureContext(delivery.Subject, _consumer, _role.ToString(), delivery.NumDelivered, correlationId, exception);
             await _subscriberOptions.OnBackgroundFailure(context).ConfigureAwait(false);
+            return true;
         }
         catch (Exception ex)
         {
-            SafeLog.Try(() => _logger.LogError(ex, "OnBackgroundFailure callback threw for {Role}.", _role));
+            SafeLog.Try(() => _logger.LogError(ex, "OnBackgroundFailure callback threw for {Role} on message {Message}.", _role, NameOf(delivery)));
+            return false;
         }
     }
 
@@ -965,14 +1213,16 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
             return;
 
         _backgroundQueue.Writer.TryComplete();
+        await _ownStop.DisposeAsync().ConfigureAwait(false);
+        await _draining.CancelAsync().ConfigureAwait(false);
 
         // BackgroundDrainTimeout is the whole spend the shutdown-budget validator sums for this
         // dispatcher, so it is split rather than exceeded (DbTransportShared parity): most of it
         // lets queued and running handlers finish, and the rest is RESERVED for burying whatever
-        // is still queued once it lapses. What the consume loop has spent on settlements since the stop
-        // began comes out of the handlers' share.
+        // is still queued once it lapses. What the consume loop has spent on settlements since this
+        // subscriber's stop began comes out of the handlers' share.
         var routingReserve = TimeSpan.FromTicks(_subscriberOptions.BackgroundDrainTimeout.Ticks / 4);
-        var drainBudget = _subscriberOptions.BackgroundDrainTimeout - routingReserve - (_settlementTimeAtStop - _sharedStopBudget!.Remaining());
+        var drainBudget = _subscriberOptions.BackgroundDrainTimeout - routingReserve - (_settlementTimeAtStop - _sinceOwnStop!.Remaining());
         var workers = Task.WhenAll(_backgroundWorkers!);
         try
         {
@@ -1002,37 +1252,21 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
 
         // Bury the queued entries HERE, not in the worker loop: an entry still queued when the
         // drain lapses means every worker is inside a handler (an idle one would have dequeued
-        // it), and the handler takes no token. The workers' own drain-lapsed routing runs only
-        // once some handler happens to finish, which can be after this method has returned and
-        // the host has torn the connection down or exited: those already-ACKed jobs would vanish
-        // with only a warning. A worker that does come free routes entries too; each is read
-        // exactly once.
+        // it), and the handler takes no token. A worker may come free only after this method has
+        // returned and the host has torn the connection down or exited: those already-ACKed jobs
+        // would vanish with only a warning.
         //
-        // EVERY entry is buried before ANY is reported: the report awaits the user's
-        // OnBackgroundFailure, and awaited between burials with no bound, one slow callback (a
-        // write to a database that is down) would hold this reserve — and DisposeAsync — past
-        // BackgroundDrainTimeout, with the entries behind it neither buried nor counted.
-        //
-        // While copies are written they may take the whole reserve. While they are not, the reports are the
-        // only record, and need their share of it: refused copies get the first half, all of them together,
-        // however slowly they are refused, and then no further one is tried.
+        // EVERY entry is taken, however little time is left: that takes none, and an entry that nobody names is
+        // lost without a trace. And every one is buried before ANY is reported: the report awaits the user's
+        // OnBackgroundFailure, and awaited between burials, one slow callback (a write to a database that
+        // is down) would leave the entries behind it with no copy.
         using var reserve = new CancellationTokenSource(routingReserve, _timeProvider);
-        using var refusals = new CancellationTokenSource(routingReserve / 2, _timeProvider);
-        var reserveStarted = _timeProvider.GetTimestamp();
         var lapsed = DrainLapsed();
         var routed = new List<NatsJobDelivery>();
-        var unburied = 0;
-        var written = false;
-        while (!reserve.IsCancellationRequested && _backgroundQueue.Reader.TryRead(out var undrained))
-        {
+        while (_backgroundQueue.Reader.TryRead(out var undrained))
             routed.Add(undrained);
-            var retryFor = _copiesRefused ? TimeSpan.Zero : routingReserve / 2 - _timeProvider.GetElapsedTime(reserveStarted);
-            written = await BuryUndrainedAsync(undrained, lapsed, retryFor, written ? reserve.Token : refusals.Token).ConfigureAwait(false);
-            if (!written)
-                unburied++;
-        }
-
-        await ReportUndrainedAsync(routed, lapsed, routingReserve, reserve.Token).ConfigureAwait(false);
+        var unburied = await BuryAllUndrainedAsync(routed, lapsed, routingReserve, reserve.Token).ConfigureAwait(false);
+        await ReportUndrainedAsync(routed, unburied, lapsed, routingReserve, reserve.Token).ConfigureAwait(false);
 
         try
         {
@@ -1064,59 +1298,87 @@ internal sealed class NatsMessageDispatcher : IAsyncDisposable
             TaskScheduler.Default);
     }
 
-    /// <summary>
-    /// Reports the entries the dispose reserve routed through OnBackgroundFailure, each bounded by
-    /// what remains of the reserve — and run on the thread pool, not on the stop path, where a
-    /// callback that works synchronously or blocks could not be bounded at all. A callback that
-    /// outlives the reserve is abandoned — it keeps running, and never faults
-    /// (<see cref="InvokeBackgroundFailureAsync"/> logs its own failure) — and it and the reports
-    /// behind it are counted in one Error.
-    /// </summary>
-    private async Task ReportUndrainedAsync(List<NatsJobDelivery> routed, Exception lapsed, TimeSpan routingReserve, CancellationToken reserve)
-    {
-        if (_subscriberOptions.OnBackgroundFailure is null)
-            return;
+    /// <summary>How many copies a stop writes at a time.</summary>
+    private const int CopiesAtOnce = 32;
 
-        for (var i = 0; i < routed.Count; i++)
+    /// <summary>
+    /// Writes the copies of the entries that a stop leaves behind, and returns how many have none. The first one goes
+    /// ahead, to find out whether the server takes any; the others follow side by side, because each is a round trip.
+    /// While copies are written they may take the whole reserve. While none is, for half of it, that ends them all: the
+    /// reports are then the only record, and need their share.
+    /// </summary>
+    private async Task<int> BuryAllUndrainedAsync(List<NatsJobDelivery> routed, Exception lapsed, TimeSpan routingReserve, CancellationToken reserve)
+    {
+        var unburied = 0;
+        using var standstill = new CancellationTokenSource(routingReserve / 2, _timeProvider);
+        using var over = CancellationTokenSource.CreateLinkedTokenSource(reserve, standstill.Token);
+        if (routed.Count > 0)
+            await BuryAsync(routed[0]).ConfigureAwait(false);
+        await Parallel.ForEachAsync(routed.Skip(1), new ParallelOptions { MaxDegreeOfParallelism = CopiesAtOnce }, (undrained, _) => BuryAsync(undrained)).ConfigureAwait(false);
+        return unburied;
+
+        async ValueTask BuryAsync(NatsJobDelivery undrained)
         {
-            var delivery = routed[i];
-            try
-            {
-                reserve.ThrowIfCancellationRequested();
-                await Task.Run(() => InvokeBackgroundFailureAsync(delivery, lapsed), CancellationToken.None).WaitAsync(reserve).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (reserve.IsCancellationRequested)
-            {
-                var unreported = routed.Count - i;
-                SafeLog.Try(() => _logger.LogError(
-                    "{Count} OnBackgroundFailure report(s) for drain-lapsed NATS message(s) ({Role}) did not complete within the reserved {Reserve}; they were not awaited further (their dead-letter copies are unaffected).",
-                    unreported,
-                    _role,
-                    routingReserve));
-                return;
-            }
+            if (await BuryUndrainedAsync(undrained, lapsed, _copiesRefused ? TimeSpan.Zero : routingReserve / 2, over.Token).ConfigureAwait(false))
+                standstill.CancelAfter(routingReserve / 2);
+            else
+                Interlocked.Increment(ref unburied);
         }
     }
 
     /// <summary>
-    /// The loss line of the dispose reserve: every already-ACKed entry it did not bury — still
-    /// queued when the reserve ran out, read with no dead-letter copy written (burial failed or
-    /// dead-lettering is disabled), or still running — is gone at process exit, since JetStream will
-    /// not redeliver it.
+    /// Reports the entries a stop leaves behind through OnBackgroundFailure, in order. Each report is waited for before
+    /// the next one is made while the reserve lasts. The rest is still made after that, only no longer waited for: what
+    /// the process has left to live may be enough. <see cref="StopTimeReports"/> keeps the application's callbacks off
+    /// the stop path.
+    /// </summary>
+    private async Task ReportUndrainedAsync(List<NatsJobDelivery> routed, int unburied, Exception lapsed, TimeSpan routingReserve, CancellationToken reserve)
+    {
+        if (routed.Count == 0 || _subscriberOptions.OnBackgroundFailure is null)
+            return;
+
+        var finished = 0;
+        await StopTimeReports.RunAsync(
+            async () =>
+            {
+                foreach (var delivery in routed)
+                {
+                    var reporting = InvokeBackgroundFailureAsync(delivery, lapsed);
+                    await ((Task)reporting).WaitAsync(reserve).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    if (reporting is { IsCompletedSuccessfully: true, Result: true })
+                        Interlocked.Increment(ref finished);
+                }
+            },
+            reserve).ConfigureAwait(false);
+
+        // A callback that still holds the loop's thread leaves it running.
+        var done = Volatile.Read(ref finished);
+        SafeLog.Try(() => _logger.Log(
+            unburied == 0 && done == routed.Count ? LogLevel.Warning : LogLevel.Error,
+            "The drain budget of the NATS ACK-after-enqueue dispatcher for {Role} lapsed with {Count} already-ACKed message(s) never handled, and JetStream does not deliver them again. {Copies} of them have a dead-letter copy. OnBackgroundFailure is called for each: {Finished} of the reports had finished by the end of the reserved {Reserve}, and the stop does not wait for any others.",
+            _role,
+            routed.Count,
+            routed.Count - unburied,
+            done,
+            routingReserve));
+    }
+
+    /// <summary>
+    /// The loss line of the dispose reserve: every already-ACKed entry with no dead-letter copy (the burial failed, or
+    /// dead-lettering is disabled) and every one still running is gone at process exit, since JetStream will not
+    /// redeliver it.
     /// </summary>
     private void ReportLostUndrained(int unburied, TimeSpan routingReserve)
     {
-        var stillQueued = _backgroundQueue!.Reader.Count;
         var stillRunning = Volatile.Read(ref _running);
-        if (stillQueued + unburied + stillRunning == 0)
+        if (unburied + stillRunning == 0)
             return;
 
         SafeLog.Try(() => _logger.LogError(
-            "{Count} already-ACKed NATS message(s) for {Role} were neither finished nor dead-lettered by the end of the reserved {Reserve} ({Queued} still queued, {Unburied} with no dead-letter copy written, {Running} still running); they are lost at process exit (JetStream will not redeliver them) unless OnBackgroundFailure recorded them.",
-            stillQueued + unburied + stillRunning,
+            "{Count} already-ACKed NATS message(s) for {Role} were neither finished nor dead-lettered by the end of the reserved {Reserve} ({Unburied} with no dead-letter copy written, {Running} still running); they are lost at process exit (JetStream will not redeliver them) unless OnBackgroundFailure recorded them.",
+            unburied + stillRunning,
             _role,
             routingReserve,
-            stillQueued,
             unburied,
             stillRunning));
     }

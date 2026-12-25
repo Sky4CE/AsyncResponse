@@ -33,6 +33,9 @@ flow code:
   PostgreSQL, MySQL, SQLite, Oracle, MongoDB, Cosmos DB, DynamoDB, or any EF Core relational
   provider.
 
+Two limits: more than one replica needs a channel that is not in memory, and flows that must outlive the
+process need a broker or database transport next to their store.
+
 ## Quick start
 
 ```bash
@@ -63,8 +66,9 @@ version; startup refuses a mixed install.
 
 Flows sleep durably (`await flow.DelayAsync("cool-down", TimeSpan.FromDays(3))` suspends the run
 without holding a worker or memory) and start on cron schedules
-(`.WithScheduledFlow<TFlow, TInput>("nightly", "0 6 * * *", …)`) with one run per occurrence
-across replicas and no leader election. In test projects, `AsyncResponse.Testing` runs the full
+(`.WithScheduledFlow<TFlow, TInput>("nightly", "0 6 * * *", …)`) with at most one run per occurrence
+across replicas and no leader election; an occurrence that falls due while no replica is up is skipped.
+In test projects, `AsyncResponse.Testing` runs the full
 engine on a virtual clock: script replies to awaited steps, skip multi-day timers instantly, inject
 crashes at exact checkpoints, and simulate restarts with real lost-subscriber recovery.
 
@@ -81,6 +85,7 @@ define payloads or flows.
 - [Repository and full README](https://github.com/Sky4CE/AsyncResponse)
 - [Provider examples — package and registration per channel, transport, and flow store](https://github.com/Sky4CE/AsyncResponse/blob/main/docs/provider-examples.md)
 - [Configuration](https://github.com/Sky4CE/AsyncResponse/blob/main/docs/configuration.md)
+- [Before production — a checklist per transport, channel, and flow store](https://github.com/Sky4CE/AsyncResponse/blob/main/docs/before-production.md)
 - [Transport semantics — ACK, redelivery, dead-letter, and drain per transport](https://github.com/Sky4CE/AsyncResponse/blob/main/docs/transport-semantics.md)
 - [Durable flows — checkpointed multi-step orchestration](https://github.com/Sky4CE/AsyncResponse/blob/main/docs/durable-flows.md)
 - [Durable timers, delayed jobs, and cron-scheduled flows](https://github.com/Sky4CE/AsyncResponse/blob/main/docs/timers-and-scheduling.md)

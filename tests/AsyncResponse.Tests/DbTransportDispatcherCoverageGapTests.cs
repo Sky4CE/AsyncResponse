@@ -428,7 +428,7 @@ public sealed class DbTransportDispatcherCoverageGapTests
                 return releaseFirst.Task;
             },
             logger,
-            new RigOptions { EarlyAck = true, Capacity = 1, Drain = TimeSpan.FromSeconds(10), LockTimeout = TimeSpan.FromMilliseconds(300), Clock = clock });
+            new RigOptions { EarlyAck = true, Capacity = 1, Drain = TimeSpan.FromSeconds(10), LockTimeout = TimeSpan.FromSeconds(3), Clock = clock });
         try
         {
             await rig.HandleAsync(new Settle());

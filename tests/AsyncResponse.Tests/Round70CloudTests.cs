@@ -1,6 +1,9 @@
 using AsyncResponse.Testing;
 using AsyncResponse.Transports.AzureServiceBus;
 using AsyncResponse.Transports.GooglePubSub;
+using AsyncResponse.Transports.Kafka;
+using AsyncResponse.Transports.NATS;
+using AsyncResponse.Transports.RabbitMQ;
 using AsyncResponse.Transports.SQS;
 using Azure.Messaging.ServiceBus;
 using Google.Api.Gax;
@@ -347,13 +350,16 @@ public sealed class Round70CloudTests
     // ---------------------------------------------------------------- the jobs a stop leaves behind
 
     [Theory]
+    [InlineData("RabbitMQ")]
     [InlineData("SQS")]
     [InlineData("Azure Service Bus")]
     [InlineData("Google Pub/Sub")]
+    [InlineData("Kafka")]
+    [InlineData("NATS")]
     public async Task AStop_ReportsEveryEarlyAckedJobItLeavesBehind_HoweverSlowTheReportsAre(string transport)
     {
         // The broker has forgotten these jobs, so the report is all that is left of them. Each one publishes
-        // to a queue that does not answer.
+        // to a queue that does not answer. (Kafka does not hand them out again, but gives each a dead letter.)
         const int queued = 40;
         var never = new TaskCompletionSource();
         var handlerRuns = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -391,6 +397,7 @@ public sealed class Round70CloudTests
     }
 
     [Theory]
+    [InlineData("RabbitMQ")]
     [InlineData("SQS")]
     [InlineData("Azure Service Bus")]
     [InlineData("Google Pub/Sub")]
@@ -428,7 +435,7 @@ public sealed class Round70CloudTests
     [Theory]
     [InlineData(StatusCode.Unavailable)]
     [InlineData(StatusCode.Cancelled)]
-    public async Task PubSub_WhenNoPullWorksForAMinute_OneWarningSaysSo_AndOneLineWhenOneWorksAgain(StatusCode refusal)
+    public async Task PubSub_WhenNoPullWorksForAMinute_AWarningSaysSo_ThenAnError_AndOneLineWhenOneWorksAgain(StatusCode refusal)
     {
         // The real client library over a service that refuses every pull with a status it retries by itself,
         // without a word. Each refusal takes a quarter of a minute here.
@@ -453,15 +460,14 @@ public sealed class Round70CloudTests
 
         await subscriber.StartAsync(CancellationToken.None);
         await UntilAsync(() => server.Refused >= 12, () => $"{server.Refused} pull(s)");
-        bool SaysDeaf(string message) => message.Contains("no streaming pull has worked", StringComparison.Ordinal);
-        var warning = Assert.Single(logger.Messages, SaysDeaf);
-        Assert.Contains("projects/project-a/subscriptions/workers", warning, StringComparison.Ordinal);
-        Assert.Contains("Worker", warning, StringComparison.Ordinal);
+        await logger.WaitForAsync("no streaming pull has worked", occurrences: 2);
 
         server.Restore();
         await logger.WaitForAsync("streaming pull works again");
         await subscriber.StopAsync(CancellationToken.None).WaitAsync(HangGuard);
-        Assert.Single(logger.Messages, SaysDeaf);
+        var lines = logger.Levels.Where(entry => entry.Message.Contains("no streaming pull has worked", StringComparison.Ordinal)).ToArray();
+        Assert.Equal([LogLevel.Warning, LogLevel.Error], lines.Select(line => line.Level));
+        Assert.All(lines, line => Assert.Contains("projects/project-a/subscriptions/workers (Worker)", line.Message, StringComparison.Ordinal));
         Assert.Single(logger.Messages, message => message.Contains("streaming pull works again", StringComparison.Ordinal));
     }
 
@@ -507,7 +513,8 @@ public sealed class Round70CloudTests
             pull.Ended(error: null); // the call is disposed of as well
         }
 
-        Assert.Equal(answersKeepAlives ? 1 : 0, logger.Messages.Count(message => message.Contains("no streaming pull has worked", StringComparison.Ordinal)));
+        // Three minutes of it: a warning after the first, and then an error.
+        Assert.Equal(answersKeepAlives ? 2 : 0, logger.Messages.Count(message => message.Contains("no streaming pull has worked", StringComparison.Ordinal)));
         pulls.Open().Answered(keepAlive: true);
         Assert.Equal(answersKeepAlives ? 1 : 0, logger.Messages.Count(message => message.Contains("works again", StringComparison.Ordinal)));
     }
@@ -617,6 +624,20 @@ public sealed class Round70CloudTests
         var drain = TimeSpan.FromSeconds(1);
         switch (transport)
         {
+            case "RabbitMQ":
+            {
+                var options = new RabbitMqSubscriberOptions().UseAckAfterEnqueue(1, capacity, drain);
+                if (report is not null)
+                    options.OnBackgroundFailure = context => report(context.BasicProperties.MessageId!);
+                var dispatcher = RabbitMqMessageDispatcher.Create((_, _) => handler(), new RabbitMqAsyncResponseOptions(), options, logger, "workers", RabbitMqSubscriberRole.Worker);
+                var channel = Mock.Of<IRabbitMqChannel>(channel => channel.IsOpen);
+                var tag = 0UL;
+                return (dispatcher, id => dispatcher.HandleAsync(
+                    new RabbitMqDelivery("consumer", ++tag, false, "", "workers", new RabbitMQ.Client.BasicProperties { MessageId = id }, default, CancellationToken.None),
+                    channel,
+                    CancellationToken.None));
+            }
+
             case "SQS":
             {
                 var options = new SqsSubscriberOptions().UseAckAfterEnqueue(1, capacity, drain);
@@ -639,6 +660,30 @@ public sealed class Round70CloudTests
                         "workers", "{}", id, null, 1, 1, new Dictionary<string, object?>(),
                         () => ValueTask.CompletedTask, () => ValueTask.CompletedTask, (_, _) => ValueTask.CompletedTask, _ => ValueTask.CompletedTask),
                     CancellationToken.None));
+            }
+
+            case "NATS":
+            {
+                var transportOptions = new NatsAsyncResponseTransportOptions();
+                var options = transportOptions.WorkerSubscriber.UseAckAfterEnqueue(1, capacity, drain);
+                if (report is not null)
+                    options.OnBackgroundFailure = context => report(context.CorrelationId!);
+                var dispatcher = new NatsMessageDispatcher(
+                    (_, _) => handler(), new FakeNatsJetStreamTransport(), transportOptions, options, new NatsTransportSubjectSchema(transportOptions), logger, NatsSubscriberRole.Worker, "workers");
+                return (dispatcher, id => dispatcher.HandleAsync(
+                    new RecordingDelivery().Create("{}", 1, headers: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["AR-Correlation-Id"] = id }),
+                    CancellationToken.None));
+            }
+
+            case "Kafka":
+            {
+                var options = new KafkaSubscriberOptions().UseAckAfterEnqueue(1, capacity, drain);
+                if (report is not null)
+                    options.OnBackgroundFailure = context => report(context.CorrelationId!);
+                var dispatcher = KafkaMessageDispatcher.Create(
+                    (_, _) => handler(), new FakeKafkaConsumerClient(), new FakeKafkaProducerClient(), KafkaTestData.NewOptions(), options, logger, "workers", "workers", KafkaSubscriberRole.Worker);
+                var offset = 0L;
+                return (dispatcher, id => dispatcher.HandleAsync(KafkaTestData.Delivery("workers", offset++, correlationId: id), CancellationToken.None));
             }
 
             default:

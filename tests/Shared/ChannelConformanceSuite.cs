@@ -165,7 +165,7 @@ public abstract class ChannelConformanceSuite
             },
             WaiterTimeout);
 
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":1,"Message":"raw progress"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Running, "raw progress"), correlationId);
         await EventuallyAsync(
             () => Task.FromResult(!ambient.IsEmpty),
             "the raw response reaches the Until predicate");
@@ -410,7 +410,7 @@ public abstract class ChannelConformanceSuite
             () => harness.Publisher.SetResponse(Result(ConformanceStatus.Completed, "ill-formed"), illFormed));
 
         // The raw path takes the ingress's answer: acknowledged, logged, never written.
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"smuggled raw"}""", padded);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "smuggled raw"), padded);
 
         await Task.Delay(SettleDelay);
         Assert.False(waiter.ResponseTask.IsCompleted);
@@ -453,7 +453,7 @@ public abstract class ChannelConformanceSuite
             correlationId, timeout: WaiterTimeout);
 
         await harness.Publisher.SetResponse(Result(ConformanceStatus.Completed, "nowhere"), " ");
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"nowhere raw"}""", " ");
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "nowhere raw"), " ");
         await harness.Publisher.SetException(new InvalidOperationException("nowhere failure"), " ");
 
         await Task.Delay(SettleDelay);
@@ -558,7 +558,7 @@ public abstract class ChannelConformanceSuite
             "the probe took the second listener for a live waiter");
 
         await harness.Publisher.SetResponse(Result(ConformanceStatus.Completed, "typed"), typedId);
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"raw"}""", rawId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "raw"), rawId);
         await harness.Publisher.SetException(new InvalidOperationException("failed"), failedId);
 
         await EventuallyAsync(
@@ -610,7 +610,7 @@ public abstract class ChannelConformanceSuite
         var correlationId = NewCorrelationId("lost-raw-typed");
         await ArmRecoveryCallbacksAsync(harness, correlationId);
 
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"late raw resume"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "late raw resume"), correlationId);
 
         await EventuallyAsync(
             () => Task.FromResult(harness.Spy.Resumed.Count == 1),
@@ -635,7 +635,7 @@ public abstract class ChannelConformanceSuite
         // A non-terminal checkpoint (progress report) arrives after the waiter died. It must not
         // resume, must not fail, and must NOT consume the registration — the flow's real outcome
         // is still in flight.
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":1,"Message":"still running"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Running, "still running"), correlationId);
 
         await Task.Delay(SettleDelay);
         Assert.Empty(harness.Spy.Resumed);
@@ -646,7 +646,7 @@ public abstract class ChannelConformanceSuite
         // must route through it with the materialized payload. (Timing-proof: even if the
         // checkpoint's dispatch were still in flight above, a consumed registration here would
         // drop the terminal response and this wait would fail.)
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"terminal after checkpoint"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "terminal after checkpoint"), correlationId);
 
         await EventuallyAsync(
             () => Task.FromResult(harness.Spy.Resumed.Count == 1),
@@ -667,9 +667,9 @@ public abstract class ChannelConformanceSuite
         var correlationId = NewCorrelationId("incident-replay");
         await ArmRecoveryCallbacksAsync(harness, correlationId);
 
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":1,"Message":"checkpoint-1"}""", correlationId);
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":1,"Message":"checkpoint-2"}""", correlationId);
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"pipeline succeeded"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Running, "checkpoint-1"), correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Running, "checkpoint-2"), correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "pipeline succeeded"), correlationId);
 
         await EventuallyAsync(
             () => Task.FromResult(harness.Spy.Resumed.Count >= 1),
@@ -901,8 +901,8 @@ public abstract class ChannelConformanceSuite
 
         // The stragglers: a redelivered terminal and a late checkpoint. Nothing is listening and
         // no registration exists — both must be dropped without dispatching anything.
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"first"}""", correlationId);
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":1,"Message":"late checkpoint"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "first"), correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Running, "late checkpoint"), correlationId);
         await Task.Delay(SettleDelay);
         Assert.Empty(harness.Spy.Resumed);
         Assert.Empty(harness.Spy.Failures);
@@ -957,13 +957,13 @@ public abstract class ChannelConformanceSuite
 
         // Post-crash phase, via the raw ingress like a real broker delivery: the checkpoint must
         // keep the registration armed, and the terminal must resume exactly once, typed.
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":1,"Message":"progress-lost"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Running, "progress-lost"), correlationId);
         await Task.Delay(SettleDelay);
         Assert.Empty(harness.Spy.Resumed);
         Assert.Empty(harness.Spy.Failures);
         Assert.NotEmpty(await harness.RecoveryStateStore.GetAllAsync(correlationId));
 
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"terminal-lost"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "terminal-lost"), correlationId);
         await EventuallyAsync(
             () => Task.FromResult(harness.Spy.Resumed.Count == 1),
             "the terminal response routes through the surviving registration");
@@ -984,7 +984,7 @@ public abstract class ChannelConformanceSuite
         var correlationId = NewCorrelationId("post-consume");
         await ArmRecoveryCallbacksAsync(harness, correlationId);
 
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"terminal"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "terminal"), correlationId);
         await EventuallyAsync(
             () => Task.FromResult(harness.Spy.Resumed.Count == 1),
             "the terminal response resumes the flow");
@@ -992,8 +992,8 @@ public abstract class ChannelConformanceSuite
             async () => (await harness.RecoveryStateStore.GetAllAsync(correlationId)).Count == 0,
             "the consumed registration is deleted");
 
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"terminal"}""", correlationId);
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":1,"Message":"late checkpoint"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "terminal"), correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Running, "late checkpoint"), correlationId);
 
         await Task.Delay(SettleDelay);
         var resumed = Assert.IsType<ConformanceResult>(Assert.Single(harness.Spy.Resumed));
@@ -1012,7 +1012,7 @@ public abstract class ChannelConformanceSuite
 
         await using var waiter = await harness.Subscriber.CreateResponseWaiter<ConformanceResult>(
             correlationId, timeout: WaiterTimeout);
-        await harness.RawPublisher.SetRawResponseJson("""{"Status":2,"Message":"raw"}""", correlationId);
+        await harness.RawPublisher.SetRawResponseJson(Raw(ConformanceStatus.Completed, "raw"), correlationId);
 
         var result = await waiter.ResponseTask.WaitAsync(WaitBudget);
         Assert.Equal(ConformanceStatus.Completed, result.Status);
@@ -1029,7 +1029,7 @@ public abstract class ChannelConformanceSuite
         // The body is another system's and may hold names, account numbers or tokens. What becomes of it
         // goes to log files, to the waiter's own error handling and into recovery callbacks, so each of
         // them is told where the body is broken and never what it says.
-        const string secret = "conformance-secret";
+        const string secret = Confidential.Marker;
         await using var harness = await CreateHarnessAsync();
 
         // The way in from a broker: the ingress cannot use the message and fails the wait with it.
@@ -1346,8 +1346,9 @@ public abstract class ChannelConformanceSuite
     // ----- helpers -----
 
     /// <summary>
-    /// Baseline service collection every harness starts from: a collecting logger and the recovery spy
-    /// the lost-subscriber callbacks resolve from DI by interface full name.
+    /// Baseline service collection every harness starts from: a collecting logger, the recovery spy
+    /// the lost-subscriber callbacks resolve from DI by interface full name, and an ambient context
+    /// that no log line may show.
     /// </summary>
     protected static IServiceCollection NewConformanceServices()
     {
@@ -1355,6 +1356,7 @@ public abstract class ChannelConformanceSuite
         services.AddSingleton<ConformanceLog>();
         services.AddSingleton(typeof(ILogger<>), typeof(ConformanceLogger<>));
         services.AddSingleton<IConformanceRecoverySpy>(new ConformanceRecoverySpy());
+        services.AddSingleton<IAsyncResponseContextPropagator, ConfidentialPropagator>();
         return services;
     }
 
@@ -1389,6 +1391,10 @@ public abstract class ChannelConformanceSuite
     private static ConformanceResult Result(ConformanceStatus status, string? message = null)
         => new() { Status = status, Message = message };
 
+    /// <summary>The same as another system writes it.</summary>
+    private static string Raw(ConformanceStatus status, string message)
+        => $$"""{"Status":{{(int)status}},"Message":"{{message}}","Secret":"{{Confidential.Marker}}"}""";
+
     /// <summary>
     /// Registers durable recovery callbacks for <paramref name="correlationId"/> through the same
     /// <see cref="IRecoveryStateStore"/> every channel package registers — the uniform public
@@ -1403,6 +1409,7 @@ public abstract class ChannelConformanceSuite
                 CorrelationId = correlationId,
                 PayloadTypeFullName = (payloadType ?? typeof(ConformanceResult)).FullName,
                 RegisteredAtUtc = DateTime.UtcNow,
+                Context = new Dictionary<string, string> { [$"{Confidential.Marker}-name"] = Confidential.Marker },
                 ResumeCallback = new ReflectionCallDto
                 {
                     ServiceInterfaceFullName = typeof(IConformanceRecoverySpy).FullName!,
@@ -1485,6 +1492,9 @@ public sealed class ChannelConformanceHarness(ServiceProvider provider, Func<Val
         if (problems.Length > 0)
             TestContext.Current.TestOutputHelper?.WriteLine($"The channel logged:{Environment.NewLine}{string.Join(Environment.NewLine, problems)}");
 
+        if (log?.Bodies.Verdict() is { } leak)
+            failures.Add(leak);
+
         foreach (var failure in failures)
             CleanupFailures.Add(failure);
     }
@@ -1497,18 +1507,29 @@ public sealed class ConformanceLog
 
     public IReadOnlyList<(LogLevel Level, string Text)> Entries => [.. _entries];
 
+    /// <summary>Has seen every one of them.</summary>
+    internal BodyWatch Bodies { get; } = new();
+
     internal void Add(LogLevel level, string text) => _entries.Enqueue((level, text));
 }
 
 /// <summary>Writes to the harness's <see cref="ConformanceLog"/>, with the exception in full, as a log file would have it.</summary>
 public sealed class ConformanceLogger<T>(ConformanceLog log) : ILogger<T>
 {
-    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+    {
+        log.Bodies.LookAtScope(typeof(T).Name, state);
+        return null;
+    }
 
     public bool IsEnabled(LogLevel logLevel) => true;
 
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-        => log.Add(logLevel, $"{logLevel} {typeof(T).Name}: {formatter(state, exception)}{(exception is null ? null : $" -> {exception}")}");
+    {
+        var message = formatter(state, exception);
+        log.Bodies.Look(typeof(T).Name, logLevel, message, state, exception);
+        log.Add(logLevel, $"{logLevel} {typeof(T).Name}: {message}{(exception is null ? null : $" -> {exception}")}");
+    }
 }
 
 /// <summary>Status model for <see cref="ConformanceResult"/>; values match the raw-JSON fixture literals.</summary>
@@ -1529,6 +1550,9 @@ public sealed class ConformanceResult : IAsyncResponsePayload
 {
     public ConformanceStatus Status { get; set; }
     public string? Message { get; set; }
+
+    /// <summary>What must not get into a log; every payload here has it.</summary>
+    public string Secret { get; set; } = Confidential.Marker;
 
     /// <summary>
     /// Recovery routing only: resume on success, keep the registration armed on a non-terminal
@@ -1555,6 +1579,7 @@ public sealed class ConformanceMirrorResult : IAsyncResponsePayload
 {
     public ConformanceStatus Status { get; set; }
     public string? Message { get; set; }
+    public string Secret { get; set; } = Confidential.Marker;
 
     public RecoveryAction OnRecovery() => Status switch
     {
@@ -1572,6 +1597,7 @@ public sealed class ConformanceMirrorResult : IAsyncResponsePayload
 public sealed class ConformanceLocalStateResult : IAsyncResponsePayload
 {
     public int Marker { get; set; }
+    public string Secret { get; set; } = Confidential.Marker;
 
     [System.Text.Json.Serialization.JsonIgnore]
     public string? LocalHint { get; set; }
@@ -1588,6 +1614,7 @@ public sealed class ConformanceLocalStateResult : IAsyncResponsePayload
 public abstract class ConformancePolyBase : IAsyncResponsePayload
 {
     public string? Message { get; set; }
+    public string Secret { get; set; } = Confidential.Marker;
 
     // Virtual so the derived override genuinely participates in interface dispatch.
     public virtual RecoveryAction OnRecovery() => RecoveryAction.Fail;
@@ -1607,6 +1634,7 @@ public sealed class ConformancePolyResult : ConformancePolyBase
 public abstract class ConformanceMirrorPolyBase : IAsyncResponsePayload
 {
     public string? Message { get; set; }
+    public string Secret { get; set; } = Confidential.Marker;
 
     // Virtual so the derived override genuinely participates in interface dispatch.
     public virtual RecoveryAction OnRecovery() => RecoveryAction.Fail;

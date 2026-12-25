@@ -61,9 +61,13 @@ internal static class OpportunisticPrune
     /// would be theirs: a transport publish would fail AFTER its row has committed, and the
     /// caller's retry would run the job twice. Reads filter on expiry, so a skipped prune costs
     /// nothing but disk until the next window. A lapsed budget with rows remaining is a warning:
-    /// the backlog is outgrowing the prune.
+    /// the backlog is outgrowing the prune, or lies behind somebody's lock.
     /// </summary>
-    /// <param name="pruneBatch">Deletes one bounded batch and returns the rows it deleted.</param>
+    /// <param name="pruneBatch">
+    /// Deletes one bounded batch and returns the rows it deleted. -2 - n says that it has deleted n and had to leave others
+    /// behind a lock that covers more than them, a page's or the table's. It is worth another try then: SQL Server takes such
+    /// locks itself, for a moment, where it clears deleted rows away. (-1 is what a driver answers that was given no count.)
+    /// </param>
     /// <param name="logger">The store's logger, when it has one.</param>
     /// <param name="description">Log subject, e.g. "PostgreSQL transport dead-letter prune".</param>
     /// <param name="cancellationToken">The caller's token, handed to every batch.</param>
@@ -83,10 +87,12 @@ internal static class OpportunisticPrune
         {
             while (true)
             {
-                var batchDeleted = await pruneBatch(cancellationToken).ConfigureAwait(false);
+                var answer = await pruneBatch(cancellationToken).ConfigureAwait(false);
+                var metALock = answer < -1;
+                var batchDeleted = metALock ? -2 - answer : answer;
                 batches++;
                 deleted += Math.Max(batchDeleted, 0);
-                if (batchDeleted < BatchSize)
+                if (batchDeleted < BatchSize && !metALock)
                     return;
 
                 if (Stopwatch.GetElapsedTime(started) >= limit)
@@ -95,12 +101,16 @@ internal static class OpportunisticPrune
                     // throws and this helper must never throw. It would get out through the catch
                     // below, whose own log would throw too, and fail a transport publish whose
                     // row has already committed: the caller's retry would run the job twice.
-                    SafeLog.Try((Logger: logger, Description: description, Deleted: deleted, Batches: batches, Limit: limit), static state => state.Logger?.LogWarning(
-                        "{Prune} deleted {Deleted} expired rows in {Batches} batches and stopped at its {Budget} budget with expired rows remaining; the rest drain in the next windows.",
+                    var advice = metALock
+                        ? "another session holds a lock on their page or on the whole table. The next windows try again; if this goes on, look for a long transaction or a report on that table."
+                        : "the rest drain in the next windows.";
+                    SafeLog.Try((Logger: logger, Description: description, Deleted: deleted, Batches: batches, Limit: limit, Advice: advice), static state => state.Logger?.LogWarning(
+                        "{Prune} deleted {Deleted} expired rows in {Batches} batches and stopped at its {Budget} budget with expired rows remaining; {Advice}",
                         state.Description,
                         state.Deleted,
                         state.Batches,
-                        state.Limit));
+                        state.Limit,
+                        state.Advice));
                     return;
                 }
             }

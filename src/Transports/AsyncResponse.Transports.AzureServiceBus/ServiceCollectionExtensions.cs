@@ -50,7 +50,11 @@ public static class AzureServiceBusAsyncResponseServiceCollectionExtensions
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == AzureServiceBusAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == AzureServiceBusAckMode.AckAfterEnqueue,
-                ResponseAckModePath = $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}"
+                ResponseAckModePath = $"{nameof(AzureServiceBusAsyncResponseOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}",
+                UnreadReplyTargets = AsyncResponseTransportMarker.NotRead(
+                    options.ReplyTargets,
+                    static target => target.Queue,
+                    target => string.Equals(target.Queue, options.ResponseQueue, StringComparison.OrdinalIgnoreCase))
             };
         });
 

@@ -143,7 +143,10 @@ public interface IAsyncResponseAttachedBuilder<T> where T : IAsyncResponsePayloa
 
     /// <summary>
     /// Marks this wait as using a named async-response reply target registered by a transport
-    /// package.
+    /// package. The name stands for an address that the remote system is given, and nothing more: the transport's
+    /// response subscriber reads its own response queue only (or topic, stream, subject). Where the target leads elsewhere,
+    /// a consumer of your own has to pass each message to
+    /// <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/>, or the wait times out.
     /// </summary>
     IAsyncResponseAttachedBuilder<T> WithReplyTarget(string name);
 
@@ -219,10 +222,15 @@ public interface IAsyncResponseTriggeredBuilder<T> where T : IAsyncResponsePaylo
     /// is enough.
     /// <para>
     /// The trigger runs strictly <em>after</em> the subscription and recovery state exist, which
-    /// closes the race where a fast first response arrives before anyone is listening. If the
-    /// trigger throws, the registration is torn down and the exception propagates: the operation
-    /// never started, so nothing is left armed. Rule of thumb: never send the request yourself —
-    /// pass the send (and any recovery-breadcrumb persistence) as the trigger.
+    /// closes the race where a fast first response arrives before anyone is listening. Rule of
+    /// thumb: never send the request yourself — pass the send (and any recovery-breadcrumb
+    /// persistence) as the trigger.
+    /// </para>
+    /// <para>
+    /// If the trigger throws, the registration is torn down, nothing is left armed, and the exception
+    /// propagates — unless the response has arrived by then. The remote system has done its work in that
+    /// case, and only the reply to the request was lost: the response is returned, and the exception is
+    /// logged as a Warning.
     /// </para>
     /// </summary>
     /// <param name="trigger">The action that starts the remote operation; receives the request context. Required.</param>
@@ -243,6 +251,12 @@ public interface IRecoverableAsyncResponseAttachedBuilder<T> : IAsyncResponseAtt
     /// arrives while no waiter is listening (typically after a redeploy). The callback usually
     /// resumes or re-registers the flow, and receives the payload materialized as the registered
     /// payload type — never raw broker JSON.
+    /// <para>
+    /// The callback runs inside the delivery of that response. The delivery stays open until the callback has
+    /// returned, and when the process dies before that, the callback runs again from its beginning. It may wait
+    /// for another response, but for a wait of more than a few seconds let it enqueue a worker job or start a
+    /// durable flow that waits.
+    /// </para>
     /// </summary>
     [RequiresUnreferencedCode("The callback names its target service and method as strings, resolved by reflection when it fires after a " +
                               "subscriber loss; trimming may have removed them. Use the expression-based overload, which roots the service's " +

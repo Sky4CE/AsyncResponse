@@ -22,6 +22,9 @@ internal sealed class InMemoryFlowStateStore : IFlowStateStore
     internal static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
 
     private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+
+    // The leases that ExpireAllLeases has broken. Their holders count as crashed, and must not take them again.
+    private readonly ConcurrentDictionary<string, bool> _broken = new(StringComparer.Ordinal);
     private readonly TimeProvider _timeProvider;
     private long _nextSweepTicks;
 
@@ -213,7 +216,8 @@ internal sealed class InMemoryFlowStateStore : IFlowStateStore
     /// the virtual clock with the "crashed" incarnation, whose parked executions would otherwise
     /// keep renewing against this shared store forever and the new incarnation could never take
     /// their flows over. Breaking the lease makes the zombie's next renewal fail (its lease loop
-    /// marks itself lost and stops) and lets the new incarnation acquire immediately.
+    /// marks itself lost and stops) and lets the new incarnation acquire immediately. One that only waits would ask for its
+    /// lease again, under the same id; that is refused as well.
     /// </summary>
     internal void ExpireAllLeases()
     {
@@ -224,10 +228,11 @@ internal sealed class InMemoryFlowStateStore : IFlowStateStore
             // exact "executing on another live worker" hang this method exists to eliminate.
             // Retry until no lease is observed; once cleared, the zombie's next renewal fails
             // (its lease id no longer matches) and its loop stops, so this converges.
-            while (_entries.TryGetValue(flowId, out var entry)
-                   && entry.LeaseId is not null
-                   && !_entries.TryUpdate(flowId, entry with { LeaseId = null, LeaseExpiresAtUtc = null }, entry))
+            while (_entries.TryGetValue(flowId, out var entry) && entry.LeaseId is { } leaseId)
             {
+                _broken[leaseId] = true;
+                if (_entries.TryUpdate(flowId, entry with { LeaseId = null, LeaseExpiresAtUtc = null }, entry))
+                    break;
             }
         }
     }
@@ -274,6 +279,8 @@ internal sealed class InMemoryFlowStateStore : IFlowStateStore
         if (leaseDuration <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(leaseDuration), "Lease duration must be greater than zero.");
         cancellationToken.ThrowIfCancellationRequested();
+        if (_broken.ContainsKey(leaseId))
+            return Task.FromResult(false);
 
         while (_entries.TryGetValue(flowId, out var current))
         {

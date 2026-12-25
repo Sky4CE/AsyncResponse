@@ -58,7 +58,7 @@ public sealed class FlowEngineCoverageGapTests
             cancel.Cancel();
             return Task.FromException<bool>(new OperationCanceledException(token));
         });
-        store.Setup(s => s.LoadCurrentAsync("gap-uncertain", It.IsAny<CancellationToken>())).ThrowsAsync(new TimeoutException("settle read failed"));
+        store.Setup(s => s.LoadCurrentAsync("gap-uncertain", It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("settle read failed")); // no outage, which would be repeated
         var logger = new CollectingLogger();
         await using var lease = new FlowExecutionLease(store.Object, "gap-uncertain", "lease", LongLease, logger, new VirtualTimeProvider());
         var state = new FlowState { FlowId = "gap-uncertain", Revision = 3 };
@@ -68,28 +68,42 @@ public sealed class FlowEngineCoverageGapTests
         Assert.False(lease.IsLost);
 
         var cause = new InvalidOperationException("the attempt's own failure");
-        await Assert.ThrowsAsync<TimeoutException>(() => lease.SaveAsync(state, TimeSpan.FromMinutes(1), cause: cause));
+        Assert.Equal("settle read failed", (await Assert.ThrowsAsync<InvalidOperationException>(() => lease.SaveAsync(state, TimeSpan.FromMinutes(1), cause: cause))).Message);
 
         Assert.True(lease.IsLost);
         var logged = Assert.Single(logger.Entries, entry => entry.Message.Contains("failed to checkpoint", StringComparison.Ordinal));
         Assert.Same(cause, logged.Exception);
     }
 
-    [Fact]
-    public async Task ACheckpointTheStoreFails_LogsTheFailureItWasRecording()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACheckpointTheStoreFails_LogsTheFailureItWasRecording(bool isOutage)
     {
         var store = LeaseStore();
-        SetupUpdate(store, _ => Task.FromException<bool>(new TimeoutException("store down")));
+        Exception failure = isOutage ? new TimeoutException("store down") : new InvalidOperationException("no such table");
+        SetupUpdate(store, _ => Task.FromException<bool>(failure));
+        store.Setup(s => s.LoadCurrentAsync("gap-store-down", It.IsAny<CancellationToken>())).ReturnsAsync(static () => new FlowState { FlowId = "gap-store-down", Revision = 5 });
+        store.Setup(s => s.TryRenewLeaseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var logger = new CollectingLogger();
-        await using var lease = new FlowExecutionLease(store.Object, "gap-store-down", "lease", LongLease, logger, new VirtualTimeProvider());
+        var clock = new VirtualTimeProvider();
+        var options = new DurableFlowOptions();
+        await using var lease = new FlowExecutionLease(store.Object, "gap-store-down", "lease", options, logger, clock);
         var state = new FlowState { FlowId = "gap-store-down", Revision = 5 };
         var cause = new InvalidOperationException("the attempt's own failure");
 
-        await Assert.ThrowsAsync<TimeoutException>(() => lease.SaveAsync(state, TimeSpan.FromMinutes(1), cause: cause));
+        var saving = lease.SaveAsync(state, TimeSpan.FromMinutes(1), cause: cause);
+        if (isOutage)
+        {
+            // Repeated for as long as the lease lasts, although the renewals go through.
+            Assert.False(saving.IsCompleted);
+            clock.Advance(options.ExecutionLeaseDuration);
+        }
 
+        Assert.Same(failure, await Record.ExceptionAsync(() => saving.WaitAsync(TimeSpan.FromSeconds(30))));
         Assert.Equal(5, state.Revision);
         Assert.True(lease.IsLost);
-        Assert.Same(cause, Assert.Single(logger.Entries).Exception);
+        Assert.Same(cause, Assert.Single(logger.Entries, static entry => entry.Message.Contains("failed to checkpoint", StringComparison.Ordinal)).Exception);
     }
 
     [Fact]

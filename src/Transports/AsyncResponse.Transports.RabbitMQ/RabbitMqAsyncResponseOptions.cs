@@ -16,6 +16,9 @@ public sealed class RabbitMqAsyncResponseOptions
     /// <summary>The default <see cref="RabbitMqSubscriberOptions.MaxConcurrency"/> of <see cref="ResponseSubscriber"/>.</summary>
     internal const int DefaultResponseConcurrency = 16;
 
+    /// <summary>The default <see cref="RabbitMqSubscriberOptions.PrefetchCount"/> of <see cref="ResponseSubscriber"/>.</summary>
+    internal const ushort DefaultResponsePrefetchCount = 64;
+
     /// <summary>
     /// AMQP connection string. When set, it wins over the individual host/user/password settings.
     /// Default local RabbitMQ: <c>amqp://guest:guest@localhost:5672/</c>. An <c>amqps://</c> string
@@ -100,15 +103,24 @@ public sealed class RabbitMqAsyncResponseOptions
     /// <summary>Routing key used to bind and publish response messages.</summary>
     public string ResponseRoutingKey { get; set; } = DefaultResponseName;
 
-    /// <summary>Response queue handling options.</summary>
-    public RabbitMqSubscriberOptions ResponseSubscriber { get; } = new() { MaxConcurrency = DefaultResponseConcurrency };
+    /// <summary>
+    /// Response queue handling options. By default <see cref="RabbitMqSubscriberOptions.MaxConcurrency"/> is 16 here and
+    /// <see cref="RabbitMqSubscriberOptions.PrefetchCount"/> 64: more than the places, so that responses go on while
+    /// recovery callbacks wait.
+    /// </summary>
+    public RabbitMqSubscriberOptions ResponseSubscriber { get; } = new()
+    {
+        MaxConcurrency = DefaultResponseConcurrency,
+        PrefetchCount = DefaultResponsePrefetchCount
+    };
 
     /// <summary>
-    /// Optional dead-letter exchange. When set (and <see cref="DeclareTopology"/> is enabled), the worker and
-    /// response queues are declared with <c>x-dead-letter-exchange</c> so messages rejected without requeue
-    /// (see <see cref="RabbitMqSubscriberOptions.MaxDeliveryAttempts"/>) are routed here instead of dropped.
-    /// Changing this on a queue that already exists requires recreating the queue (RabbitMQ rejects a redeclare
-    /// with different arguments).
+    /// Optional dead-letter exchange. When set (and <see cref="DeclareTopology"/> is enabled), the worker and response
+    /// queues are declared with <c>x-dead-letter-exchange</c> so messages rejected without requeue (see
+    /// <see cref="RabbitMqSubscriberOptions.MaxDeliveryAttempts"/>, whose default of 0 rejects none) are routed here
+    /// instead of dropped. Set <see cref="DeadLetterQueue"/> as well, or bind a queue of your own: an exchange keeps
+    /// nothing, and the broker drops what it has no queue for. A startup warning says so. Changing this on a queue that
+    /// already exists requires recreating the queue (RabbitMQ rejects a redeclare with different arguments).
     /// </summary>
     public string? DeadLetterExchange { get; set; }
 
@@ -132,7 +144,8 @@ public sealed class RabbitMqAsyncResponseOptions
     /// here as well as for a park in <see cref="DeadLetterQueue"/>. Declared durable and
     /// deliberately <em>unbound</em> when <see cref="DeclareTopology"/> is enabled — with or without a
     /// <see cref="DeadLetterExchange"/> — so, unlike <see cref="DeadLetterQueue"/>, it never collects the
-    /// retry hops of a TTL-retry cycle. When null, capped messages are parked in <see cref="DeadLetterQueue"/>.
+    /// retry hops of a TTL-retry cycle. When null, capped messages are parked in <see cref="DeadLetterQueue"/>. Without a
+    /// dead-letter exchange nothing ever gets here, and a startup warning says so.
     /// </summary>
     public string? ParkQueue { get; set; }
 
@@ -149,6 +162,10 @@ public sealed class RabbitMqAsyncResponseOptions
     /// <summary>
     /// Named reply targets exposed to Core through <see cref="IAsyncResponseReplyTargetProvider"/>.
     /// When empty, <see cref="ResponseExchange"/> + <see cref="ResponseRoutingKey"/> become the default target.
+    /// The transport's own response subscriber reads <see cref="ResponseQueue"/> only. Bind the exchange and key of any
+    /// other target to that queue yourself, and name it in <see cref="RabbitMqReplyTargetOptions.Queue"/>, or pass the
+    /// messages to <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/> from a consumer of your own. The start
+    /// warns about a target that this host does not read.
     /// </summary>
     public Dictionary<string, RabbitMqReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 

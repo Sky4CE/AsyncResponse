@@ -94,7 +94,7 @@ public sealed class GooglePubSubStopHandBackTests(MatrixCloudLightFixture fixtur
         try
         {
             await harness.Provider.GetRequiredService<IAsyncResponseBuilder>()
-                .EnqueueWorkerAsync<ITransportWorkerService>(service => service.HandleAsync(token, false));
+                .EnqueueWorkerAsync<ITransportWorkerService>(service => service.HandleAsync(token, false, Confidential.Marker));
         }
         finally
         {

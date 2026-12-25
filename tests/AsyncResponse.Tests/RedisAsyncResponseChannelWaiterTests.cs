@@ -269,30 +269,23 @@ public class RedisAsyncResponseChannelWaiterTests
     [Fact]
     public async Task CreateResponseWaiter_TerminalDeliveryInsideSubscribe_SkipsTheSaveAndItsCompensatingDelete()
     {
-        // r3/R3-03: cleanup already started before the save, so the save is skipped; the
-        // compensating delete existed only for a save that ran, and issuing it anyway cost a
-        // round trip and, when it failed, logged a false "registration remains until TTL".
+        // Cleanup already started before the save, so the save is skipped. Nothing was written, so there is
+        // nothing to delete either, neither by the cleanup nor by the creator.
         _channelSubscriber.InvokeOnSubscribe =
             """{"SchemaVersion":1,"Success":true,"Payload":{"Status":2,"Message":"inline"},"ExceptionMessage":null,"ExceptionStackTrace":null}""";
-        var cleanupDelete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _store.Setup(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
-            .Callback(() => cleanupDelete.TrySetResult())
-            .ThrowsAsync(new InvalidOperationException("delete failed"));
-        var logger = new RecordingThrowingLogger<RedisAsyncResponseChannel>();
-        var channel = CreateChannel(new RedisAsyncResponseOptions
+        var channel = CreateChannel();
+        _channelSubscriber.AfterInvokeOnSubscribe = async subscription =>
         {
-            DefaultTimeout = TimeSpan.FromSeconds(5),
-            RecoveryStateExpiry = TimeSpan.FromMinutes(5)
-        }, logger);
-        // The cleanup's recovery delete runs right after CleanupStarted is latched: awaiting it
-        // pins "cleanup started before SubscribeAsync returned" on the actual signal.
-        _channelSubscriber.AfterInvokeOnSubscribe = _ => cleanupDelete.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            var cleanupStarted = subscription.GetType().GetProperty("CleanupStarted")!;
+            await Eventually(() => (bool)cleanupStarted.GetValue(subscription)!);
+        };
 
         await using var waiter = await channel.CreateResponseWaiter<OperationResult>("corr-inline-skip-save");
 
         Assert.Equal(OperationStatus.Completed, (await waiter.ResponseTask).Status);
+        await waiter.DisposeAsync();
         _store.Verify(s => s.SaveAsync(It.IsAny<string>(), It.IsAny<RecoveryState>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Never);
-        Assert.False(logger.HasEntry(LogLevel.Error, "Post-save recovery-state compensation delete failed"));
+        _store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -558,7 +551,7 @@ public class RedisAsyncResponseChannelWaiterTests
             "corr-timeout",
             timeout: TimeSpan.FromMilliseconds(5));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(2)));
+        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.EndsAsync());
         await Eventually(() => _channelSubscriber.UnsubscribeCount == 1);
         _store.Verify(s => s.TryDeleteAsync("corr-timeout", It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -737,7 +730,7 @@ public class RedisAsyncResponseChannelWaiterTests
             "corr-timeout-throws-settle",
             timeout: TimeSpan.FromMilliseconds(5));
 
-        var ex = await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        var ex = await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.EndsAsync());
         Assert.Contains("corr-timeout-throws-settle", ex.Message);
     }
 
@@ -914,7 +907,7 @@ public class RedisAsyncResponseChannelWaiterTests
     }
 
     [Fact]
-    public async Task CreateResponseWaiter_SubscribeFailureThrowsAndDeletesRecoveryState()
+    public async Task CreateResponseWaiter_SubscribeFailureThrows_AndLeavesNoRecoveryState()
     {
         var failure = new InvalidOperationException("subscribe failed");
         _channelSubscriber.SubscribeException = failure;
@@ -933,7 +926,8 @@ public class RedisAsyncResponseChannelWaiterTests
             It.IsAny<RecoveryState>(),
             It.IsAny<TimeSpan>(),
             It.IsAny<CancellationToken>()), Times.Never);
-        _store.Verify(s => s.TryDeleteAsync("corr-a", It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Once);
+        // Nothing was saved, so nothing has to be deleted: while Redis is away, that would keep the caller waiting twice.
+        _store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     /// <summary>
@@ -1391,10 +1385,8 @@ public class RedisAsyncResponseChannelWaiterTests
     [Fact]
     public async Task CreateResponseWaiter_RegistersExecutorChannelBeforeSubscribing()
     {
-        // The subscriber can start delivering before SubscribeAsync returns, and on a correlation
-        // id reused within the registry's tombstone lifetime those deliveries are silently dropped
-        // for an unregistered channel — so the registration must already be visible when the
-        // subscribe call begins.
+        // The subscriber can start delivering before SubscribeAsync returns, so the wait's executor
+        // must already be registered when the subscribe call begins.
         var channel = CreateChannel();
         var registry = GetExecutorRegistry(channel);
         bool? registeredAtSubscribeTime = null;
@@ -1531,13 +1523,11 @@ public class RedisAsyncResponseChannelWaiterTests
     }
 
     [Fact]
-    public async Task FanOutSibling_CleanupWhileSurvivorHoldsTheSharedExecutor_DoesNotFaultTheSurvivorAsOverloaded()
+    public async Task FanOutSibling_CleanupWhileSurvivorIsInItsPredicate_DoesNotFaultTheSurvivorAsOverloaded()
     {
-        // Two waiters on one correlation id share one serial executor (it is keyed by channel, not
-        // by waiter). Pre-fix the first waiter's cleanup retired it unconditionally; while the
-        // retirement drained the SURVIVOR's in-flight predicate, the survivor's next message found
-        // the executor retiring, TryEnqueue reported Full, and the survivor was faulted as
-        // overloaded (indeterminate) with nothing overloaded at all — its response discarded.
+        // Two waiters on one correlation id. The first one's cleanup retires its executor, which reads
+        // as full from then on. The survivor has an executor of its own: its next message must neither
+        // meet the retiring one nor fault it as overloaded (indeterminate).
         var channel = CreateChannel();
         var survivorInsidePredicate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSurvivor = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1558,7 +1548,7 @@ public class RedisAsyncResponseChannelWaiterTests
         Assert.Equal(2, _channelSubscriber.Handlers.Count);
 
         // Redis pub/sub hands the message to both subscriptions; the first waiter completes, the
-        // survivor's predicate then holds the shared executor.
+        // survivor is still in its predicate.
         var firstMessage = Envelope(new OperationResult { Status = OperationStatus.Completed, Message = "first" });
         await _channelSubscriber.Handlers[0](_channelSubscriber.SubscribedChannel, firstMessage);
         await _channelSubscriber.Handlers[1](_channelSubscriber.SubscribedChannel, firstMessage);
@@ -1583,12 +1573,9 @@ public class RedisAsyncResponseChannelWaiterTests
     [Fact]
     public async Task RecoveryRoutedPublish_WhileAWaiterHoldsTheExecutor_DoesNotFaultThatWaiterAsOverloaded()
     {
-        // Pre-commit review of fixpoint round 1: the per-waiter cleanups retire the shared
-        // executor only once nothing is registered on the channel, but the retirement after a
-        // recovery-routed publish still ran unconditionally. A waiter that re-attached in that
-        // window (the resumed flow waits for the same id again) had its executor marked retiring
-        // while its predicate held it; its next message read as a full queue and it was faulted as
-        // overloaded (indeterminate), its response discarded.
+        // A waiter that re-attaches while a publish runs the recovery callback (the resumed flow waits
+        // for the same id again) belongs to itself: the publish must not retire its executor, or its next
+        // message would read as a full queue and fault it as overloaded (indeterminate).
         var channel = CreateProbeChannel(ProbeClusterServer("10.0.0.1", connected: true, subscribers: 0));
         var insidePredicate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePredicate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1627,7 +1614,7 @@ public class RedisAsyncResponseChannelWaiterTests
                 }
             }]);
 
-        // A publish that reached no subscriber routes to recovery, then retires the executor.
+        // A publish that reached no subscriber routes to recovery.
         var publish = channel.SetResponse(new OperationResult { Status = OperationStatus.Completed, Message = "lost" }, "corr-reattached");
         await insidePredicate.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var registry = GetExecutorRegistry(channel);
@@ -1678,10 +1665,10 @@ public class RedisAsyncResponseChannelWaiterTests
         // Fill the remainder of the bounded queue directly so the next delivery finds it full,
         // without needing to run 1024 real predicates.
         var registry = (SerialExecutorRegistry)GetExecutorRegistry(channel);
-        var channelName = _channelSubscriber.SubscribedChannel.ToString()!;
+        var executorKey = ExecutorKeyOf(registry, _channelSubscriber.SubscribedChannel.ToString()!);
         for (var i = 0; i < ChannelSerialExecutorCapacity; i++)
         {
-            var outcome = registry.TryEnqueue(channelName, () => Task.CompletedTask);
+            var outcome = registry.TryEnqueue(executorKey, () => Task.CompletedTask);
             Assert.Equal(SerialExecutorRegistry.TryEnqueueOutcome.Accepted, outcome);
         }
 
@@ -1729,8 +1716,20 @@ public class RedisAsyncResponseChannelWaiterTests
         return false;
     }
 
+    /// <summary>The key of the executor that belongs to the only wait on the channel.</summary>
+    internal static string ExecutorKeyOf(object registry, string channelName)
+    {
+        var registryType = registry.GetType();
+        var gate = registryType.GetField("_gate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
+        var registrations = (Dictionary<string, int>)registryType
+            .GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(registry)!;
+        lock (gate)
+            return Assert.Single(registrations.Keys, key => key.StartsWith(channelName + "#", StringComparison.Ordinal));
+    }
+
     /// <summary>
-    /// Pending (accepted-but-not-yet-running) work items on the named channel's executor. Used to
+    /// Pending (accepted-but-not-yet-running) work items on the executor of the channel's only wait. Used to
     /// observe deterministically that a drain marker was actually admitted behind an in-flight
     /// item, rather than merely that a timer fired.
     /// </summary>
@@ -1741,12 +1740,13 @@ public class RedisAsyncResponseChannelWaiterTests
         var executors = (System.Collections.IDictionary)registryType
             .GetField("_executors", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(registry)!;
+        var executorKey = ExecutorKeyOf(registry, channelName);
         lock (gate)
         {
-            if (!executors.Contains(channelName))
+            if (!executors.Contains(executorKey))
                 return 0;
 
-            var entry = executors[channelName]!;
+            var entry = executors[executorKey]!;
             var executor = entry.GetType().GetProperty("Executor")!.GetValue(entry)!;
             return (int)executor.GetType()
                 .GetProperty("PendingCount", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -1767,7 +1767,7 @@ public class RedisAsyncResponseChannelWaiterTests
             .GetField("_registrations", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(registry)!;
         lock (gate)
-            return registrations.ContainsKey(channelName);
+            return registrations.Keys.Any(key => key.StartsWith(channelName + "#", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -2393,7 +2393,8 @@ public class RedisAsyncResponseChannelWaiterTests
         shardA.Setup(s => s.ClusterNodesRawAsync(It.IsAny<CommandFlags>())).ReturnsAsync(ProbeClusterNodeTable);
         var shardB = ProbeClusterServer("10.0.0.2", connected: true, subscribers: 0);
         var justDown = ProbeClusterServer("10.0.0.7", connected: true, subscribers: 0);
-        var channel = CreateProbeChannel(new VirtualTimeProvider(), shardA, shardB, justDown);
+        var clock = new VirtualTimeProvider();
+        var channel = CreateProbeChannel(clock, shardA, shardB, justDown);
         SetConnected(justDown, false);
         RaiseConnectionFailed(_multiplexer, justDown);
         _subscriber
@@ -2409,8 +2410,9 @@ public class RedisAsyncResponseChannelWaiterTests
             .Setup(s => s.GetAllAsync("corr-failover", It.IsAny<CancellationToken>()))
             .ReturnsAsync([registration]);
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
-            () => channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr-failover"));
+        var publish = channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "corr-failover");
+        await RedisClock.RunToTheEndAsync(clock, publish);
+        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => publish);
 
         _store.Verify(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }

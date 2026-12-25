@@ -39,6 +39,7 @@ public sealed class Round70DbChannelSqlTests
         [nameof(PostgreSqlChannelSql.ScanRecoveryStateJsonAsync)] = sql => ReadThroughAsync(sql.ScanRecoveryStateJsonAsync(CancellationToken.None)),
         [nameof(PostgreSqlChannelSql.InsertMessageAsync)] = sql => sql.InsertMessageAsync(Guid.NewGuid(), "corr", "{}", Ttl, CancellationToken.None),
         [nameof(PostgreSqlChannelSql.LoadMessagesAsync)] = sql => sql.LoadMessagesAsync("corr", Stamp, 16, null, null, CancellationToken.None),
+        [nameof(PostgreSqlChannelSql.LoadFirstPagesAsync)] = sql => sql.LoadFirstPagesAsync([("corr", Stamp, false)], 16, CancellationToken.None),
         [nameof(PostgreSqlChannelSql.LoadMessagesByIdAsync)] = sql => sql.LoadMessagesByIdAsync("corr", [Guid.NewGuid()], CancellationToken.None),
         [nameof(PostgreSqlChannelSql.TryClaimForDeliveryAsync)] = sql => sql.TryClaimForDeliveryAsync(Guid.NewGuid(), CancellationToken.None),
         [nameof(PostgreSqlChannelSql.TryClaimForRecoveryAsync)] = sql => sql.TryClaimForRecoveryAsync(Guid.NewGuid(), CancellationToken.None),
@@ -62,6 +63,7 @@ public sealed class Round70DbChannelSqlTests
         [nameof(SqlServerChannelSql.ScanRecoveryStateJsonAsync)] = sql => ReadThroughAsync(sql.ScanRecoveryStateJsonAsync(CancellationToken.None)),
         [nameof(SqlServerChannelSql.InsertMessageAsync)] = sql => sql.InsertMessageAsync(Guid.NewGuid(), "corr", "{}", Ttl, CancellationToken.None),
         [nameof(SqlServerChannelSql.LoadMessagesAsync)] = sql => sql.LoadMessagesAsync("corr", Stamp, 16, null, null, CancellationToken.None),
+        [nameof(SqlServerChannelSql.LoadFirstPagesAsync)] = sql => sql.LoadFirstPagesAsync([("corr", Stamp, false)], 16, CancellationToken.None),
         [nameof(SqlServerChannelSql.LoadMessagesByIdAsync)] = sql => sql.LoadMessagesByIdAsync("corr", [Guid.NewGuid()], CancellationToken.None),
         [nameof(SqlServerChannelSql.TryClaimForDeliveryAsync)] = sql => sql.TryClaimForDeliveryAsync(Guid.NewGuid(), CancellationToken.None),
         [nameof(SqlServerChannelSql.TryClaimForRecoveryAsync)] = sql => sql.TryClaimForRecoveryAsync(Guid.NewGuid(), CancellationToken.None),
@@ -667,7 +669,10 @@ public sealed class Round70DbChannelSqlTests
         });
     }
 
-    /// <summary>Any other error of the statement is the caller's to deal with: the loop behind a heartbeat has a pause and a warning for it.</summary>
+    /// <summary>
+    /// Any other error of the statement is the caller's to deal with: the loop behind a heartbeat has a pause and a warning for
+    /// it. (Except for a deadlock, after which every statement of the store is run again.)
+    /// </summary>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -676,14 +681,14 @@ public sealed class Round70DbChannelSqlTests
         await using var server = new SqlServer
         {
             Respond = static statement => Task.FromResult(statement.Contains("MERGE")
-                ? SqlServer.Reply.Error(1205, "chosen as the deadlock victim", 13)
+                ? SqlServer.Reply.Error(1222, "Lock request time out period exceeded.")
                 : SqlServer.Reply.Affected(0))
         };
         var sql = Created(SqlServerStore(server));
 
         var failure = await Assert.ThrowsAsync<SqlException>(() => WriteAWaitersRowAsync(sql, heartbeat).WaitAsync(HangGuard));
 
-        Assert.Equal(1205, failure.Number);
+        Assert.Equal(1222, failure.Number);
         Assert.Single(server.Statements, statement => statement.Contains("MERGE"));
     }
 
@@ -794,7 +799,7 @@ public sealed class Round70DbChannelSqlTests
         await sql.InsertMessageAsync(Guid.NewGuid(), "corr", "{}", Ttl, CancellationToken.None);
         await Assert.ThrowsAsync<TimeoutException>(() => sql.ExecuteListenAsync(_ => Task.CompletedTask, CancellationToken.None)); // The probe is not delivered.
 
-        Assert.Equal("asyncresponse_channel_notify_orders", Assert.Single(server.Statements, static statement => statement.Contains("pg_notify(")).Text(4));
+        Assert.Equal("asyncresponse_channel_notify_orders", Assert.Single(server.Statements, static statement => statement.Contains("pg_notify(")).Text(0));
         Assert.Single(server.Statements, static statement => statement.Sql == "LISTEN \"asyncresponse_channel_notify_orders\"");
     }
 

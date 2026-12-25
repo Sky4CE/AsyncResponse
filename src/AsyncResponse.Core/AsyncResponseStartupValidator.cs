@@ -14,6 +14,9 @@ namespace AsyncResponse;
 /// </summary>
 internal sealed class AsyncResponseChannelMarker(string name)
 {
+    /// <summary>The <see cref="Name"/> of the channel that lives in this process.</summary>
+    public const string InMemory = "InMemory";
+
     public string Name { get; } = name;
 
     /// <summary>
@@ -34,6 +37,9 @@ internal sealed class AsyncResponseChannelMarker(string name)
 /// </summary>
 internal sealed class AsyncResponseTransportMarker(string name)
 {
+    /// <summary>The <see cref="Name"/> of the transport that lives in this process.</summary>
+    public const string InMemory = "InMemory";
+
     public string Name { get; } = name;
 
     /// <summary>
@@ -67,6 +73,39 @@ internal sealed class AsyncResponseTransportMarker(string name)
     /// waiting for half of it at most: a wait handed over after the transport has gone is not handed over.
     /// </summary>
     public TimeSpan? WorkerHandlerStopWait { get; init; }
+
+    /// <summary>
+    /// The configured reply targets whose address the transport's own response subscriber does not read, with that
+    /// address (<see cref="NotRead"/>). The startup validator names them: a response that is sent there completes no
+    /// wait unless a consumer of the application's passes it on.
+    /// </summary>
+    public IReadOnlyList<(string Name, string Address)> UnreadReplyTargets { get; init; } = [];
+
+    /// <summary>
+    /// When the subscriber does read one of the <see cref="UnreadReplyTargets"/>, for a transport whose options alone do not
+    /// tell; ends the sentence "… unless".
+    /// </summary>
+    public string? ReadsReplyTargetIf { get; init; }
+
+    /// <summary>
+    /// Those of <paramref name="targets"/> that have an address and are not <paramref name="read"/> by the response subscriber.
+    /// Must not throw, nor may the arguments: the marker is built before the transport's options are validated.
+    /// </summary>
+    public static IReadOnlyList<(string Name, string Address)> NotRead<TTarget>(
+        IReadOnlyDictionary<string, TTarget> targets,
+        Func<TTarget, string?> address,
+        Func<TTarget, bool> read)
+        where TTarget : class
+    {
+        List<(string, string)>? unread = null;
+        foreach (var (name, target) in targets)
+        {
+            if (target is not null && address(target) is { } there && !string.IsNullOrWhiteSpace(there) && !read(target))
+                (unread ??= []).Add((name, there));
+        }
+
+        return unread ?? [];
+    }
 }
 
 /// <summary>Internal marker registered by each durable-flow state-store registration.</summary>
@@ -446,6 +485,9 @@ internal sealed class AsyncResponseStartupValidator(
             FlowStateConcurrency.ValidateOptions(engineOptions);
         ValidateEarlyAckDeclarations();
         WarnIfAWaitInsideAStepOutlivesTheLedger();
+        WarnIfLedgersOutliveTheirWakeUps(flowStores[0], transportNames[0]);
+        WarnIfResponsesCanReachAnotherReplica(channelNames[0], transportNames[0]);
+        WarnAboutUnreadReplyTargets();
 
         // Construct the flow store once, here: every provider store validates its options in its
         // constructor, but the store is otherwise resolved only inside per-execution scopes. A
@@ -630,6 +672,64 @@ internal sealed class AsyncResponseStartupValidator(
                 flowOptions.StateExpiry,
                 channel.Name,
                 effectiveDefault);
+        }
+    }
+
+    /// <summary>
+    /// A run that is in flight needs its wake-up, and those of the in-memory transport end with the process. The run is still
+    /// there after a restart then, and nothing goes on with it: no store can say which runs it has. No failed start, since
+    /// an application may resume its runs itself, or start flows only that it can do without.
+    /// </summary>
+    private void WarnIfLedgersOutliveTheirWakeUps(AsyncResponseDurableFlowStoreMarker store, string transport)
+    {
+        if (transport != AsyncResponseTransportMarker.InMemory || store.StoreType == typeof(InMemoryFlowStateStore))
+            return;
+
+        // An application that has registered a transport of its own needs the marker of a built-in one.
+        if (_serviceProvider?.GetService<IWorkerTransport>() is not (null or InMemoryWorkerTransport))
+            return;
+
+        SafeLog.Try(
+            (Logger: _logger, Store: store.StoreType.Name.Split('`')[0]),
+            static s => s.Logger?.LogWarning(
+                "The in-memory transport does not keep the wake-ups of durable flows when this process ends. Each run that is in flight then, be it at a deploy, stays Running in the flow store {Store} and stands still until IDurableFlows.ResumeAsync is called for its id. Use a database or broker transport for flows that have to go on by themselves.",
+                s.Store));
+    }
+
+    /// <summary>
+    /// A transport that is not in memory hands each response to one of the replicas that read its queue, and an in-memory
+    /// channel knows only the waits of its own process. With one replica that is a sound setup.
+    /// </summary>
+    private void WarnIfResponsesCanReachAnotherReplica(string channel, string transport)
+    {
+        if (channel != AsyncResponseChannelMarker.InMemory || transport == AsyncResponseTransportMarker.InMemory)
+            return;
+
+        SafeLog.Try(
+            (Logger: _logger, Transport: transport),
+            static s => s.Logger?.LogWarning(
+                "The in-memory channel knows only the waits of this process, and any replica may take a response from the {Transport} transport. That is fine with one process. With a second replica, or during a rolling deploy, a response that another replica takes is acknowledged and lost, and its wait times out: use the Redis, NATS, PostgreSQL, SQL Server or MongoDB channel there.",
+                s.Transport));
+    }
+
+    /// <summary>
+    /// A reply target is an address that a wait hands to the remote system, and nothing more. Whoever configures one easily
+    /// takes it for a queue that this host reads.
+    /// </summary>
+    private void WarnAboutUnreadReplyTargets()
+    {
+        foreach (var transport in _transports)
+        {
+            if (transport.UnreadReplyTargets.Count == 0)
+                continue;
+
+            SafeLog.Try(
+                (Logger: _logger, Transport: transport),
+                static s => s.Logger?.LogWarning(
+                    "This host does not read the reply target(s) {ReplyTargets} of the {Transport} transport{Unless}. A response that is sent there completes no wait by itself: whoever consumes it has to pass it to IAsyncResponseIngress.HandleResponseMessageAsync, with its correlation id.",
+                    string.Join(", ", s.Transport.UnreadReplyTargets.Select(static target => $"'{target.Name}' ({target.Address})")),
+                    s.Transport.Name,
+                    s.Transport.ReadsReplyTargetIf is { } condition ? $", unless {condition}" : ""));
         }
     }
 

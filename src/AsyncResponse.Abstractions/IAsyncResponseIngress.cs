@@ -28,9 +28,10 @@ public interface IAsyncResponseIngress
     /// runs, keeping broker subscription loops alive; a failure no retry can fix (an unparseable
     /// body) escalates on the first attempt. A recovery resume callback that can never be wired
     /// up is settled on its own registration's failure callback by the lost-subscriber dispatch
-    /// and never reaches this escalation.
+    /// and never reaches this escalation. A body over <c>AsyncResponseOptions.MaxInboundMessageChars</c>
+    /// is not dispatched either; its waiter is told so in the same way.
     /// <para>
-    /// A throw means "do not acknowledge — redeliver", and it happens in exactly six cases, none
+    /// A throw means "do not acknowledge — redeliver", and it happens in exactly seven cases, none
     /// of which is escalated: the escalation itself failed (the response would otherwise be
     /// acknowledged while existing nowhere); a <c>RecoveryCallbackFailedException</c> — a
     /// lost-subscriber callback failed on all its attempts, and escalating would call the failure
@@ -38,14 +39,15 @@ public interface IAsyncResponseIngress
     /// an <see cref="OperationCanceledException"/> of the publish itself, which is not a handler
     /// failure (the host is stopping, for one; a callback that ends in a cancellation has failed);
     /// a <see cref="RecoveryStateUnreadableException"/> — the recovery store holds registrations
-    /// this build cannot interpret, so a build that can (the newer one a rolling upgrade is
-    /// bringing up) must receive the response; a
+    /// this build cannot interpret, or this process cannot read the response itself, so a build that
+    /// can (the newer one a rolling upgrade is bringing up) must receive the response; any other
+    /// failure for want of something in this process, such as memory or an assembly; a
     /// <see cref="RecoveryStateUnconfirmedException"/> — the store could not confirm its lookup
     /// (for example a replica-set majority barrier failed) or the channel could not tell whether a
     /// waiter is live, and escalating would fail the waiter, or run the failure callback, for a
     /// response that was produced successfully; or the channel's own infrastructure still being out
     /// of reach (a lost connection, a client timeout) — an escalation that got through just as it
-    /// came back would do the same. The last three, and a resume callback that failed, still pass
+    /// came back would do the same. The last four, and a resume callback that failed, still pass
     /// through the in-process retry ladder first, which paces the redelivery. The transport's
     /// redelivery/dead-letter policy then retries the delivery.
     /// </para>
@@ -67,9 +69,19 @@ public interface IAsyncResponseIngress
     /// retry/dead-letter decision, so swallowing here would acknowledge failed jobs as successes
     /// and disable redelivery.
     /// <para>
+    /// The call lasts as long as the job, and that of a durable flow lasts as long as the flow waits in it, which can be days.
+    /// Go on with other messages meanwhile, and keep your hold on this one (see <see cref="IWorkerTransport"/>).
+    /// </para>
+    /// <para>
     /// A <see cref="DurableFlowInterruptedException"/> is no failure: the host is stopping, and the job is
     /// a flow's that has to go on elsewhere. Hand the message back unsettled, and do not have it delivered
     /// to this process again (see <see cref="IWorkerTransport"/>).
+    /// </para>
+    /// <para>
+    /// Nor is a <see cref="DurableFlowLeaseContendedException"/> with
+    /// <see cref="DurableFlowLeaseContendedException.IsHeldByOwnJob"/> set: the broker has delivered the message again
+    /// while an earlier call with it is still at work or waits. Do not acknowledge it, since it wakes the run up should that process
+    /// die. Have it delivered again after a few minutes, without counting an attempt where you can.
     /// </para>
     /// </summary>
     /// <param name="messageJson">The raw message body.</param>
@@ -84,8 +96,9 @@ public interface IAsyncResponseIngress
     /// The ingress itself checks the size too late for that. A response without an id header
     /// carries its id in the body, so the adapter parses the body first, and by the time the
     /// ingress sees the message the allocation that the budget exists to prevent has been made. An
-    /// over-budget message is still handed to <see cref="HandleResponseMessageAsync"/> (with a
-    /// <c>null</c> id), so that the rejection, its log line and its metric all stay in one place.
+    /// over-budget message is still handed to <see cref="HandleResponseMessageAsync"/>, so that the
+    /// rejection, its log line and its metric all stay in one place: with the id from its header,
+    /// because the ingress tells the waiter, or with <c>null</c> when only the body has one.
     /// </para>
     /// <para>
     /// Phrased as "is it over?" rather than "is it within?" so that <c>false</c> — the value any

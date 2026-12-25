@@ -248,13 +248,13 @@ public sealed class CoreCoverageTests
                 It.IsAny<TimeSpan>(),
                 It.IsAny<string?>(),
                 It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new TimeoutException("update failed"));
+            .ThrowsAsync(new InvalidOperationException("update failed")); // no outage, which would be repeated
         errorStore.Setup(s => s.ReleaseLeaseAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         var errorLease = LongLease(errorStore.Object, "error");
         var errored = new FlowState { FlowId = "error", Revision = 3 };
 
-        await Assert.ThrowsAsync<TimeoutException>(() => errorLease.SaveAsync(errored, TimeSpan.FromMinutes(1)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => errorLease.SaveAsync(errored, TimeSpan.FromMinutes(1)));
         Assert.Equal(3, errored.Revision);
         Assert.True(errorLease.LostToken.IsCancellationRequested);
         await errorLease.DisposeAsync();

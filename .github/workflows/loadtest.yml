@@ -1,7 +1,7 @@
 name: Load test
 
 # End-to-end HTTP load test (NBomber) against the real Redis + broker transport stack. Runs the broad
-# non-destructive profile on every push to main and publishes throughput/latency to the same gh-pages
+# non-destructive profile on every push to main and publishes the latencies to the same gh-pages
 # dashboard as the benchmarks workflow; manual runs can select focused azure-servicebus/pubsub/
 # rabbitmq/redis/nats/postgresql/sqlserver/kafka/sqs/mongodb/recovery profiles. Extra CLI args and
 # AppHost env overrides keep workflow_dispatch below GitHub's 25-input limit as new transports/channels
@@ -166,7 +166,6 @@ jobs:
           name: loadtest-charts
           overwrite: true
           path: |
-            loadtest.bigger.json
             loadtest.smaller.json
           if-no-files-found: error
 
@@ -199,12 +198,12 @@ jobs:
           name: loadtest-charts
           path: results
 
-      - name: Publish load-test throughput (bigger is better)
+      - name: Publish load-test latency (smaller is better)
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
-          name: AsyncResponse Load test - throughput
-          tool: customBiggerIsBetter
-          output-file-path: results/loadtest.bigger.json
+          name: AsyncResponse Load test - latency
+          tool: customSmallerIsBetter
+          output-file-path: results/loadtest.smaller.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
           gh-pages-branch: gh-pages
@@ -220,22 +219,6 @@ jobs:
           # regression shows in the job summary's comparison table (summary-always) and on the
           # dashboard, and only there. Recent runs raised 2, 10 and 30 alerts, so this also stops
           # a commit collecting dozens of comments nobody reads.
-          comment-on-alert: false
-          fail-on-alert: false
-          summary-always: true
-
-      - name: Publish load-test latency (smaller is better)
-        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
-        with:
-          name: AsyncResponse Load test - latency
-          tool: customSmallerIsBetter
-          output-file-path: results/loadtest.smaller.json
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: true
-          gh-pages-branch: gh-pages
-          benchmark-data-dir-path: dev/bench
-          alert-threshold: '200%'
-          # See the first publish step for why comments are off.
           comment-on-alert: false
           fail-on-alert: false
           summary-always: true

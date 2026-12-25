@@ -27,6 +27,9 @@ internal sealed class AzureServiceBusClientAdapter(
     /// <summary>For the receivers it creates: a message they give up is reported here.</summary>
     internal ILogger Logger { get; init; } = NullLogger.Instance;
 
+    /// <summary>The queue that carries responses. For the receivers it creates: their instruments tell the two roles apart.</summary>
+    internal string? ResponseQueue { get; init; }
+
     /// <summary>
     /// Creates a sender for the requested queue. The limit is for the client the library created: an
     /// application that registers its own has chosen that client's retry options.
@@ -46,7 +49,10 @@ internal sealed class AzureServiceBusClientAdapter(
                 PrefetchCount = subscriberOptions.PrefetchCount
             }))
         {
-            Logger = Logger
+            Logger = Logger,
+
+            // Service Bus takes "Jobs" and "jobs" for one queue.
+            Role = StringComparer.OrdinalIgnoreCase.Equals(queue, ResponseQueue) ? "response" : "worker"
         };
 
     /// <summary>Releases resources held by this instance.</summary>
@@ -62,12 +68,12 @@ internal static class AzureServiceBusClientResolver
     public static IAzureServiceBusClient Create(IServiceProvider provider)
     {
         var logger = provider.GetService<ILoggerFactory>()?.CreateLogger<AzureServiceBusReceiverAdapter>() ?? (ILogger)NullLogger.Instance;
-        if (provider.GetService<ServiceBusClient>() is { } registeredClient)
-            return new AzureServiceBusClientAdapter(registeredClient, ownsClient: false) { Logger = logger };
-
         var options = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<AzureServiceBusAsyncResponseOptions>>().Value;
+        if (provider.GetService<ServiceBusClient>() is { } registeredClient)
+            return new AzureServiceBusClientAdapter(registeredClient, ownsClient: false) { Logger = logger, ResponseQueue = options.ResponseQueue };
+
         var connectionString = AzureServiceBusOptionsValidator.Required(options.ConnectionString, nameof(options.ConnectionString));
-        return new AzureServiceBusClientAdapter(new ServiceBusClient(connectionString), ownsClient: true) { Logger = logger };
+        return new AzureServiceBusClientAdapter(new ServiceBusClient(connectionString), ownsClient: true) { Logger = logger, ResponseQueue = options.ResponseQueue };
     }
 }
 
@@ -151,6 +157,9 @@ internal sealed class AzureServiceBusReceiverAdapter(
 
     internal ILogger Logger { get; init; } = NullLogger.Instance;
 
+    /// <summary><c>worker</c> or <c>response</c>, for the instruments.</summary>
+    internal string Role { get; init; } = "worker";
+
     /// <summary>Receives and wraps messages from Service Bus.</summary>
     public async Task<IReadOnlyList<AzureServiceBusTransportDelivery>> ReceiveMessagesAsync(
         int maxMessages,
@@ -209,6 +218,8 @@ internal sealed class AzureServiceBusReceiverAdapter(
             failure = ex;
         }
 
+        if (failure is null)
+            AsyncResponseDiagnostics.RecordDeadLettered("azure_service_bus", Role);
         SafeLog.Try(
             (Logger, failure, MessageId: AzureServiceBusTransportDelivery.IdForLog(message.MessageId), queue, Cause: cause.GetType().Name),
             static state =>
@@ -257,7 +268,17 @@ internal sealed class AzureServiceBusReceiverAdapter(
             // between its own tries: a renew that gets no answer runs on for up to 60 s.
             cancellationToken => new ValueTask(inner.RenewMessageLockAsync(message, cancellationToken)),
             // Read on demand: every renewal moves it.
-            () => message.LockedUntil);
+            () => message.LockedUntil)
+        {
+            TimeToLive = HasEnd(message) ? message.TimeToLive : null,
+            ExpiresAt = HasEnd(message) ? message.ExpiresAt : null
+        };
+
+    /// <summary>
+    /// Whether the message's time to live is ever over. The client library says "never" with the last instant there is.
+    /// </summary>
+    private static bool HasEnd(ServiceBusReceivedMessage message)
+        => message.TimeToLive > TimeSpan.Zero && message.EnqueuedTime > DateTimeOffset.MinValue && message.ExpiresAt < DateTimeOffset.MaxValue;
 
     // Indexer, not the copying constructor: AMQP application-property names are case-sensitive,
     // so a message legally carries keys differing only in case — the constructor's internal Add
@@ -336,6 +357,15 @@ internal sealed record AzureServiceBusTransportDelivery(
     /// the body it may come from is not parsed a second time.
     /// </summary>
     public string? ResponseId { get; init; }
+
+    /// <summary>
+    /// When the message's time to live is over, by the namespace's clock; <c>null</c> for a message without such an end. A
+    /// message that is locked by then stays, and is gone as soon as it is given back.
+    /// </summary>
+    public DateTimeOffset? ExpiresAt { get; init; }
+
+    /// <summary>For how long the message lives from its enqueueing on; <c>null</c> along with <see cref="ExpiresAt"/>.</summary>
+    public TimeSpan? TimeToLive { get; init; }
 
     /// <summary><see cref="MessageId"/> for a log line.</summary>
     public string LogId => IdForLog(MessageId);

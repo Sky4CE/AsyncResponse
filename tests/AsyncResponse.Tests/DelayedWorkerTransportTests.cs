@@ -198,6 +198,7 @@ public class DelayedWorkerTransportTests
         var run = await harness.StartFlowAsync<ConfigurableSleepFlow, ReminderInput>(new ReminderInput("acme"));
         await run.WaitForTimerStepAsync("nap");
         await harness.Engine.WaitForWorkerIdleAsync();
+        harness.Engine.SettleGrace = TimeSpan.FromSeconds(10); // no stall of this machine is to be taken for a job that runs
 
         // Re-deliver the parked wake-up early, twice: the first is treated as an anomaly and
         // re-published, the second proves the stall and releases the job to the flow.
@@ -308,7 +309,7 @@ public class DelayedWorkerTransportTests
         {
             Assert.NotSame(delivered, hop.Job);
             Assert.Equal("job-1", hop.Job.JobId);
-            Assert.Equal(delivered.NotBeforeUtc, hop.Job.NotBeforeUtc);
+            Assert.Equal(delivered.NotBeforeUtc.Value.AddTicks(1), hop.Job.NotBeforeUtc); // what tells the hop from the message it replaces
             Assert.NotNull(hop.Job.LastRedelayRemaining);
             Assert.Equal(0, hop.Job.RedelayStallCount);
             Assert.Equal(transport.MaxPublishDelay, hop.Delay);
@@ -352,7 +353,7 @@ public class DelayedWorkerTransportTests
         Assert.Empty(audit.Ran);
         var hop = Assert.Single(transport.Hops);
         Assert.Equal(TimeSpan.FromHours(2), hop.Delay);
-        Assert.Equal(dueUtc, hop.Job.NotBeforeUtc);
+        Assert.Equal(dueUtc.AddTicks(1), hop.Job.NotBeforeUtc); // what tells the hop from the message it replaces
         Assert.Equal(DateTimeKind.Utc, hop.Job.NotBeforeUtc!.Value.Kind);
     }
 

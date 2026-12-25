@@ -18,7 +18,8 @@ namespace AsyncResponse;
 /// The durable-flow engine plans in-process waits against this value: a timer that has to wait in
 /// process (no <see cref="IDelayedWorkerTransport"/>) parks for a bounded hop well inside the
 /// ceiling, then publishes a fresh wake-up and suspends, so no single delivery is ever held past
-/// what the broker allows. See <see cref="WorkerJobEnvelope.JobId"/> for how a delivery that does
+/// what the broker allows. The wait of an awaited step is handed over like that as well where the ceiling is
+/// two hours or more. See <see cref="WorkerJobEnvelope.JobId"/> for how a delivery that does
 /// outlive the ceiling is recognised.
 /// </para>
 /// </summary>

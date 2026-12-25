@@ -16,15 +16,15 @@ namespace AsyncResponse.Transports.Kafka;
 /// broker failures are retried with bounded exponential backoff before the exception is returned to
 /// the caller.
 /// </remarks>
-public sealed class KafkaWorkerTransport : IWorkerTransport
+public sealed class KafkaWorkerTransport : IWorkerTransport, IWorkerTransportInFlightLimit
 {
     private readonly KafkaAsyncResponseTransportOptions _options;
     private readonly IKafkaProducerClient _producer;
     private readonly IKafkaAdminClient? _adminClient;
     private readonly KafkaTransportTopicSchema _topics;
     private readonly object _creationGate = new();
+    private readonly KafkaMessageLimit _messageLimit;
     private volatile Task? _topicCreation;
-    private int _messageMaxBytes;
 
     /// <summary>Runs the KafkaWorkerTransport operation.</summary>
     public KafkaWorkerTransport(IOptions<KafkaAsyncResponseTransportOptions> options)
@@ -45,7 +45,19 @@ public sealed class KafkaWorkerTransport : IWorkerTransport
         _producer = producer;
         _adminClient = adminClient;
         _topics = new KafkaTransportTopicSchema(_options);
+        _messageLimit = new KafkaMessageLimit(_options);
     }
+
+    /// <summary>
+    /// How old the wake-up of a durable flow may get: as old as the worker topic lets a record get
+    /// (<see cref="KafkaAsyncResponseTransportOptions.WorkerTopicRetention"/>), from when it was written. Kafka does not hand a
+    /// record out again under a running handler, but it deletes one at that age, and with it what a crash after that would
+    /// need. <c>null</c> when that option is <c>null</c>, and when the worker subscriber uses
+    /// <see cref="KafkaAckMode.AckAfterEnqueue"/>: the record is committed before its handler starts, and nobody
+    /// reads it again.
+    /// </summary>
+    public TimeSpan? MaxInFlightDuration
+        => _options.WorkerSubscriber.AckMode is KafkaAckMode.AckAfterEnqueue ? null : _options.WorkerTopicRetention;
 
     private static KafkaAsyncResponseTransportOptions KafkaTransportOptionsValidatorWithValue(
         IOptions<KafkaAsyncResponseTransportOptions> options)
@@ -181,7 +193,7 @@ public sealed class KafkaWorkerTransport : IWorkerTransport
 
     /// <summary>
     /// Refuses a job whose dead-letter copy could never fit the producer's <c>message.max.bytes</c>
-    /// (from <see cref="KafkaAsyncResponseTransportOptions.ConfigureProducer"/>, default 1,000,000):
+    /// (from <see cref="KafkaAsyncResponseTransportOptions.ConfigureProducer"/>, default 1,048,588):
     /// the copy carries the record plus the burial headers, and only the two exception-text headers
     /// can be shortened. A job within that margin of the limit, accepted here, would fail its
     /// handler and could then never be buried — librdkafka rejects the copy locally on every
@@ -195,25 +207,9 @@ public sealed class KafkaWorkerTransport : IWorkerTransport
 
         var recordBytes = KafkaMessageDispatcher.EstimateRecordSize(key, payload, headers);
         var burialBytes = KafkaMessageDispatcher.BurialOverheadBytes(_topics.WorkerTopic, _options.WorkerConsumerGroup);
-        var limit = MessageMaxBytes;
+        var limit = _messageLimit.Bytes;
         if (recordBytes + burialBytes > limit)
             throw new KafkaRecordTooLargeException(_topics.WorkerTopic, recordBytes, burialBytes, limit);
-    }
-
-    /// <summary>The producer's <c>message.max.bytes</c>, resolved on first publish.</summary>
-    private int MessageMaxBytes
-    {
-        get
-        {
-            var resolved = Volatile.Read(ref _messageMaxBytes);
-            if (resolved == 0)
-            {
-                resolved = KafkaProducerClientAdapter.ResolveMessageMaxBytes(_options);
-                Volatile.Write(ref _messageMaxBytes, resolved);
-            }
-
-            return resolved;
-        }
     }
 
     internal static IReadOnlyList<KafkaTransportHeader> CreateMessageHeaders(

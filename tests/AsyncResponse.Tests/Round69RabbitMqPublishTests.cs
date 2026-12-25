@@ -764,7 +764,7 @@ public sealed class Round69RabbitMqPublishTests
     }
 
     [Fact]
-    public async Task AStopThatFindsTheBrokerSilent_TriesOneCopy_AndReportsEveryQueuedJob()
+    public async Task AStopThatFindsTheBrokerSilent_TriesEachCopyOnce_AndReportsEveryQueuedJob()
     {
         // Red-on-old: the first copy spent all the time the drain keeps back for the jobs it did not get to, and
         // OnBackgroundFailure, then the only record, was not called for any of them.
@@ -796,7 +796,7 @@ public sealed class Round69RabbitMqPublishTests
         await subscriber.StopAsync().WaitAsync(HangGuard); // m1 runs through all of it
 
         Assert.Equal([2UL, 3UL, 4UL], reported);
-        Assert.Equal(1, tries);
+        Assert.Equal(3, tries); // side by side
         jobs.Release();
     }
 

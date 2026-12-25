@@ -323,6 +323,15 @@ public sealed class SqsWorkerTransport : IWorkerTransport, IDelayedWorkerTranspo
                     || string.Equals(sqsException.ErrorCode, "RequestThrottled", StringComparison.Ordinal)
                     || string.Equals(sqsException.ErrorCode, "ThrottlingException", StringComparison.Ordinal)));
 
+    /// <summary>
+    /// Whether another try can help a call that does no harm when it is made twice, and that nobody waits for: a delete,
+    /// or a look at the queue. That is more than for a publish: also a call that got no answer (the SDK's own time limit
+    /// surfaces as either exception), and one for which the SDK had no credentials at that moment.
+    /// </summary>
+    internal static bool IsWorthRepeating(Exception exception)
+        => IsTransient(exception)
+            || exception is TimeoutException or OperationCanceledException or Amazon.Runtime.AmazonClientException;
+
     /// <summary>Releases resources held by this instance.</summary>
     public async ValueTask DisposeAsync()
     {

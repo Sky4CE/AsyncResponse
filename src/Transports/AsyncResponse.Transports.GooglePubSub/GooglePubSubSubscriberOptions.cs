@@ -106,10 +106,26 @@ public sealed class GooglePubSubSubscriberOptions
     public Func<GooglePubSubBackgroundFailureContext, ValueTask>? OnBackgroundFailure { get; set; }
 
     /// <summary>
+    /// How long a failed message waits before it is handed back (NACKed), in
+    /// <see cref="GooglePubSubAckMode.AckAfterHandlerCompletes"/>. Without a <c>RetryPolicy</c> on the subscription
+    /// Pub/Sub delivers a NACKed message again at once, and a dependency that is down for a second takes a message through
+    /// all the attempts of a <c>DeadLetterPolicy</c>. The subscriber therefore keeps the failed message for this long while
+    /// the client goes on extending its deadline. A <c>RetryPolicy</c> adds its own backoff.
+    /// Must be at least zero and shorter than <see cref="MaxTotalAckExtension"/>. Default: <c>5s</c>; <c>0</c> hands back
+    /// at once.
+    /// <para>
+    /// A waiting message keeps its place among <see cref="MaxOutstandingMessages"/>. With few places, such as one for one
+    /// job at a time, a job that always fails holds up the others: set <c>0</c> there, and give the subscription a
+    /// <c>RetryPolicy</c>. A stopping subscriber waits no longer for it.
+    /// </para>
+    /// </summary>
+    public TimeSpan RedeliveryDelay { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
     /// Longest the Pub/Sub client keeps extending one message's ack deadline while it is held in
     /// this process (the SDK's <c>SubscriberClient.Settings.MaxTotalAckExtension</c>). Default:
     /// <c>60 minutes</c>, the SDK default. Must be at least one minute and at most the .NET timer
-    /// ceiling (~49.7 days); keep it under the subscription's message retention.
+    /// ceiling (~49.7 days); keep it under the subscription's message retention, and that at a day or more.
     /// <para>
     /// This is the transport's <em>in-flight ceiling</em>. The clock starts when the client receives
     /// the message, not when its handler starts. Once it lapses the client stops extending the
@@ -152,8 +168,10 @@ public sealed class GooglePubSubSubscriberOptions
     /// Flow-control ceiling on messages the client holds un-ACKed at once (SDK
     /// <c>FlowControlSettings.MaxOutstandingElementCount</c>). In
     /// <see cref="GooglePubSubAckMode.AckAfterHandlerCompletes"/> this is the maximum number of
-    /// handlers running concurrently in this process — including durable flows parked in process on
-    /// a timer. Must be positive. Default: <c>1000</c>, the SDK default.
+    /// handlers running concurrently in this process. A durable flow that waits in process counts as one
+    /// for the whole wait, and as two from <see cref="MaxTotalAckExtension"/> on, when Pub/Sub delivers its
+    /// message a second time. Once as many are in hand nothing more is received; with flows waiting among them
+    /// a warning says so after a minute, and then every hour. Must be positive. Default: <c>1000</c>, the SDK default.
     /// Ignored in <see cref="GooglePubSubAckMode.AckAfterEnqueue"/>, where the streaming pull is
     /// bounded to <see cref="BackgroundQueueCapacity"/> instead.
     /// </summary>

@@ -53,7 +53,7 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
     protected string QueueName => _queue;
     protected RabbitMqSubscriberRole Role => _role;
 
-    /// <summary>Runs the pauses between attempts and looks.</summary>
+    /// <summary>Runs the pauses between attempts and looks, and the drain after an early ACK.</summary>
     protected TimeProvider Clock { get; }
 
     /// <summary><see cref="RabbitMqSubscriberOptions.RedeliveryDelay"/>.</summary>
@@ -155,18 +155,18 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
                 state.DeliveryTag,
                 state.Queue));
 
+    /// <summary>Whether <paramref name="delivery"/> comes from a stream. Nothing shows it but the header on each of its messages.</summary>
+    protected static bool IsFromAStream(RabbitMqDelivery delivery)
+        => delivery.BasicProperties.Headers?.ContainsKey(StreamOffsetHeader) == true;
+
     /// <summary>
     /// Reports the first delivery that comes from a stream. The broker takes a stream for a queue wherever a queue is meant,
-    /// also when nobody has asked for one (it can be the virtual host's default type), and nothing but the header it puts on
-    /// every message from a stream shows it.
+    /// also when nobody has asked for one: it can be the virtual host's default type.
     /// </summary>
     protected void ReportStream(RabbitMqDelivery delivery)
     {
-        if (delivery.BasicProperties.Headers?.ContainsKey(StreamOffsetHeader) != true
-            || Interlocked.Exchange(ref _streamReported, 1) != 0)
-        {
+        if (!IsFromAStream(delivery) || Interlocked.Exchange(ref _streamReported, 1) != 0)
             return;
-        }
 
         SafeLog.Try(() => Logger.LogError(
             "{Queue} is a stream, which cannot serve as the {Role} queue: every subscriber gets every message, one whose handler fails or whose host stops is never delivered again, and one that is published while no subscriber is connected is lost. Declare it as a quorum or classic queue under a new name. A queue declared without a type becomes a stream when that is the virtual host's default queue type.",
@@ -248,6 +248,87 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
             ? exception is DurableFlowLeaseContendedException { IsHeldByOwnJob: true } && _subscriberOptions.AckMode is RabbitMqAckMode.AckAfterHandlerCompletes
             : exception is RecoveryStateUnconfirmedException || ChannelOutage.IsMarked(exception);
 
+    /// <summary>
+    /// Whether <paramref name="exception"/> says that somebody waits for the response and this process cannot read it
+    /// (<see cref="UnreadableResponse"/>). Another replica may, or a later build, so it goes round with the queue
+    /// (<see cref="PublishToTheEndAsync"/>): kept here, or in front of the queue, enough of them would use up the prefetch count,
+    /// and nothing behind them would be received.
+    /// </summary>
+    protected bool IsUnreadable(Exception exception)
+        => _role is RabbitMqSubscriberRole.ResponseIngress && UnreadableResponse.HasStopped(exception);
+
+    /// <summary>
+    /// How such a response goes on: since when it has been refused, how long it stays here before it goes round once more, and
+    /// whether that is over because no replica could read it for <see cref="RabbitMqChannelRefusals.Limit"/>.
+    /// </summary>
+    /// <param name="delivery">The response.</param>
+    /// <param name="refusal">Why this process cannot read it.</param>
+    /// <param name="hasAnEnd">
+    /// Whether messages are given up here at all. Otherwise it goes round until a replica can read it or nobody waits for it any
+    /// more.
+    /// </param>
+    protected (DateTimeOffset Since, TimeSpan Stay, bool IsOver) JudgeUnreadable(RabbitMqDelivery delivery, Exception refusal, bool hasAnEnd)
+    {
+        var pause = RedeliveryDelay < MinRefusalPause ? MinRefusalPause : RedeliveryDelay;
+        var now = Clock.GetUtcNow();
+        if (RabbitMqPutBackHeader.Read(delivery) is not { } copy)
+        {
+            SafeLog.Try(
+                (Logger, Level: _unreadableResponses.TryPass() ? LogLevel.Warning : LogLevel.Debug, Error: refusal, Delivery: delivery, Queue: _queue, Pause: pause, HasAnEnd: hasAnEnd),
+                static state => state.Logger.Log(
+                    state.Level,
+                    state.Error,
+                    "This process cannot read the response in RabbitMQ delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue}, and somebody waits for it. It goes to the end of the queue as a copy, every {Pause} at most, until a replica can read it or nobody waits for it any more{End}. One such response a minute is logged as a warning.",
+                    state.Delivery.DeliveryTag,
+                    Printable(state.Delivery.BasicProperties.MessageId),
+                    Printable(state.Delivery.BasicProperties.CorrelationId),
+                    state.Queue,
+                    state.Pause,
+                    state.HasAnEnd ? $", and for {RabbitMqChannelRefusals.Limit} at the longest" : string.Empty));
+            return (now, TimeSpan.Zero, false);
+        }
+
+        // Both times are another replica's, whose clock may be ahead: never later than now, so that they always run out.
+        var since = copy.RefusedSince < now ? copy.RefusedSince : now;
+        var stay = copy.PutBackAt < now ? pause - (now - copy.PutBackAt) : pause;
+        return (since, stay, hasAnEnd && now - since >= RabbitMqChannelRefusals.Limit);
+    }
+
+    /// <summary>
+    /// Publishes the response in <paramref name="delivery"/> once more, for the end of this queue. Through the default exchange,
+    /// which leads to this queue alone, whatever is bound to the exchange that the response came through.
+    /// </summary>
+    protected Task PublishToTheEndAsync(RabbitMqDelivery delivery, DateTimeOffset refusedSince, RabbitMqPublishKind kind, CancellationToken cancellationToken)
+    {
+        var headers = CopyHeadersForThisQueue(delivery);
+        headers[RabbitMqPutBackHeader.Key] = new RabbitMqPutBackHeader(refusedSince, Clock.GetUtcNow()).Value;
+        return Copies.PublishAsync(
+            string.Empty,
+            _queue,
+            new BasicProperties(delivery.BasicProperties) { UserId = null, Headers = headers },
+            delivery.Body,
+            kind,
+            cancellationToken);
+    }
+
+    /// <summary>Says that such a copy could not be written, and what becomes of the response then.</summary>
+    protected void ReportNotPutToTheEnd(RabbitMqDelivery delivery, Exception failure, string outcome)
+        => SafeLog.Try(
+            (Logger, Level: _failedCopies.TryPass() ? LogLevel.Warning : LogLevel.Debug, Error: failure, Delivery: delivery, Queue: _queue, Outcome: outcome),
+            static state => state.Logger.Log(
+                state.Level,
+                state.Error,
+                "The response in RabbitMQ delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) could not be put to the end of {Queue}. {Outcome}. Check that the user may write to the default exchange (amq.default). One such line an hour is a warning.",
+                state.Delivery.DeliveryTag,
+                Printable(state.Delivery.BasicProperties.MessageId),
+                Printable(state.Delivery.BasicProperties.CorrelationId),
+                state.Queue,
+                state.Outcome));
+
+    // A deploy can leave hundreds of them.
+    private readonly Throttle _unreadableResponses = new(TimeSpan.FromMinutes(1));
+    private readonly Throttle _failedCopies = new(TimeSpan.FromHours(1));
+
     /// <summary>The handler has succeeded: when the channel had refused the response before, it can tell again.</summary>
     protected void NoteHandled(RabbitMqDelivery delivery)
     {
@@ -280,18 +361,21 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
     /// The cap a failing handler can actually be judged against. A classic queue does not count a requeue, so there the
     /// attempt never gets past 2, and under a higher cap a failing message would be requeued for ever, as with a cap of
     /// 0. So a higher cap counts as 2 there. The operator's full cap applies where attempts are countable: once the
-    /// message has been dead-lettered (<c>x-death</c>), and on a quorum queue, which counts its deliveries itself. With
-    /// a <see cref="RabbitMqAsyncResponseOptions.ParkQueue"/>, which only a TTL-retry cycle needs, a failing job enters
-    /// that cycle at its second delivery on a quorum queue too: the cycle is there to space the attempts out, and
-    /// requeues would use them up much sooner. For a copy it is the second delivery of that copy: what it has behind it
-    /// was counted.
+    /// message has been dead-lettered (<c>x-death</c>), on a quorum queue, which counts its deliveries itself, and for a
+    /// copy, which carries its number. With a <see cref="RabbitMqAsyncResponseOptions.ParkQueue"/>, which only a TTL-retry
+    /// cycle needs, a failing job enters that cycle at its second attempt everywhere: the cycle is there to space the
+    /// attempts out, and requeues would use them up much sooner.
     /// </summary>
     internal int EffectiveDeliveryCap(in RabbitMqDeliveryHistory history)
         => MaxDeliveryAttempts > 2
             && history.Deaths == 0
-            && (history.Deliveries == 0 || !string.IsNullOrWhiteSpace(TransportOptions.ParkQueue))
-                ? (int)Math.Min(MaxDeliveryAttempts, history.EarlierDeliveries + 2)
+            && ((history.Deliveries == 0 && !history.IsCopy) || !string.IsNullOrWhiteSpace(TransportOptions.ParkQueue))
+                ? 2
                 : MaxDeliveryAttempts;
+
+    /// <summary>Counts a message that has been copied to a queue for dead ones, or left to the broker as dead.</summary>
+    protected void CountDeadLetter()
+        => AsyncResponseDiagnostics.RecordDeadLettered("rabbitmq", _role is RabbitMqSubscriberRole.Worker ? "worker" : "response");
 
     /// <summary>Longest <c>AR-DeadLetter-Reason</c> header value, in UTF-16 code units.</summary>
     internal const int MaxDeadLetterReasonLength = 512;
@@ -329,17 +413,19 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
     /// the reason header (<c>code: message</c>). The message falls back to the exception's type name
     /// when its <c>Message</c> getter throws. A throw out of here would pass for a failed park,
     /// which is tried again without end, and after an early ACK it would lose the only copy of the
-    /// delivery.
+    /// delivery. With <paramref name="mayComeBack"/> it takes the place of a rejection, after which a retry cycle may
+    /// bring the message back to this queue, with its attempts.
     /// </summary>
-    protected BasicProperties BuildDeadLetterProperties(RabbitMqDelivery delivery, Exception exception, string? reasonCode = null)
+    protected BasicProperties BuildDeadLetterProperties(RabbitMqDelivery delivery, Exception exception, string? reasonCode = null, bool mayComeBack = false)
     {
-        var headers = CopyHeaders(delivery);
+        var headers = mayComeBack ? CopyHeadersForThisQueue(delivery) : CopyHeaders(delivery);
 
         // Surrogate-aware cut (see PortableText.TruncateWellFormed): a cut at a fixed index can go
         // through a non-BMP character and leave a lone high surrogate in a header that the client
         // encodes as UTF-8.
         var message = AsyncResponseDiagnostics.SafeDescription(exception, exception.GetType().Name);
         var reason = reasonCode is null ? message : $"{reasonCode}: {message}";
+        headers.Remove(RabbitMqPutBackHeader.Key);
         headers["AR-DeadLetter-Reason"] = PortableText.TruncateWellFormed(reason, MaxDeadLetterReasonLength);
         headers[DeadLetterSourceQueueHeader] = _queue;
         headers["AR-DeadLetter-Role"] = _role.ToString();
@@ -359,12 +445,26 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
     /// (<see cref="RabbitMqDeliveryHistory"/>). Without the user id: the broker refuses a message that names another user than
     /// the one who sends it.
     /// </summary>
-    protected static BasicProperties BuildCopyProperties(RabbitMqDelivery delivery, long earlierRuns, long earlierDeliveries)
+    protected BasicProperties BuildCopyProperties(RabbitMqDelivery delivery, long earlierRuns, long earlierAttempts)
+    {
+        var headers = CopyHeadersForThisQueue(delivery);
+        headers[RabbitMqDeliveryHistory.EarlierRunsHeader] = earlierRuns;
+        headers[RabbitMqDeliveryHistory.EarlierDeliveriesHeader] = earlierAttempts;
+        return new BasicProperties(delivery.BasicProperties) { UserId = null, Headers = headers };
+    }
+
+    /// <summary>
+    /// The same for a copy that takes the place of <paramref name="delivery"/> in this queue. How often the queue has dead-lettered it goes
+    /// along in a header that the broker leaves alone (<see cref="RabbitMqDeliveryHistory.EarlierDeathsHeader"/>).
+    /// </summary>
+    private Dictionary<string, object?> CopyHeadersForThisQueue(RabbitMqDelivery delivery)
     {
         var headers = CopyHeaders(delivery);
-        headers[RabbitMqDeliveryHistory.EarlierRunsHeader] = earlierRuns;
-        headers[RabbitMqDeliveryHistory.EarlierDeliveriesHeader] = earlierDeliveries;
-        return new BasicProperties(delivery.BasicProperties) { UserId = null, Headers = headers };
+        headers.Remove(RabbitMqDeliveryHistory.DeathsHeader);
+        headers.Remove(RabbitMqDeliveryHistory.EarlierDeathsHeader); // a value that is left would be that of another queue
+        if (ReadHistory(delivery).Deaths is > 0 and var deaths)
+            headers[RabbitMqDeliveryHistory.EarlierDeathsHeader] = new Dictionary<string, object?> { [_queue] = deaths };
+        return headers;
     }
 
     /// <summary>The headers of <paramref name="delivery"/> without the counts of the queue it came from, which are not the copy's.</summary>
@@ -646,6 +746,11 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
     /// </summary>
     public virtual IDisposable AttachChannel(IRabbitMqChannel channel) => NoChannelAttachment.Instance;
 
+    /// <summary>
+    /// Tells how many durable flows wait in this process with their wake-ups in hand; <c>null</c> where none can.
+    /// </summary>
+    public virtual Func<int>? CountWaitingFlows => null;
+
     /// <summary>Completes when no handler runs any more that holds up the next one. Asked when a consumer was lost.</summary>
     public virtual Task WhenNoneRunsAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
@@ -703,19 +808,35 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
         }
     }
 
+    /// <summary>Somebody wants to hear of jobs that are lost after they were acknowledged.</summary>
+    protected bool ReportsBackgroundFailures => _subscriberOptions.OnBackgroundFailure is not null;
+
     /// <summary>The line about a handler that has failed.</summary>
-    protected void LogFailure(RabbitMqDelivery delivery, Exception failure)
-        => SafeLog.Try(
-            (Logger, Error: failure, delivery.DeliveryTag),
-            static state => state.Logger.LogError(state.Error, "RabbitMQ message handling failed for delivery {DeliveryTag}.", state.DeliveryTag));
+    protected void LogFailure(RabbitMqDelivery delivery, Exception failure, int attempt, (LogLevel Level, string Text) next)
+    {
+        delivery.HasErrorLine = next.Level is LogLevel.Error;
+        SafeLog.Try(
+            (Logger, Error: failure, Delivery: delivery, Queue: _queue, Attempt: attempt, MaxDeliveryAttempts, Next: next),
+            static state => state.Logger.Log(
+                state.Next.Level,
+                state.Error,
+                "RabbitMQ message handling failed for delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue}, attempt {Attempt} (MaxDeliveryAttempts {MaxDeliveryAttempts}). {Next}",
+                state.Delivery.DeliveryTag,
+                Printable(state.Delivery.BasicProperties.MessageId),
+                Printable(state.Delivery.BasicProperties.CorrelationId),
+                state.Queue,
+                state.Attempt,
+                state.MaxDeliveryAttempts,
+                state.Next.Text));
+    }
 
     /// <summary>
     /// Invokes <see cref="RabbitMqSubscriberOptions.OnBackgroundFailure"/>, never throwing. Waits for
     /// it at most until <paramref name="bound"/> fires — the shutdown reserve, where the callback is
     /// user code (an alert, a database write) that must not hold the host's stop — and then stops
-    /// waiting, leaving the abandoned callback observed; unbounded otherwise.
+    /// waiting, leaving the abandoned callback observed; unbounded otherwise. Returns whether the callback has run to its end.
     /// </summary>
-    protected async ValueTask NotifyBackgroundFailureAsync(
+    protected async ValueTask<bool> NotifyBackgroundFailureAsync(
         RabbitMqDelivery delivery,
         Exception exception,
         string queue,
@@ -724,8 +845,9 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
     {
         var callback = _subscriberOptions.OnBackgroundFailure;
         if (callback is null)
-            return;
+            return false;
 
+        var isWaitedFor = !bound.IsCancellationRequested;
         Task invocation;
         try
         {
@@ -739,6 +861,7 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
         try
         {
             await invocation.WaitAsync(bound).ConfigureAwait(false);
+            return true;
         }
         catch (OperationCanceledException) when (bound.IsCancellationRequested && !invocation.IsCompleted)
         {
@@ -747,17 +870,24 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
                 CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
-            SafeLog.Try(() => Logger.LogWarning(
-                "RabbitMQ OnBackgroundFailure callback for already-ACKed delivery {DeliveryTag} on {Queue} did not complete within the shutdown reserve; no longer waiting for it.",
-                delivery.DeliveryTag,
-                queue));
+
+            // Not of each one that began after the reserve: their number is in the line about the drain.
+            if (isWaitedFor)
+            {
+                SafeLog.Try(() => Logger.LogWarning(
+                    "RabbitMQ OnBackgroundFailure callback for already-ACKed delivery {DeliveryTag} on {Queue} did not complete within the shutdown reserve; no longer waiting for it.",
+                    delivery.DeliveryTag,
+                    queue));
+            }
+
+            return false;
         }
         catch (Exception waitException)
         {
             // The bound can lapse in the gap before the filter above runs while the callback
             // finishes: then the callback's own outcome (not the wait's cancellation) is what counts.
             if (invocation.IsCompletedSuccessfully)
-                return;
+                return true;
             var callbackException = waitException is OperationCanceledException && invocation.IsFaulted
                 ? invocation.Exception!.InnerException ?? waitException
                 : waitException;
@@ -766,6 +896,7 @@ internal abstract class RabbitMqMessageDispatcher : IAsyncDisposable
                 "RabbitMQ background failure callback failed for already-ACKed delivery {DeliveryTag} on {Queue}.",
                 delivery.DeliveryTag,
                 queue));
+            return false;
         }
     }
 }
@@ -793,8 +924,8 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
 
     /// <summary>
     /// The places of this subscriber. They live as long as the dispatcher, so a delivery that waits goes on in its turn
-    /// after its consumer has been replaced. Without a limit of their own on how many may wait: they cannot tell a flow from
-    /// the second delivery of its wake-up (<see cref="HoldWhileTooManyWaitAsync"/>).
+    /// after its consumer has been replaced. Without a limit of their own on how many may wait: that sets the pace at which the
+    /// broker sends more (<see cref="NextWindow"/>), and they cannot tell a flow from the second delivery of its wake-up.
     /// </summary>
     private readonly DeliverySlots _slots;
 
@@ -805,6 +936,9 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
     private sealed record Refused(IRabbitMqChannel Channel, ulong DeliveryTag, long PriorAttempts);
 
     private volatile Refused? _refused;
+
+    /// <summary>A message has come back that this queue had dead-lettered (<see cref="GoesRoundTheRetryCycle"/>).</summary>
+    private volatile bool _deadLettersComeBack;
 
     /// <summary>Runs the AwaitingRabbitMqMessageDispatcher operation.</summary>
     public AwaitingRabbitMqMessageDispatcher(
@@ -822,7 +956,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
     {
         _prefetchCount = subscriberOptions.PrefetchCount;
         _maxConcurrency = subscriberOptions.MaxConcurrency;
-        _maxWaitingJobs = role is RabbitMqSubscriberRole.Worker ? subscriberOptions.MaxWaitingJobs : int.MaxValue;
+        _maxWaitingJobs = subscriberOptions.MaxWaitingJobs;
         _orderBy = orderBy;
         _slots = new DeliverySlots(_maxConcurrency, int.MaxValue);
         _inFlightDrainTimeout = ResolveInFlightDrainTimeout(transportOptions, subscriberOptions, role);
@@ -852,6 +986,12 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         /// <summary>Its place among the others; set when its turn has come.</summary>
         public DeliverySlot? Slot { get; set; }
 
+        /// <summary>The same from the start on.</summary>
+        public DeliverySlot? Ticket { get; set; }
+
+        /// <summary>It waits for an earlier one of its order to end, and wants no place meanwhile.</summary>
+        public bool IsBehindAnother => Ticket?.State is DeliverySlotState.Behind;
+
         /// <summary>Completes when its place is free: when it has ended, or earlier when only its settlement is left to wait for.</summary>
         public TaskCompletionSource PlaceFree { get; } = new();
 
@@ -864,8 +1004,23 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         /// </summary>
         public bool IsDone { get; set; }
 
-        /// <summary>What its handler has failed with when a copy had taken the place of its delivery, so that nothing was left to settle.</summary>
+        /// <summary>
+        /// What its handler has failed with where nothing was left to settle: a copy had taken the place of its delivery,
+        /// or the broker had taken that back with its channel.
+        /// </summary>
         public Exception? Failure { get; set; }
+
+        /// <summary>When its handler has failed, by the dispatcher's clock. <c>null</c> while it has not.</summary>
+        public long? FailedAt { get; set; }
+
+        /// <summary>How often its queue had returned the message when it was last here: under this delivery, or under a later one that waits for it.</summary>
+        public long ReturnsSeen { get; set; } = history.Deliveries;
+
+        /// <summary>The next delivery of its message is here and has taken over what is left of the pause after its failure.</summary>
+        public bool IsFollowed { get; set; }
+
+        /// <summary>The broker does not know what was to become of it: the channel broke while it was told.</summary>
+        public bool IsUntold { get; set; }
 
         /// <summary>It comes up once more by itself (<see cref="RabbitMqDeliveryPump.TrySetAside"/>).</summary>
         public bool IsSetAside { get; set; }
@@ -882,6 +1037,12 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         /// </summary>
         public TaskCompletionSource? Look { get; set; }
 
+        /// <summary>
+        /// It waits for the run of its flow to end, in this process or in another one: a further delivery of the same wake-up. The flow
+        /// counts where it runs.
+        /// </summary>
+        public bool IsBehindItsRun { get; set; }
+
         /// <summary>It has been seen to wait without a place, which on a worker subscriber only the wake-up of a durable flow does.</summary>
         public bool HasWaited { get; set; }
 
@@ -895,6 +1056,9 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
 
         /// <summary>It waits for an answer, a timer, the lease of its run, or another look.</summary>
         public bool OnlyWaits => Slot?.State is DeliverySlotState.Away;
+
+        /// <summary>Nothing of it is left to do here but to give it back, after a pause.</summary>
+        public bool HasEnded => Slot?.State is DeliverySlotState.Ended;
     }
 
     /// <summary>Everything this dispatcher works on, from all consumers it has had, in the order in which it was taken. Locked for every access.</summary>
@@ -924,6 +1088,40 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
 
     /// <summary>Many times what a broker needs that answers. One that does not must not hold up the queue for every such flow.</summary>
     private static readonly TimeSpan LongestWaitForCounts = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// What has failed here and could not be given back, because its channel was gone. The broker delivers it again on the
+    /// next one. Under the lock of <see cref="_handlings"/>.
+    /// </summary>
+    private readonly List<LostFailure> _lostFailures = [];
+
+    /// <summary>How long after its pause such a message is still expected here: a broker that restarts takes a while.</summary>
+    private static readonly TimeSpan KeepsLostFailures = TimeSpan.FromMinutes(1);
+
+    /// <param name="Delivery">The one that has failed.</param>
+    /// <param name="Returns">How often its queue had returned the message when it was last here.</param>
+    /// <param name="Attempt">The number of the attempt.</param>
+    /// <param name="At">When it has failed.</param>
+    private sealed record LostFailure(RabbitMqDelivery Delivery, long Returns, int Attempt, long At);
+
+    /// <summary>How often a full prefetch window is looked at (<see cref="WatchWindowAsync"/>). Nothing says when the last one in it begins to wait.</summary>
+    private static readonly TimeSpan WindowCheck = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>From when on a full window that nothing more comes into is a standstill (<see cref="ReportStandstill"/>).</summary>
+    private static readonly TimeSpan LongSilence = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// How long a subscriber in which as many deliveries wait as are meant to (<see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/>)
+    /// takes in no other one: long enough that a replica does not take in all there is, and short enough for whoever waits for a
+    /// job further back.
+    /// </summary>
+    private static readonly TimeSpan PausePastTheLimit = TimeSpan.FromSeconds(1);
+
+    /// <param name="At">When a consumer of this subscriber got its last new window, by the dispatcher's clock.</param>
+    /// <param name="Waits">How many deliveries waited then.</param>
+    private sealed record OpenedWindow(long At, int Waits);
+
+    private volatile OpenedWindow? _lastWindow;
 
     // Of a state that lasts the operator is told once an hour.
     private readonly Throttle _waitingLimitReports = new(TimeSpan.FromHours(1));
@@ -985,12 +1183,15 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
     {
         ReportStream(delivery);
         var handling = new Handling(delivery, channel, ReadHistory(delivery));
+        if (handling.History.Deaths > 0)
+            _deadLettersComeBack = true;
 
         // The stop is asked first: a copy that a stopping host has published may come back to it, and must not be acknowledged
         // for the sake of the wake-up it was made for. And again before it waits for its turn: the one in front may never end.
         if (IsNotToStart(delivery, channel, subscriberCancellationToken)
             || await IsSecondCopyAsync(handling).ConfigureAwait(false)
-            || await HoldWhileTooManyWaitAsync(handling, subscriberCancellationToken).ConfigureAwait(false))
+            || WaitsForTheRestOfItsPause(handling)
+            || await HoldWhileEveryWaitHoldsUpTheQueueAsync(handling, subscriberCancellationToken).ConfigureAwait(false))
         {
             return;
         }
@@ -1011,7 +1212,8 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 return handling.PlaceFree.Task;
             },
             OrderOf(delivery)).ConfigureAwait(false);
-        ReportStandstill(delivery.Source);
+        if (delivery.Source is { } consumer && consumer.IsWindowFull(_prefetchCount))
+            _ = WatchWindowAsync(consumer, channel); // never faults
     }
 
     private async Task RunAsync(Handling handling, CancellationToken subscriberCancellationToken)
@@ -1019,6 +1221,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         Exception? escaped = null;
         try
         {
+            handling.Ticket = DeliverySlot.Current;
             await DeliverySlot.TakeTurnAsync().ConfigureAwait(false);
             handling.Slot = DeliverySlot.Current;
 
@@ -1200,12 +1403,35 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             return;
         }
 
-        // The wake-up of a flow that this process runs already: the broker has taken the first delivery back, or this copy
-        // has replaced it. Before that run has ended there is nothing to do, and nothing to ask the store.
+        if (delivery.ToGoBackAfter is { } failed)
+        {
+            // The same for one that has attempts left, and was to go back as a copy.
+            delivery.ToGoBackAfter = null;
+            if (delivery.IsOnlyCopy && delivery.SentReplacement is not { IsCompletedSuccessfully: true })
+                await KeepACopyOfFailedAsync(delivery, failed.Failure, handling.History).ConfigureAwait(false);
+            else
+                await GiveBackAsACopyAsync(handling, failed.Failure, failed.Attempts).ConfigureAwait(false);
+            return;
+        }
+
+        // The wake-up of a flow that this process runs already, or a response that it handles: the broker has taken the first
+        // delivery back, or this copy has replaced it. Before that run has ended there is nothing to do, and nothing to ask
+        // the store.
         while (RunBefore(handling) is { } run)
         {
+            // A response whose recovery callback still runs: the next one to its id may be what that waits for.
+            if (Role is RabbitMqSubscriberRole.ResponseIngress)
+                handling.Slot?.LetNextOfKeyRun();
             if (!await WaitForAnotherLookAsync(handling, run, TimeSpan.Zero, subscriberCancellationToken).ConfigureAwait(false))
                 return;
+        }
+
+        // That run may also have failed while this one was held back, or waited for its turn.
+        if (delivery.Redelivered)
+        {
+            if (WaitsForTheRestOfItsPause(handling))
+                return;
+            ForgetLostFailure(delivery);
         }
 
         // Judged before the handler runs as well: an attempt that ended without an exception (a killed process, a handler that
@@ -1222,8 +1448,13 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             return;
         }
 
-        if (Role is RabbitMqSubscriberRole.Worker && MaxDeliveryAttempts != 1 && history.Returns >= ReturnsToLeaveBehind)
-            handling.Slot!.BeginsToWait = () => LeaveTheCountBehind(handling);
+        if (Role is RabbitMqSubscriberRole.Worker && handling.Slot is { } slot)
+        {
+            // The engine may have a flow that waits again do so under a fresh message, with nothing behind it.
+            slot.IsRedelivery = MaxDeliveryAttempts > 1 && (history.Attempt > 1 || history.Returns > 0);
+            if (MaxDeliveryAttempts != 1 && history.Returns > 0)
+                slot.BeginsToWait = () => BeginsToWait(handling);
+        }
 
         while (true)
         {
@@ -1266,8 +1497,9 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             {
                 if (!IsNotYet(failure))
                 {
-                    LogFailure(delivery, failure);
+                    handling.FailedAt = Clock.GetTimestamp();
                     handling.Failure = failure;
+                    LogFailure(delivery, failure, handling.History.Attempt, WhatFollows(handling, failure, startedAt));
                 }
 
                 return;
@@ -1280,7 +1512,11 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 return;
             }
 
-            LogFailure(delivery, failure);
+            if (IsUnreadable(failure) && await PutToTheEndAsync(handling, failure, subscriberCancellationToken).ConfigureAwait(false))
+                return;
+
+            handling.FailedAt = Clock.GetTimestamp();
+            LogFailure(delivery, failure, handling.History.Attempt, WhatFollows(handling, failure, startedAt));
             await SettleFailedAsync(handling, failure, handling.History, startedAt, subscriberCancellationToken).ConfigureAwait(false);
             return;
         }
@@ -1338,7 +1574,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         using var limit = new CancellationTokenSource(TransportOptions.ShutdownTimeout);
         try
         {
-            await PublishCopyAsync(handling, runs: 0, deliveries: 0, limit.Token).ConfigureAwait(false);
+            await PublishCopyAsync(handling, runs: 0, handling.History.AttemptsForACopy, limit.Token).ConfigureAwait(false);
             handling.IsDone = true;
         }
         catch (Exception ex)
@@ -1361,8 +1597,84 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 state.QueueName));
     }
 
+    /// <summary>
+    /// What the line about <paramref name="failure"/> says of the job, and its level. A Warning only when it is known that another
+    /// attempt follows: the end of the job then has an Error of its own (<see cref="RabbitMqDelivery.HasErrorLine"/>). Without a cap
+    /// there is no end, so every failure is an Error.
+    /// </summary>
+    private (LogLevel Level, string Text) WhatFollows(Handling handling, Exception failure, long startedAt)
+    {
+        var (delivery, history) = (handling.Delivery, handling.History);
+        var runsAgain = (MaxDeliveryAttempts > 0 ? LogLevel.Warning : LogLevel.Error, "It runs again.");
+        var wasTheLast = (LogLevel.Error, "It was the last one in this queue.");
+
+        // A deleted queue gives nothing back. Where a copy has taken the place of the delivery there is another queue.
+        if (delivery is { IsOnlyCopy: true, IsSettled: false })
+            return wasTheLast;
+
+        if (MaxDeliveryAttempts != 1 && RabbitMqBlockedException.Behind(failure, startedAt) is not null)
+            return runsAgain;
+
+        if (IsFromAStream(delivery))
+            return wasTheLast;
+
+        if (GoesBackToItsQueue(history))
+        {
+            return history.MayBeAtItsQueuesLimit
+                ? (LogLevel.Error, "It goes back to the queue, whose own delivery limit (20 by default on RabbitMQ 4.0 to 4.2) may end it now.")
+                : runsAgain;
+        }
+
+        // It is rejected with attempts left. That a dead letter has come back proves no cycle by itself: somebody may have put it back.
+        if (history.Deaths > 0 ? IsBelowCap(history) : GoesRoundTheRetryCycle(history))
+        {
+            return _deadLettersComeBack && !string.IsNullOrWhiteSpace(TransportOptions.ParkQueue)
+                ? runsAgain
+                : (LogLevel.Error, "It runs again if the dead-letter exchange brings it back.");
+        }
+
+        return wasTheLast;
+    }
+
+    /// <summary>
+    /// Whether a job that has failed goes back to its queue. Not at the cap, and not once it has been dead-lettered (<c>x-death</c>):
+    /// a requeue no longer advances its attempt then, so every retry below the cap goes round the dead-letter cycle, which does the
+    /// counting.
+    /// </summary>
+    private bool GoesBackToItsQueue(in RabbitMqDeliveryHistory history)
+        => MaxDeliveryAttempts <= 0 || (history.Deaths == 0 && IsBelowCap(history));
+
+    /// <summary>Whether a job that has failed with this <paramref name="history"/> has attempts left where it is.</summary>
+    private bool IsBelowCap(in RabbitMqDeliveryHistory history)
+        => history.Attempt < EffectiveDeliveryCap(history)
+            && !(history with { EarlierRuns = history.EarlierRuns + 1 }).HasHadItsRuns(MaxDeliveryAttempts, _prefetchCount);
+
+    /// <summary>
+    /// Whether one that is rejected for the first time has attempts left in the retry cycle that a
+    /// <see cref="RabbitMqAsyncResponseOptions.ParkQueue"/> stands for. The exchange may come from a policy of the broker; that there
+    /// is one shows when the first message has come back through it.
+    /// </summary>
+    private bool GoesRoundTheRetryCycle(in RabbitMqDeliveryHistory history)
+        => history.Attempt < MaxDeliveryAttempts
+            && !string.IsNullOrWhiteSpace(TransportOptions.ParkQueue)
+            && (_deadLettersComeBack || !string.IsNullOrWhiteSpace(TransportOptions.DeadLetterExchange));
+
     /// <summary>What becomes of a delivery whose handler has failed.</summary>
     private async Task SettleFailedAsync(
+        Handling handling,
+        Exception failure,
+        RabbitMqDeliveryHistory history,
+        long startedAt,
+        CancellationToken subscriberCancellationToken)
+    {
+        await DecideAboutFailedAsync(handling, failure, history, startedAt, subscriberCancellationToken).ConfigureAwait(false);
+
+        // Its channel is gone: the broker has it, and could not be told anything.
+        if (handling.IsUntold || !(handling.Delivery.IsSettled || handling.Delivery.IsOnlyCopy || handling.IsSetAside))
+            NoteLostFailure(handling, failure, history.Attempt);
+    }
+
+    private async Task DecideAboutFailedAsync(
         Handling handling,
         Exception failure,
         RabbitMqDeliveryHistory history,
@@ -1386,19 +1698,16 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             return;
         }
 
-        // Back to the queue, unless the cap is reached: then it is rejected without requeue, and the broker dead-letters (or
-        // drops) it. Once the message has been dead-lettered (x-death), a requeue no longer advances its attempt, so every
-        // retry below the cap goes round the dead-letter cycle, which does the counting. At the cap a reject would only send it
-        // round for ever: it is parked.
-        var belowCap = history.Attempt < EffectiveDeliveryCap(history)
-            && !(history with { EarlierRuns = history.EarlierRuns + 1 }).HasHadItsRuns(MaxDeliveryAttempts, _prefetchCount);
-        if (MaxDeliveryAttempts <= 0 || (history.Deaths == 0 && belowCap))
+        // What does not go back is rejected without requeue, and the broker dead-letters (or drops) it. One that has been round the
+        // dead-letter cycle and is at the cap would only go round for ever that way: it is parked.
+        var belowCap = IsBelowCap(history);
+        if (GoesBackToItsQueue(history))
         {
             await RetryLaterAsync(handling, failure, history, subscriberCancellationToken).ConfigureAwait(false);
         }
         else if (history.Deaths == 0 || belowCap)
         {
-            if (await TryNackAsync(delivery, handling.Channel, requeue: false).ConfigureAwait(false) && !belowCap)
+            if (await TryNackAsync(handling, requeue: false).ConfigureAwait(false) && !belowCap)
                 ReportLastAttempt(delivery, history);
         }
         else
@@ -1409,9 +1718,10 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
 
     /// <summary>
     /// Gives a failed delivery back to the queue when <see cref="RabbitMqSubscriberOptions.RedeliveryDelay"/> is over.
-    /// RabbitMQ has no delayed return: a message given back is delivered again at once, and without a pause a dependency that
-    /// is down for a second takes it through all its attempts, or past the delivery limit of its queue. Until then the
-    /// delivery stays unacknowledged. It holds one of the prefetch count, which bounds how many can wait, and no place.
+    /// RabbitMQ has no delayed return: with nothing in front of it a message given back is delivered again at once, and
+    /// without a pause a dependency that is down for a second takes it through all its attempts, or past the delivery limit
+    /// of its queue. Until then the delivery stays unacknowledged. It holds one of the prefetch count, which bounds how many
+    /// can wait, and no place.
     /// </summary>
     private async Task RetryLaterAsync(Handling handling, Exception failure, RabbitMqDeliveryHistory history, CancellationToken subscriberCancellationToken)
     {
@@ -1435,8 +1745,181 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             }
         }
 
-        await GiveBackAsync(handling, subscriberCancellationToken).ConfigureAwait(false);
+        await GiveBackAsync(handling, failure, subscriberCancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Lets the others go ahead of a response that this process cannot read (<see cref="RabbitMqMessageDispatcher.IsUnreadable"/>):
+    /// a copy goes to the end of the queue, and this delivery is acknowledged. Or gives the response up, when that has gone on
+    /// for long enough. Returns <c>false</c> when it has to go back like any failed message.
+    /// </summary>
+    private async Task<bool> PutToTheEndAsync(Handling handling, Exception refusal, CancellationToken subscriberCancellationToken)
+    {
+        // Not under a cap of 1: a publish that seems to have failed can leave a copy too many.
+        var delivery = handling.Delivery;
+        if (MaxDeliveryAttempts == 1 || delivery.IsOnlyCopy)
+            return false;
+
+        var (since, stay, isOver) = JudgeUnreadable(delivery, refusal, hasAnEnd: MaxDeliveryAttempts > 0 || !string.IsNullOrWhiteSpace(TransportOptions.DeadLetterExchange));
+        if (isOver)
+        {
+            await GiveUpUnreadableAsync(handling, refusal, since, subscriberCancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        var staying = stay > TimeSpan.Zero ? PauseAsync(delivery, stay) : Task.CompletedTask; // begun before the next one runs
+        handling.PlaceFree.TrySetResult();
+        await staying.ConfigureAwait(false);
+        if (delivery.IsOnlyCopy)
+            return false;
+
+        if (DeliveryChannelGone(delivery, handling.Channel))
+        {
+            ReportDeliveryChannelGone(delivery);
+            return true;
+        }
+
+        if (IsStopping(subscriberCancellationToken))
+        {
+            await GiveBackAsync(handling, failure: null, subscriberCancellationToken).ConfigureAwait(false);
+            return true;
+        }
+
+        using var limit = new CancellationTokenSource();
+        using var stopping = _stopping.Token.Register(() => limit.CancelAfter(TransportOptions.ShutdownTimeout));
+        try
+        {
+            await PublishToTheEndAsync(delivery, since, RabbitMqPublishKind.CopyOfADelivery, limit.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (ex is RabbitMqBlockedException blocked
+                && TrySetAside(handling, blocked.Sent ?? blocked.Ended, "this process cannot read it, and the broker takes no copy of it now"))
+            {
+                return true;
+            }
+
+            ReportNotPutToTheEnd(delivery, ex, "It goes back like any failed message, and may come up before all others again");
+            return false;
+        }
+
+        await AcknowledgeAsync(handling, "a copy at the end of the queue has taken its place").ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>The end of a response that no replica could read for as long as it may go round.</summary>
+    private async Task GiveUpUnreadableAsync(Handling handling, Exception refusal, DateTimeOffset since, CancellationToken subscriberCancellationToken)
+    {
+        var delivery = handling.Delivery;
+        if (handling.History.Deaths > 0)
+        {
+            await ParkAtCapAsync(handling, refusal, subscriberCancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (!await TryNackAsync(handling, requeue: false).ConfigureAwait(false))
+            return;
+
+        CountDeadLetter();
+        SafeLog.Try(
+            (Dispatcher: this, Error: refusal, Delivery: delivery, Since: since),
+            static state => state.Dispatcher.Logger.LogError(
+                state.Error,
+                "The response in RabbitMQ delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue} is given up: no replica could read it since {Since}, although somebody waits for it. Rejected it without requeue: {Outcome}.",
+                state.Delivery.DeliveryTag,
+                Printable(state.Delivery.BasicProperties.MessageId),
+                Printable(state.Delivery.BasicProperties.CorrelationId),
+                state.Dispatcher.QueueName,
+                state.Since,
+                state.Dispatcher.OutcomeOfARejection));
+    }
+
+    /// <summary>
+    /// For the next attempt at a job that has failed here while its channel was gone. The broker delivers it again on the
+    /// next channel, and nobody else can keep it waiting, or knows how many of its returns were no attempts. A second delivery
+    /// of a flow's wake-up may be here already, and waits for this run to end.
+    /// </summary>
+    private void NoteLostFailure(Handling handling, Exception failure, int attempt)
+    {
+        handling.Failure = failure;
+        lock (_handlings)
+        {
+            if (handling.IsFollowed)
+                return;
+
+            _lostFailures.RemoveAll(other => Clock.GetElapsedTime(other.At) >= RedeliveryDelay + KeepsLostFailures || IsSameAgain(other.Delivery, handling.Delivery));
+            _lostFailures.Add(new LostFailure(handling.Delivery, handling.ReturnsSeen, attempt, handling.FailedAt.GetValueOrDefault()));
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="handling"/> is the next delivery of a message that has failed here on a lost channel
+    /// (<see cref="NoteLostFailure"/>), and <see cref="RabbitMqSubscriberOptions.RedeliveryDelay"/> is not over yet. Then
+    /// it is set aside for the rest of it, and comes up once more. Either way it goes by the number of that attempt.
+    /// </summary>
+    private bool WaitsForTheRestOfItsPause(Handling handling)
+    {
+        var delivery = handling.Delivery;
+        if (!delivery.Redelivered)
+            return false;
+
+        var returns = handling.History.Deliveries;
+        LostFailure failed;
+        lock (_handlings)
+        {
+            var place = _lostFailures.FindIndex(other => IsSameAgain(other.Delivery, delivery));
+            if (place >= 0)
+            {
+                failed = _lostFailures[place];
+                _lostFailures.RemoveAt(place);
+            }
+            else if (_handlings.Find(other => HasFailedOnAnotherChannel(other, handling)) is { FailedAt: { } failedAt } leaving)
+            {
+                // It has yet to hear that its channel is gone, or to take note of that.
+                leaving.IsFollowed = true;
+                failed = new LostFailure(leaving.Delivery, leaving.ReturnsSeen, leaving.History.Attempt, failedAt);
+            }
+            else
+            {
+                // While it waits for a run here it is no attempt, and that run may fail later.
+                if (RunBefore(handling) is { } run)
+                    run.ReturnsSeen = Math.Max(run.ReturnsSeen, returns);
+                return false;
+            }
+
+            // When the queue counts more than one return since then, another process has had it in between.
+            if (returns > failed.Returns + 1)
+                return false;
+
+            // It has to be known again when it comes up, and when this channel is lost as well.
+            _lostFailures.Add(failed with { Returns = returns });
+        }
+
+        handling.History = handling.History.WithAttemptsBehind(failed.Attempt);
+        var rest = RedeliveryDelay - Clock.GetElapsedTime(failed.At);
+        if (rest <= TimeSpan.Zero || delivery.Source?.TrySetAside(delivery, PauseAsync(delivery, rest)) != true)
+            return false;
+
+        handling.IsSetAside = true;
+        return true;
+    }
+
+    /// <summary>The next attempt begins, so <see cref="NoteLostFailure"/> has served its purpose.</summary>
+    private void ForgetLostFailure(RabbitMqDelivery delivery)
+    {
+        lock (_handlings)
+            _lostFailures.RemoveAll(other => IsSameAgain(other.Delivery, delivery));
+    }
+
+    /// <summary>
+    /// Whether <paramref name="other"/> is an earlier delivery of the message of <paramref name="next"/>, whose handler has failed and
+    /// of which the broker has heard nothing: it hands the message out again only when that delivery's channel is gone.
+    /// </summary>
+    private static bool HasFailedOnAnotherChannel(Handling other, Handling next)
+        => other is { FailedAt: not null, IsFollowed: false, Delivery: { IsOnlyCopy: false } delivery }
+            && (other.IsUntold || !delivery.IsSettled)
+            && !ReferenceEquals(other.Channel, next.Channel)
+            && IsSameAgain(delivery, next.Delivery);
 
     /// <summary>
     /// Waits before the next look at a delivery whose time has not come: for <paramref name="pause"/>, or until
@@ -1453,6 +1936,9 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         {
             handling.HasWaited |= Role is RabbitMqSubscriberRole.Worker;
             look = handling.Look ??= NewLook();
+
+            // Without a run here it is alive in another process: nothing else has a worker subscriber's delivery pause (IsNotYet).
+            handling.IsBehindItsRun = run is not null || Role is RabbitMqSubscriberRole.Worker;
             if (run is not null)
                 TakeSmallerCount(run, handling);
         }
@@ -1475,17 +1961,31 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             return false;
         }
 
-        if (run?.Failure is { } failure)
+        if (run?.Failure is { } failure && !DeliveryChannelGone(delivery, handling.Channel))
         {
             // This delivery stands for the one under which it has failed. If that was the last attempt it ends here; otherwise
-            // the next one comes after the same pause as after any failure.
-            if (MaxDeliveryAttempts > 0 && run.History.Attempt >= EffectiveDeliveryCap(run.History))
+            // the next one comes after the same pause as after any failure. However often the queue has returned it meanwhile, no
+            // more than that run is behind it.
+            delivery.HasErrorLine = run.Delivery.HasErrorLine;
+            var wasTheLast = MaxDeliveryAttempts > 0 && run.History.Attempt >= EffectiveDeliveryCap(run.History);
+            lock (_handlings)
             {
+                _lostFailures.RemoveAll(other => ReferenceEquals(other.Delivery, run.Delivery));
+                if (!wasTheLast) // this channel can be lost as well before the next attempt begins
+                    _lostFailures.Add(new LostFailure(delivery, handling.History.Deliveries, run.History.Attempt, run.FailedAt.GetValueOrDefault()));
+                handling.History = handling.History.WithAttemptsBehind(run.History.Attempt);
+            }
+
+            if (wasTheLast)
+            {
+                handling.FailedAt = run.FailedAt;
                 await SettleFailedAsync(handling, failure, run.History, run.Delivery.ArrivedAt, subscriberCancellationToken).ConfigureAwait(false);
                 return false;
             }
 
-            await PauseAsync(delivery, RedeliveryDelay).ConfigureAwait(false);
+            var rest = RedeliveryDelay - Clock.GetElapsedTime(run.FailedAt.GetValueOrDefault());
+            if (rest > TimeSpan.Zero)
+                await PauseAsync(delivery, rest).ConfigureAwait(false);
         }
 
         if (!delivery.IsSettled && handling.Slot is { } slot)
@@ -1495,7 +1995,11 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         }
 
         lock (_handlings)
+        {
             handling.Look = null;
+            handling.IsBehindItsRun = false;
+        }
+
         if (delivery.IsSettled)
             return false;
 
@@ -1506,12 +2010,16 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         }
 
         if (!IsStopping(subscriberCancellationToken))
+        {
+            if (run is not null)
+                ForgetLostFailure(delivery);
             return true;
+        }
 
         if (delivery.IsOnlyCopy)
             ReportIfLost(delivery, "the host is stopping while it waits for another try");
         else
-            await GiveBackAsync(handling, subscriberCancellationToken).ConfigureAwait(false);
+            await GiveBackAsync(handling, failure: null, subscriberCancellationToken).ConfigureAwait(false);
         return false;
     }
 
@@ -1519,6 +2027,10 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
     /// The delivery under which this process runs the flow that <paramref name="handling"/> is another wake-up of: the same
     /// message, taken before it. <c>null</c> without one. Two such wake-ups never wait for each other, because only the later
     /// one waits.
+    /// <para>
+    /// The same for a response that the broker has taken back with its channel while it is handled here: published again it might
+    /// pass for the next answer to its id, for which its own recovery callback waits.
+    /// </para>
     /// </summary>
     private Handling? RunBefore(Handling handling)
     {
@@ -1528,7 +2040,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             {
                 if (ReferenceEquals(before, handling))
                     break;
-                if (before.IsFlow && IsSameMessage(before.Delivery, handling.Delivery))
+                if (IsAnotherOf(before, handling) && (before.IsFlow || IsResponseTakenBack(before, handling)))
                     return before;
             }
         }
@@ -1543,19 +2055,37 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
     private static void TakeSmallerCount(Handling handling, Handling copy)
     {
         var (own, other) = (handling.History, copy.History);
-        handling.History = own with
-        {
-            EarlierRuns = Math.Min(own.EarlierRuns, other.EarlierRuns),
-            EarlierDeliveries = Math.Max(0, own.EarlierDeliveries - Math.Max(0, own.Attempt - other.Attempt))
-        };
+        if (other.Attempt < own.Attempt)
+            own = own.WithAttemptsBehind(other.Attempt - 1);
+        handling.History = own with { EarlierRuns = Math.Min(own.EarlierRuns, other.EarlierRuns) };
     }
 
+    /// <summary>Not a copy, which is a first delivery, nor another response of a sender that gives all of them the same message id.</summary>
+    private bool IsResponseTakenBack(Handling before, Handling handling)
+        => Role is RabbitMqSubscriberRole.ResponseIngress && handling.Delivery.Redelivered && IsSameAgain(before.Delivery, handling.Delivery);
+
     private static TaskCompletionSource NewLook() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>
+    /// Whether <paramref name="other"/> has the message of <paramref name="handling"/> in another delivery. The same delivery is
+    /// handled a second time when it was set aside, and the first handling may not have left yet.
+    /// </summary>
+    private static bool IsAnotherOf(Handling other, Handling handling)
+        => !ReferenceEquals(other.Delivery, handling.Delivery) && IsSameMessage(other.Delivery, handling.Delivery);
 
     private static bool IsSameMessage(RabbitMqDelivery one, RabbitMqDelivery other)
         => !string.IsNullOrEmpty(one.BasicProperties.MessageId)
             && one.BasicProperties.MessageId == other.BasicProperties.MessageId
             && one.Body.Span.SequenceEqual(other.Body.Span);
+
+    /// <summary>
+    /// The same of a delivery that the broker says it has made before. That is enough for a message without an id too:
+    /// whoever publishes responses need not give them one.
+    /// </summary>
+    private static bool IsSameAgain(RabbitMqDelivery one, RabbitMqDelivery redelivered)
+        => one.BasicProperties.MessageId == redelivered.BasicProperties.MessageId
+            && one.BasicProperties.CorrelationId == redelivered.BasicProperties.CorrelationId
+            && one.Body.Span.SequenceEqual(redelivered.Body.Span);
 
     /// <summary>
     /// Acknowledges a copy of a message that this consumer holds already. There can be more copies than one: when a second queue
@@ -1571,7 +2101,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 && ReferenceEquals(other.Channel, handling.Channel)
                 && !other.Delivery.IsSettled
                 && !other.IsBeingReplaced
-                && IsSameMessage(other.Delivery, handling.Delivery));
+                && IsAnotherOf(other, handling));
             if (earlier is null)
                 return false;
 
@@ -1579,11 +2109,14 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             // know its count as well, for the case that it is handed back itself.
             foreach (var other in _handlings)
             {
-                if (IsSameMessage(other.Delivery, handling.Delivery))
+                if (IsAnotherOf(other, handling))
                     TakeSmallerCount(other, handling);
             }
 
             (earlier.Look ??= NewLook()).TrySetResult(); // also when it is still at its last look, and is about to wait
+
+            // Should this be the copy that an alarm has kept from taking its place, the earlier delivery needs another one for that.
+            earlier.Delivery.SentReplacement = null;
         }
 
         await AcknowledgeAsync(handling, "another delivery of the same message is held here").ConfigureAwait(false);
@@ -1638,10 +2171,11 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
     }
 
     /// <summary>
-    /// Returns a delivery to the queue. At a stop only when the consumer has been cancelled: until then the broker would hand
-    /// it straight back to this host, which starts nothing any more, and count that as a delivery.
+    /// Returns a delivery to the queue, after <paramref name="failure"/> or because it cannot wait here any longer. At a stop
+    /// only when the consumer has been cancelled: until then the broker would hand it straight back to this host, which starts
+    /// nothing any more, and count that as a delivery.
     /// </summary>
-    private async Task GiveBackAsync(Handling handling, CancellationToken subscriberCancellationToken)
+    private async Task GiveBackAsync(Handling handling, Exception? failure, CancellationToken subscriberCancellationToken)
     {
         if (IsStopping(subscriberCancellationToken))
         {
@@ -1651,24 +2185,80 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 return; // the broker has taken it back by itself
         }
 
-        await TryNackAsync(handling.Delivery, handling.Channel, requeue: true).ConfigureAwait(false);
+        if (failure is not null
+            && Role is RabbitMqSubscriberRole.Worker
+            && MaxDeliveryAttempts > 1
+            && (!handling.History.IsCountedByItsQueue || handling.Delivery.SentReplacement is not null))
+        {
+            await GiveBackAsACopyAsync(handling, failure, handling.History.AttemptsForACopy + 1).ConfigureAwait(false);
+        }
+        else
+        {
+            await TryNackAsync(handling, requeue: true).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
-    /// Says that a job has failed for the last time. Nothing else does: the line about its failure looks like those before it,
-    /// and without a dead-letter exchange the broker drops the message without a word. Not where a
-    /// <see cref="RabbitMqAsyncResponseOptions.ParkQueue"/> shows that the dead-letter exchange leads back and the job has
-    /// attempts left there. An Error only when this package knows of no place the message goes to.
+    /// Returns a failed delivery as a copy that says how many attempts are behind it, for a message whose queue cannot
+    /// tell: it counts every return, whether anything had been run or not
+    /// (<see cref="RabbitMqDeliveryHistory.IsCountedByItsQueue"/>). Also where a copy is on its way already
+    /// (<see cref="RabbitMqDelivery.SentReplacement"/>), which then is that one.
+    /// </summary>
+    private async Task GiveBackAsACopyAsync(Handling handling, Exception failure, long attempts)
+    {
+        var (delivery, history) = (handling.Delivery, handling.History);
+        handling.PlaceFree.TrySetResult(); // the others need not wait for the broker's answer
+        using var limit = new CancellationTokenSource();
+        using var stopping = _stopping.Token.Register(() => limit.CancelAfter(TransportOptions.ShutdownTimeout));
+        try
+        {
+            // It may be replaced already because it has been held for long: that copy says the same.
+            while (!await ReplaceAsync(handling, runs: 0, attempts, limit.Token).ConfigureAwait(false) && !delivery.IsSettled)
+                await Task.Delay(TimeSpan.FromMilliseconds(100), limit.Token).ConfigureAwait(false);
+            return;
+        }
+        catch (Exception ex)
+        {
+            if (ex is RabbitMqBlockedException blocked)
+            {
+                delivery.ToGoBackAfter = (failure, attempts);
+                if (TrySetAside(handling, blocked.Sent ?? blocked.Ended, "its handler failed, and the broker takes no copy of it now; it runs again"))
+                    return;
+                delivery.ToGoBackAfter = null;
+            }
+
+            SafeLog.Try(() => Logger.LogWarning(
+                ex,
+                "RabbitMQ delivery {DeliveryTag} (message id {MessageId}) on {Queue} has failed on attempt {Attempt} and could not be published once more with that number. It goes back as it is, and every return counts as an attempt from now on. Check that the user may write to exchange '{Exchange}'.",
+                delivery.DeliveryTag,
+                Printable(delivery.BasicProperties.MessageId),
+                QueueName,
+                history.Attempt,
+                TransportOptions.WorkerExchange));
+        }
+
+        // A message that cannot be copied has to come to an end as well. Not at a stop, where the time was too short for it.
+        var limitOfReturns = history.Deliveries > 0 ? MaxDeliveryAttempts : Math.Min(MaxDeliveryAttempts, history.EarlierAttempts.GetValueOrDefault() + 2);
+        if (!history.IsCopy || _stopping.IsCancellationRequested || history.AttemptWithReturns < limitOfReturns)
+            await TryNackAsync(handling, requeue: true).ConfigureAwait(false);
+        else if (await TryNackAsync(handling, requeue: false).ConfigureAwait(false))
+            ReportLastAttempt(delivery, history);
+    }
+
+    /// <summary>
+    /// Says that a job has failed for the last time in this queue, and what becomes of it: without a dead-letter exchange the
+    /// broker drops the message without a word.
     /// </summary>
     private void ReportLastAttempt(RabbitMqDelivery delivery, RabbitMqDeliveryHistory history)
     {
-        if (history.Attempt < MaxDeliveryAttempts && !string.IsNullOrWhiteSpace(TransportOptions.ParkQueue))
-            return;
+        var goesOn = GoesRoundTheRetryCycle(history);
+        if (!goesOn)
+            CountDeadLetter();
 
         SafeLog.Try(
-            (Dispatcher: this, Delivery: delivery, Attempt: Math.Max(history.Attempt, history.EarlierRuns + 1)),
+            (Dispatcher: this, Delivery: delivery, Attempt: Math.Max(history.Attempt, history.EarlierRuns + 1), GoesOn: goesOn),
             static state => state.Dispatcher.Logger.Log(
-                state.Dispatcher.LevelOfARejection,
+                state.GoesOn ? LogLevel.Information : state.Dispatcher.LevelOfARejection(state.Delivery),
                 "RabbitMQ delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue} failed on attempt {Attempt}, the last it has in this queue (MaxDeliveryAttempts {MaxDeliveryAttempts}). Rejected it without requeue: {Outcome}.",
                 state.Delivery.DeliveryTag,
                 Printable(state.Delivery.BasicProperties.MessageId),
@@ -1676,21 +2266,28 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 state.Dispatcher.QueueName,
                 state.Attempt,
                 state.Dispatcher.MaxDeliveryAttempts,
-                state.Dispatcher.OutcomeOfARejection));
+                state.GoesOn
+                    ? "the broker sends it to the dead-letter exchange, which is taken for a retry cycle because ParkQueue is set, and it has attempts left when that brings it back"
+                    : state.Dispatcher.OutcomeOfARejection));
     }
 
-    private LogLevel LevelOfARejection
-        => string.IsNullOrWhiteSpace(TransportOptions.DeadLetterExchange) ? LogLevel.Error : LogLevel.Warning;
+    /// <summary>
+    /// A Warning only when an Error stands in front of it and the message goes to a place this package knows of.
+    /// </summary>
+    private LogLevel LevelOfARejection(RabbitMqDelivery delivery)
+        => delivery.HasErrorLine && !string.IsNullOrWhiteSpace(TransportOptions.DeadLetterExchange) ? LogLevel.Warning : LogLevel.Error;
 
     private string OutcomeOfARejection
         => string.IsNullOrWhiteSpace(TransportOptions.DeadLetterExchange)
             ? "no DeadLetterExchange is configured, so the broker drops it unless a policy supplies one"
-            : $"the broker dead-letters it to '{TransportOptions.DeadLetterExchange}'";
+            : TransportOptions.DeclareTopology && string.IsNullOrWhiteSpace(TransportOptions.DeadLetterQueue)
+                ? $"the broker sends it to '{TransportOptions.DeadLetterExchange}', and drops it there unless you have bound a queue to that exchange (DeadLetterQueue is not set)"
+                : $"the broker dead-letters it to '{TransportOptions.DeadLetterExchange}'";
 
     /// <summary>
-    /// Holds <paramref name="next"/> up while <see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/> flows wait, and as many
-    /// more as there are places. Wake-ups that wait for a run elsewhere do not count: after a lost connection every wake-up is
-    /// delivered once more, beside the run that goes on, and the queue would stand still with half as many flows as may wait.
+    /// With <see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/> at zero every wait holds up the queue: keeps
+    /// <paramref name="next"/> waiting while as many flows wait as there are places. Wake-ups that wait for a run elsewhere
+    /// do not count: nothing depends on them but the case that a process dies.
     /// <para>
     /// That can take days, and the broker takes what is held longer than <c>consumer_timeout</c> back, with everything else this
     /// consumer holds. So before that a copy takes its place at the end of the queue, and the ones behind it follow. Nothing
@@ -1698,29 +2295,32 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
     /// failed can leave a copy too many. Returns whether it is gone that way.
     /// </para>
     /// </summary>
-    private async Task<bool> HoldWhileTooManyWaitAsync(Handling next, CancellationToken subscriberCancellationToken)
+    private async Task<bool> HoldWhileEveryWaitHoldsUpTheQueueAsync(Handling next, CancellationToken subscriberCancellationToken)
     {
         // Not when the consumer is over: then it is dropped or, when its queue has been deleted, has to run here.
         var delivery = next.Delivery;
         long? triedAt = null;
-        while (!delivery.CancellationToken.IsCancellationRequested
+        while (_maxWaitingJobs == 0
+            && !delivery.CancellationToken.IsCancellationRequested
             && !delivery.IsOnlyCopy
             && !IsStopping(subscriberCancellationToken)
-            && TooManyWait())
+            && CountFlowsThatWait() >= _maxConcurrency)
         {
             if (_waitingLimitReports.TryPass())
             {
                 SafeLog.Try(() => Logger.LogWarning(
-                    "The RabbitMQ worker subscriber for {Queue} starts nothing more for now: {MaxWaitingJobs} durable flows may wait beside the jobs, and more than that do. Raise {MaxWaitingJobsOption}, or add replicas.",
+                    "The RabbitMQ worker subscriber for {Queue} starts nothing more for now: a durable flow waits in each of its places, and {MaxWaitingJobsOption} is 0, so every wait holds up the queue. Raise it, or add replicas.",
                     QueueName,
-                    _maxWaitingJobs,
-                    $"{nameof(RabbitMqAsyncResponseOptions.WorkerSubscriber)}.{nameof(RabbitMqSubscriberOptions.MaxWaitingJobs)}"));
+                    MaxWaitingJobsOption));
             }
 
             if (MaxDeliveryAttempts != 1 && HasAged(delivery) && (triedAt is not { } last || Stopwatch.GetElapsedTime(last) >= RoundLength))
             {
                 triedAt = Stopwatch.GetTimestamp();
-                if (await ReplaceAsync(next, next.History.Returns, deliveries: 0, _stopping.Token).ConfigureAwait(false))
+
+                // The returns of a wake-up whose run is here were neither runs nor attempts.
+                var (runs, attempts) = RunBefore(next) is null ? (next.History.Returns, next.History.AttemptsForACopy) : (0, AttemptsUpToTheRun(next));
+                if (await ReplaceHeldAsync(next, runs, attempts, _stopping.Token).ConfigureAwait(false))
                     return true;
             }
 
@@ -1731,28 +2331,195 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         return false;
     }
 
-    private bool TooManyWait()
+    private string MaxWaitingJobsOption
+        => $"{(Role is RabbitMqSubscriberRole.Worker ? nameof(RabbitMqAsyncResponseOptions.WorkerSubscriber) : nameof(RabbitMqAsyncResponseOptions.ResponseSubscriber))}.{nameof(RabbitMqSubscriberOptions.MaxWaitingJobs)}";
+
+    /// <inheritdoc/>
+    public override Func<int>? CountWaitingFlows => Role is RabbitMqSubscriberRole.Worker ? CountWaits : null;
+
+    /// <summary>
+    /// Whether <paramref name="handling"/> only waits, and is no reason to take in nothing more. On the response subscriber the wait
+    /// of a recovery callback is that. One that the channel refuses for now, or of which it cannot say yet who is to get it, would only
+    /// get company.
+    /// </summary>
+    private bool IsWait(Handling handling)
+        => handling is { OnlyWaits: true, Slot: { } slot } && (Role is RabbitMqSubscriberRole.Worker || slot.RunsACallback);
+
+    /// <summary>
+    /// How many wait here: for an answer, a timer, their turn, or a flow store that is away. A flow counts once, where it runs, although
+    /// after a lost connection or a long wait there is another delivery of its wake-up, here or in another replica.
+    /// </summary>
+    private int CountWaits()
     {
         lock (_handlings)
+            return _handlings.Count(handling => IsWait(handling) && !handling.IsBehindItsRun);
+    }
+
+    /// <summary>
+    /// The flows whose runs wait here. Not the wake-ups that only wait for such a run, here or elsewhere.
+    /// </summary>
+    private int CountFlowsThatWait()
+    {
+        var waiting = 0;
+        lock (_handlings)
         {
-            var waiting = 0;
             foreach (var handling in _handlings)
             {
                 if (handling.Slot is { ExecutesRun: true, OnlyWaits: true })
                     waiting++;
             }
+        }
 
-            return waiting - _maxConcurrency >= _maxWaitingJobs;
+        return waiting;
+    }
+
+    /// <summary>
+    /// Keeps the queue moving when waits hold the whole prefetch window of <paramref name="consumer"/>: those of durable
+    /// flows, or on the response subscriber of recovery callbacks. The broker sends nothing more then, and what they wait
+    /// for may be behind them. Their deliveries have to stay unacknowledged, so the consumer gets another window beside
+    /// them (<see cref="IRabbitMqChannel.RenewWindowAsync"/>). Called when a delivery has filled the window, and watches it for as
+    /// long as it is full, or smaller than the prefetch count.
+    /// </summary>
+    private async Task WatchWindowAsync(RabbitMqDeliveryPump consumer, IRabbitMqChannel channel)
+    {
+        if (!consumer.TryWatch())
+            return;
+
+        using var over = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token, consumer.Revoked);
+        var (received, since) = (consumer.Received, Clock.GetTimestamp());
+        while (!IsStopping(over.Token) && !consumer.HoldsOnlyCopies) // it gets nothing new then, and is watched no more
+        {
+            var askedFor = consumer.WhenAskedFor();
+            var (size, waits) = NextWindow(consumer);
+            ReportManyWaits(waits);
+            var isRenewed = size > 0 && await RenewWindowAsync(channel, size, waits, over.Token).ConfigureAwait(false);
+            if (isRenewed)
+                _lastWindow = new OpenedWindow(Clock.GetTimestamp(), waits);
+            if (consumer.EndWatch(_prefetchCount))
+                return;
+            if (isRenewed)
+                continue; // it may be full of waits again
+
+            using (var pause = CancellationTokenSource.CreateLinkedTokenSource(over.Token))
+            {
+                await Task.WhenAny(askedFor, Task.Delay(WindowCheck, Clock, pause.Token)).ConfigureAwait(false);
+                pause.Cancel();
+            }
+
+            if (consumer.Received != received)
+                (received, since) = (consumer.Received, Clock.GetTimestamp());
+            else if (Clock.GetElapsedTime(since) >= LongSilence)
+                ReportStandstill(consumer);
+        }
+    }
+
+    private async Task<bool> RenewWindowAsync(IRabbitMqChannel channel, ushort size, int waits, CancellationToken over)
+    {
+        try
+        {
+            if (!await channel.RenewWindowAsync(size, over).ConfigureAwait(false))
+                return false;
+
+            SafeLog.Try(
+                (Logger, Waits: waits, Size: size, Role, QueueName),
+                static state => state.Logger.LogDebug(
+                    "{Waiting} deliveries only wait in the RabbitMQ {Role} subscriber for {Queue}. It has a new prefetch window of {Size} beside them.",
+                    state.Waits,
+                    state.Role,
+                    state.QueueName,
+                    state.Size));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // The consumer is over with that, and the subscriber connects anew.
+            if (!over.IsCancellationRequested)
+            {
+                SafeLog.Try(() => Logger.LogWarning(
+                    ex,
+                    "Deliveries that only wait hold the whole prefetch count ({PrefetchCount}) of the RabbitMQ {Role} subscriber for {Queue}, and the broker did not give it another window beside them.",
+                    _prefetchCount,
+                    Role,
+                    QueueName));
+            }
+
+            return false;
         }
     }
 
     /// <summary>
-    /// Says so when the broker sends <paramref name="consumer"/> nothing more because everything it may hold is waiting: the
-    /// prefetch count is used up, although no job runs.
+    /// How many deliveries the next window of <paramref name="consumer"/> is to hold, 0 when it gets none for now, and how many
+    /// deliveries wait.
+    /// <para>
+    /// As long as fewer wait than are meant to (<see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/>), waits that fill the window hold
+    /// nobody up: a whole new one comes as soon as a place is free. Past that a replica is not to take in the whole queue, whatever it
+    /// is that all of it waits for, a flow store that is away for instance. What they wait for may still be in the queue. So it goes on
+    /// with one delivery a second while nothing runs, or at once after one that has added nothing to those that wait: another
+    /// delivery for a flow that runs already, after a lost connection for instance.
+    /// </para>
     /// </summary>
-    private void ReportStandstill(RabbitMqDeliveryPump? consumer)
+    private (ushort Size, int Waits) NextWindow(RabbitMqDeliveryPump consumer)
     {
-        if (consumer is null || consumer.Unsettled < _prefetchCount)
+        // In this order: a delivery that fills the window in between is counted then, as one that runs or that waits.
+        var isFull = consumer.IsWindowFull(_prefetchCount) && !consumer.IsHandingOver;
+        var (waits, running, others) = CountDeliveries(consumer);
+        if (_maxWaitingJobs == 0 || LeavesNoRoom(others))
+            return (0, waits);
+
+        var isDue = waits < _maxWaitingJobs
+            ? (isFull && running < _maxConcurrency) || consumer.IsWindowNarrow(_prefetchCount)
+            : isFull && running == 0 && (_lastWindow is not { } last || waits <= last.Waits || Clock.GetElapsedTime(last.At) >= PausePastTheLimit);
+        return (!isDue ? (ushort)0 : waits < _maxWaitingJobs ? _prefetchCount : (ushort)1, waits);
+    }
+
+    /// <summary>
+    /// For what a consumer holds besides waits, from whichever window, the prefetch count is the limit: what has failed waits for its
+    /// next attempt there, and what the channel refuses for its next look, and more of both would fare no better. Half of it must be
+    /// left, or each window would bring as many of them again.
+    /// </summary>
+    private bool LeavesNoRoom(int others) => 2 * others > _prefetchCount;
+
+    /// <summary>
+    /// How many deliveries wait (<see cref="CountWaits"/>), how many have or want a place, and how many <paramref name="consumer"/> holds
+    /// for another reason than a wait.
+    /// </summary>
+    private (int Waits, int Running, int Others) CountDeliveries(RabbitMqDeliveryPump consumer)
+    {
+        var (waits, running, others) = (0, 0, consumer.Held);
+        lock (_handlings)
+        {
+            foreach (var handling in _handlings)
+            {
+                if (handling is { OnlyWaits: false, HasEnded: false, IsBehindAnother: false })
+                    running++;
+                if (!IsWait(handling))
+                    continue;
+
+                if (!handling.IsBehindItsRun)
+                    waits++;
+                if (!handling.Delivery.IsSettled && ReferenceEquals(handling.Delivery.Source, consumer))
+                    others--;
+            }
+        }
+
+        return (waits, running, others);
+    }
+
+    /// <summary>Says so when more deliveries wait here than are meant to.</summary>
+    private void ReportManyWaits(int waits)
+    {
+        if (_maxWaitingJobs > 0 && waits > _maxWaitingJobs && _waitingLimitReports.TryPass())
+            DeliverySlots.WarnThatManyWait(Logger, $"the RabbitMQ queue {QueueName}", MaxWaitingJobsOption, _maxWaitingJobs, waits);
+    }
+
+    /// <summary>
+    /// Says so when the broker sends <paramref name="consumer"/> nothing more because everything it may hold is waiting: the
+    /// prefetch count is used up, although no job runs. Not when the consumer gets another window for that
+    /// (<see cref="WatchWindowAsync"/>).
+    /// </summary>
+    private void ReportStandstill(RabbitMqDeliveryPump consumer)
+    {
+        if (!consumer.IsWindowFull(_prefetchCount))
             return;
 
         var waiting = 0;
@@ -1772,19 +2539,19 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             }
         }
 
-        if (!_standstillReports.TryPass())
+        if ((_maxWaitingJobs > 0 && !LeavesNoRoom(CountDeliveries(consumer).Others)) || !_standstillReports.TryPass())
             return;
 
         SafeLog.Try(() => Logger.LogWarning(
-            "The RabbitMQ {Role} subscriber for {Queue} receives nothing more for now: all {PrefetchCount} deliveries it may hold at once are waiting, {Failed} for their next attempt after RedeliveryDelay and {Waiting} for an answer, a timer or a run elsewhere. {Advice}",
+            "The RabbitMQ {Role} subscriber for {Queue} receives nothing more for now: {Failed} of its deliveries wait for their next attempt after RedeliveryDelay and {Waiting} for an answer, a timer or a run elsewhere, and PrefetchCount ({PrefetchCount}) lets it take no more. {Advice}",
             Role,
             QueueName,
-            _prefetchCount,
             failed,
             waiting,
-            failed > waiting
+            _prefetchCount,
+            failed > waiting || Role is RabbitMqSubscriberRole.Worker
                 ? "See the failures logged before this: something they depend on may be away."
-                : $"Raise {(Role is RabbitMqSubscriberRole.Worker ? nameof(RabbitMqAsyncResponseOptions.WorkerSubscriber) : nameof(RabbitMqAsyncResponseOptions.ResponseSubscriber))}.{nameof(RabbitMqSubscriberOptions.PrefetchCount)}, or add replicas."));
+                : $"Raise {nameof(RabbitMqAsyncResponseOptions.ResponseSubscriber)}.{nameof(RabbitMqSubscriberOptions.PrefetchCount)}, or add replicas."));
     }
 
     /// <summary>
@@ -1829,25 +2596,22 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         {
             do
             {
-                RabbitMqDeliveryPump? consumer = null;
                 var aging = new List<Handling>();
                 lock (_handlings)
                 {
                     foreach (var handling in _handlings)
                     {
                         handling.HasWaited |= handling.OnlyWaits;
-                        if (ReferenceEquals(handling.Channel, channel))
-                            consumer = handling.Delivery.Source;
                         if (IsToBeReplaced(handling, channel))
                             aging.Add(handling);
                     }
                 }
 
-                ReportStandstill(consumer);
+                ReportManyWaits(CountWaits());
                 foreach (var handling in aging)
                 {
                     var runs = handling.ExecutesRun ? 1 : 0; // one that only waits for a run can do so for days
-                    await ReplaceAsync(handling, runs, runs, attemptEnded).ConfigureAwait(false);
+                    await ReplaceHeldAsync(handling, runs, AttemptsUpToTheRun(handling), attemptEnded).ConfigureAwait(false);
                 }
             }
             while (await timer.WaitForNextTickAsync(attemptEnded).ConfigureAwait(false));
@@ -1886,19 +2650,34 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                     && HasAged(handling.Delivery)));
 
     /// <summary>
-    /// Publishes the message of <paramref name="handling"/> once more, at the end of the queue, and acknowledges the delivery
-    /// when the broker has confirmed that. Returns whether the copy has taken its place.
+    /// The attempts behind a copy that takes the place of <paramref name="handling"/> while a run goes on, with that run:
+    /// the one under this delivery, the one in this process that it waits for, or one elsewhere. That one a copy has
+    /// counted already. Nothing else that has returned this delivery was an attempt.
+    /// </summary>
+    private long AttemptsUpToTheRun(Handling handling)
+    {
+        var run = handling.ExecutesRun ? handling : RunBefore(handling) is { ExecutesRun: true } before ? before : null;
+        if (run is not null)
+            return run.History.AttemptsForACopy + 1;
+
+        return handling.History.IsCopy ? handling.History.AttemptsForACopy : Math.Max(1, handling.History.AttemptsForACopy);
+    }
+
+    /// <summary>
+    /// Publishes the message of <paramref name="handling"/> once more, at the end of the queue, and acknowledges the
+    /// delivery when the broker has confirmed that. Returns whether the copy has taken its place, and throws what the
+    /// publish has failed with.
     /// </summary>
     /// <param name="handling">The delivery.</param>
     /// <param name="runs">
     /// What is held against the copy before it runs, on top of what was held against this delivery: the run that goes on, or
     /// the returns of a message that has not been started.
     /// </param>
-    /// <param name="deliveries">
-    /// How many deliveries the copy has behind it on top of those that were counted for this one: the run that goes on.
+    /// <param name="attempts">
+    /// How many attempts the copy has behind it (<see cref="RabbitMqDeliveryHistory.AttemptsForACopy"/>).
     /// </param>
     /// <param name="giveUp">Ends the attempt.</param>
-    private async Task<bool> ReplaceAsync(Handling handling, long runs, long deliveries, CancellationToken giveUp)
+    private async Task<bool> ReplaceAsync(Handling handling, long runs, long attempts, CancellationToken giveUp)
     {
         var delivery = handling.Delivery;
         lock (_handlings)
@@ -1911,28 +2690,13 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
 
         try
         {
-            await PublishCopyAsync(handling, runs, deliveries, giveUp).ConfigureAwait(false);
+            await PublishReplacementAsync(handling, runs, attempts, giveUp).ConfigureAwait(false);
 
             // Settled by its own handler meanwhile: then the copy is one too many, and finds things as they are.
             if (delivery.IsSettled)
                 return false;
 
-            await AcknowledgeAsync(handling, "it has been held for long, or came back often, and a copy at the end of the queue has taken its place").ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            if (!giveUp.IsCancellationRequested && !_stopping.IsCancellationRequested && _failedReplacementReports.TryPass())
-            {
-                SafeLog.Try(() => Logger.LogWarning(
-                    ex,
-                    "RabbitMQ delivery {DeliveryTag} (message id {MessageId}) on {Queue} belongs to a durable flow that takes long, or waits behind too many of them, and could not be replaced by a copy. Past consumer_timeout the broker takes it back, with everything else this subscriber holds. Look for a memory or disk alarm of the broker, and check that the user may write to exchange '{Exchange}'.",
-                    delivery.DeliveryTag,
-                    Printable(delivery.BasicProperties.MessageId),
-                    QueueName,
-                    TransportOptions.WorkerExchange));
-            }
-
-            return false;
+            await AcknowledgeAsync(handling, "a copy at the end of the queue has taken its place").ConfigureAwait(false);
         }
         finally
         {
@@ -1946,25 +2710,96 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
     }
 
     /// <summary>
+    /// The same for a delivery that is held here and stays as it is when that fails. The next round tries again.
+    /// </summary>
+    private async Task<bool> ReplaceHeldAsync(Handling handling, long runs, long attempts, CancellationToken giveUp)
+    {
+        try
+        {
+            return await ReplaceAsync(handling, runs, attempts, giveUp).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (!giveUp.IsCancellationRequested && !_stopping.IsCancellationRequested && _failedReplacementReports.TryPass())
+            {
+                SafeLog.Try(() => Logger.LogWarning(
+                    ex,
+                    "RabbitMQ delivery {DeliveryTag} (message id {MessageId}) on {Queue} belongs to a durable flow that takes long, or waits behind one, and could not be replaced by a copy. Past consumer_timeout the broker takes it back, with everything else this subscriber holds. Look for a memory or disk alarm of the broker, and check that the user may write to exchange '{Exchange}'.",
+                    handling.Delivery.DeliveryTag,
+                    Printable(handling.Delivery.BasicProperties.MessageId),
+                    QueueName,
+                    TransportOptions.WorkerExchange));
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The wake-up of a flow that has come back begins to wait. When that is for the lease of its run, the last return was
+    /// no failure: an execution that fails gives its lease back. So the returns are taken for what has happened to its
+    /// processes and connections, and count for no attempt. That is asked once: from the copy on in which such a wake-up
+    /// goes back, the number is exact.
+    /// </summary>
+    private void BeginsToWait(Handling handling)
+    {
+        lock (_handlings)
+        {
+            handling.HasWaited = true;
+            if (handling is { ExecutesRun: false, History.IsCopy: false })
+                handling.History = handling.History.WithAttemptsBehind(handling.History.Deaths);
+        }
+
+        if (handling.History.Returns >= ReturnsToLeaveBehind)
+            LeaveTheCountBehind(handling);
+    }
+
+    /// <summary>
     /// See <see cref="ReturnsToLeaveBehind"/>. The copy counts as one more run, whatever it waits for: a flow that kills its
     /// process each time waits as well, for the lease of its last run, and has to come to its limit in the end. What stays
-    /// behind is held against it no longer before it runs. A flow that fails is still judged by all its deliveries: they may
-    /// have been failures of its own.
+    /// behind is held against it no longer before it runs. A flow that fails is still judged by its attempts.
     /// </summary>
     private void LeaveTheCountBehind(Handling handling)
     {
-        lock (_handlings)
-            handling.HasWaited = true;
-        var leaving = ReplaceAsync(handling, runs: 1, deliveries: 1, handling.Delivery.CancellationToken);
+        var attempts = handling.History.AttemptsForACopy + (handling.ExecutesRun ? 1 : 0);
+        var leaving = ReplaceHeldAsync(handling, runs: 1, attempts, handling.Delivery.CancellationToken);
         lock (_handlings)
             _leavingCounts = _leavingCounts.IsCompleted ? leaving : Task.WhenAll(_leavingCounts, leaving);
     }
 
-    private Task PublishCopyAsync(Handling handling, long runs, long deliveries, CancellationToken cancellationToken)
+    /// <summary>
+    /// Completes when the broker has the copy that is to take the place of <paramref name="handling"/>. That can be one from an
+    /// earlier try, which went out before the broker blocked the connection (<see cref="RabbitMqDelivery.SentReplacement"/>).
+    /// </summary>
+    private async Task PublishReplacementAsync(Handling handling, long runs, long attempts, CancellationToken giveUp)
+    {
+        var delivery = handling.Delivery;
+        if (delivery.SentReplacement is { } sent)
+        {
+            if (!sent.IsCompleted)
+                throw new RabbitMqBlockedException("The copy of this message has been sent, and RabbitMQ takes it when its memory or disk alarm is over.", sent, sent);
+
+            delivery.SentReplacement = null;
+            if (sent.IsCompletedSuccessfully)
+                return;
+        }
+
+        try
+        {
+            await PublishCopyAsync(handling, runs, attempts, giveUp).ConfigureAwait(false);
+        }
+        catch (RabbitMqBlockedException blocked)
+        {
+            delivery.SentReplacement = blocked.Sent;
+            throw;
+        }
+    }
+
+    private Task PublishCopyAsync(Handling handling, long runs, long attempts, CancellationToken cancellationToken)
         => Copies.PublishAsync(
             TransportOptions.WorkerExchange,
             TransportOptions.WorkerRoutingKey,
-            BuildCopyProperties(handling.Delivery, handling.History.EarlierRuns + runs, handling.History.DeliveriesForACopy + deliveries),
+            BuildCopyProperties(handling.Delivery, handling.History.EarlierRuns + runs, attempts),
             handling.Delivery.Body,
             RabbitMqPublishKind.CopyOfADelivery,
             cancellationToken);
@@ -2013,17 +2848,18 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         }
         else
         {
-            settled = await TryNackAsync(delivery, handling.Channel, requeue: false).ConfigureAwait(false);
+            settled = await TryNackAsync(handling, requeue: false).ConfigureAwait(false);
+            if (settled)
+                CountDeadLetter();
 
-            // Logged here because nothing else will: without a dead-letter exchange the reject above is a silent drop. A
-            // broker policy may still supply one, so it is an Error only when this package knows of none. After the reject,
-            // and guarded: a throwing logging provider must not leave the delivery unsettled.
+            // As a rule its last attempt has ended without a word, and nothing else says that the job is over. After the reject, and
+            // guarded: a throwing logging provider must not leave the delivery unsettled.
             if (settled && forItsRuns)
             {
                 SafeLog.Try(
                     (Dispatcher: this, Delivery: delivery, history.EarlierRuns),
                     static state => state.Dispatcher.Logger.Log(
-                        state.Dispatcher.LevelOfARejection,
+                        state.Dispatcher.LevelOfARejection(state.Delivery),
                         "RabbitMQ delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue} is past MaxDeliveryAttempts {MaxDeliveryAttempts} before its handler ran: {EarlierRuns} attempts took so long that a copy had to take the place of the message, or were cut off. As a rule it wakes up a durable flow; if that has not ended, ResumeAsync wakes it up again. Rejected it without requeue — {Outcome}.",
                         state.Delivery.DeliveryTag,
                         Printable(state.Delivery.BasicProperties.MessageId),
@@ -2038,7 +2874,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 SafeLog.Try(
                     (Dispatcher: this, Delivery: delivery, history.PriorAttempts),
                     static state => state.Dispatcher.Logger.Log(
-                        state.Dispatcher.LevelOfARejection,
+                        state.Dispatcher.LevelOfARejection(state.Delivery),
                         "RabbitMQ delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue} is on attempt {Attempt}, past MaxDeliveryAttempts {MaxDeliveryAttempts}, before its handler ran: its last delivery ended without being settled (a killed process, consumer_timeout, a lost connection or a host stop). Rejected it without requeue — {Outcome}.",
                         state.Delivery.DeliveryTag,
                         Printable(state.Delivery.BasicProperties.MessageId),
@@ -2110,7 +2946,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             await Copies.PublishAsync(
                 exchange!,
                 routingKey,
-                BuildDeadLetterProperties(delivery, failure),
+                BuildDeadLetterProperties(delivery, failure, mayComeBack: !endsTheCycle),
                 delivery.Body,
                 RabbitMqPublishKind.OnlyCopy,
                 CancellationToken.None).ConfigureAwait(false);
@@ -2121,7 +2957,9 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
             return;
         }
 
-        SafeLog.Try(() => Logger.LogWarning(
+        CountDeadLetter();
+        SafeLog.Try(() => Logger.Log(
+            delivery.HasErrorLine ? LogLevel.Warning : LogLevel.Error,
             failure,
             "RabbitMQ delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) came from {Queue}, which has been deleted, and {Reason}. Copied it to exchange '{Exchange}' with routing key {RoutingKey}.",
             delivery.DeliveryTag,
@@ -2179,10 +3017,13 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
 
                 // Guarded: a throwing logging provider must not turn a park that landed into a
                 // "failed park" (requeued, then parked a second time).
-                SafeLog.Try(() => Logger.LogWarning(
+                SafeLog.Try(() => Logger.Log(
+                    delivery.HasErrorLine ? LogLevel.Warning : LogLevel.Error,
                     exception,
-                    "RabbitMQ delivery {DeliveryTag} on {Queue} reached {MaxDeliveryAttempts} delivery attempts after riding the dead-letter cycle; parked in {DeadLetterQueue}.",
+                    "RabbitMQ delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue} reached {MaxDeliveryAttempts} delivery attempts after riding the dead-letter cycle; parked in {DeadLetterQueue}.",
                     delivery.DeliveryTag,
+                    Printable(delivery.BasicProperties.MessageId),
+                    Printable(delivery.BasicProperties.CorrelationId),
                     QueueName,
                     MaxDeliveryAttempts,
                     parkQueue));
@@ -2235,7 +3076,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 if (_refused is { } refused && refused.DeliveryTag == delivery.DeliveryTag && ReferenceEquals(refused.Channel, channel))
                     _refused = null;
 
-                await TryNackAsync(delivery, channel, requeue: true).ConfigureAwait(false);
+                await TryNackAsync(handling, requeue: true).ConfigureAwait(false);
                 return false;
             }
         }
@@ -2251,6 +3092,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
                 MaxDeliveryAttempts));
         }
 
+        CountDeadLetter();
         if (!delivery.TrySettle())
             return true;
 
@@ -2271,8 +3113,10 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
     }
 
     /// <summary>Returns whether the broker was told.</summary>
-    private async ValueTask<bool> TryNackAsync(RabbitMqDelivery delivery, IRabbitMqChannel channel, bool requeue)
+    private async ValueTask<bool> TryNackAsync(Handling handling, bool requeue)
     {
+        var (delivery, channel) = (handling.Delivery, handling.Channel);
+
         // Never throw from here: whatever escapes a delivery is swallowed by the consumer's pump and
         // would leave the delivery neither ACKed nor NACKed — a prefetch credit pinned with no
         // app-visible trace and the requeue/reject decision silently lost.
@@ -2297,6 +3141,7 @@ internal sealed class AwaitingRabbitMqMessageDispatcher : RabbitMqMessageDispatc
         }
         catch (Exception ex)
         {
+            handling.IsUntold = true;
             SafeLog.Try(() => Logger.LogWarning(
                 ex,
                 "Failed to NACK ({NackDecision}) RabbitMQ delivery {DeliveryTag} for {Queue}; the broker redelivers it when the channel closes.",
@@ -2599,6 +3444,8 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
             return false;
         }
 
+        CountDeadLetter();
+
         // Guarded, and outside the publish's try: a throwing logging provider must not read as a
         // failed publish, or the caller reports a copy that exists as lost.
         SafeLog.Try(() => Logger.LogInformation(
@@ -2730,7 +3577,7 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
         var drainBudget = _drainTimeout - routingReserve;
         try
         {
-            await Task.WhenAll(_workers).WaitAsync(drainBudget).ConfigureAwait(false);
+            await Task.WhenAll(_workers).WaitAsync(drainBudget, Clock).ConfigureAwait(false);
             _drainCancellation.Dispose();
         }
         catch (TimeoutException ex)
@@ -2769,59 +3616,29 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
     /// quarter of it and before the subscriber closes the channel: every delivery still queued is
     /// dead-lettered (on the connection of the copies, which outlives this) and surfaced through
     /// <see cref="RabbitMqSubscriberOptions.OnBackgroundFailure"/> here, instead of waiting for a
-    /// worker that is still inside a long handler. Every copy is written BEFORE any callback runs,
-    /// and each callback gets only what the reserve has left. The callbacks are user code: awaited
-    /// one by one ahead of the copies, a slow one (a write to a database that is down) would hold
-    /// the stop past <see cref="RabbitMqSubscriberOptions.BackgroundDrainTimeout"/>, with the
-    /// entries behind it neither dead-lettered nor counted. Whatever the reserve cannot cover is
-    /// counted in one error; workers that free up later keep routing it through their own lapse
-    /// branch.
+    /// worker that is still inside a long handler.
+    /// <para>
+    /// The copies go out together: one round trip each, a long queue would not get through. Until the broker has confirmed one
+    /// they have half of the reserve, all of them together, and from then on what is left of it. Every one is written, or given
+    /// up, BEFORE any callback runs: the callbacks are user code, and a slow one ahead of the copies (a write to a database that
+    /// is down) would cost the entries behind it theirs. Each callback is then waited for only while the reserve lasts. The rest
+    /// is still called after that, one after the other, only no longer waited for: a report may be all that is left of its job.
+    /// </para>
     /// </summary>
     private async Task RouteUndrainedAsync(TimeSpan reserve)
     {
-        using var budget = new CancellationTokenSource(reserve);
-        List<(RabbitMqDelivery Delivery, OperationCanceledException Lapsed)>? settled = null;
-        while (!budget.IsCancellationRequested && _queue.Reader.TryRead(out var delivery))
+        using var budget = new CancellationTokenSource(reserve, Clock);
+
+        // Every one is taken, however little time is left: what nobody names is lost without a trace.
+        var undrained = new List<RabbitMqDelivery>();
+        while (_queue.Reader.TryRead(out var delivery))
         {
             Interlocked.Decrement(ref _pendingCount);
-
-            // Half the reserve at most for one copy: should the broker not answer, the other half is left
-            // for the reports, which are then the only record of these jobs.
-            using var copying = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
-            copying.CancelAfter(TimeSpan.FromTicks(reserve.Ticks / 2));
-            (settled ??= []).Add((delivery, await BuryLapsedAsync(delivery, copying.Token).ConfigureAwait(false)));
+            undrained.Add(delivery);
         }
 
-        if (settled is not null)
-        {
-            // Off the stop path (StopTimeReports): a callback that works synchronously, or blocks its
-            // thread, would hold the stop before there is anything to stop waiting for.
-            var budgetToken = budget.Token;
-            var invoked = 0;
-            await StopTimeReports.RunAsync(
-                async () =>
-                {
-                    foreach (var (delivery, lapsed) in settled)
-                    {
-                        if (budgetToken.IsCancellationRequested)
-                            break;
-
-                        Interlocked.Increment(ref invoked);
-                        await NotifyBackgroundFailureAsync(delivery, lapsed, _queueName, _role, budgetToken).ConfigureAwait(false);
-                    }
-                },
-                budgetToken).ConfigureAwait(false);
-
-            var left = settled.Count - Volatile.Read(ref invoked);
-            if (left > 0)
-            {
-                SafeLog.Try(() => Logger.LogWarning(
-                    "OnBackgroundFailure was not invoked for {Count} lapsed already-ACKed RabbitMQ deliveries on {Queue}: the {Reserve} reserved after the drain budget lapsed ran out first. Their dead-letter outcome is logged per delivery above.",
-                    left,
-                    _queueName,
-                    reserve));
-            }
-        }
+        if (undrained.Count > 0)
+            await RouteAsync(undrained, reserve, budget.Token).ConfigureAwait(false);
 
         // A worker the cancellation cut short (mid-handler, or mid-retry-backoff) settles its own
         // delivery on the way out; the rest of the reserve is theirs, so that copy lands before
@@ -2835,48 +3652,102 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
             // The reserve lapsed with a worker still inside a handler that ignores the token (or a
             // worker faulted outside its guard, which the caller's drain path already reports).
         }
+    }
 
-        var remaining = _queue.Reader.Count;
-        if (remaining > 0)
+    private async Task RouteAsync(List<RabbitMqDelivery> undrained, TimeSpan reserve, CancellationToken budget)
+    {
+        var lapsed = DrainLapsed();
+        var copies = 0;
+        using (var silent = new CancellationTokenSource(reserve / 2, Clock))
+        using (var copying = CancellationTokenSource.CreateLinkedTokenSource(budget, silent.Token))
         {
-            SafeLog.Try(() => Logger.LogError(
-                "{Remaining} already-ACKed RabbitMQ deliveries on {Queue} were neither handled nor dead-lettered within the {Reserve} reserved after the drain budget lapsed; any still queued at process exit are lost (the broker will not redeliver them).",
-                remaining,
+            await Task.WhenAll(undrained.Select(async delivery =>
+            {
+                if (await BuryLapsedAsync(delivery, lapsed, copying.Token).ConfigureAwait(false) && Interlocked.Increment(ref copies) == 1)
+                    silent.CancelAfter(Timeout.InfiniteTimeSpan);
+            })).ConfigureAwait(false);
+        }
+
+        // Off the stop path (StopTimeReports): a callback that works synchronously, or blocks its
+        // thread, would hold the stop before there is anything to stop waiting for.
+        var finished = 0;
+        if (ReportsBackgroundFailures)
+        {
+            await StopTimeReports.RunAsync(
+                async () =>
+                {
+                    foreach (var delivery in undrained)
+                    {
+                        if (await NotifyBackgroundFailureAsync(delivery, lapsed, _queueName, _role, budget).ConfigureAwait(false))
+                            Interlocked.Increment(ref finished);
+                    }
+                },
+                budget).ConfigureAwait(false);
+        }
+
+        var withoutCopy = undrained.Count - copies;
+        if (ReportsBackgroundFailures)
+        {
+            SafeLog.Try(() => Logger.Log(
+                withoutCopy == 0 ? LogLevel.Warning : LogLevel.Error,
+                "The RabbitMQ ACK-after-enqueue drain budget for {Queue} lapsed with {Count} already-ACKed deliveries never handled, and the broker will not redeliver them. {Copies} have a dead-letter copy. Each goes to OnBackgroundFailure: {Finished} of the reports had finished within the reserved {Reserve}, and the end of the process cuts off the others.",
                 _queueName,
+                undrained.Count,
+                copies,
+                Volatile.Read(ref finished),
                 reserve));
         }
+        else if (withoutCopy > 0)
+        {
+            SafeLog.Try(() => Logger.LogError(
+                "The RabbitMQ ACK-after-enqueue drain budget for {Queue} lapsed with {Count} already-ACKed deliveries never handled, and the broker will not redeliver them. {Lost} of them have no dead-letter copy, and OnBackgroundFailure is not set, so they are lost; the lines before this one name them.",
+                _queueName,
+                undrained.Count,
+                withoutCopy));
+        }
+    }
+
+    /// <summary>What a job that the stop could not start any more is dead-lettered and reported with.</summary>
+    private static OperationCanceledException DrainLapsed()
+        => new("The ACK-after-enqueue drain budget lapsed before this already-ACKed message was handled.");
+
+    /// <summary>The same for one job, by a worker that comes free after the drain budget has lapsed.</summary>
+    private async Task SettleUnstartedAsync(RabbitMqDelivery delivery)
+    {
+        var lapsed = DrainLapsed();
+        await BuryLapsedAsync(delivery, lapsed, CancellationToken.None).ConfigureAwait(false);
+        await NotifyBackgroundFailureAsync(delivery, lapsed, _queueName, _role).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Buries an already-ACKed delivery that will never be handled because the drain budget lapsed
     /// — the broker will not redeliver it — and logs what became of it; the caller then surfaces it
-    /// through <see cref="RabbitMqSubscriberOptions.OnBackgroundFailure"/> with the returned
-    /// exception. A lapse is not a failure of the job, so a returned dead-letter copy goes to the
-    /// dead-letter exchange like any other.
+    /// through <see cref="RabbitMqSubscriberOptions.OnBackgroundFailure"/>. Returns whether there is a copy of it. A lapse is
+    /// not a failure of the job, so a returned dead-letter copy goes to the dead-letter exchange like any other.
     /// </summary>
-    private async Task<OperationCanceledException> BuryLapsedAsync(RabbitMqDelivery delivery, CancellationToken cancellationToken)
+    private async Task<bool> BuryLapsedAsync(RabbitMqDelivery delivery, OperationCanceledException lapsed, CancellationToken cancellationToken)
     {
-        var lapsed = new OperationCanceledException(
-            "The ACK-after-enqueue drain budget lapsed before this already-ACKed message was handled.");
         if (await TryDeadLetterAlreadyAckedAsync(delivery, lapsed, handlerFailure: false, cancellationToken, reasonCode: DrainLapsedAfterCommitReason).ConfigureAwait(false))
         {
             SafeLog.Try(() => Logger.LogWarning(
-                "RabbitMQ background handler for already-ACKed delivery {DeliveryTag} on {Queue} was not started: the drain budget had lapsed. Dead-lettered a copy; surfacing via OnBackgroundFailure.",
+                "RabbitMQ background handler for already-ACKed delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue} was not started: the drain budget had lapsed. Dead-lettered a copy; surfacing via OnBackgroundFailure.",
                 delivery.DeliveryTag,
+                Printable(delivery.BasicProperties.MessageId),
+                Printable(delivery.BasicProperties.CorrelationId),
                 _queueName));
-        }
-        else
-        {
-            SafeLog.Try(() => Logger.LogError(
-                "RabbitMQ background handler for already-ACKed delivery {DeliveryTag} on {Queue} was not started: the drain budget had lapsed, the broker will not redeliver it, and {Reason}, so the message is lost unless OnBackgroundFailure records it.",
-                delivery.DeliveryTag,
-                _queueName,
-                string.IsNullOrWhiteSpace(TransportOptions.DeadLetterExchange)
-                    ? "no dead-letter destination is configured"
-                    : "no dead-letter copy could be written"));
+            return true;
         }
 
-        return lapsed;
+        SafeLog.Try(() => Logger.LogError(
+            "RabbitMQ background handler for already-ACKed delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue} was not started: the drain budget had lapsed, the broker will not redeliver it, and {Reason}, so the message is lost unless OnBackgroundFailure records it.",
+            delivery.DeliveryTag,
+            Printable(delivery.BasicProperties.MessageId),
+            Printable(delivery.BasicProperties.CorrelationId),
+            _queueName,
+            string.IsNullOrWhiteSpace(TransportOptions.DeadLetterExchange)
+                ? "no dead-letter destination is configured"
+                : "no dead-letter copy could be written"));
+        return false;
     }
 
     /// <summary>
@@ -2966,8 +3837,10 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
     {
         SafeLog.Try(() => Logger.LogError(
             exception,
-            "RabbitMQ background handler failed for already-ACKed delivery {DeliveryTag} on {Queue}.",
+            "RabbitMQ background handler failed for already-ACKed delivery {DeliveryTag} (message id {MessageId}, correlation id {CorrelationId}) on {Queue}.",
             delivery.DeliveryTag,
+            Printable(delivery.BasicProperties.MessageId),
+            Printable(delivery.BasicProperties.CorrelationId),
             _queueName));
         await TryDeadLetterAlreadyAckedAsync(delivery, exception, handlerFailure: true).ConfigureAwait(false);
         await NotifyBackgroundFailureAsync(delivery, exception, _queueName, _role).ConfigureAwait(false);
@@ -2990,6 +3863,12 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
                 await ExecuteHandlerAsync(delivery, _drainCancellation.Token).ConfigureAwait(false);
                 NoteHandled(delivery);
                 return;
+            }
+            catch (Exception ex) when (IsUnreadable(ex))
+            {
+                if (await PutToTheEndAsync(delivery, ex).ConfigureAwait(false))
+                    return;
+                throw;
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !_stopping.IsCancellationRequested)
             {
@@ -3019,6 +3898,41 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
         }
     }
 
+    /// <summary>
+    /// Lets the others go ahead of a response that this process cannot read (<see cref="RabbitMqMessageDispatcher.IsUnreadable"/>):
+    /// it goes to the end of the queue, and its worker is free again. At a stop at once, because the broker has forgotten this
+    /// delivery, and a live replica can take the next one. Returns <c>false</c> when it has failed for good.
+    /// </summary>
+    private async Task<bool> PutToTheEndAsync(RabbitMqDelivery delivery, Exception refusal)
+    {
+        var (since, stay, isOver) = JudgeUnreadable(
+            delivery,
+            refusal,
+            hasAnEnd: ReportsBackgroundFailures || !string.IsNullOrWhiteSpace(TransportOptions.DeadLetterExchange));
+        if (isOver)
+            return false;
+
+        if (stay > TimeSpan.Zero)
+            await Task.Delay(stay, Clock, _stopping.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+        using var limit = new CancellationTokenSource();
+        using var stopping = _stopping.Token.Register(() => limit.CancelAfter(TransportOptions.ShutdownTimeout));
+        try
+        {
+            await PublishToTheEndAsync(
+                delivery,
+                since,
+                _stopping.IsCancellationRequested ? RabbitMqPublishKind.OnlyCopyAtStop : RabbitMqPublishKind.OnlyCopy,
+                limit.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ReportNotPutToTheEnd(delivery, ex, "The broker has forgotten it already, so this counts as its last attempt");
+            return false;
+        }
+    }
+
     private async Task RunWorkerAsync(int workerIndex)
     {
         await foreach (var delivery in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
@@ -3032,8 +3946,7 @@ internal sealed class QueuedRabbitMqMessageDispatcher : RabbitMqMessageDispatche
             // record (it was ACKed at enqueue, so the broker never redelivers it).
             if (_drainCancellation.IsCancellationRequested)
             {
-                var lapsed = await BuryLapsedAsync(delivery, CancellationToken.None).ConfigureAwait(false);
-                await NotifyBackgroundFailureAsync(delivery, lapsed, _queueName, _role).ConfigureAwait(false);
+                await SettleUnstartedAsync(delivery).ConfigureAwait(false);
                 continue;
             }
 

@@ -37,6 +37,23 @@ public sealed class AsyncResponseOptions
     /// burns dead-letter attempts on brokers that do. Same answer this ingress already gives an
     /// unroutable correlation id, for the same reason.
     /// </para>
+    /// <para>
+    /// The waiter of a response is told before that: its wait fails, or its failure callback runs, with an exception whose
+    /// message names both sizes. For that the message needs its correlation id in a header. The body is not searched for one.
+    /// </para>
     /// </summary>
     public int? MaxInboundMessageChars { get; set; } = 8 * 1024 * 1024;
+
+    /// <summary>
+    /// Whether worker subscribers take jobs as soon as they are started themselves, and not only once the whole
+    /// application has started (<c>IHostApplicationLifetime.ApplicationStarted</c>). Default: <c>false</c>.
+    /// <para>
+    /// A host starts its hosted services one after the other and the web server last. Where one of them fails, the
+    /// process ends in the middle of whatever jobs it has taken by then, and each of them has lost a delivery attempt: a
+    /// broken deploy that restarts a few times would send healthy jobs to the dead letters. Set it to <c>true</c> only
+    /// if a hosted service of your own waits for the result of a job in its <c>StartAsync</c>. Responses are received
+    /// from the start in any case.
+    /// </para>
+    /// </summary>
+    public bool TakeJobsBeforeHostStarted { get; set; }
 }

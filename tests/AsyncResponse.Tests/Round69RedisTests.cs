@@ -268,7 +268,7 @@ public sealed class Round69RedisTests : IAsyncDisposable
         node.Sockets++;
         CapturePublishes(reached: 1);
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, PublishKind.Response));
+        await AssertRefusedInTheEndAsync(channel, PublishKind.Response);
 
         Assert.Empty(_spy.ResumedPayloads);
         VerifyDeletes(Times.Never());
@@ -340,7 +340,7 @@ public sealed class Round69RedisTests : IAsyncDisposable
         CapturePublishes(reached: 0);
         await using var waiter = await channel.CreateResponseWaiter<OperationResult>(CorrelationId, timeout: TimeSpan.FromMinutes(5));
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, kind));
+        await AssertRefusedInTheEndAsync(channel, kind);
 
         Assert.False(waiter.ResponseTask.IsCompleted);
         Assert.Empty(_spy.ResumedPayloads);
@@ -390,7 +390,7 @@ public sealed class Round69RedisTests : IAsyncDisposable
         CapturePublishes(reached: 0);
         await using var waiter = await channel.CreateResponseWaiter<OperationResult>(CorrelationId, timeout: TimeSpan.FromDays(7));
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, kind));
+        await AssertHeldUpAsync(channel, kind);
 
         client.GetSubscriber().UnsubscribeAll(CommandFlags.FireAndForget);
         await PublishAsync(channel, kind);
@@ -409,7 +409,7 @@ public sealed class Round69RedisTests : IAsyncDisposable
         await client.GetSubscriber().UnsubscribeAsync(RedisChannel.Literal(ChannelName), flags: CommandFlags.FireAndForget);
         var later = await channel.CreateResponseWaiter<OperationResult>(CorrelationId, timeout: TimeSpan.FromDays(7));
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, PublishKind.Response));
+        await AssertHeldUpAsync(channel);
 
         await later.DisposeAsync();
         await PublishAsync(channel, PublishKind.Response);
@@ -424,11 +424,10 @@ public sealed class Round69RedisTests : IAsyncDisposable
         var channel = CreateChannel(new Node("10.0.0.1"));
         CapturePublishes(reached: 0);
         await using var waiter = await channel.CreateResponseWaiter<OperationResult>(CorrelationId, timeout: TimeSpan.FromDays(7));
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, PublishKind.Response));
+        await AssertHeldUpAsync(channel);
 
         _clock.Advance(TimeSpan.FromSeconds(89));
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, PublishKind.Response));
-        Assert.Empty(_spy.ResumedPayloads);
+        await AssertHeldUpAsync(channel);
 
         _clock.Advance(TimeSpan.FromSeconds(1));
         await PublishAsync(channel, PublishKind.Response);
@@ -460,13 +459,13 @@ public sealed class Round69RedisTests : IAsyncDisposable
         var channel = CreateChannel(node);
         CapturePublishes(reached: 0);
         await using var waiter = await WaitForCompletionAsync(channel);
-        await AssertRefusedAsync(channel);
+        await AssertHeldUpAsync(channel);
 
         _clock.Advance(TimeSpan.FromMinutes(1));
         await GiveAsync(sign, channel, node);
 
         _clock.Advance(TimeSpan.FromMinutes(1));
-        await AssertRefusedAsync(channel);
+        await AssertHeldUpAsync(channel);
     }
 
     [Fact]
@@ -477,16 +476,16 @@ public sealed class Round69RedisTests : IAsyncDisposable
         var channel = CreateChannel(node);
         CapturePublishes(reached: 0);
         await using var waiter = await WaitForCompletionAsync(channel);
-        await AssertRefusedAsync(channel);
+        await AssertHeldUpAsync(channel);
         await GiveAsync(Sign.Reconnect, channel, node);
         await GiveAsync(Sign.Message, channel, node);
 
         _clock.Advance(TimeSpan.FromMinutes(10));
-        await AssertRefusedAsync(channel);
+        await AssertHeldUpAsync(channel);
         await GiveAsync(Sign.Reconnect, channel, node);
 
         _clock.Advance(TimeSpan.FromMinutes(10));
-        await AssertRefusedAsync(channel);
+        await AssertHeldUpAsync(channel);
     }
 
     [Fact]
@@ -497,13 +496,13 @@ public sealed class Round69RedisTests : IAsyncDisposable
         var channel = CreateChannel(node);
         CapturePublishes(reached: 0);
         await using var waiter = await WaitForCompletionAsync(channel);
-        await AssertRefusedAsync(channel);
+        await AssertHeldUpAsync(channel);
         await GiveAsync(Sign.Reconnect, channel, node);
         _clock.Advance(TimeSpan.FromSeconds(10));
-        await AssertRefusedAsync(channel);
+        await AssertHeldUpAsync(channel);
 
         _clock.Advance(TimeSpan.FromSeconds(89));
-        await AssertRefusedAsync(channel);
+        await AssertHeldUpAsync(channel);
 
         _clock.Advance(TimeSpan.FromSeconds(1));
         await PublishAsync(channel, PublishKind.Response);
@@ -522,7 +521,7 @@ public sealed class Round69RedisTests : IAsyncDisposable
 
         for (var i = 0; i < 3; i++)
         {
-            await AssertRefusedAsync(channel);
+            await AssertHeldUpAsync(channel);
             _clock.Advance(TimeSpan.FromSeconds(45));
             await GiveAsync(Sign.Reconnect, channel, node);
         }
@@ -545,10 +544,25 @@ public sealed class Round69RedisTests : IAsyncDisposable
             },
             TimeSpan.FromDays(7));
 
-    private async Task AssertRefusedAsync(RedisAsyncResponseChannel channel)
+    /// <summary>A publish now goes on asking who is live, and runs no callback. The caller gives it up, so no time passes on the clock.</summary>
+    private async Task AssertHeldUpAsync(RedisAsyncResponseChannel channel, PublishKind kind = PublishKind.Response)
     {
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, PublishKind.Response));
+        using var caller = new CancellationTokenSource();
+        var publish = PublishAsync(channel, kind, caller.Token);
+        await RedisClock.WaitForAPauseAsync(_clock, publish);
+        Assert.False(publish.IsCompleted, "The publish did not wait.");
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publish.WaitAsync(HangGuard));
         Assert.Empty(_spy.ResumedPayloads);
+        Assert.Empty(_spy.Failures);
+    }
+
+    /// <summary>A publish asks for as long as it may, and is refused then.</summary>
+    private async Task AssertRefusedInTheEndAsync(RedisAsyncResponseChannel channel, PublishKind kind)
+    {
+        var publish = PublishAsync(channel, kind);
+        await RedisClock.RunToTheEndAsync(_clock, publish);
+        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => publish);
     }
 
     private async Task GiveAsync(Sign sign, RedisAsyncResponseChannel channel, Node node)
@@ -842,13 +856,10 @@ public sealed class Round69RedisTests : IAsyncDisposable
     [Fact]
     public async Task AScriptThatWasRefusedOnce_IsTriedAgainAfterAWhile()
     {
-        // Redis 6.2 could not write its snapshot for a minute, and says so in words that sound like a refusal.
+        // The operator gives the user its rights one after the other.
         var redis = new OneKeyRedis
         {
-            ScriptFault = new RedisServerException(
-                RedisErrorKind.UnknownCommand,
-                CommandFlags.None,
-                "ERR Error running script (call to f_9b1f3cf4c9d57ea4c25a8a4c8f3f1c6e5d2b7a10): @user_script:2: @user_script: 2: -MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk.  ")
+            ScriptFault = new RedisServerException(RedisErrorKind.NoPermission, CommandFlags.None, "NOPERM User itest has no permissions to run the 'evalsha' command")
         };
         var store = StoreOver(redis);
         await RegisterAndRemoveAsync();
@@ -1096,11 +1107,11 @@ public sealed class Round69RedisTests : IAsyncDisposable
         return published;
     }
 
-    private static Task PublishAsync(RedisAsyncResponseChannel channel, PublishKind kind) => kind switch
+    private static Task PublishAsync(RedisAsyncResponseChannel channel, PublishKind kind, CancellationToken cancellationToken = default) => kind switch
     {
-        PublishKind.Response => channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, CorrelationId),
-        PublishKind.RawJson => ((IRawAsyncResponsePublisher)channel).SetRawResponseJson("""{"Status":2}""", CorrelationId),
-        _ => channel.SetException(new InvalidOperationException("boom"), CorrelationId)
+        PublishKind.Response => channel.SetResponse(new OperationResult { Status = OperationStatus.Completed }, CorrelationId, cancellationToken),
+        PublishKind.RawJson => ((IRawAsyncResponsePublisher)channel).SetRawResponseJson("""{"Status":2}""", CorrelationId, cancellationToken),
+        _ => channel.SetException(new InvalidOperationException("boom"), CorrelationId, cancellationToken)
     };
 
     /// <summary>Delivers a worker's response through an ingress over the channel; its retries run on the virtual clock.</summary>

@@ -1,8 +1,8 @@
 # Durable timers, delayed jobs, and cron-scheduled flows
 
 "Sleep for three days inside a flow" and "start this flow every night at 06:00" are first-class
-operations. Both are durable — they survive crashes, redeploys, and redeliveries on every
-supported backend — and both run instantly in tests on the
+operations. A sleep survives crashes, redeploys, and redeliveries on every flow store and worker transport that outlives
+the process, a schedule needs no leader among its replicas, and both run instantly in tests on the
 [AsyncResponse.Testing virtual clock](testing.md).
 
 **On this page**
@@ -58,7 +58,9 @@ the sleep is a non-event, because the wake-up lives on the broker.
 - **Capped per-hop delays chunk transparently.** Wake-ups carry their absolute due time
   (`WorkerJobEnvelope.NotBeforeUtc`), and the shared worker-job executor re-publishes any job
   delivered early for the remainder. A 3-day sleep on SQS (15-minute cap) is ~288 automatic hops,
-  none of which run flow code.
+  none of which run flow code. When the broker loses the acknowledgement of a hop, the message comes back
+  beside its successor. A replica that has published a later one drops it, so there are never more of a job
+  for long than there are replicas.
 
 ### Timers that wait in process
 
@@ -71,14 +73,17 @@ itself ([transport semantics](transport-semantics.md#identical-everywhere)).
 
 Such a wait holds its broker delivery unsettled, and some brokers cap how long one delivery may stay
 in flight however alive its handler is. Past the ceiling the broker hands the **same job** to
-another consumer while the first handler is still sleeping:
+another consumer while the first handler is still sleeping. And some drop a message at a certain age, in hand
+or not. Nothing would continue the run then if its process died:
 
-| Broker | In-flight ceiling |
+| Broker | In-flight ceiling, or the end of the message |
 |---|---|
-| Google Pub/Sub | `MaxTotalAckExtension` (default 60 minutes). |
-| RabbitMQ | `consumer_timeout` (default 30 minutes) — mirror your broker's value in [`BrokerConsumerTimeout`](configuration.md#transport-options). The clock starts when the broker *sends* a delivery, so prefetched deliveries age while they wait: the transport advertises half of `BrokerConsumerTimeout` and leaves the other half for the jobs in front; all of it with `WorkerSubscriber.PrefetchCount = 1`, and less, down to one minute, where `MaxWaitingJobs` is lower than `PrefetchCount` (a startup warning flags a share below that floor). |
+| Kafka | The worker topic's `retention.ms` (7 days unless you set it): a record of that age is deleted, read or not. Mirror it in `WorkerTopicRetention`. |
+| NATS | None. On a worker stream with a `max_age` the message is gone at that age. |
+| Google Pub/Sub | `MaxTotalAckExtension` (default 60 minutes). The message is gone at the end of the subscription's retention (7 days unless you set it). A client cannot see that, so a day is assumed. |
+| RabbitMQ | `consumer_timeout` (default 30 minutes) — mirror your broker's value in [`BrokerConsumerTimeout`](configuration.md#rabbitmq-options). The clock starts when the broker *sends* a delivery, so prefetched deliveries age while they wait: the transport advertises half of `BrokerConsumerTimeout` and leaves the other half for the jobs in front; all of it with `WorkerSubscriber.PrefetchCount = 1`, and less, down to one minute, with `MaxWaitingJobs = 0` (a startup warning flags a share below that floor). |
 | SQS | 12 hours (the visibility-timeout maximum) with `VisibilityRenewalInterval` set. With only `VisibilityTimeout` set, that timeout. With neither, 12 hours is advertised but the queue's own visibility timeout applies — set `VisibilityTimeout` to advertise the real value. |
-| Azure Service Bus | None with lock renewal (the default). With `LockRenewalInterval = null` the entity's lock duration applies, advertised as its 5-minute maximum. |
+| Azure Service Bus | None with lock renewal (the default). With `LockRenewalInterval = null` the entity's lock duration applies, advertised as its 5-minute maximum. On a queue with a time to live the message is gone when that is over. |
 
 None of them advertises a ceiling under early ACK (`AckAfterEnqueue`), where nothing stays unsettled
 at the broker. (Service Bus and standard SQS queues suspend long timers, so their
@@ -87,19 +92,30 @@ ceilings matter only for in-process waits: short remainders and awaited steps.)
 A transport that knows its ceiling advertises it (`IWorkerTransportInFlightLimit`), and the engine
 waits a long sleep in **hops**. Each hop parks for the shortest of: half the ceiling; what the
 delivery has left of the ceiling after the steps that ran before the timer, less a tenth of the
-ceiling as headroom (with nothing left it hands over at once); and
-`DurableFlowOptions.MaxInProcessParkDuration`. Then it checkpoints, publishes an immediate wake-up
+ceiling as headroom (with nothing left it hands over at once); half of the time until the broker drops the
+message, but at least 30 seconds; and `DurableFlowOptions.MaxInProcessParkDuration`. Then it checkpoints, publishes an immediate wake-up
 for the run, and ends the delivery; the replay resumes the same timer (its due time is
 checkpointed) under a fresh delivery whose in-flight clock starts again. A wake-up that arrives
 while its own handler is still running is recognised and never acknowledged as a duplicate (see
 [durable-flows.md](durable-flows.md#what-happens-when-things-die)). A transport with neither
 delayed delivery nor a ceiling waits a sleep longer than the ~49.7-day .NET timer ceiling in hops
-of that length.
+of that length. A hop needs the flow store. When that is away for so long that the broker drops the message
+first, a copy takes its place as soon as the delivery fails, and a warning names the run.
 
-Awaited-response steps are **not** hopped: a step re-attaches to a correlation id, so every hop would
-re-establish the wait from the ledger (only a host stop does that). Instead, a step whose timeout
-exceeds half the transport's ceiling logs a warning naming both, once per park
-(`MaxInProcessParkDuration` shortens timer hops only).
+**An awaited step is handed over in the same way** when it may wait for longer than its message lives, or
+than half of a ceiling of two hours or more. The next execution re-attaches with the same correlation id and
+deadline, so nothing is sent again and no attempt is counted. But the flow is replayed up to the step:
+
+- a step in front of it whose failure the flow has caught is tried once more;
+- a time limit that flow code measures itself (`CancelAfter`, `Task.WhenAny`) begins anew, and one that is longer than
+  the time between two hand-overs is never reached. Give the step a `timeout` instead;
+- an answer that lands in between is recovered, as at a host stop
+  ([what happens when things die](durable-flows.md#what-happens-when-things-die)).
+
+That is why it is not done for a lower ceiling: the broker delivers the job again now and then while the flow
+waits, and the engine recognises it. A warning names the step, the budget and the limit there, and also on a
+channel that keeps no registration for the answer, where a wait cannot be handed over. As a rule RabbitMQ needs
+none of this, since the transport replaces such messages itself. `MaxInProcessParkDuration` is for timers only.
 
 **Host stop** ends an in-process timer wait the same way: the run checkpoints, publishes an
 immediate wake-up, and acknowledges its delivery. A sleep that spans many deploys therefore never
@@ -148,7 +164,7 @@ works on every transport.
 | AWS SQS | `DelaySeconds` | 15 min (chunked) | Standard queues only. SQS rejects per-message delays on FIFO queues, so a FIFO worker queue advertises **no** delay capability: flow timers wait in process and a bare delayed enqueue fails at the call site. On FIFO, flow jobs without a correlation id also share one message group, so a flow parked in process holds every other flow's jobs — prefer a standard worker queue for durable flows. |
 | PostgreSQL | `available_at` gate on the claim query | none | Due time on the **database** clock (`now() + delay`); precision bounded by the subscriber's `EmptyPollDelay`. |
 | SQL Server | `available_at` gate on the claim query | none | Due time on the database clock (`SYSUTCDATETIME()`); precision as PostgreSQL. |
-| MongoDB | `available_at` gate on the claim filter | none | Due time stamped on the **database** clock (`$$NOW + delay`) in one atomic write. Early delivery caused by skew between this host's clock (which stamps `NotBeforeUtc`) and the server's is corrected by the `NotBeforeUtc` guard, which executes rather than re-publishing forever once the remainder stops shrinking. |
+| MongoDB | `available_at` gate on the claim filter | none | Due time stamped on the **database** clock (`$$NOW + delay`) in one atomic write; precision as PostgreSQL. A job that is due more than a second later wakes no change stream. Early delivery caused by skew between this host's clock (which stamps `NotBeforeUtc`) and the server's is corrected by the `NotBeforeUtc` guard, which executes rather than re-publishing forever once the remainder stops shrinking. |
 | Kafka, RabbitMQ, Google Pub/Sub, Redis Streams, NATS | — | — | No native delay: flow timers wait in process; a bare delayed enqueue throws. |
 
 ## Cron-scheduled flows
@@ -189,7 +205,7 @@ across replicas** — the idempotent start compares inputs, so don't put `Guid.N
 | `TimeZone` | UTC | Zone the expression is evaluated in. Any other than UTC needs the same [time-zone data](#cron-syntax) on every replica. |
 | `Enabled` | `true` | `false` keeps the registration (and its flow routing) but schedules nothing — e.g. per environment. |
 | `RedriveInterval` | 30 seconds | Retry cadence for an occurrence whose start could not be published. |
-| `StartupRedriveWindow` | 1 hour | How far back the startup probe looks for lost starts; zero disables it. |
+| `StartupRedriveWindow` | 1 hour | How far back the startup probe looks for lost starts, and for the latest occurrence that has no run; zero disables it. |
 
 **A due occurrence whose start could not be published is never abandoned while the process
 lives.** Starting an occurrence publishes its start job first — the job carries the initial ledger
@@ -201,9 +217,11 @@ idempotent start every `RedriveInterval` until the job is published or the run i
 executed (another replica started it). It goes on for `StateExpiry` after the occurrence was due;
 later, an absent ledger no longer means "not yet published" (see
 [below](#semantics-worth-knowing)). The queue holds at most 256 occurrences per schedule: beyond that
-it drops the oldest with an error naming its id, which stays startable by hand. The queue dies with its process: an
+it drops the oldest with an error naming its id. The queue dies with its process: an
 occurrence whose publish was still failing at shutdown — or whose publish the host stop cancelled —
-persisted nothing, so it is skipped like any occurrence missed while no replica was up.
+persisted nothing, so it is skipped like any occurrence missed while no replica was up. One warning at the stop
+names those occurrences. Look each up with `GetStateAsync`; where there is no run,
+[start the flow by hand](#semantics-worth-knowing).
 
 **At startup, each schedule probes for lost starts.** It looks back `StartupRedriveWindow` (at most
 the 64 most recent occurrences, so a long window on a frequent schedule costs startup nothing) and
@@ -212,7 +230,8 @@ job was published and then lost in transit (an early-ACK worker subscriber, a br
 it). A run merely queued behind a busy worker looks the same and is re-driven harmlessly: the lease
 keeps the two wake-ups from running the flow at once and completed steps replay from their
 checkpoints (a run that has parked by then gains a second wake-up chain, as above). Every re-drive
-is logged. The scheduler's logging is best-effort: each outcome — queue for re-drive, start, skip —
+is logged, and so is the latest occurrence in the window that has **no** run: it fell due while no replica was up,
+unless the schedule is new. The scheduler's logging is best-effort: each outcome — queue for re-drive, start, skip —
 is decided before its log line, so a logging provider that throws neither loses an occurrence nor
 stops the schedule (or the host).
 
@@ -257,7 +276,10 @@ Gregorian cycle, so only genuinely impossible dates ("Feb 30") are rejected.
   until T+3d — a crash at T+1d resumes a 2-day sleep. `DelayUntilAsync` checkpoints its instant,
   so editing the code mid-run cannot double- or under-sleep an in-flight run.
 - **Schedules are at-most-once.** Occurrences that pass while *no* replica is up are skipped on
-  restart, by design — the run history shows the gap. A late timer fire (seconds) still starts its
+  restart, by design. A warning at the start names the latest of them, if it is within `StartupRedriveWindow` and the flow
+  store is not the in-memory one, which cannot tell. If the
+  work is still wanted, start the flow by hand, with the input for that time and an id of your own. (`StartAsync` refuses ids
+  that begin with `sched:`: a caller who may choose an id could take an occurrence's otherwise.) A late timer fire (seconds) still starts its
   own occurrence, and an occurrence that falls due while an earlier start is still running (a broker
   outage can hold one for minutes) starts right after it; a loop so late that several occurrences are
   due (a paused VM, a clock jump) starts only the latest. An occurrence the loop reached but could not
@@ -267,7 +289,7 @@ Gregorian cycle, so only genuinely impossible dates ("Feb 30") are rejected.
   tells one replica that another has run it, and a finished run's ledger lives that long (14 days by
   default). A replica that gets to an occurrence later than that — a host suspended for three weeks
   under a monthly schedule, a broker outage as long — cannot tell any more, so the occurrence counts as
-  missed instead of running a second time. A warning names it; start it by hand with that id if it did
+  missed instead of running a second time. A warning names it; start the flow by hand if it did
   not run. Keep `StateExpiry` longer than any outage a schedule should survive.
 - **A system clock that is set back does not silence a schedule.** The loop notices a step of more
   than a minute at its next wake-up (within the hour), logs a warning, and continues on the new time.
@@ -275,7 +297,7 @@ Gregorian cycle, so only genuinely impossible dates ("Feb 30") are rejected.
 - **Renaming a schedule** changes the ids future occurrences dedup on; in-flight runs are
   unaffected.
 - **Suspended-timer wake-ups are broker messages.** Their loss modes are the transport's loss
-  modes; on the in-memory transport, delayed jobs deliberately die with the process (logged), and
-  an operator `ResumeAsync(flowId)` revives a stranded run.
+  modes; on the in-memory transport, delayed jobs deliberately die with the process (logged), whatever the
+  flow store is, and an operator `ResumeAsync(flowId)` revives a stranded run.
 - **Everything here is testable in milliseconds** — production-sized sleeps, schedules, and
   retry backoffs run on the virtual clock. See [Testing AsyncResponse applications](testing.md).

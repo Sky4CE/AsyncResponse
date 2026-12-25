@@ -63,7 +63,9 @@ public static class MongoDbAsyncResponseChannelServiceCollectionExtensions
 
         services.TryAddSingleton<MongoDbRecoveryStateStore>();
         services.Replace(ServiceDescriptor.Singleton<IRecoveryStateStore>(provider => provider.GetRequiredService<MongoDbRecoveryStateStore>()));
-        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider => provider.GetRequiredService<MongoDbRecoveryStateStore>()));
+        // The watchdog scans the store that the channel writes to, which an application may replace (see WithInMemoryChannel).
+        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider =>
+            provider.GetRequiredService<IRecoveryStateStore>() as IRecoveryStateScanner ?? AsyncResponseWatchdog.NonScanningRecoveryStateScanner.Instance));
 
         services.TryAddSingleton<MongoDbAsyncResponseChannel>();
         services.Replace(ServiceDescriptor.Singleton<IAsyncResponsePublisher>(provider => provider.GetRequiredService<MongoDbAsyncResponseChannel>()));

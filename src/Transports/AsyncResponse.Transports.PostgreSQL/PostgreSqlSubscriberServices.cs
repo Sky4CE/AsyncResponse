@@ -14,6 +14,7 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
 {
     private readonly PostgreSqlTransportStore _store;
     private readonly WorkerIntakeGate? _intakeGate;
+    private readonly int? _maxMessageChars;
     private readonly Channel<bool> _signals = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
     {
         SingleReader = true,
@@ -35,22 +36,29 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
     /// <param name="logger">The subscriber's logger.</param>
     /// <param name="intakeGate">The worker subscriber's host-stop intake gate; <c>null</c> for the
     /// response subscriber, which keeps delivering to waiters through host stop.</param>
+    /// <param name="engineOptions">Whose <see cref="AsyncResponseOptions.MaxInboundMessageChars"/> says which messages are too
+    /// large to be fetched; without them there is no limit.</param>
     protected PostgreSqlSubscriberService(
         IOptions<PostgreSqlAsyncResponseTransportOptions> options,
         PostgreSqlTransportStore store,
         ILogger logger,
-        WorkerIntakeGate? intakeGate = null)
+        WorkerIntakeGate? intakeGate = null,
+        IOptions<AsyncResponseOptions>? engineOptions = null)
     {
         Options = options.Value;
         PostgreSqlTransportOptionsValidator.ValidateCommon(Options);
         _store = store;
         Logger = logger;
         _intakeGate = intakeGate;
+        _maxMessageChars = engineOptions?.Value.MaxInboundMessageChars;
         _wakeListenerHealthyRun = AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay);
     }
 
     protected PostgreSqlAsyncResponseTransportOptions Options { get; }
     protected ILogger Logger { get; }
+
+    /// <summary>Where this subscriber reports how it is doing; <c>null</c> outside a host.</summary>
+    protected SubscriberStates? States { get; init; }
 
     protected abstract string Queue { get; }
     protected abstract PostgreSqlSubscriberOptions SubscriberOptions { get; }
@@ -76,6 +84,10 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        using var state = States?.Add("postgresql", Role is PostgreSqlSubscriberRole.Worker ? "worker" : "response", Queue);
+        if (_intakeGate is { } gate)
+            await gate.WaitUntilOpenAsync(state, Logger, _store.Clock, stoppingToken).ConfigureAwait(false);
+
         // ONE dispatcher for the service's lifetime, outliving every supervised attempt below; only
         // the host stopping disposes it. In early-ACK mode it owns the queued and running work
         // whose queue items the ACK already deleted, and its DisposeAsync IS the stop-time drain:
@@ -94,16 +106,22 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
             Role,
             _store.Clock,
             _intakeGate?.HostStopping ?? CancellationToken.None);
+        if (state is not null && Role is PostgreSqlSubscriberRole.Worker)
+            (state.CountWaitingFlows, state.WaitingLimit) = (() => dispatcher.Waiting, SubscriberOptions.MaxWaitingJobs);
 
+        var log = new DbSubscriberLog(Logger, "PostgreSQL", Queue, Role, SubscriberOptions.AckMode, _store.Clock);
+        var terms = new DbClaimTerms(SubscriberOptions.MaxDeliveryAttempts, _maxMessageChars, dispatcher.RowsInDoubt);
         await SubscriberSupervisor.RunAsync(
-            attemptToken => RunSubscriberAsync(dispatcher, attemptToken),
+            attemptToken => RunSubscriberAsync(dispatcher, terms, log, state, attemptToken),
             stoppingToken,
             failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
-            (ex, delay) => Logger.LogWarning(ex, "PostgreSQL subscriber failed for queue {Queue} ({Role}); retrying in {RetryDelay}.", Queue, Role, delay),
-            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+            log.Failed,
+            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
+            state: state).ConfigureAwait(false);
     }
 
-    private async Task RunSubscriberAsync(PostgreSqlMessageDispatcher dispatcher, CancellationToken stoppingToken)
+    private async Task RunSubscriberAsync(
+        PostgreSqlMessageDispatcher dispatcher, DbClaimTerms terms, DbSubscriberLog log, SubscriberState? state, CancellationToken stoppingToken)
     {
         await _store.EnsureCreatedAsync(stoppingToken).ConfigureAwait(false);
         using var signalCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -117,19 +135,11 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
         {
             listenTask = Task.Run(() => ListenLoopAsync(signalCts.Token), signalCts.Token);
 
-            // SafeLog: a throwing logging provider here would fail every supervised attempt before
-            // its first claim, and the queue would never be consumed.
-            SafeLog.Try(() => Logger.LogInformation(
-                "PostgreSQL subscriber started. Queue: {Queue}. Role: {Role}. AckMode: {AckMode}.",
-                Queue,
-                Role,
-                SubscriberOptions.AckMode));
-
             while (!stoppingToken.IsCancellationRequested)
             {
                 // A claim starts the lease of its row and counts as an attempt, so there is one only when there is a
                 // place for it: after a restart of this loop, earlier ones can still be in hand.
-                await dispatcher.WaitForRoomAsync(stoppingToken).ConfigureAwait(false);
+                await SubscriberState.WaitForRoomAsync(state, dispatcher.WaitForRoomAsync(stoppingToken)).ConfigureAwait(false);
 
                 // Worker intake stops at host stop (WorkerIntakeGate): once ApplicationStopping has
                 // fired, claim nothing more (the rows stay in the table for a live replica) and
@@ -140,13 +150,17 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
                 // peer would run it at once.
                 if (_intakeGate?.IsClosed == true)
                 {
+                    state?.Paused();
                     await ParkAtHostStopAsync(stoppingToken).ConfigureAwait(false);
                     break;
                 }
 
                 var claimed = 0;
-                await foreach (var delivery in _store.ClaimBatchAsync(Queue, SubscriberOptions.BatchSize, Options.LockTimeout, stoppingToken, dispatcher.RowsInDoubt).ConfigureAwait(false))
+                await foreach (var delivery in _store.ClaimBatchAsync(Queue, SubscriberOptions.BatchSize, Options.LockTimeout, stoppingToken, terms).ConfigureAwait(false))
                 {
+                    // Said before the job runs, which can take as long as it likes.
+                    state?.Receiving();
+                    log.Answered();
                     claimed++;
                     await dispatcher.DispatchAsync(delivery, KeyOf, stoppingToken).ConfigureAwait(false);
 
@@ -159,6 +173,8 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
                 if (claimed > 0)
                     continue;
 
+                state?.Receiving();
+                log.Answered();
                 await WaitForSignalOrDelayAsync(stoppingToken).ConfigureAwait(false);
             }
         }
@@ -184,6 +200,7 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
         // (network blip, failover) must not permanently degrade this subscriber from push wake
         // to poll-only latency for the rest of the process's uptime.
         var failures = 0;
+        var outage = new DbOutageLog(_store.Clock);
         while (!cancellationToken.IsCancellationRequested)
         {
             // Stopwatch timestamp of this attempt's established LISTEN, if it got that far.
@@ -205,6 +222,7 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
                     () =>
                     {
                         listeningSince = Stopwatch.GetTimestamp();
+                        outage.Ended();
                         // One claim per (re)connect: the NOTIFYs sent while no LISTEN was up are
                         // gone, and the rows they announced would wait out EmptyPollDelay.
                         _signals.Writer.TryWrite(true);
@@ -223,7 +241,8 @@ internal abstract class PostgreSqlSubscriberService : BackgroundService
                 var delay = AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay);
                 // SafeLog: a throwing logging provider would end this loop for good, push wake gone
                 // for the attempt, and its fault would then escape the attempt's teardown.
-                SafeLog.Try(() => Logger.LogWarning(ex, "PostgreSQL LISTEN helper for queue {Queue} failed; retrying in {RetryDelay} (polling continues meanwhile).", Queue, delay));
+                SafeLog.Try((Logger, Level: outage.LevelOf(LogLevel.Warning), Error: ex, Queue, Delay: delay), static s => s.Logger.Log(
+                    s.Level, s.Error, "PostgreSQL LISTEN helper for queue {Queue} failed; retrying in {RetryDelay} (polling continues meanwhile).", s.Queue, s.Delay));
                 try
                 {
                     await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
@@ -276,23 +295,27 @@ internal sealed class PostgreSqlWorkerSubscriber : PostgreSqlSubscriberService
     /// <param name="store">The queue store.</param>
     /// <param name="ingress">The ingress the worker jobs run through.</param>
     /// <param name="logger">The subscriber's logger.</param>
-    /// <param name="hostLifetime">The host lifetime whose <c>ApplicationStopping</c> stops worker
-    /// intake (see <see cref="WorkerIntakeGate"/>); without one the gate never closes.</param>
+    /// <param name="hostLifetime">The host lifetime between whose start and stop worker jobs are taken
+    /// (see <see cref="WorkerIntakeGate"/>); without one the gate is always open.</param>
+    /// <param name="states">Where the subscriber reports how it is doing.</param>
+    /// <param name="engineOptions">The engine's options, for the size limit of a message.</param>
     public PostgreSqlWorkerSubscriber(
         IOptions<PostgreSqlAsyncResponseTransportOptions> options,
         PostgreSqlTransportStore store,
         IAsyncResponseIngress ingress,
         ILogger<PostgreSqlWorkerSubscriber> logger,
-        IHostApplicationLifetime? hostLifetime = null)
-        : base(options, store, logger, new WorkerIntakeGate(hostLifetime))
-        => _ingress = ingress;
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null,
+        IOptions<AsyncResponseOptions>? engineOptions = null)
+        : base(options, store, logger, new WorkerIntakeGate(hostLifetime, states), engineOptions)
+        => (_ingress, States) = (ingress, states);
 
     protected override string Queue => Options.WorkerQueue;
     protected override PostgreSqlSubscriberOptions SubscriberOptions => Options.WorkerSubscriber;
     protected override PostgreSqlSubscriberRole Role => PostgreSqlSubscriberRole.Worker;
 
     protected override Task HandleMessageAsync(PostgreSqlTransportDelivery delivery, CancellationToken cancellationToken)
-        => _ingress.HandleWorkerMessageAsync(delivery.Payload);
+        => delivery.TooLarge?.RefuseWorkerJobAsync(_ingress, Logger) ?? _ingress.HandleWorkerMessageAsync(delivery.Payload);
 }
 
 /// <summary>Consumes response rows and feeds them into the AsyncResponse ingress.</summary>
@@ -304,20 +327,21 @@ internal sealed class PostgreSqlResponseIngressSubscriber : PostgreSqlSubscriber
         IOptions<PostgreSqlAsyncResponseTransportOptions> options,
         PostgreSqlTransportStore store,
         IAsyncResponseIngress ingress,
-        ILogger<PostgreSqlResponseIngressSubscriber> logger)
-        : base(options, store, logger)
-        => _ingress = ingress;
+        ILogger<PostgreSqlResponseIngressSubscriber> logger,
+        SubscriberStates? states = null,
+        IOptions<AsyncResponseOptions>? engineOptions = null)
+        : base(options, store, logger, engineOptions: engineOptions)
+        => (_ingress, States) = (ingress, states);
 
     protected override string Queue => Options.ResponseQueue;
     protected override PostgreSqlSubscriberOptions SubscriberOptions => Options.ResponseSubscriber;
     protected override PostgreSqlSubscriberRole Role => PostgreSqlSubscriberRole.ResponseIngress;
 
     protected override Task HandleMessageAsync(PostgreSqlTransportDelivery delivery, CancellationToken cancellationToken)
-        => _ingress.HandleResponseMessageAsync(delivery.Payload, KeyOf(delivery));
+        => delivery.TooLarge?.RefuseResponseAsync(_ingress, KeyOf(delivery), Logger) ?? _ingress.HandleResponseMessageAsync(delivery.Payload, KeyOf(delivery));
 
+    // Without a body, over the budget: a header may have the id all the same, and its waiter is told by it.
     protected override string? KeyOf(PostgreSqlTransportDelivery delivery)
-        => (delivery.CorrelationId ??= new DbCorrelationId(
-            _ingress.IsOverInboundBudget(delivery.Payload)
-                ? null
-                : PostgreSqlCorrelationIdExtractor.Extract(delivery.Headers, delivery.Payload, Options))).Value;
+        => (delivery.CorrelationId ??= new DbCorrelationId(PostgreSqlCorrelationIdExtractor.Extract(
+            delivery.Headers, _ingress.IsOverInboundBudget(delivery.Payload) ? string.Empty : delivery.Payload, Options))).Value;
 }

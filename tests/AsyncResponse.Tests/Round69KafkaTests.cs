@@ -574,13 +574,16 @@ public sealed class Round69KafkaTests
         // copies would double their number every time.
         await using var partition = new ResponsePartition(refuses: (_, _) => true);
         partition.AppendCopy("theirs", refusedAgo: TimeSpan.FromSeconds(20), putBackAgo: TimeSpan.FromSeconds(10), group: "another-group");
+        partition.AppendCopy("theirs, too", refusedAgo: TimeSpan.FromSeconds(20), putBackAgo: TimeSpan.FromSeconds(10), group: "another-group");
 
-        await partition.RunUntilAsync(() => partition.Consumer.StoredOffsets.Count == 1);
+        await partition.RunUntilAsync(() => partition.Consumer.StoredOffsets.Count == 2);
 
         Assert.Equal(TimeSpan.Zero, partition.Elapsed);
         Assert.Equal(0, partition.Copies);
         Assert.Empty(partition.DeadLetters);
-        Assert.DoesNotContain(partition.Logger.Entries, entry => entry.Level >= LogLevel.Warning);
+
+        // It cannot tell whether that is this group under a former name, so one of them is a warning.
+        Assert.Single(partition.Logger.Entries, entry => entry.Level >= LogLevel.Warning);
     }
 
     [Theory]

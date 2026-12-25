@@ -1,3 +1,4 @@
+using AsyncResponse.Testing;
 using AsyncResponse.Transports.RabbitMQ;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -282,11 +283,10 @@ public class RabbitMqCoverageGapTests
     // ---------- QueuedRabbitMqMessageDispatcher: drain lapse ----------
 
     [Fact]
-    public async Task Queued_DrainLapse_ReserveSpentOnOneCopy_CountsTheRestAndAWorkerBuriesItLater()
+    public async Task Queued_DrainLapse_ACopyThatTakesLongerThanTheReserve_CostsNoOtherJobItsCopyOrItsReport()
     {
-        // The worker's copy of d1 is stuck on the broker through the drain. The reserve then goes into the
-        // copy of d2, which is confirmed only after it has lapsed, and d3, never reached, is counted. Once
-        // the worker frees up it buries d3 itself.
+        // The worker's copy of d1 is stuck on the broker through the drain. The copy of d2 is still not confirmed when the
+        // reserve has lapsed, while that of d3, sent beside it, is. Both are reported.
         var publishEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releasePublish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var publishes = 0;
@@ -301,22 +301,21 @@ public class RabbitMqCoverageGapTests
                         await releasePublish.Task;
                         break;
                     case 2:
-                        // The token ends at half the reserve; as long again and the reserve is over.
-                        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                        await Task.Delay(TimeSpan.FromMilliseconds(200), CancellationToken.None);
+                        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
                         break;
                 }
             }
         };
         var logger = new GapLogger();
         var notified = new ConcurrentQueue<ulong>();
-        var d3Notified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var subscriber = EnqueueSubscriber(drain: TimeSpan.FromMilliseconds(400));
+        var allNotified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clock = new VirtualTimeProvider();
+        var subscriber = EnqueueSubscriber(drain: TimeSpan.FromSeconds(4));
         subscriber.OnBackgroundFailure = context =>
         {
             notified.Enqueue(context.DeliveryTag);
-            if (context.DeliveryTag == 3)
-                d3Notified.TrySetResult();
+            if (notified.Count == 3)
+                allNotified.TrySetResult();
             return ValueTask.CompletedTask;
         };
         var runs = 0;
@@ -332,28 +331,34 @@ public class RabbitMqCoverageGapTests
             logger,
             "worker.q",
             RabbitMqSubscriberRole.Worker,
-            copies: channel);
+            copies: channel,
+            clock: clock);
 
         await dispatcher.HandleAsync(Delivery("m1", deliveryTag: 1), channel, CancellationToken.None);
         await publishEntered.Task.WaitAsync(Wait);
         await dispatcher.HandleAsync(Delivery("m2", deliveryTag: 2), channel, CancellationToken.None);
         await dispatcher.HandleAsync(Delivery("m3", deliveryTag: 3), channel, CancellationToken.None);
 
-        await dispatcher.DisposeAsync().AsTask().WaitAsync(Wait);
+        var stop = dispatcher.DisposeAsync().AsTask();
+        await KafkaTestData.WaitUntilAsync(() => clock.NextTimerDueAt is not null, Wait);
+        clock.Advance(TimeSpan.FromSeconds(3));
+        await KafkaTestData.WaitUntilAsync(() => Volatile.Read(ref publishes) == 3, Wait);
+        clock.Advance(TimeSpan.FromSeconds(1)); // the reserve
+        await stop.WaitAsync(Wait);
 
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error
-            && e.Message.StartsWith("1 already-ACKed RabbitMQ deliveries on worker.q were neither handled nor dead-lettered", StringComparison.Ordinal));
+            && e.Message.Contains("lapsed with 2 already-ACKed deliveries never handled", StringComparison.Ordinal)
+            && e.Message.Contains("1 have a dead-letter copy", StringComparison.Ordinal));
 
         releasePublish.SetResult();
-        await d3Notified.Task.WaitAsync(Wait);
+        await allNotified.Task.WaitAsync(Wait);
 
         Assert.Equal(1, Volatile.Read(ref runs));
-        Assert.Contains(1UL, notified);
-        Assert.DoesNotContain(2UL, notified); // the reserve ran out before its callback
+        Assert.Equal([1UL, 2UL, 3UL], notified.Order());
         List<GapChannel.Publish> copies;
         lock (channel.Publishes)
             copies = [.. channel.Publishes];
-        Assert.Equal(["m1", "m2", "m3"], copies.Select(p => Encoding.UTF8.GetString(p.Body.Span)).Order(StringComparer.Ordinal));
+        Assert.Equal(["m1", "m3"], copies.Select(p => Encoding.UTF8.GetString(p.Body.Span)).Order(StringComparer.Ordinal));
         var lapsedCopy = copies.Single(p => Encoding.UTF8.GetString(p.Body.Span) == "m3");
         Assert.StartsWith(
             RabbitMqMessageDispatcher.DrainLapsedAfterCommitReason,
@@ -366,14 +371,19 @@ public class RabbitMqCoverageGapTests
     {
         var releaseHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var called = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         // Synchronous continuations: the observing continuation runs inside SetException below.
         var hangingCallback = new TaskCompletionSource();
         var logger = new GapLogger();
-        // A quarter of it is the reserve the callback outlives. It must get that far on a slow machine too.
+        var clock = new VirtualTimeProvider();
+        // A quarter of it is the reserve the callback outlives.
         var subscriber = EnqueueSubscriber(drain: TimeSpan.FromSeconds(4));
-        subscriber.OnBackgroundFailure = context => context.DeliveryTag == 2
-            ? new ValueTask(hangingCallback.Task)
-            : ValueTask.CompletedTask;
+        subscriber.OnBackgroundFailure = context =>
+        {
+            Assert.Equal(2UL, context.DeliveryTag);
+            called.TrySetResult();
+            return new ValueTask(hangingCallback.Task);
+        };
 
         var dispatcher = RabbitMqMessageDispatcher.Create(
             async (delivery, _) =>
@@ -388,14 +398,20 @@ public class RabbitMqCoverageGapTests
             subscriber,
             logger,
             "worker.q",
-            RabbitMqSubscriberRole.Worker);
+            RabbitMqSubscriberRole.Worker,
+            clock: clock);
 
         var channel = new GapChannel();
         await dispatcher.HandleAsync(Delivery("m1", deliveryTag: 1), channel, CancellationToken.None);
         await started.Task.WaitAsync(Wait);
         await dispatcher.HandleAsync(Delivery("m2", deliveryTag: 2), channel, CancellationToken.None);
 
-        await dispatcher.DisposeAsync().AsTask().WaitAsync(Wait);
+        var stop = dispatcher.DisposeAsync().AsTask();
+        await KafkaTestData.WaitUntilAsync(() => clock.NextTimerDueAt is not null, Wait);
+        clock.Advance(TimeSpan.FromSeconds(3));
+        await called.Task.WaitAsync(Wait);
+        clock.Advance(TimeSpan.FromSeconds(1)); // the reserve
+        await stop.WaitAsync(Wait);
 
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Warning
             && e.Message.Contains("OnBackgroundFailure callback for already-ACKed delivery 2", StringComparison.Ordinal)
@@ -709,7 +725,7 @@ public class RabbitMqCoverageGapTests
             RabbitMqSubscriberRole.Worker,
             null)
     {
-        public ValueTask NotifyAsync(RabbitMqDelivery delivery, Exception exception, CancellationToken bound)
+        public ValueTask<bool> NotifyAsync(RabbitMqDelivery delivery, Exception exception, CancellationToken bound)
             => NotifyBackgroundFailureAsync(delivery, exception, "worker.q", RabbitMqSubscriberRole.Worker, bound);
 
         public override Task HandleAsync(RabbitMqDelivery delivery, IRabbitMqChannel channel, CancellationToken subscriberCancellationToken)

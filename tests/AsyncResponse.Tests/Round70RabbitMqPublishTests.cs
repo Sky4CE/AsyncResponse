@@ -142,7 +142,7 @@ public sealed class Round70RabbitMqPublishTests
         options.DeclareTopology = true;
         await using var transport = new RabbitMqWorkerTransport(Options.Create(options), factory.Object);
 
-        var timeout = await Assert.ThrowsAsync<TimeoutException>(() => transport.PublishAsync(Envelope("job")).WaitAsync(HangGuard));
+        var timeout = await Assert.ThrowsAsync<TimeoutException>(() => transport.PublishAsync(Envelope("job")).EndsAsync());
 
         Assert.Contains("was not sent", timeout.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("may have been accepted", timeout.Message, StringComparison.Ordinal);
@@ -160,7 +160,7 @@ public sealed class Round70RabbitMqPublishTests
         broker.DeleteQueue();
         options.PublishTimeout = TimeSpan.FromSeconds(1);
 
-        var timeout = await Assert.ThrowsAsync<TimeoutException>(() => transport.PublishAsync(Envelope("second")).WaitAsync(HangGuard));
+        var timeout = await Assert.ThrowsAsync<TimeoutException>(() => transport.PublishAsync(Envelope("second")).EndsAsync());
 
         Assert.Contains("was not sent", timeout.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("may have been accepted", timeout.Message, StringComparison.Ordinal);

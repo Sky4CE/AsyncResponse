@@ -58,6 +58,9 @@ public sealed class SqsAsyncResponseOptions
     /// <summary>
     /// Named reply targets exposed to Core through <see cref="IAsyncResponseReplyTargetProvider"/>.
     /// When empty, <see cref="ResponseQueue"/> becomes the default reply target.
+    /// The transport's own response subscriber reads that one only. What is sent to any other target is for a consumer
+    /// of your own, which has to pass it to <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/>; the start warns
+    /// about such a target.
     /// </summary>
     public Dictionary<string, SqsReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 
@@ -85,32 +88,40 @@ public sealed class SqsAsyncResponseOptions
     ];
 
     /// <summary>
-    /// Maximum messages requested from SQS in one <c>ReceiveMessage</c> call (in
-    /// <see cref="SqsAckMode.AckAfterEnqueue"/> still capped by the background queue's free
-    /// capacity). SQS allows 1–10; default: <c>10</c>. The worker subscriber in
-    /// <see cref="SqsAckMode.AckAfterHandlerCompletes"/> receives one message at a time: SQS counts
-    /// every received message toward the redrive policy — and starts its visibility clock — whether or
-    /// not its handler ever starts. The response subscriber asks there for no more than it has free places
-    /// (<see cref="SqsSubscriberOptions.MaxConcurrency"/>). A response whose waiter is gone runs that
-    /// correlation's recovery callbacks, retries included. Where they can be slow, set
-    /// <see cref="SqsSubscriberOptions.VisibilityTimeout"/> and
-    /// <see cref="SqsSubscriberOptions.VisibilityRenewalInterval"/> on
-    /// <see cref="ResponseSubscriber"/>, or the visibility lapses under one and a peer runs it as well.
+    /// Maximum messages requested from SQS in one <c>ReceiveMessage</c> call. SQS allows 1–10; default:
+    /// <c>10</c>. SQS counts every received message toward the redrive policy — and starts its visibility
+    /// clock — whether or not its handler ever starts, so a subscriber asks for no more than it can start at
+    /// once: as many as it has free places (<see cref="SqsSubscriberOptions.MaxConcurrency"/>, so a worker
+    /// with the default of <c>1</c> receives one at a time), or, in <see cref="SqsAckMode.AckAfterEnqueue"/>,
+    /// as many as the background queue has room for. On a FIFO queue the worker always receives one at a time
+    /// in <see cref="SqsAckMode.AckAfterHandlerCompletes"/>: one receive may bring several messages of a group.
+    /// A response whose waiter is gone runs that
+    /// correlation's recovery callbacks, retries included. Its visibility is renewed meanwhile
+    /// (<see cref="SqsSubscriberOptions.VisibilityRenewalInterval"/>). With a visibility timeout of less than 20 seconds on
+    /// the queue itself, set <see cref="SqsSubscriberOptions.VisibilityTimeout"/> on <see cref="ResponseSubscriber"/> to
+    /// that, or the first renewal comes too late.
     /// </summary>
     public int MaxMessagesPerReceive { get; set; } = 10;
 
     /// <summary>
-    /// Long-poll wait time per <c>ReceiveMessage</c> call. SQS allows 0–20 seconds; the default of
-    /// 20 seconds minimizes empty-receive billing and wake-up latency. <c>0</c> is short polling:
+    /// The longest that a <c>ReceiveMessage</c> call waits for a message. SQS allows 0–20 seconds; the default of
+    /// 20 seconds minimizes empty-receive billing. <c>0</c> is short polling:
     /// an empty receive returns at once, so the subscriber backs off on the subscriber retry
     /// schedule between empty receives instead of re-polling once per round trip.
+    /// <para>
+    /// Where messages come a call waits for one second only, and longer the longer nothing comes: 20 seconds after ten
+    /// minutes. SQS goes on with a poll whose caller has gone and gives it the next message, which nobody sees then until its
+    /// visibility timeout is over. A stop can wait for the end of a short poll, but not for that of a long one. With
+    /// <c>1s</c> no stop can hide a message like that, at one request a second for each subscriber.
+    /// </para>
     /// </summary>
     public TimeSpan ReceiveWaitTime { get; set; } = TimeSpan.FromSeconds(20);
 
     /// <summary>
     /// Provision <see cref="WorkerQueue"/> and <see cref="ResponseQueue"/> (plus one dead-letter
     /// queue each, wired through a native redrive policy with <see cref="MaxReceiveCount"/>) on
-    /// startup. Only queues configured by name are provisioned; queue URLs are assumed to exist.
+    /// startup. Only queues configured by name are provisioned; queue URLs are assumed to exist. A dead-letter
+    /// queue is created with the longest retention SQS allows, 14 days; one that exists keeps the one it has.
     /// Default: <c>false</c> — production queues are usually owned by infrastructure code.
     /// </summary>
     public bool CreateQueues { get; set; }
@@ -164,7 +175,9 @@ public sealed class SqsAsyncResponseOptions
     /// started, which runs alongside that join, and with renewal off as well; and a failed message's
     /// retry-delay update waiting out a renewal still in flight. Once the subscriber is stopping,
     /// settling what was in hand (its deletes, or its retry delays) is bounded as well, and all of it
-    /// shares one <c>ShutdownTimeout</c>, counted from the return of the last handler. Each completes in
+    /// shares one <c>ShutdownTimeout</c>, counted from the return of the last handler. The receive that is
+    /// under way when the stop begins has up to a second of it (at most half), so that what it brings can be
+    /// given back: a stop that finds the queue idle takes that long. The rest completes in
     /// milliseconds when healthy; a call that does not is left running
     /// and no longer waited for, so keep this short — at shutdown one <c>ShutdownTimeout</c> counts
     /// against the host's budget in either ack mode (see <see cref="HostShutdownTimeout"/>).

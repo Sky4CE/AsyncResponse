@@ -20,15 +20,29 @@ internal static class RabbitMqCorrelationIdExtractor
             return delivery.BasicProperties.CorrelationId;
 
         if (!string.IsNullOrWhiteSpace(options.CorrelationIdHeader)
-            && delivery.BasicProperties.Headers is not null
-            && delivery.BasicProperties.Headers.TryGetValue(options.CorrelationIdHeader, out var header)
-            && TryConvertHeader(header) is { } headerValue
+            && delivery.BasicProperties.Headers is { } headers
+            && TryConvertHeader(ReadHeader(headers, options.CorrelationIdHeader)) is { } headerValue
             && !string.IsNullOrWhiteSpace(headerValue))
         {
             return headerValue;
         }
 
         return CorrelationIdJsonPaths.Extract(messageJson, options.CorrelationIdJsonPaths);
+    }
+
+    /// <summary>The header's value. A name written in another case counts only where the exact one is missing.</summary>
+    private static object? ReadHeader(IDictionary<string, object?> headers, string name)
+    {
+        if (headers.TryGetValue(name, out var value))
+            return value;
+
+        foreach (var header in headers)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(header.Key, name))
+                return header.Value;
+        }
+
+        return null;
     }
 
     private static string? TryConvertHeader(object? header)

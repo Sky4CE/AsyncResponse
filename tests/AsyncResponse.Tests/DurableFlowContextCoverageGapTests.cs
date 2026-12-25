@@ -338,7 +338,7 @@ public sealed class DurableFlowContextCoverageGapTests
     private static Task CheckpointWithoutLeaseAsync(DurableFlowContext context, string name, FlowStepState step, string correlationId)
         => (Task)typeof(DurableFlowContext)
             .GetMethod("CheckpointReceivedWithoutLeaseAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(context, [name, step, new DurableFlowContext.HeldOutcome(JsonSerializer.Serialize(new OperationResult { Status = OperationStatus.Completed, Message = "claimed" })), correlationId, false])!;
+            .Invoke(context, [name, step, new DurableFlowContext.HeldOutcome(JsonSerializer.Serialize(new OperationResult { Status = OperationStatus.Completed, Message = "claimed" })), correlationId])!;
 
     private sealed class FailingLoads(IFlowStateStore inner, string flowId) : DelegatingFlowStateStore(inner)
     {

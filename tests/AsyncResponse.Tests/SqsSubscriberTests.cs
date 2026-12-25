@@ -1296,6 +1296,9 @@ public sealed class SqsSubscriberTests
         public Task<string> GetQueueArnAsync(string queueUrl, CancellationToken cancellationToken = default)
             => inner.GetQueueArnAsync(queueUrl, cancellationToken);
 
+        public Task<string?> GetRedrivePolicyAsync(string queueUrl, CancellationToken cancellationToken = default)
+            => inner.GetRedrivePolicyAsync(queueUrl, cancellationToken);
+
         public Task SetQueueAttributesAsync(string queueUrl, IReadOnlyDictionary<string, string> attributes, CancellationToken cancellationToken = default)
         {
             if (attributes.ContainsKey(QueueAttributeName.FifoQueue.Value))

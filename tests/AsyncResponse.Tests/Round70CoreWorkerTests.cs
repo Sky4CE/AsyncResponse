@@ -106,7 +106,7 @@ public sealed class Round70CoreWorkerTests
             .HandleWorkerMessageAsync(Job(typeof(IWakeUp).FullName!, nameof(IWakeUp.RunAsync), argument: false)));
 
         Assert.Equal(["failed"], outcomes.Seen);
-        Assert.Contains(log.Entries, entry => entry.Level is LogLevel.Error);
+        Assert.Contains(log.Entries, entry => entry.Level is LogLevel.Warning && entry.Message.Contains(nameof(IWakeUp.RunAsync), StringComparison.Ordinal));
         Assert.Equal(
             ["asyncresponse.ingress.worker", "asyncresponse.worker.execute"],
             spans.Ended.Where(span => span.Status is ActivityStatusCode.Error).Select(span => span.OperationName).Order());

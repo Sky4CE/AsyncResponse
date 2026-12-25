@@ -85,14 +85,10 @@ jobs:
             --filter "$BENCHMARK_FILTER" \
             --job "$BENCHMARK_JOB"
 
-      # BenchmarkSwitcher writes one report per benchmark class; merge their Benchmarks arrays into the
-      # single file github-action-benchmark expects.
+      # BenchmarkSwitcher writes one report per benchmark class. This makes two files of them for
+      # github-action-benchmark, one with the times and one with the allocations, and fails when one would be empty.
       - name: Merge BenchmarkDotNet reports
-        run: |
-          reports=$(find . -path '*BenchmarkDotNet.Artifacts/results/*-report-full-compressed.json')
-          echo "Merging reports:"; echo "$reports"
-          jq -s '{ Benchmarks: (map(.Benchmarks) | add) }' $reports > "${{ github.workspace }}/benchmark-report.json"
-          echo "Total benchmarks: $(jq '.Benchmarks | length' "${{ github.workspace }}/benchmark-report.json")"
+        run: bash scripts/merge-benchmark-reports.sh . .
 
       # Asserts correctness under load (process exits non-zero on a violation, failing the job) and
       # writes throughput/latency/allocation series for charting.
@@ -130,6 +126,7 @@ jobs:
           overwrite: true
           path: |
             benchmark-report.json
+            benchmark-allocations.json
             stress.bigger.json
             stress.smaller.json
             **/BenchmarkDotNet.Artifacts/results/*
@@ -162,7 +159,7 @@ jobs:
           name: benchmark-results
           path: results
 
-      - name: Publish BenchmarkDotNet results
+      - name: Publish BenchmarkDotNet times
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
         with:
           name: AsyncResponse Microbenchmarks
@@ -183,6 +180,23 @@ jobs:
           # regression shows in the job summary's comparison table (summary-always) and on the
           # dashboard, and only there. Recent runs raised 2, 10 and 30 alerts, so this also stops
           # a commit collecting dozens of comments nobody reads.
+          comment-on-alert: false
+          fail-on-alert: false
+          summary-always: true
+
+      # The step above takes only the mean times from BenchmarkDotNet's report.
+      - name: Publish BenchmarkDotNet allocations (smaller is better)
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
+        with:
+          name: AsyncResponse Microbenchmarks - allocations
+          tool: customSmallerIsBetter
+          output-file-path: results/benchmark-allocations.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: dev/bench
+          alert-threshold: '150%'
+          # See the first publish step for why comments are off.
           comment-on-alert: false
           fail-on-alert: false
           summary-always: true

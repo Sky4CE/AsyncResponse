@@ -379,8 +379,8 @@ public class AsyncResponseIngressErrorTests
     {
         // A DurableFlowInterruptedException is the engine handing the delivery back because the
         // host is stopping — not a failure. The executor records it as neither failed nor an error
-        // span and every transport leaves the delivery unsettled, but the ingress still logged
-        // "Ingress worker job execution failed." at Error for it on every rolling deploy.
+        // span and every transport leaves the delivery unsettled, so the ingress does not log it as
+        // a failed job either, which would be a line per waiting flow on every rolling deploy.
         var logger = new CapturingLogger<AsyncResponseIngress>();
         var services = new ServiceCollection();
         services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
@@ -402,7 +402,7 @@ public class AsyncResponseIngressErrorTests
         });
 
         await Assert.ThrowsAsync<DurableFlowInterruptedException>(() => ingress.HandleWorkerMessageAsync(json));
-        Assert.DoesNotContain(logger.Entries, entry => entry.Level >= LogLevel.Error);
+        Assert.DoesNotContain(logger.Entries, entry => entry.Level >= LogLevel.Warning);
     }
 
     [Fact]

@@ -95,7 +95,7 @@ public sealed class Round70RedisTransportTests
     }
 
     [Fact]
-    public async Task PastMaxWaitingJobs_AWaitingJobHoldsUpTheNextOne_AndTheLogSaysSo()
+    public async Task PastMaxWaitingJobs_TheQueueGoesOn_AndTheLogSaysSo()
     {
         var stream = new StreamModel();
         stream.Append("waits");
@@ -107,12 +107,13 @@ public sealed class Round70RedisTransportTests
 
         await using var host = await RunningAsync(Worker(stream, ingress, options => options.MaxWaitingJobs = 1, logs));
 
+        // What the two wait for may be this very job.
+        await EventuallyAsync(() => stream.Length == 2 && ingress.Started.Contains("runs"), "the job behind them to run");
         await EventuallyAsync(() => logs.Lines.Any(static line => line.Message.Contains("MaxWaitingJobs", StringComparison.Ordinal)), "the warning");
         Assert.Equal(LogLevel.Warning, Assert.Single(logs.Lines, static line => line.Message.Contains("MaxWaitingJobs", StringComparison.Ordinal)).Level);
         Assert.Equal(["1-0", "2-0"], stream.Pending);
-        answers["waits"].SetResult();
-        await EventuallyAsync(() => ingress.Started.Contains("runs"), "the next job, now that one of them has gone on");
-        answers["waits too"].SetResult();
+        foreach (var answer in answers.Values)
+            answer.SetResult();
         await EventuallyAsync(() => stream.Length == 0, "all three to be settled");
     }
 
@@ -156,6 +157,7 @@ public sealed class Round70RedisTransportTests
 
         Assert.Equal(5, deaths);
         Assert.Equal([killer], redis.DeadLetters.Select(static copy => copy["messageId"]));
+        await EventuallyAsync(() => !redis.Pending.Contains(killer), "the entry of the buried job to be settled");
         Assert.Equal(waiting, redis.Pending);
     }
 
@@ -405,6 +407,7 @@ public sealed class Round70RedisTransportTests
         subscriber.Clock = clock;
 
         await using var host = await RunningAsync(subscriber);
+        await ShortWaitIsOverAsync(clock);
         await DriveAsync(clock, () => stream.Commands.Count(static command => command == "XCLAIM JUSTID 1-0") >= 5);
 
         Assert.Equal(TimeSpan.FromSeconds(10), stream.LongestIdle);
@@ -848,9 +851,9 @@ public sealed class Round70RedisTransportTests
     }
 
     [Fact]
-    public async Task AtAStop_ACopyThatRedisCannotTakeYet_CostsNoOtherJobItsCopy()
+    public async Task AtAStop_ACopyThatRedisCannotTakeYet_IsRepeated_AndCostsNoOtherJobItsCopy()
     {
-        // The three tries for the first job meet a Redis that is still starting.
+        // The first three tries meet a Redis that is still starting.
         var clock = new VirtualTimeProvider();
         var tries = 0;
         var stream = new StreamModel(clock)
@@ -868,9 +871,9 @@ public sealed class Round70RedisTransportTests
 
         var disposal = dispatcher.DisposeAsync().AsTask();
         await RunOutOfTimeForHandlersAsync(clock);
-        await EventuallyAsync(() => reported.Count >= 10, "the reports");
+        await DriveAsync(clock, () => reported.Count >= 10);
 
-        Assert.Equal(Enumerable.Range(2, 9).Select(static i => $"{i}-0"), stream.DeadLetters.Select(static copy => copy["messageId"]));
+        Assert.Equal(Enumerable.Range(1, 10).Select(static i => $"{i}-0"), stream.DeadLetters.Select(static copy => copy["messageId"]));
         Assert.Equal(Enumerable.Range(1, 10).Select(static i => $"{i}-0"), reported);
         stuck.SetResult();
         await disposal.WaitAsync(HangGuard);
@@ -1241,7 +1244,7 @@ public sealed class Round70RedisTransportTests
         public Task<StreamPendingMessageInfo[]> StreamPendingMessagesAsync(
             RedisKey stream, RedisValue groupName, int count, RedisValue consumerName, RedisValue? minId, RedisValue? maxId, long minIdleTimeInMilliseconds, CancellationToken cancellationToken)
             => RunAsync("XPENDING", minId, cancellationToken, () => _pending
-                .Where(entry => (minId is null || entry.Id == minId.ToString()) && IdleFor(entry) >= TimeSpan.FromMilliseconds(minIdleTimeInMilliseconds))
+                .Where(entry => RedisStreamModel.IsInRange(entry.Id, minId, maxId) && IdleFor(entry) >= TimeSpan.FromMilliseconds(minIdleTimeInMilliseconds))
                 .Take(count)
                 .Select(entry => PendingInfo(entry.Id, (long)IdleFor(entry).TotalMilliseconds, entry.Deliveries))
                 .ToArray());

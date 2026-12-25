@@ -52,6 +52,9 @@ internal abstract class MongoDbSubscriberService : BackgroundService
     protected MongoDbAsyncResponseTransportOptions Options { get; }
     protected ILogger Logger { get; }
 
+    /// <summary>Where this subscriber reports how it is doing; <c>null</c> outside a host.</summary>
+    protected SubscriberStates? States { get; init; }
+
     protected abstract string Queue { get; }
     protected abstract MongoDbSubscriberOptions SubscriberOptions { get; }
     protected abstract MongoDbSubscriberRole Role { get; }
@@ -76,6 +79,10 @@ internal abstract class MongoDbSubscriberService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        using var state = States?.Add("mongodb", Role is MongoDbSubscriberRole.Worker ? "worker" : "response", Queue);
+        if (_intakeGate is { } gate)
+            await gate.WaitUntilOpenAsync(state, Logger, _store.Clock, stoppingToken).ConfigureAwait(false);
+
         // ONE dispatcher for the service's lifetime, outliving every supervised attempt below; only
         // the host stopping disposes it. In early-ACK mode it owns the queued and running work
         // whose queue items the ACK already deleted, and its DisposeAsync IS the stop-time drain:
@@ -93,16 +100,20 @@ internal abstract class MongoDbSubscriberService : BackgroundService
             Role,
             _store.Clock,
             _intakeGate?.HostStopping ?? CancellationToken.None);
+        if (state is not null && Role is MongoDbSubscriberRole.Worker)
+            (state.CountWaitingFlows, state.WaitingLimit) = (() => dispatcher.Waiting, SubscriberOptions.MaxWaitingJobs);
 
+        var log = new DbSubscriberLog(Logger, "MongoDB", Queue, Role, SubscriberOptions.AckMode, _store.Clock);
         await SubscriberSupervisor.RunAsync(
-            attemptToken => RunSubscriberAsync(dispatcher, attemptToken),
+            attemptToken => RunSubscriberAsync(dispatcher, log, state, attemptToken),
             stoppingToken,
             failures => AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
-            (ex, delay) => Logger.LogWarning(ex, "MongoDB subscriber failed for queue {Queue} ({Role}); retrying in {RetryDelay}.", Queue, Role, delay),
-            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+            log.Failed,
+            healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
+            state: state).ConfigureAwait(false);
     }
 
-    private async Task RunSubscriberAsync(MongoDbMessageDispatcher dispatcher, CancellationToken stoppingToken)
+    private async Task RunSubscriberAsync(MongoDbMessageDispatcher dispatcher, DbSubscriberLog log, SubscriberState? state, CancellationToken stoppingToken)
     {
         await _store.EnsureCreatedAsync(stoppingToken).ConfigureAwait(false);
         using var signalCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -118,19 +129,11 @@ internal abstract class MongoDbSubscriberService : BackgroundService
                 ? Task.Run(() => ListenLoopAsync(signalCts.Token), signalCts.Token)
                 : Task.CompletedTask;
 
-            SafeLog.Try(
-                (Logger, Queue, Role, SubscriberOptions.AckMode),
-                static s => s.Logger.LogInformation(
-                    "MongoDB subscriber started. Queue: {Queue}. Role: {Role}. AckMode: {AckMode}.",
-                    s.Queue,
-                    s.Role,
-                    s.AckMode));
-
             while (!stoppingToken.IsCancellationRequested)
             {
                 // A claim starts the lease of its document and counts as an attempt, so there is one only when there is a
                 // place for it: after a restart of this loop, earlier ones can still be in hand.
-                await dispatcher.WaitForRoomAsync(stoppingToken).ConfigureAwait(false);
+                await SubscriberState.WaitForRoomAsync(state, dispatcher.WaitForRoomAsync(stoppingToken)).ConfigureAwait(false);
 
                 // Worker intake stops at host stop (WorkerIntakeGate): once ApplicationStopping has
                 // fired, claim nothing more (the documents stay in the collection for a live
@@ -141,6 +144,7 @@ internal abstract class MongoDbSubscriberService : BackgroundService
                 // copy), where a live peer would run it at once.
                 if (_intakeGate?.IsClosed == true)
                 {
+                    state?.Paused();
                     await ParkAtHostStopAsync(stoppingToken).ConfigureAwait(false);
                     break;
                 }
@@ -148,6 +152,9 @@ internal abstract class MongoDbSubscriberService : BackgroundService
                 var claimed = 0;
                 await foreach (var delivery in _store.ClaimBatchAsync(Queue, SubscriberOptions.BatchSize, Options.LockTimeout, stoppingToken, dispatcher.RowsInDoubt).ConfigureAwait(false))
                 {
+                    // Said before the job runs, which can take as long as it likes.
+                    state?.Receiving();
+                    log.Answered();
                     claimed++;
                     await dispatcher.DispatchAsync(delivery, KeyOf, stoppingToken).ConfigureAwait(false);
 
@@ -161,6 +168,8 @@ internal abstract class MongoDbSubscriberService : BackgroundService
                 if (claimed > 0)
                     continue;
 
+                state?.Receiving();
+                log.Answered();
                 await WaitForSignalOrDelayAsync(stoppingToken).ConfigureAwait(false);
             }
         }
@@ -186,6 +195,7 @@ internal abstract class MongoDbSubscriberService : BackgroundService
         // (network blip, replica-set stepdown) must not permanently degrade this subscriber from
         // push wake to poll-only latency for the rest of the process's uptime.
         var failures = 0;
+        var outage = new DbOutageLog(_store.Clock);
         while (!cancellationToken.IsCancellationRequested)
         {
             // Stopwatch timestamp of this attempt's opened stream, if it got that far.
@@ -203,6 +213,7 @@ internal abstract class MongoDbSubscriberService : BackgroundService
                     () =>
                     {
                         openedAt = Stopwatch.GetTimestamp();
+                        outage.Ended();
                         // One claim per (re)open: the stream reports nothing inserted while none was
                         // open, and those documents would wait out EmptyPollDelay.
                         _signals.Writer.TryWrite(true);
@@ -232,7 +243,8 @@ internal abstract class MongoDbSubscriberService : BackgroundService
                 var delay = AsyncResponseRetry.Backoff(failures, Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay);
                 // Guarded: a throwing logging provider would end this loop for good, and leave
                 // poll-only wakes for the rest of the process's uptime.
-                SafeLog.Try(() => Logger.LogWarning(ex, "MongoDB change-stream wake for queue {Queue} failed; retrying in {RetryDelay} (polling continues meanwhile).", Queue, delay));
+                SafeLog.Try((Logger, Level: outage.LevelOf(LogLevel.Warning), Error: ex, Queue, Delay: delay), static s => s.Logger.Log(
+                    s.Level, s.Error, "MongoDB change-stream wake for queue {Queue} failed; retrying in {RetryDelay} (polling continues meanwhile).", s.Queue, s.Delay));
                 try
                 {
                     await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
@@ -286,16 +298,18 @@ internal sealed class MongoDbWorkerSubscriber : MongoDbSubscriberService
     /// <param name="store">The queue store.</param>
     /// <param name="ingress">The ingress the worker jobs run through.</param>
     /// <param name="logger">The subscriber's logger.</param>
-    /// <param name="hostLifetime">The host lifetime whose <c>ApplicationStopping</c> stops worker
-    /// intake (see <see cref="WorkerIntakeGate"/>); without one the gate never closes.</param>
+    /// <param name="hostLifetime">The host lifetime between whose start and stop worker jobs are taken
+    /// (see <see cref="WorkerIntakeGate"/>); without one the gate is always open.</param>
+    /// <param name="states">Where the subscriber reports how it is doing.</param>
     public MongoDbWorkerSubscriber(
         IOptions<MongoDbAsyncResponseTransportOptions> options,
         MongoDbTransportStore store,
         IAsyncResponseIngress ingress,
         ILogger<MongoDbWorkerSubscriber> logger,
-        IHostApplicationLifetime? hostLifetime = null)
-        : base(options, store, logger, new WorkerIntakeGate(hostLifetime))
-        => _ingress = ingress;
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null)
+        : base(options, store, logger, new WorkerIntakeGate(hostLifetime, states))
+        => (_ingress, States) = (ingress, states);
 
     protected override string Queue => Options.WorkerQueue;
     protected override MongoDbSubscriberOptions SubscriberOptions => Options.WorkerSubscriber;
@@ -314,9 +328,10 @@ internal sealed class MongoDbResponseIngressSubscriber : MongoDbSubscriberServic
         IOptions<MongoDbAsyncResponseTransportOptions> options,
         MongoDbTransportStore store,
         IAsyncResponseIngress ingress,
-        ILogger<MongoDbResponseIngressSubscriber> logger)
+        ILogger<MongoDbResponseIngressSubscriber> logger,
+        SubscriberStates? states = null)
         : base(options, store, logger)
-        => _ingress = ingress;
+        => (_ingress, States) = (ingress, states);
 
     protected override string Queue => Options.ResponseQueue;
     protected override MongoDbSubscriberOptions SubscriberOptions => Options.ResponseSubscriber;
@@ -325,9 +340,8 @@ internal sealed class MongoDbResponseIngressSubscriber : MongoDbSubscriberServic
     protected override Task HandleMessageAsync(MongoDbTransportDelivery delivery, CancellationToken cancellationToken)
         => _ingress.HandleResponseMessageAsync(delivery.Payload, KeyOf(delivery));
 
+    // Without a body, over the budget: a header may have the id all the same, and its waiter is told by it.
     protected override string? KeyOf(MongoDbTransportDelivery delivery)
-        => (delivery.CorrelationId ??= new DbCorrelationId(
-            _ingress.IsOverInboundBudget(delivery.Payload)
-                ? null
-                : MongoDbCorrelationIdExtractor.Extract(delivery.Headers, delivery.Payload, Options))).Value;
+        => (delivery.CorrelationId ??= new DbCorrelationId(MongoDbCorrelationIdExtractor.Extract(
+            delivery.Headers, _ingress.IsOverInboundBudget(delivery.Payload) ? string.Empty : delivery.Payload, Options))).Value;
 }

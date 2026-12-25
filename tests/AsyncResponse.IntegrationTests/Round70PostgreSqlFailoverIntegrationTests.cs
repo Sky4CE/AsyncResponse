@@ -245,7 +245,7 @@ public sealed class Round70PostgreSqlFailoverIntegrationTests(DataBatchFixture f
                 ApplicationName = name,
                 MaxPoolSize = 20,
                 Timeout = 5,
-                NoResetOnClose = true // as docs/postgresql.md recommends for a pool that the packages share
+                NoResetOnClose = true // so that nothing but the packages cleans a pooled session up
             }.ConnectionString);
             _host = Build();
         }

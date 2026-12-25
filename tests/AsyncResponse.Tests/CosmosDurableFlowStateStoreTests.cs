@@ -1685,13 +1685,11 @@ public sealed class CosmosDurableFlowStateStoreTests
     }
 
     [Fact]
-    public async Task LeaseQuery_AllowsAScan_SoAContainerWithoutIndexingStillServesLeases()
+    public async Task LeaseQuery_AllowsAScan_SoNoIndexingPolicyCanRefuseIt()
     {
-        // Regression: the lease projection filters on `id`, which is auto-indexed only under the
-        // Consistent indexing mode. A container provisioned as a key-value store (IndexingMode.None)
-        // answered that query with a 400 unless scans are allowed — every acquire, renewal, release
-        // and observation failed while point reads kept working. One document in one partition, so
-        // the scan costs nothing measurable.
+        // The lease projection filters on `id`. Refused, that query would fail every acquire, renewal,
+        // release and observation while point reads keep working. One document in one partition, so a
+        // scan costs nothing measurable.
         using var harness = new CosmosHarness();
         var options = new List<QueryRequestOptions>();
         harness.Container

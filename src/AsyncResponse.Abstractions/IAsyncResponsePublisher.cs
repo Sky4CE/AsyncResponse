@@ -102,6 +102,12 @@ public interface IAsyncResponsePublisher
     /// so a domain failure and a technical <c>SetException</c> can share one failure-handling path
     /// while remaining distinguishable by type.
     /// </para>
+    /// <para>
+    /// <b>Not a failure.</b> An exception that says that the response itself could not be delivered is thrown again
+    /// instead of published, so that a job which answers every exception this way is repeated and not reported as
+    /// failed: a <see cref="RecoveryStateUnconfirmedException"/> or <see cref="RecoveryStateUnreadableException"/> for
+    /// the same correlation id, or that of a channel which was out of reach, also inside another exception.
+    /// </para>
     /// </remarks>
     Task SetException(Exception exception, string correlationId, CancellationToken cancellationToken = default);
 }

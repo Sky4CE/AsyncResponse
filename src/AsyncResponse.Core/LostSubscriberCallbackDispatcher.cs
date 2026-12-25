@@ -37,6 +37,12 @@ internal readonly record struct LostSubscriberDispatchResult(RecoveryAction? Act
     /// registration's own dispatch activity carries its true route.
     /// </summary>
     public bool RouteMixed { get; init; }
+
+    /// <summary>
+    /// <c>true</c> when the callback that the registration belongs to has published this itself while it ran. Whoever waited
+    /// is gone, so a caller that keeps what no callback takes does not keep this.
+    /// </summary>
+    public bool FromItsOwnCallback { get; init; }
 }
 
 /// <summary>
@@ -52,6 +58,11 @@ internal readonly record struct LostSubscriberDispatchResult(RecoveryAction? Act
 /// <see cref="RecoveryAction.KeepWaiting"/> — a non-terminal checkpoint — invokes nothing and
 /// leaves the registration armed for a later response. For exception envelopes
 /// (<c>SetException</c>) the failure callback is always used.
+/// </para>
+/// <para>
+/// What this process lacks says nothing about the payload: memory, an assembly, or the payload type of a durable flow's
+/// step, which only the next version has. No callback is invoked then, and the publish throws
+/// <see cref="RecoveryStateUnreadableException"/>, so that the response is delivered again.
 /// </para>
 /// <para>
 /// The chosen callback receives the <em>materialized</em> payload (the registered payload type),
@@ -71,6 +82,11 @@ internal sealed class LostSubscriberCallbackDispatcher(
     TimeProvider? _timeProvider = null)
 {
     private static readonly string FlowEngineName = typeof(IDurableFlowExecutor).FullName!;
+
+    // The callbacks whose waits have been reported (WarnThatACallbackWaits), by the names in their registrations.
+    private readonly OncePerKey _reportedWaits = new(capacity: 256);
+
+    private readonly Throttle _unansweredQuestions = new(TimeSpan.FromMinutes(1));
 
     /// <summary>
     /// Loads every recovery registration for <paramref name="correlationId"/> and dispatches a lost
@@ -93,6 +109,9 @@ internal sealed class LostSubscriberCallbackDispatcher(
         // or progress after completion included.
         if (recoveryStates.Count == 0)
             return await DispatchLostResponse(null, response, channel).ConfigureAwait(false);
+
+        if (IsPublishedByItsOwnCallback(correlationId, "response"))
+            return new LostSubscriberDispatchResult(null, false) { FromItsOwnCallback = true };
 
         // Classification and callbacks must see the payload exactly as a broker delivery would
         // have carried it, whichever process publishes.
@@ -170,6 +189,9 @@ internal sealed class LostSubscriberCallbackDispatcher(
         if (recoveryStates.Count == 0)
             return new LostSubscriberDispatchResult(RecoveryAction.Fail, await DispatchLostException(null, exception, channel).ConfigureAwait(false));
 
+        if (IsPublishedByItsOwnCallback(correlationId, "exception"))
+            return new LostSubscriberDispatchResult(RecoveryAction.Fail, false) { FromItsOwnCallback = true };
+
         var callbackInvoked = false;
         var route = new FanOutRoute();
         route.Note(RecoveryAction.Fail);
@@ -222,6 +244,42 @@ internal sealed class LostSubscriberCallbackDispatcher(
         // Exception envelopes always take the failure route, so the action is fixed at Fail.
         return new LostSubscriberDispatchResult(RecoveryAction.Fail, callbackInvoked);
     }
+
+    /// <summary>
+    /// Whether this publish comes from inside a callback that is running for the same id. The registration it finds is the
+    /// callback's own, which goes only when that has returned: called for this one as well, it would publish again, and so on
+    /// without end. So such a publish reaches whoever waits by now, and nobody else.
+    /// </summary>
+    private bool IsPublishedByItsOwnCallback(string correlationId, string kind)
+    {
+        if (RecoveryCallbackScope.CalledFor(correlationId, this) is not { } callback)
+            return false;
+
+        SafeLog.Try((Logger: _logger, callback.Target, Kind: kind, CorrelationId: correlationId), static state => state.Logger.LogWarning(
+            "The {Kind} that was published to correlationId {CorrelationId} from inside recovery callback {Target} reaches nobody: the callback was called for that very id, nobody waits for it any more, and a callback is not called again for what it publishes itself.",
+            state.Kind,
+            state.CorrelationId,
+            Describe(state.Target)));
+        return true;
+    }
+
+    /// <summary>
+    /// Says, once for each callback, what it costs that <paramref name="callback"/> waits for another response where the delivery
+    /// has no place to give away: on Kafka, inside a worker job, under early ACK, in a publish of the application's.
+    /// </summary>
+    internal void WarnThatACallbackWaits(RecoveryCallbackScope callback)
+    {
+        if (!_reportedWaits.IsFirst($"{callback.Target.ServiceInterfaceFullName}\n{callback.Target.MethodName}"))
+            return;
+
+        SafeLog.Try((Logger: _logger, callback.Target), static state => state.Logger.LogWarning(
+            "Recovery callback {Target} waits for another response, and whatever has called it waits along: a Kafka partition stands still, a worker job keeps its worker, a web request stays open. Let the callback enqueue a worker job or start a durable flow, and let that one wait.",
+            Describe(state.Target)));
+    }
+
+    /// <summary>The target of a callback for a log line. Both names are text from the recovery store.</summary>
+    private static string Describe(ReflectionInvocationDto target)
+        => $"{AsyncResponseTypeResolution.DescribeForDiagnostics(target.ServiceInterfaceFullName)}.{DiagnosticText.EscapedExcerpt(target.MethodName, 256)}";
 
     /// <summary>
     /// The registrations of <paramref name="correlationId"/> whose waiter is gone, or <c>null</c> when a
@@ -304,7 +362,8 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// all its attempts (<see cref="RecoveryCallbackFailedException"/>) wins, whatever its position: the ingress
     /// hands that back to the transport as it is. Any other transient failure is thrown with one attempt, for
     /// which the ingress repeats the publish first, and that would give the failure callback all its attempts
-    /// once more each time.
+    /// once more each time. A payload that this process cannot read (<see cref="RecoveryStateUnreadableException"/>)
+    /// comes after both, because it is still there when they have been dealt with.
     /// <para>
     /// Only an entirely deterministic set is rethrown as it is, as a backstop: a resume that can never be
     /// wired up is settled on its own registration's failure callback
@@ -314,7 +373,9 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// </summary>
     private static void ThrowUnsettled(List<ExceptionDispatchInfo> failures, string correlationId, string kind, FanOutRoute route)
     {
-        CountFailed(kind, route);
+        // Where no callback was called at all, this is a publish that has dispatched nothing, and those are not counted.
+        if (!failures.TrueForAll(static failure => failure.SourceException is RecoveryStateUnreadableException))
+            CountFailed(kind, route);
 
         foreach (var failure in failures)
         {
@@ -326,13 +387,16 @@ internal sealed class LostSubscriberCallbackDispatcher(
         // In particular, RecoverAsync may have checkpointed the response before its wake-up
         // publish failed. Escalating through SetException then consumes its registration without
         // publishing that wake-up. Preserve the original signal, to be repeated.
+        ExceptionDispatchInfo? unreadable = null;
         foreach (var failure in failures)
         {
-            if (!IsPermanentCallbackFailure(failure.SourceException))
+            if (failure.SourceException is RecoveryStateUnreadableException)
+                unreadable ??= failure;
+            else if (!IsPermanentCallbackFailure(failure.SourceException))
                 throw new RecoveryCallbackFailedException(correlationId, attempts: 1, failure.SourceException);
         }
 
-        failures[0].Throw();
+        (unreadable ?? failures[0]).Throw();
     }
 
     /// <summary>
@@ -343,7 +407,8 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// <para>
     /// A <b>deterministic</b> one (the target is unauthorized, unresolvable, not registered, or no longer
     /// binds) is logged: no repetition can fix it, and its registration stays for the watchdog. A
-    /// <b>transient</b> one propagates as <see cref="RecoveryCallbackFailedException"/>, so that the message is
+    /// <b>transient</b> one propagates as <see cref="RecoveryCallbackFailedException"/>, and a payload that this
+    /// process cannot read as the <see cref="RecoveryStateUnreadableException"/> it is, so that the message is
     /// not acknowledged. The consumed registrations are deleted by now, so whoever repeats the message, the
     /// ingress within the delivery or the transport with the next one, reaches only the ones that failed. The
     /// message is acknowledged only when EVERY failure is deterministic.
@@ -352,6 +417,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
     private void SettleResidualFailures(List<ExceptionDispatchInfo> failures, string correlationId, string channel, string kind, FanOutRoute route)
     {
         ExceptionDispatchInfo? exhausted = null;
+        ExceptionDispatchInfo? unreadable = null;
         Exception? transient = null;
         foreach (var failure in failures)
         {
@@ -362,6 +428,12 @@ internal sealed class LostSubscriberCallbackDispatcher(
             if (residual is RecoveryCallbackFailedException)
             {
                 exhausted ??= failure;
+                continue;
+            }
+
+            if (residual is RecoveryStateUnreadableException)
+            {
+                unreadable ??= failure;
                 continue;
             }
 
@@ -382,10 +454,10 @@ internal sealed class LostSubscriberCallbackDispatcher(
             transient ??= residual;
         }
 
-        if (exhausted is not null)
+        if (exhausted is not null || (transient is null && unreadable is not null))
         {
             CountFailed(kind, route);
-            exhausted.Throw();
+            (exhausted ?? unreadable)!.Throw();
         }
 
         if (transient is null)
@@ -444,6 +516,17 @@ internal sealed class LostSubscriberCallbackDispatcher(
                 : PayloadRecoveryClassifier.Classify(response, recoveryState.PayloadTypeFullName);
             var action = classification.Action;
             route?.Note(action);
+
+            // Another replica, or the next build, can tell what the response means. This one cannot, and that must not end
+            // what waits for it. Without any callback there is nothing to deliver the response again for.
+            if (recoveryState is not null
+                && (recoveryState.ResumeCallback ?? recoveryState.FailureCallback) is not null
+                && (classification.FaultOfThisProcess || (classification.TypeUnresolved && BelongsToADurableFlow(recoveryState))))
+            {
+                await SettleUnreadableAsync(recoveryState, NotReadableHere(recoveryState, classification.Fault)).ConfigureAwait(false);
+                activity?.SetTag("asyncresponse.recovery.callback_invoked", true);
+                return new LostSubscriberDispatchResult(action, true);
+            }
 
             // Said out loud: the response, which may well be a success, is about to take the
             // failure route because of this deployment, and nothing about the payload shows it.
@@ -531,7 +614,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
                 // including a single failed resume. Infrastructure failure must not become a
                 // business-failure callback. The outer catch only marks the activity before
                 // rethrowing.
-                await InvokeAsync(invocation, recoveryState.Context).ConfigureAwait(false);
+                await InvokeAsync(invocation, recoveryState).ConfigureAwait(false);
             }
             catch (Exception resumeFault) when (IsPermanentCallbackFailure(resumeFault))
             {
@@ -550,6 +633,54 @@ internal sealed class LostSubscriberCallbackDispatcher(
             AsyncResponseDiagnostics.SetError(activity, ex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Whether the flow engine made this registration, for a step that awaits the response. Its failure callback ends the run
+    /// for good, and a success that this build does not understand is no reason for that. An application's own callback is
+    /// handed the exception and decides for itself.
+    /// </summary>
+    private static bool BelongsToADurableFlow(RecoveryState recoveryState)
+        => string.Equals((recoveryState.ResumeCallback ?? recoveryState.FailureCallback)?.ServiceInterfaceFullName, FlowEngineName, StringComparison.Ordinal);
+
+    /// <summary>
+    /// For a response that this process cannot read: returns when the flow engine says that its run has no use for it any more
+    /// (<see cref="UnreadableResponse"/>), and throws <paramref name="refusal"/> while a step waits for it. Always throws for a
+    /// callback of the application, which cannot be asked.
+    /// </summary>
+    private async Task SettleUnreadableAsync(RecoveryState recoveryState, RecoveryStateUnreadableException refusal)
+    {
+        if (!BelongsToADurableFlow(recoveryState) || recoveryState.ResumeCallback is not { MethodName: nameof(IDurableFlowExecutor.RecoverAsync) } resume)
+            throw refusal;
+
+        try
+        {
+            var invocation = ReflectionExtensions.ResolveCallback(resume, new UnreadableResponse(refusal), exception: null, recoveryState.CorrelationId);
+            await InvokeAsync(invocation, recoveryState).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ReferenceEquals(ex, refusal))
+        {
+            // The ledger's store is away, say, or this host has none. As long as nobody can tell, somebody may wait.
+            SafeLog.Try((Logger: _logger, Level: _unansweredQuestions.TryPass() ? LogLevel.Warning : LogLevel.Debug, Error: ex, recoveryState.CorrelationId), static state => state.Logger.Log(
+                state.Level,
+                state.Error,
+                "This process cannot read the response for correlationId {CorrelationId}, and could not find out whether its durable flow still waits for it. The response goes back to the transport. One such line a minute is a warning.",
+                state.CorrelationId));
+            throw refusal;
+        }
+    }
+
+    private static RecoveryStateUnreadableException NotReadableHere(RecoveryState recoveryState, Exception? fault)
+    {
+        var payloadType = AsyncResponseTypeResolution.DescribeForDiagnostics(recoveryState.PayloadTypeFullName ?? string.Empty);
+        return new RecoveryStateUnreadableException(
+            recoveryState.CorrelationId,
+            fault is null
+                ? $"The response for correlation id '{recoveryState.CorrelationId}' is for a durable flow that waits for it, and its payload type '{payloadType}' is not resolved in this process. " +
+                  "It was not acknowledged. Deploy a build that has the type to every replica that takes responses, or register a resolver for it (AsyncResponseTypeResolution)."
+                : $"The response for correlation id '{recoveryState.CorrelationId}' could not be read as '{payloadType}' for want of something in this process, not because of the response: " +
+                  "the inner exception says what. It was not acknowledged and no callback was run, so this or another replica gets it again.",
+            fault);
     }
 
     /// <summary>Dispatches an exception envelope that no subscriber received.</summary>
@@ -766,7 +897,7 @@ internal sealed class LostSubscriberCallbackDispatcher(
             await AsyncResponseRetry.ExecuteAsync(
                 async _ =>
                 {
-                    await InvokeAsync(invocation, recoveryState.Context).ConfigureAwait(false);
+                    await InvokeAsync(invocation, recoveryState).ConfigureAwait(false);
                     return true;
                 },
                 isTransient: static ex => !IsPermanentCallbackFailure(ex),
@@ -822,22 +953,19 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// <para>
     /// Narrow on purpose: only faults raised while WIRING UP the call qualify — the target is
     /// unauthorized, its persisted descriptor is malformed, its persisted type no longer resolves,
-    /// its service is not registered, or a persisted argument no longer converts to its parameter
-    /// (<see cref="CallbackTargetUnresolvableException"/>), or its method no longer binds
-    /// (<see cref="MissingMethodException"/>, <see cref="TypeLoadException"/>). A failure thrown by
-    /// the callback BODY is never classified here, whatever its type: a handler that throws
-    /// <see cref="InvalidOperationException"/> for a transient reason is ordinary application code
-    /// and keeps the full retry ladder, which is why the marker type exists rather than a plain
-    /// <c>is InvalidOperationException</c> test. A resume failing this way is routed to its own
+    /// its service is not registered, its method does not bind, or a persisted argument no longer
+    /// converts to its parameter. Each of them is a <see cref="CallbackTargetUnresolvableException"/>,
+    /// raised before the method is entered. A failure thrown by the callback BODY is never classified
+    /// here, whatever its type: a handler that throws <see cref="InvalidOperationException"/> for a
+    /// transient reason is ordinary application code and keeps the full retry ladder, and so does one
+    /// that throws <see cref="DllNotFoundException"/>, because another replica may have the library.
+    /// A resume failing this way is routed to its own
     /// registration's failure callback; the broker ingress consults the same predicate to skip its
     /// retry ladder for such a fault should one still reach it.
     /// </para>
     /// </summary>
     internal static bool IsPermanentCallbackFailure(Exception exception)
-        => exception is CallbackTargetUnresolvableException
-            or MissingMethodException
-            or MissingMemberException
-            or TypeLoadException;
+        => exception is CallbackTargetUnresolvableException;
 
     /// <summary>
     /// Deletes a registration whose callback has already been invoked successfully. Best-effort by
@@ -945,14 +1073,15 @@ internal sealed class LostSubscriberCallbackDispatcher(
                 ? AsyncResponseJson.Serialize(response, PayloadWireType.Of(response))
                 : AsyncResponseJson.Serialize(response);
         }
-        catch
+        catch (Exception ex) when (!JsonSafety.IsFaultOfThisProcess(ex))
         {
             // No wire representation exists (unserializable payload — cycles, unregistered AOT
             // metadata). Every bundled channel serializes a typed publish BEFORE dispatching here
             // and throws to the publisher, so this is a backstop for a caller that does not. Hand
             // the instance through: the wire-only classifier treats it as unclassifiable, so it
             // takes the conservative failure route — a payload that could never have crossed the
-            // wire never resumes a flow.
+            // wire never resumes a flow. A process that has run out of memory over it says nothing
+            // about the payload: the publish fails then, as it does when the first serialization fails.
             return response;
         }
     }
@@ -969,15 +1098,18 @@ internal sealed class LostSubscriberCallbackDispatcher(
     /// and vanish if that rolls back, while the registration is consumed for good.
     /// </para>
     /// </summary>
-    private Task InvokeAsync(ReflectionInvocationDto invocation, IReadOnlyDictionary<string, string>? context)
+    private Task InvokeAsync(ReflectionInvocationDto invocation, RecoveryState recoveryState)
     {
+        var calledFrom = RecoveryCallbackScope.Current;
         var isFlowEngines = string.Equals(invocation.ServiceInterfaceFullName, FlowEngineName, StringComparison.Ordinal);
-        if (!isFlowEngines && !PublisherShowsThrough(context))
-            return InvokeHereAsync(invocation, context);
+        if (!isFlowEngines && !PublisherShowsThrough(recoveryState.Context))
+            return InvokeHereAsync(invocation, recoveryState, calledFrom);
 
         // What the library itself keeps ambient goes along: the trace, the ids a follow-up job is stamped
-        // with, and that a job is running here, whose publishes the transports find room for.
+        // with, the place of the delivery, and that a job is running here, whose publishes the transports
+        // find room for.
         var activity = Activity.Current;
+        var place = DeliverySlot.Current;
         var correlationId = AsyncResponseContext.CorrelationId;
         var replyTarget = AsyncResponseContext.ReplyTarget;
         var insideJob = WorkerJobScope.Current is not null;
@@ -999,15 +1131,16 @@ internal sealed class LostSubscriberCallbackDispatcher(
         async Task InvokeApartAsync()
         {
             Activity.Current = activity;
+            DeliverySlot.SetCurrent(place);
             using var ids = AsyncResponseContext.PushContext(correlationId, replyTarget);
             using var job = insideJob ? WorkerJobScope.EnterPartOfJob() : null;
             InMemoryWorkerTransport.InJobScope.Marker = inMemoryFlow;
             InMemoryWorkerTransport.TimerAttribution.Current = timerOwner;
 
             if (transaction is null)
-                await InvokeHereAsync(invocation, context).ConfigureAwait(false);
+                await InvokeHereAsync(invocation, recoveryState, calledFrom).ConfigureAwait(false);
             else
-                await InvokeInTransactionAsync(transaction, invocation, context).ConfigureAwait(false);
+                await InvokeInTransactionAsync(transaction, invocation, recoveryState, calledFrom).ConfigureAwait(false);
         }
     }
 
@@ -1024,12 +1157,12 @@ internal sealed class LostSubscriberCallbackDispatcher(
         }
     }
 
-    private async Task InvokeInTransactionAsync(Transaction transaction, ReflectionInvocationDto invocation, IReadOnlyDictionary<string, string>? context)
+    private async Task InvokeInTransactionAsync(Transaction transaction, ReflectionInvocationDto invocation, RecoveryState recoveryState, RecoveryCallbackScope? calledFrom)
     {
         var scope = new TransactionScope(transaction, TransactionScopeAsyncFlowOption.Enabled);
         try
         {
-            await InvokeHereAsync(invocation, context).ConfigureAwait(false);
+            await InvokeHereAsync(invocation, recoveryState, calledFrom).ConfigureAwait(false);
         }
         finally
         {
@@ -1069,7 +1202,24 @@ internal sealed class LostSubscriberCallbackDispatcher(
             && (context is null || publishers.Keys.Any(key => !context.ContainsKey(key)));
     }
 
-    private async Task InvokeHereAsync(ReflectionInvocationDto invocation, IReadOnlyDictionary<string, string>? context)
+    /// <summary>
+    /// Invokes a callback on this flow, which is marked as the callback's until it has returned: what it does itself (a wait, a
+    /// publish to the id it is called for) concerns whoever called it.
+    /// </summary>
+    private async Task InvokeHereAsync(ReflectionInvocationDto invocation, RecoveryState recoveryState, RecoveryCallbackScope? calledFrom)
+    {
+        var callback = RecoveryCallbackScope.Enter(this, calledFrom, recoveryState.CorrelationId, invocation);
+        try
+        {
+            await CallAsync(invocation, recoveryState.Context).ConfigureAwait(false);
+        }
+        finally
+        {
+            await callback.EndAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async Task CallAsync(ReflectionInvocationDto invocation, IReadOnlyDictionary<string, string>? context)
     {
         var serviceScope = _scopeFactory.CreateAsyncScope();
         try

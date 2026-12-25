@@ -163,20 +163,16 @@ public sealed class NatsTransportCoverageGapTests
     }
 
     /// <summary>
-    /// The reserve writes one dead-letter copy, and the next publish hangs until the reserve lapses, so
-    /// that entry has no copy (Error) and the entry behind it is left queued. A worker that comes free
-    /// afterwards does not run that entry: it buries and reports it (with the delivery's identity).
+    /// The stop's reserve writes one dead-letter copy, and the server takes no more. The entries behind it have no copy
+    /// (Error), but each is reported, with the delivery's identity, and a worker that comes free afterwards runs none.
     /// </summary>
     [Fact]
-    public async Task EarlyAck_ReserveLapsingWithEntriesStillQueued_AFreedWorkerRoutesThemWithoutRunningThem()
+    public async Task EarlyAck_AServerThatTakesNoMoreCopies_LeavesNoQueuedEntryUnreported_AndNoneIsRunLater()
     {
         var reserveCopies = 0;
         var jetStream = new MinimalJetStream
         {
-            // The reserve passes its own token: hang until it lapses, from the second copy on. (Copies that
-            // fail from the start get only half of it.) A worker's routing passes CancellationToken.None
-            // and is served at once.
-            PublishGate = token => token.CanBeCanceled && Interlocked.Increment(ref reserveCopies) > 1 ? Task.Delay(Timeout.InfiniteTimeSpan, token) : Task.CompletedTask
+            PublishGate = token => Interlocked.Increment(ref reserveCopies) > 1 ? Task.Delay(Timeout.InfiniteTimeSpan, token) : Task.CompletedTask
         };
         var logger = new RecordingThrowingLogger<NatsTransportCoverageGapTests>();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -214,23 +210,24 @@ public sealed class NatsTransportCoverageGapTests
 
             await dispatcher.DisposeAsync().AsTask().WaitAsync(HangGuard);
 
-            Assert.True(logger.HasEntry(LogLevel.Error, "its dead-letter copy could not be written"));
+            Assert.Equal(2, logger.CountEntries(LogLevel.Error, "its dead-letter copy could not be written"));
             Assert.Equal("written", Assert.Single(jetStream.Published).Payload);
+            await WaitUntilAsync(() =>
+            {
+                lock (reports)
+                    return reports.Count == 3;
+            });
         }
         finally
         {
             release.TrySetResult();
         }
 
-        await WaitUntilAsync(() =>
-        {
-            lock (reports)
-                return reports.Any(report => report.CorrelationId == "corr-3");
-        });
-
+        var workers = (Task[])dispatcher.GetType()
+            .GetField("_backgroundWorkers", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(dispatcher)!;
+        await Task.WhenAll(workers).WaitAsync(HangGuard);
         Assert.Equal(1, Volatile.Read(ref handlerRuns));
-        var copy = Assert.Single(jetStream.Published, published => published.Payload == "p3");
-        Assert.Equal(DeadLetterSubject, copy.Subject);
         lock (reports)
         {
             var report = Assert.Single(reports, report => report.CorrelationId == "corr-3");
@@ -240,8 +237,6 @@ public sealed class NatsTransportCoverageGapTests
             Assert.Equal("test-consumer", report.Consumer);
             Assert.IsAssignableFrom<OperationCanceledException>(report.Exception);
         }
-
-        Assert.True(logger.HasEntry(LogLevel.Warning, "the drain budget had lapsed. Dead-lettered it"));
     }
 
     /// <summary>

@@ -687,12 +687,15 @@ public sealed class Round70NatsChannelTests : IAsyncDisposable
 
     /// <param name="connection">What the channel talks through.</param>
     /// <param name="configure">Changes to the options.</param>
-    /// <param name="patient">Whether the ping and the presence question behind a message nobody acknowledged may take as long as the test does.</param>
+    /// <param name="patient">
+    /// Whether the ping and the presence question behind a message nobody acknowledged may take as long as a slow machine
+    /// needs. A third of the guard, so that a question that is lost ends the publish and not the test.
+    /// </param>
     private NatsAsyncResponseChannel CreateChannel(INatsConnection connection, Action<NatsAsyncResponseChannelOptions>? configure = null, bool patient = false)
     {
         var requester = new NatsRawRequester(connection);
         _requesters.Add(requester);
-        var client = patient ? new NatsResponseChannelClient(requester) { ConnectionCheckTimeout = HangGuard } : new NatsResponseChannelClient(requester);
+        var client = patient ? new NatsResponseChannelClient(requester) { ConnectionCheckTimeout = HangGuard / 3 } : new NatsResponseChannelClient(requester);
         return CreateChannel(client, configure);
     }
 

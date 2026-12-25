@@ -136,7 +136,7 @@ public class TestingHarnessDirectUsageTests
         Assert.False(wait.IsCompleted);
 
         await harness.AdvanceAsync(TimeSpan.FromMinutes(1));
-        await Assert.ThrowsAsync<TimeoutException>(() => wait.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<TimeoutException>(() => wait.EndsAsync());
     }
 
     [Fact]

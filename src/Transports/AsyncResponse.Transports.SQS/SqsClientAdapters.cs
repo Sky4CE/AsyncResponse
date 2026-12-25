@@ -11,6 +11,7 @@ internal interface ISqsClient : IAsyncDisposable
     Task<string> GetQueueUrlAsync(string queueName, CancellationToken cancellationToken = default);
     Task<string> CreateQueueAsync(string queueName, IReadOnlyDictionary<string, string> attributes, CancellationToken cancellationToken = default);
     Task<string> GetQueueArnAsync(string queueUrl, CancellationToken cancellationToken = default);
+    Task<string?> GetRedrivePolicyAsync(string queueUrl, CancellationToken cancellationToken = default);
     Task SetQueueAttributesAsync(string queueUrl, IReadOnlyDictionary<string, string> attributes, CancellationToken cancellationToken = default);
     Task<string> SendMessageAsync(SqsOutboundMessage message, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<SqsTransportDelivery>> ReceiveMessagesAsync(SqsReceiveRequest request, CancellationToken cancellationToken = default);
@@ -52,6 +53,23 @@ internal sealed class SqsClientAdapter(
             },
             cancellationToken).ConfigureAwait(false);
         return response.QueueARN;
+    }
+
+    /// <summary>Reads the queue's redrive policy, a JSON object; <c>null</c> when it has none.</summary>
+    public async Task<string?> GetRedrivePolicyAsync(string queueUrl, CancellationToken cancellationToken = default)
+    {
+        var response = await inner.GetQueueAttributesAsync(
+            new GetQueueAttributesRequest
+            {
+                QueueUrl = queueUrl,
+                AttributeNames = [QueueAttributeName.RedrivePolicy]
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        // AWS SDK v4 leaves collections null when the response carries no items.
+        return response.Attributes is { } attributes && attributes.TryGetValue(QueueAttributeName.RedrivePolicy, out var policy)
+            ? policy
+            : null;
     }
 
     /// <summary>Applies the supplied attributes to an existing queue.</summary>

@@ -146,7 +146,7 @@ public sealed class Round69SharedHelperTests
         Assert.False(call.IsCompleted);
         clock.Advance(TimeSpan.FromSeconds(30));
 
-        var thrown = await Assert.ThrowsAsync<TimeoutException>(() => call.WaitAsync(HangGuard));
+        var thrown = await Assert.ThrowsAsync<TimeoutException>(() => call.EndsAsync());
         Assert.StartsWith("The probe did not finish within 30s.", thrown.Message, StringComparison.Ordinal);
         await stopped.Task.WaitAsync(HangGuard);
         release.SetException(new InvalidOperationException("late")); // observed: no UnobservedTaskException

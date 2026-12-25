@@ -93,9 +93,18 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
     // The runs that this process has left to the next one at its stop, before their step had sent its request.
     private readonly ConcurrentDictionary<string, bool> _leftAtStop = new(StringComparer.Ordinal);
 
+    // Shared with whoever else in the process writes a ledger from outside its execution.
+    private readonly FlowLedgerWrites _ledgerWrites;
+
+    // The deliveries of this process that wait for a flow store which is away.
+    private readonly DeliveriesWithoutStore _withoutStore;
+
     // The leases whose holder is known to be executing the very job that was delivered here once more. On some brokers
     // that is one delivery every few minutes for each flow that waits.
     private readonly OncePerKey _reportedHolders = new(capacity: 4096);
+
+    // The wake-ups that this process has published once more while their run was held, by the latest copy of each.
+    private readonly JobCopies _copies = new(capacity: 4096);
 
     /// <summary>Creates the flow executor.</summary>
     public DurableFlowExecutor(
@@ -114,8 +123,10 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         TimeSpan? handlerStopWait = null,
         IWorkerTransport? workerTransport = null,
         TimeSpan? channelDefaultWaitTimeout = null,
-        bool storeIsSingleton = false)
+        bool storeIsSingleton = false,
+        FlowLedgerWrites? ledgerWrites = null)
     {
+        _ledgerWrites = ledgerWrites ?? new FlowLedgerWrites();
         _workerTransport = workerTransport;
         // One singleton serves every caller at once anyway; any other store may be tied to the execution's
         // scope, which the flow's own code is using while the lease is renewed (see FlowExecutionLease).
@@ -130,6 +141,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         FlowStateConcurrency.ValidateOptions(_options);
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _withoutStore = new DeliveriesWithoutStore(_logger, _timeProvider);
         _handOverDue = HandOverDue(hostLifetime?.ApplicationStopping ?? CancellationToken.None, hostShutdownTimeout ?? DefaultHostShutdownTimeout, handlerStopWait, _timeProvider);
         _observers = observers?.ToArray() ?? [];
         _hostStopping = hostLifetime?.ApplicationStopping ?? CancellationToken.None;
@@ -165,14 +177,66 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         => id is null ? string.Empty : DiagnosticText.EscapedExcerpt(id, DurableFlowOptions.MaxFlowIdLength);
 
     /// <inheritdoc />
-    public Task ExecuteAsync(string flowId) => ExecuteCoreAsync(flowId, _timeProvider.GetUtcNow().UtcDateTime);
+    public Task ExecuteAsync(string flowId)
+        => KeepingAMessageAsync(flowId, delivery => ExecuteCoreAsync(flowId, delivery));
 
-    /// <param name="flowId">The run to execute.</param>
-    /// <param name="deliveryStartedUtc">
-    /// When this delivery's handler started — before any lease-contention wait — so an in-process
-    /// timer can tell how much of the broker's in-flight ceiling the delivery has already used.
-    /// </param>
-    private async Task ExecuteCoreAsync(string flowId, DateTime deliveryStartedUtc)
+    /// <summary>One delivery of a wake-up or a start, for as long as it is in hand.</summary>
+    private sealed class Delivery(DateTime startedUtc)
+    {
+        /// <summary>
+        /// When its handler started, before any lease-contention wait, so an in-process timer can tell how much of the broker's
+        /// in-flight ceiling the delivery has already used.
+        /// </summary>
+        public DateTime StartedUtc => startedUtc;
+
+        /// <summary>The ledger of its run, once that is in hand as well.</summary>
+        public FlowState? Run { get; set; }
+    }
+
+    /// <summary>
+    /// Works on a wake-up or a start, and sees to it that the run is not left without a message. Some brokers drop one at some
+    /// age, in whosever hands it is (<see cref="DeliverySlot.MessageEndsUtc"/>). A delivery that fails after that does not come
+    /// back, and nobody hears of it: the run would stand still for good, with the answer in its ledger perhaps that this process
+    /// has held for a flow store which was away. So a copy takes the place of a message that has ended in hand, under the same
+    /// rule as every other (<see cref="MayHaveFreshMessage"/>). One that had ended before says that a clock is wrong, and is
+    /// given back like any other.
+    /// </summary>
+    private async Task KeepingAMessageAsync(string flowId, Func<Delivery, Task> handle)
+    {
+        var delivery = new Delivery(_timeProvider.GetUtcNow().UtcDateTime);
+        try
+        {
+            await handle(delivery).ConfigureAwait(false);
+        }
+        catch (Exception failure) when (failure is not DurableFlowGivenUpException
+            && WorkerJobScope.Current is { } job && AsyncResponseContextPropagation.IsJobFor(job, flowId)
+            && DeliverySlot.Current?.MessageEndsUtc is { } endsUtc && endsUtc > delivery.StartedUtc && endsUtc <= _timeProvider.GetUtcNow().UtcDateTime)
+        {
+            Exception? refused = null;
+            var isReplaced = delivery.Run is null || MayHaveFreshMessage(delivery.Run);
+            try
+            {
+                if (isReplaced)
+                    await PublishAnewAsync(job, flowId).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                (isReplaced, refused) = (false, ex);
+            }
+
+            SafeLog.Try(
+                (Logger: _logger, Error: refused, FlowId: flowId, EndsUtc: endsUtc, What: isReplaced
+                    ? "A copy has taken its place, and the run goes on under that. Have the broker keep the messages of the worker queue for longer if this happens again."
+                    : "No copy has taken its place, and nothing continues the run unless an answer to it comes. Call IDurableFlows.ResumeAsync once the cause of its last failure is gone."),
+                static s => s.Logger.LogWarning(
+                    s.Error,
+                    "The message that had woken durable flow {FlowId} up came to its end in the broker at {EndsUtc:O}, while this process still had it. {What}",
+                    Quoted(s.FlowId), s.EndsUtc, s.What));
+            throw;
+        }
+    }
+
+    private async Task ExecuteCoreAsync(string flowId, Delivery delivery)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
 
@@ -182,11 +246,14 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         // First in, last out: the store may need it for every call made here, the lease's included.
         using var jobContext = _propagation.EnterFlowJob(flowId);
         await using var scope = new FlowServiceScope(_scopeFactory, flowId, _logger);
-        var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
+        var store = WaitingForAnOutage(scope.ServiceProvider.GetRequiredService<IFlowStateStore>(), flowId, slot);
 
         await using var lease = await AcquireExecutionLeaseWithRetryAsync(store, flowId, jobContext, slot).ConfigureAwait(false);
         if (lease is null)
             return;
+
+        // Nothing of the run has begun, so it only waits as yet, for its store if need be.
+        using var beginning = lease.BeginWait();
 
         // A null load means the run is genuinely gone (unknown, pruned, expired), which is the one
         // case where returning — and so acknowledging the wake-up — is correct. A ledger that exists
@@ -219,16 +286,94 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             return;
         }
 
+        if (slot is not null
+            && _workerTransport is not InMemoryWorkerTransport
+            && HasGoneOnElsewhere(state, delivery.StartedUtc, store.LeaseAskedAt)
+            && MayHaveFreshMessage(state))
+        {
+            await HandOverAsync(lease, flowId, _hostStopping).ConfigureAwait(false);
+            SafeLog.Try(
+                (Logger: _logger, FlowId: flowId),
+                static s => s.Logger.LogInformation(
+                    "Durable flow {FlowId} has gone on elsewhere while this delivery waited to take it up, perhaps under this very message. It goes on under a fresh one; acknowledging this delivery.",
+                    s.FlowId));
+            return;
+        }
+
         if (slot is not null)
             slot.ExecutesRun = true;
+        delivery.Run = state;
+
+        // The execution that began a wait stays in the count while that lasts, or a step that fails every time would never come
+        // to a limit. But the run has got to its wait, so that one is not held against it.
+        if (slot?.AttemptLimit is { } limit && state.AttemptsWithoutProgress is { } count
+            && (count > limit || (count == limit && !IsWaiting(state))))
+        {
+            await GiveUpAsync(lease, state).ConfigureAwait(false);
+        }
 
         // In a full ledger the counts take their room from the message (see MakeRoom): a run that cannot be
         // executed cannot end either.
         state.Attempts++;
-        state.AttemptsWithoutProgress = state.AttemptsWithoutProgress.GetValueOrDefault() + 1;
+        // A count that the engine cannot have written goes to the end of the range and stays there: one more or less must not
+        // bring it back to where a run may have a fresh message (see MayHaveFreshMessage).
+        state.AttemptsWithoutProgress = state.AttemptsWithoutProgress is < 0 or int.MaxValue
+            ? int.MaxValue
+            : state.AttemptsWithoutProgress.GetValueOrDefault() + 1;
         await lease.SaveAsync(state, _options.StateExpiry, makeRoom: FlowStateConcurrency.MakeRoom).ConfigureAwait(false);
 
-        await jobContext.RunOutsideAsync(() => RunAsync(scope, store, flowId, state, lease, deliveryStartedUtc, slot)).ConfigureAwait(false);
+        // The store was away in between, and the place is somebody else's.
+        if (slot is { OnlyWaits: true } && await TakeTurnAsync(slot, lease, flowId).ConfigureAwait(false) is null)
+            return;
+
+        // From here on flow code is at work.
+        beginning.Dispose();
+        lease.ThrowIfLost();
+        await jobContext.RunOutsideAsync(() => RunAsync(scope, store.Inner, flowId, state, lease, delivery.StartedUtc, slot)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Whether somebody else has had the run while this delivery waited in hand, for the store or for the lease. That may have been
+    /// under this very message: a broker that takes one back gives it to another worker, and with the end of that delivery it is gone.
+    /// An execution without a message of its own is not woken up again when its process ends, and other wake-ups that find it
+    /// alive are acknowledged because it is supposed to have one (<see cref="FlowLeaseContentionVerdict.AcknowledgeDuplicate"/>).
+    /// <para>
+    /// Told by the time of the last write to the ledger. Somebody else's clock may be off, and it may have been a write without the
+    /// lease: a wrong answer costs a message, or leaves things as they were.
+    /// </para>
+    /// </summary>
+    private static bool HasGoneOnElsewhere(FlowState state, DateTime deliveryStartedUtc, LeaseTermStart? leaseAskedAt)
+        => leaseAskedAt is not null
+            && leaseAskedAt.Utc.UtcDateTime - deliveryStartedUtc > SureOfItsMessage
+            && state.UpdatedAtUtc is { } writtenAt
+            && WorkerJobExecutor.AsUtc(writtenAt) > deliveryStartedUtc;
+
+    /// <summary>
+    /// For how long a delivery can have waited and still be sure of its message. Within so short a time a broker hardly takes one
+    /// back, and somebody else is hardly done with it. Without this limit a clock that is a little fast would cost every new run a message.
+    /// </summary>
+    private static readonly TimeSpan SureOfItsMessage = TimeSpan.FromSeconds(10);
+
+    /// <summary>The store for the calls with which a delivery begins (see <see cref="PatientFlowStateStore"/>).</summary>
+    private PatientFlowStateStore WaitingForAnOutage(IFlowStateStore store, string flowId, DeliverySlot? slot)
+        => new(store, flowId, _options, slot, _withoutStore, _timeProvider, _hostStopping);
+
+    /// <summary>Whether the ledger has a step that waits: for its time, for an answer, or for its child flow.</summary>
+    private static bool IsWaiting(FlowState state)
+        => state.Steps is { } steps && steps.Values.Any(static step => step is { Completed: false, Faulted: false }
+            and ({ WakeAtUtc: not null } or { PendingCorrelationId: not null } or { ChildFlowId: not null }));
+
+    /// <summary>
+    /// Gives a wake-up up whose run gets no further (see <see cref="DeliverySlot.AttemptLimit"/>). The count begins anew first:
+    /// a run that somebody wakes up again, once its cause is found, must not be given up unseen. Always throws.
+    /// </summary>
+    private async Task GiveUpAsync(FlowExecutionLease lease, FlowState state)
+    {
+        var givenUp = new DurableFlowGivenUpException(state.FlowId!, state.AttemptsWithoutProgress.GetValueOrDefault());
+        state.AttemptsWithoutProgress = null;
+        state.LastMessage = givenUp.Message;
+        await lease.SaveAsync(state, _options.StateExpiry, makeRoom: FlowStateConcurrency.MakeRoom).ConfigureAwait(false);
+        throw givenUp;
     }
 
     /// <summary>
@@ -254,10 +399,12 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         // the ambient context captured at start before any flow code runs.
         using var ambientScope = _propagation.Restore(state.Context);
 
+        // From before the run can wait: a write between its last look at the ledger and its wait is not missed then.
+        using var ledgerWatch = _ledgerWrites.WatchFor(flowId);
         DurableFlowContext? context = null;
         try
         {
-            context = CreateContext(store, state, lease, deliveryStartedUtc, () => scope.ServiceProvider.GetService<IRecoveryStateStore>(), slot);
+            context = CreateContext(store, state, lease, deliveryStartedUtc, () => scope.ServiceProvider.GetService<IRecoveryStateStore>(), slot, ledgerWatch);
             var suspended = await InvokeFlowAsync(scope.ServiceProvider, state, context).ConfigureAwait(false);
             if (suspended)
             {
@@ -357,6 +504,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                 // ledger still reads Running, and so does the event, which names the failure.
                 state.Status = FlowRunStatus.Running;
                 state.LastMessage = failure;
+                LogFailedAttempt(state, context, saveError);
                 AsyncResponseDiagnostics.SetError(activity, saveError);
                 await NotifyRunAttemptFailedAsync(state).ConfigureAwait(false);
                 throw;
@@ -372,6 +520,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         }
         catch (Exception ex) when (lease.LostToken.IsCancellationRequested)
         {
+            LogFailedAttempt(state, context, ex);
             AsyncResponseDiagnostics.SetError(activity, ex);
             await NotifyRunAttemptFailedAsync(state).ConfigureAwait(false);
             throw;
@@ -381,6 +530,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             var replaced = state.LastMessage?.Length ?? 0;
             var failure = FlowLedgerText.Describe(ex);
             state.LastMessage = failure;
+            LogFailedAttempt(state, context, ex);
             AsyncResponseDiagnostics.SetError(activity, ex);
 
             // Before the save: a rejected checkpoint below must not lose the notification (the
@@ -400,10 +550,12 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
 
             try
             {
-                await lease.SaveAsync(state, _options.StateExpiry, cause: ex, makeRoom: NoLongerThanBefore, prepare: () =>
+                await lease.SaveAsync(state, _options.StateExpiry, cause: ex, isNote: true, makeRoom: NoLongerThanBefore, prepare: () =>
                 {
                     // Again: a report written since then has put its own text there.
                     state.LastMessage = failure;
+                    if (slot is { IsLastAttempt: true })
+                        state.AttemptsWithoutProgress = null;
                     return true;
                 }).ConfigureAwait(false);
 
@@ -439,6 +591,34 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
 
         await NotifyRunFinishedAsync(state).ConfigureAwait(false);
         await NotifyParentAsync(state).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Says that an attempt of a run has failed, and where: only here are the step and the number of the attempt known. A
+    /// Warning, because the run is tried again as often as the transport delivers its job. The transport's line is an Error
+    /// when that is over, or when it cannot know. The exception goes on to the transport, marked as logged.
+    /// </summary>
+    private void LogFailedAttempt(FlowState state, DurableFlowContext? context, Exception failure)
+    {
+        SafeLog.Try(
+            (Logger: _logger, State: state, Step: context?.FailedStep, Error: failure),
+            static s =>
+            {
+                var flowType = AsyncResponseTypeResolution.DescribeForDiagnostics(s.State.FlowTypeName);
+                if (s.Step is null)
+                {
+                    s.Logger.LogWarning(
+                        s.Error, "Attempt {Attempts} of durable flow {FlowId} ({FlowType}) has failed.", s.State.Attempts, Quoted(s.State.FlowId), flowType);
+                }
+                else
+                {
+                    s.Logger.LogWarning(
+                        s.Error,
+                        "Attempt {Attempts} of durable flow {FlowId} ({FlowType}) has failed in step '{Step}'.",
+                        s.State.Attempts, Quoted(s.State.FlowId), flowType, DiagnosticText.EscapedExcerpt(s.Step, 256));
+                }
+            });
+        LoggedFailures.Add(failure);
     }
 
     /// <summary>
@@ -522,7 +702,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
     /// further (<see cref="MayHaveFreshMessage"/>).
     /// </para>
     /// </summary>
-    private async Task<FlowExecutionLease?> AcquireExecutionLeaseWithRetryAsync(IFlowStateStore store, string flowId, FlowJobContext jobContext, DeliverySlot? slot)
+    private async Task<FlowExecutionLease?> AcquireExecutionLeaseWithRetryAsync(PatientFlowStateStore store, string flowId, FlowJobContext jobContext, DeliverySlot? slot)
     {
         // The job driving this execution (null for a direct call, tag-less for a job written
         // before WorkerJobEnvelope.JobId existed): recorded with the lease on acquire, compared
@@ -548,6 +728,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         var window = _options.ExecutionLeaseDuration + _options.ExecutionLeaseRenewInterval;
         var startedWaitingUtc = _timeProvider.GetUtcNow().UtcDateTime;
         var deadline = FlowStateRetention.AddSaturating(startedWaitingUtc, window);
+        var awayBefore = store.AwayFor;
 
         // The store-driven extension below follows DATA this host does not control. A store clock
         // hours ahead of this one, or an expiry column read back shifted, would move the deadline
@@ -616,7 +797,11 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                 if (state.Status != FlowRunStatus.Running)
                     state = await ConfirmNotRunningAsync(store, flowId, state).ConfigureAwait(false);
 
-                if (state.Status != FlowRunStatus.Running)
+                // A run that is only suspended can be let go before the execution that waits in it has noticed. The message of
+                // that very execution is then what continues the run should its process end, so it is kept for as long as
+                // that has the run.
+                if (state.Status != FlowRunStatus.Running
+                    && !(state.Status is FlowRunStatus.Suspended && await IsHeldForAsync(store, flowId, ownJobTag).ConfigureAwait(false)))
                 {
                     SafeLog.Try(
                         (Logger: _logger, FlowId: flowId, state.Status),
@@ -660,8 +845,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             // publish a copy of its own.
             if (mayBePutOff
                 && mayHaveFreshMessage
-                && ownJobTag is not null
-                && string.Equals(FlowLeaseContention.JobTagOf(observed?.LeaseId), ownJobTag, StringComparison.Ordinal)
+                && IsHeldFor(observed, ownJobTag)
                 && EndsAsItSays(observed!, window))
             {
                 if (await IsTakenAsync(RepublishOwnJobPastLeaseAsync(redelay!, ownJob!, observed!, flowId), flowId).ConfigureAwait(false))
@@ -796,7 +980,8 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                     return null;
             }
 
-            if (_timeProvider.GetUtcNow().UtcDateTime >= deadline)
+            // Less the time the store was away: a lease that has run out meanwhile could not be taken.
+            if (_timeProvider.GetUtcNow().UtcDateTime - (store.AwayFor - awayBefore) >= deadline)
                 break;
 
             // An engine timer (see EngineGuardTimers): the test harness counts this wait through
@@ -846,8 +1031,16 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
     /// The rule for every place that publishes a wake-up anew, here and in <see cref="DurableFlowContext"/>. The fresh
     /// message begins with a delivery count of one, which a run may have that only waits, and not one that gets no
     /// further: it would never reach the limit of its transport (see <see cref="FlowState.AttemptsWithoutProgress"/>).
+    /// Nor one whose count is below zero: the engine writes none like that, and it would be long in coming to the limit.
     /// </summary>
-    internal static bool MayHaveFreshMessage(FlowState ledger) => ledger.AttemptsWithoutProgress is null or < MaxAttemptsWithoutProgress;
+    internal static bool MayHaveFreshMessage(FlowState ledger) => ledger.AttemptsWithoutProgress is null or (>= 0 and < MaxAttemptsWithoutProgress);
+
+    /// <summary>Whether <paramref name="lease"/> is held for the job with <paramref name="jobTag"/>, dead or alive.</summary>
+    private static bool IsHeldFor(FlowLeaseObservation? lease, string? jobTag)
+        => jobTag is not null && string.Equals(FlowLeaseContention.JobTagOf(lease?.LeaseId), jobTag, StringComparison.Ordinal);
+
+    private static async Task<bool> IsHeldForAsync(IFlowStateStore store, string flowId, string? jobTag)
+        => jobTag is not null && IsHeldFor(await store.ObserveLeaseAsync(flowId).ConfigureAwait(false), jobTag);
 
     /// <summary>
     /// Whether the holder of <paramref name="lease"/> may be alive, by when it was renewed last: the expiry less this host's
@@ -886,17 +1079,24 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
     }
 
     /// <summary>
-    /// Publishes <paramref name="job"/> once more, so that this delivery can end instead of waiting for the lease of its run.
+    /// Publishes <paramref name="job"/> once more, so that this delivery can end instead of waiting for the lease of its run, or
+    /// because its message has come to its end.
     /// The fresh message waits in its place, with a count of one. It is the same job by its id, so a lease that is held for
     /// this job is still recognised.
     /// </summary>
     private async Task PublishAnewAsync(WorkerJobEnvelope job, string flowId)
     {
-        await _workerTransport!.PublishAsync(CopyOf(job)).ConfigureAwait(false);
+        if (IsReplaced(job, flowId))
+            return;
+
+        var copy = CopyOf(job);
+        copy.NotBeforeUtc = JobCopies.StampOf(job, DateTime.UnixEpoch);
+        await _workerTransport!.PublishAsync(copy).ConfigureAwait(false);
+        NoteCopy(copy, flowId);
         SafeLog.Try(
             (Logger: _logger, FlowId: flowId),
             static s => s.Logger.LogDebug(
-                "Durable flow {FlowId} wake-up has been delivered before and has to wait for the lease of its run. It is published anew, so that the wait costs it no delivery attempt; acknowledging this delivery.",
+                "Durable flow {FlowId} wake-up has been published anew as the same job, and the fresh message takes the place of this delivery's.",
                 s.FlowId));
     }
 
@@ -942,6 +1142,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         // The in-memory transport goes on with what it has accepted while the host stops, and a job that is handed back
         // to it is gone. There the wake-up waits for its turn through the drain.
         var hostStopping = _workerTransport is InMemoryWorkerTransport ? CancellationToken.None : _hostStopping;
+        using var waiting = lease.BeginWait();
         using (var giveUp = CancellationTokenSource.CreateLinkedTokenSource(hostStopping, lease.LostToken))
         {
             var turn = slot.ReturnAsync(giveUp.Token);
@@ -958,7 +1159,14 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         }
 
         if (slot.State is not DeliverySlotState.Without)
-            return lease;
+        {
+            if (!lease.IsInDoubt)
+                return lease;
+
+            // The store was away for longer than the lease meanwhile. The turn is of no use until it says whose the run is.
+            await lease.SettledAsync().ConfigureAwait(false);
+            return await TakeTurnAsync(slot, lease, flowId).ConfigureAwait(false);
+        }
 
         if (hostStopping.IsCancellationRequested)
         {
@@ -967,17 +1175,25 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                 $"Host is stopping; durable flow '{flowId}' wake-up is abandoned for redelivery before its turn has come.");
         }
 
+        await lease.SettledAsync().ConfigureAwait(false);
         if (lease.IsLost)
             return lease;
 
         await HandOverAsync(lease, flowId, hostStopping).ConfigureAwait(false);
+        SafeLog.Try(
+            (Logger: _logger, FlowId: flowId),
+            static s => s.Logger.LogWarning(
+                "Durable flow {FlowId} could go on, but for {Waited} no place among the running jobs of this subscriber has become free. The run goes on under a fresh delivery, on whichever replica takes it. " +
+                "A job that takes longer than that has the place, or one that hangs. Raise the subscriber's MaxConcurrency or add replicas if this happens often.",
+                s.FlowId,
+                DurableFlowContext.TurnLimit));
         return null;
     }
 
     /// <summary>
-    /// Has a fresh wake-up take over from this delivery, whose turn has not come, and gives <paramref name="lease"/>
-    /// back. An idle replica gets on with the run at once; without one the wake-up waits in the queue. Nothing of the run
-    /// has begun here, so there is nothing to store.
+    /// Has a fresh wake-up take over from this delivery, which has waited for too long to take the run up itself, and gives
+    /// <paramref name="lease"/> back. An idle replica gets on with the run at once; without one the wake-up waits in the queue. Nothing
+    /// of the run has begun here, so there is nothing to store.
     /// <para>
     /// A hand-over that fails is a failed attempt like any other. Only a host that stops hands the delivery back: some
     /// subscribers take no further job after the first <see cref="DurableFlowInterruptedException"/>.
@@ -994,7 +1210,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                 if (!await lease.PauseRenewalAsync().ConfigureAwait(false))
                 {
                     throw new InvalidOperationException(
-                        $"Durable flow '{flowId}' has waited {DurableFlowContext.TurnLimit} for its turn and could not be handed over to a fresh delivery: " +
+                        $"Durable flow '{flowId}' could not be handed over to a fresh delivery: " +
                         "the flow state store has not answered a renewal of its execution lease. Nothing was published; the delivery is retried.");
                 }
 
@@ -1007,14 +1223,6 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                     $"Host is stopping; durable flow '{flowId}' wake-up could not be handed over and is abandoned for redelivery.", ex);
             }
         }
-
-        SafeLog.Try(
-            (Logger: _logger, FlowId: flowId),
-            static s => s.Logger.LogWarning(
-                "Durable flow {FlowId} could go on, but for {Waited} no place among the running jobs of this subscriber has become free. The run goes on under a fresh delivery, on whichever replica takes it. " +
-                "A job that takes longer than that has the place, or one that hangs. Raise the subscriber's MaxConcurrency or add replicas if this happens often.",
-                s.FlowId,
-                DurableFlowContext.TurnLimit));
     }
 
     /// <summary>
@@ -1032,6 +1240,9 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         FlowLeaseObservation holderLease,
         string flowId)
     {
+        if (IsReplaced(job, flowId))
+            return;
+
         var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
 
         // One renew interval past the persisted expiry, so a holder that is still alive has
@@ -1047,8 +1258,9 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         if (delay > transport.MaxPublishDelay)
             delay = transport.MaxPublishDelay;
 
-        var hop = CopyForRedelay(job, FlowStateRetention.AddSaturating(nowUtc, delay));
+        var hop = CopyForRedelay(job, JobCopies.StampOf(job, FlowStateRetention.AddSaturating(nowUtc, delay)));
         await transport.PublishAsync(hop, delay).ConfigureAwait(false);
+        NoteCopy(hop, flowId);
 
         // Guarded: the copy is published. A throw here would fail (NAK) this delivery while its copy
         // already exists. Both carry the holder's JobId, so neither is ever acknowledged as a
@@ -1061,6 +1273,36 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                 s.NotBeforeUtc,
                 s.Delay));
     }
+
+    /// <summary>
+    /// Whether this process has published a later copy of <paramref name="job"/> already, so that this message, back because its
+    /// acknowledgement was lost, can go without another one (see <see cref="JobCopies"/>).
+    /// </summary>
+    private bool IsReplaced(WorkerJobEnvelope job, string flowId)
+    {
+        if (KeyOf(job, flowId) is not { } key
+            || !_copies.HasLater(key, job.NotBeforeUtc is { } stamp ? WorkerJobExecutor.AsUtc(stamp) : null))
+        {
+            return false;
+        }
+
+        SafeLog.Try(
+            (Logger: _logger, FlowId: flowId),
+            static s => s.Logger.LogDebug(
+                "Durable flow {FlowId} wake-up has been delivered again although a later copy of it is under way already; acknowledging this delivery.",
+                s.FlowId));
+        return true;
+    }
+
+    /// <summary>The broker has taken <paramref name="copy"/>.</summary>
+    private void NoteCopy(WorkerJobEnvelope copy, string flowId)
+    {
+        if (KeyOf(copy, flowId) is { } key)
+            _copies.Note(key, copy.NotBeforeUtc!.Value);
+    }
+
+    private static string? KeyOf(WorkerJobEnvelope wakeUp, string flowId)
+        => FlowLeaseContention.JobTag(wakeUp.JobId) is { } tag ? $"{tag}/{flowId}" : null;
 
     /// <summary>
     /// The same job with a new due time. The stall counters are left behind on purpose — they
@@ -1090,15 +1332,19 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         NotBeforeUtc = job.NotBeforeUtc,
         LastRedelayRemaining = job.LastRedelayRemaining,
         RedelayStallCount = job.RedelayStallCount,
-        JobId = job.JobId
+        JobId = job.JobId,
+        TraceParent = job.TraceParent,
+        TraceState = job.TraceState
     };
 
     /// <inheritdoc />
-    public async Task CreateAndExecuteAsync(string flowId, string initialStateJson)
+    public Task CreateAndExecuteAsync(string flowId, string initialStateJson)
+        => KeepingAMessageAsync(flowId, delivery => CreateAndExecuteCoreAsync(flowId, initialStateJson, delivery));
+
+    private async Task CreateAndExecuteCoreAsync(string flowId, string initialStateJson, Delivery delivery)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
         ArgumentException.ThrowIfNullOrWhiteSpace(initialStateJson);
-        var deliveryStartedUtc = _timeProvider.GetUtcNow().UtcDateTime;
 
         // The carrier is the ledger wire format itself. A carrier this build cannot read is
         // deterministic: FlowStateUnreadableException propagates to the transport's retry and
@@ -1121,7 +1367,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         using (_propagation.EnterFlowJob(flowId))
         await using (var scope = new FlowServiceScope(_scopeFactory, flowId, _logger))
         {
-            var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
+            var store = WaitingForAnOutage(scope.ServiceProvider.GetRequiredService<IFlowStateStore>(), flowId, DeliverySlot.Current);
             var registered = FindRegistration(initial);
             var serviceProvider = scope.ServiceProvider;
 
@@ -1155,7 +1401,11 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
                     return;
                 }
 
-                if (await FlowStateConcurrency.TryCreateAsync(store, flowId, initial, _options.StateExpiry).ConfigureAwait(false))
+                // An id that a new run must not have may be that of a run which is stored: an older build has accepted it, and
+                // this job is the run's wake-up. So the store is asked before the id is refused.
+                var isStored = FlowStateConcurrency.FlowIdNotPortable(flowId) is not null
+                    && string.Equals((await store.LoadCurrentAsync(flowId).ConfigureAwait(false))?.FlowId, flowId, StringComparison.Ordinal);
+                if (!isStored && await FlowStateConcurrency.TryCreateAsync(store, flowId, initial, _options.StateExpiry).ConfigureAwait(false))
                 {
                     // The starter died (or has not got there yet) between its publish and its own
                     // create: the job is the durable record of the start, so the ledger comes from it.
@@ -1230,7 +1480,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             }
         }
 
-        await ExecuteCoreAsync(flowId, deliveryStartedUtc).ConfigureAwait(false);
+        await ExecuteCoreAsync(flowId, delivery).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1244,7 +1494,7 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
     {
         if (initial.Status != FlowRunStatus.Running)
             return $"is not {nameof(FlowRunStatus.Running)}";
-        if (initial.Attempts != 0)
+        if (initial.Attempts != 0 || initial.AttemptsWithoutProgress is not null)
             return "has been executed before";
         if (initial.Steps is { Count: > 0 })
             return "has steps";
@@ -1331,6 +1581,12 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         using var jobContext = _propagation.EnterFlowJob(flowId);
         await using var scope = new FlowServiceScope(_scopeFactory, flowId, _logger);
         var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
+        if (payload is UnreadableResponse unreadable)
+        {
+            await SettleUnreadableAsync(store, flowId, unreadable, correlationId).ConfigureAwait(false);
+            return;
+        }
+
         var checkpointed = false;
         var running = false;
         var lastStatus = FlowRunStatus.Running;
@@ -1457,6 +1713,8 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             SafeLog.Try(
                 (Logger: _logger, FlowId: flowId, CorrelationId: correlationId),
                 static s => s.Logger.LogDebug("Durable flow {FlowId} has no pending step for recovered correlationId {CorrelationId}; re-enqueueing execution to cover a checkpoint/enqueue crash window.", s.FlowId, Quoted(s.CorrelationId)));
+            // An execution that waits in this process may not have been told then, either.
+            _ledgerWrites.Announce(flowId);
             await _builder.EnqueueWorkerAsync<IDurableFlowExecutor>(executor => executor.ExecuteAsync(flowId)).ConfigureAwait(false);
             return;
         }
@@ -1476,6 +1734,10 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         // loses the event (unlike run-finished, which re-derives from the persisted status).
         await jobContext.RunOutsideAsync(() => NotifyStepCompletedAsync(checkpointedState!, recoveredStep!, correlationId)).ConfigureAwait(false);
 
+        // An execution that waits for this very answer in this process takes it from the ledger now. After the observers,
+        // like the wake-up, and whatever becomes of that: it only finds this execution at work.
+        _ledgerWrites.Announce(flowId);
+
         if (!running)
         {
             SafeLog.Try(
@@ -1490,6 +1752,42 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             (Logger: _logger, FlowId: flowId, CorrelationId: correlationId),
             static s => s.Logger.LogDebug("Durable flow {FlowId} checkpointed recovered correlationId {CorrelationId}; resuming.", s.FlowId, Quoted(s.CorrelationId)));
         await _builder.EnqueueWorkerAsync<IDurableFlowExecutor>(executor => executor.ExecuteAsync(flowId)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// <see cref="RecoverAsync"/> for a response that this process cannot read. Throws its refusal while a step waits for it, and
+    /// returns when the run has no use for it any more: after a deploy that has dropped a step together with its payload type,
+    /// every late answer to that step would otherwise come back until its registration expires.
+    /// </summary>
+    private async Task SettleUnreadableAsync(IFlowStateStore store, string flowId, UnreadableResponse response, string correlationId)
+    {
+        // The answer "no" writes nothing that would correct it, so a copy that lags behind must not give it.
+        var state = await store.LoadAsync(flowId).ConfigureAwait(false);
+        if (!IsAwaited())
+            state = await store.LoadCurrentAsync(flowId).ConfigureAwait(false);
+        if (IsAwaited())
+            throw response.Refusal;
+
+        SafeLog.Try(
+            (Logger: _logger, FlowId: flowId, CorrelationId: correlationId, State: state),
+            static s => s.Logger.LogWarning(
+                "Durable flow {FlowId} has no use for the response to correlationId {CorrelationId} any more, {Reason}. This process cannot read that response. It is acknowledged, and its recovery registration removed.",
+                Quoted(s.FlowId),
+                Quoted(s.CorrelationId),
+                s.State switch
+                {
+                    null => "because there is no ledger of the run",
+                    { Status: FlowRunStatus.Running or FlowRunStatus.Suspended } => "because none of its steps waits for that",
+                    { Status: var status } => $"because the run is {status}"
+                }));
+
+        // It may be the only wake-up that is left, as for a response that can be read.
+        if (state is { Status: FlowRunStatus.Running })
+            await _builder.EnqueueWorkerAsync<IDurableFlowExecutor>(executor => executor.ExecuteAsync(flowId)).ConfigureAwait(false);
+
+        // A suspended run takes the answer as well (see RecoverAsync).
+        bool IsAwaited() => state is { Status: FlowRunStatus.Running or FlowRunStatus.Suspended, Steps: { } steps }
+            && steps.Values.Any(step => DurableFlowContext.IsAwaitingResponse(step, correlationId));
     }
 
     private async Task NotifyStepCompletedAsync(FlowState state, string stepName, string correlationId)
@@ -1632,6 +1930,9 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             return;
         }
 
+        // An execution that waits in this process has nothing to wait for any more, and gives the run up.
+        _ledgerWrites.Announce(flowId);
+
         // Run-finished observers BEFORE the parent wake-up, matching ExecuteAsync and the
         // already-terminal branch above: enqueueing the parent first would let it resume and
         // finish before this run's terminal event is recorded, and an observer throw after the
@@ -1690,7 +1991,8 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
         FlowExecutionLease lease,
         DateTime deliveryStartedUtc,
         Func<IRecoveryStateStore?> recoveryStates,
-        DeliverySlot? slot)
+        DeliverySlot? slot,
+        FlowSignals.Watch ledgerWatch)
         => new(
             state,
             store,
@@ -1710,7 +2012,9 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
             recoveryStates,
             _handOverDue,
             _leftAtStop,
-            slot);
+            slot,
+            ledgerWatch,
+            _withoutStore);
 
     private async Task<bool> InvokeFlowAsync(
         IServiceProvider serviceProvider,
@@ -1782,8 +2086,8 @@ internal sealed class DurableFlowExecutor : IDurableFlowExecutor
     /// <summary>
     /// Reports that a failure of the engine's own work (<see cref="DurableFlowContext.EngineFailure"/>)
     /// overrules the terminal one that flow code has made of it: the store did not answer for a child's or
-    /// a parent's ledger, a wake-up could not be published, or a trigger was about to suspend the run. The
-    /// step it hit is undecided. Flow code that takes it for a failed one would end the run for good over a
+    /// a parent's ledger, a wake-up could not be published, an observer threw, or a trigger was about to suspend the run.
+    /// The step it hit is undecided. Flow code that takes it for a failed one would end the run for good over a
     /// fault that a retry or a corrected flow gets past. Only a terminal failure is overruled; whatever else
     /// flow code throws is retried anyway.
     /// </summary>

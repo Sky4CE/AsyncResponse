@@ -86,21 +86,17 @@ if (usePostgreSql || usePostgreSqlTransport)
     var postgresConnectionString = builder.Configuration.GetConnectionString("PostgreSQL")
         ?? builder.Configuration["PostgreSQL:ConnectionString"]
         ?? "Host=localhost;Port=5432;Username=postgres;Password=postgres;Database=postgres";
-    // Recommended Npgsql tuning for the table-backed channel/transport: skip the per-checkin DISCARD
-    // ALL and keep auto-prepared statements across pooled reuse. Together they roughly halve
-    // server-side statements and parse/plan CPU under load. Applied unless the caller set them
-    // explicitly, so a provided connection string still wins.
+    // Optional Npgsql tuning for the table-backed channel/transport: prepared statements save parsing
+    // under load. Applied unless the caller set it, so a provided connection string still wins.
     var postgresBuilder = new NpgsqlConnectionStringBuilder(postgresConnectionString);
     // NpgsqlConnectionStringBuilder.ContainsKey is true for every keyword Npgsql knows, so "set by the
     // caller" is read from the keys actually present in the original string. Comparing with spaces
-    // removed, case-insensitively, covers the synonyms ("No Reset On Close" / "NoResetOnClose",
-    // "Max Auto Prepare" / "MaxAutoPrepare"); an explicit 0 or false counts as caller-set.
+    // removed, case-insensitively, covers both spellings ("Max Auto Prepare" / "MaxAutoPrepare"); an
+    // explicit 0 counts as caller-set.
     var callerKeys = new System.Data.Common.DbConnectionStringBuilder { ConnectionString = postgresConnectionString }
         .Keys.Cast<string>()
         .Select(key => key.Replace(" ", string.Empty, StringComparison.Ordinal))
         .ToHashSet(StringComparer.OrdinalIgnoreCase);
-    if (!callerKeys.Contains("NoResetOnClose"))
-        postgresBuilder.NoResetOnClose = true;
     if (!callerKeys.Contains("MaxAutoPrepare"))
         postgresBuilder.MaxAutoPrepare = 20;
     builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(postgresBuilder.ConnectionString));
@@ -559,7 +555,8 @@ asyncResponse
     .WithContextPropagator<SampleTenantPropagator>();
 
 // Exactly one durable-flow store (enforced at host startup), independent from waiter recovery
-// state. The sample defaults to process-local state; choose SQLite or MongoDB for restart durability.
+// state. The sample defaults to process-local state; SQLite and MongoDB keep the ledgers over a restart. For the runs
+// to go on by themselves after it, choose a broker or database transport as well.
 // AllowEarlyAckWorkerSubscriber pairs 1:1 with an actual early-ACK opt-in (the active transport's
 // "<Transport>:Worker:AckMode" = AckAfterEnqueue handled above): durable-flow wake-ups ride the
 // worker queue, and a crash after an early ACK strands the run until an operator resumes it —
@@ -1731,6 +1728,8 @@ app.MapPost("/multi-step", async (
 // 2b-durable) The multi-step idea through the first-class durable-flows API: checkpointed steps,
 //     awaited remote steps with progress, a domain-failure route, and crash-safe resume. Start a
 //     run (optionally with a caller-supplied id for idempotent starts), observe its state, kick it.
+//     An endpoint that takes ids from callers it does not trust puts a prefix of its own in front of
+//     them ($"web-{tenant}-{flowId}"): all runs share one namespace of ids (docs/durable-flows.md).
 app.MapPost("/durable-flow", async (IDurableFlows flows, string? name, bool? failAtImport, bool? includeAudit, string? flowId) =>
 {
     var id = await flows.StartAsync<SampleProvisioningFlow, ProvisioningFlowInput>(
@@ -2427,14 +2426,13 @@ static async Task<IResult> EmitRedisResponseAsync(
 
     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     timeout.CancelAfter(o.OperationTimeout);
+
+    // Trimmed by age, with more time than the ingress may ever be behind. By length, responses would go that nobody has read yet.
+    var keepsFrom = DateTimeOffset.UtcNow.AddDays(-7).ToUnixTimeMilliseconds();
     await multiplexer.GetDatabase().StreamAddAsync(
         responseStream,
         fields,
-        messageId: null,
-        maxLength: o.StreamMaxLength,
-        useApproximateMaxLength: o.UseApproximateStreamTrimming,
-        limit: null,
-        trimMode: StreamTrimMode.KeepReferences).WaitAsync(timeout.Token).ConfigureAwait(false);
+        new StreamAddOptions { MinId = keepsFrom, Approximate = true }).WaitAsync(timeout.Token).ConfigureAwait(false);
 
     return Results.Accepted();
 }

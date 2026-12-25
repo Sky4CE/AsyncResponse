@@ -50,6 +50,49 @@ internal abstract class AzureServiceBusMessageDispatcher : IAsyncDisposable
     protected ILogger Logger { get; }
     protected int MaxDeliveryAttempts => _subscriberOptions.MaxDeliveryAttempts;
 
+    /// <summary>Whether <paramref name="delivery"/>'s message is dead-lettered when this attempt fails.</summary>
+    protected bool IsLastAttempt(AzureServiceBusTransportDelivery delivery)
+        => MaxDeliveryAttempts > 0 && delivery.DeliveryCount >= MaxDeliveryAttempts;
+
+    /// <summary>
+    /// The deliveries a queue allows unless somebody has set its MaxDeliveryCount. A subscriber cannot read the queue's own
+    /// number, and Service Bus dead-letters a message that has reached it without a word.
+    /// </summary>
+    private const int UsualMaxDeliveryCount = 10;
+
+    /// <summary>
+    /// Says that an attempt has failed, at the level that an alert goes by: a Warning when the message comes again and its
+    /// last attempt will be an Error, and else an Error. Without a bound here any attempt can be the last.
+    /// </summary>
+    private void LogFailedAttempt(AzureServiceBusTransportDelivery delivery, Exception failure)
+        => SafeLog.Try(
+            (Logger, failure, MessageId: delivery.LogId, delivery.DeliveryCount, WasLast: IsLastAttempt(delivery), IsBounded: MaxDeliveryAttempts > 0),
+            static state =>
+            {
+                if (state.WasLast)
+                    state.Logger.LogError(
+                        state.failure,
+                        "Azure Service Bus message handling failed for message {MessageId} on delivery {DeliveryCount}, the last one that MaxDeliveryAttempts allows. It goes to the dead-letter queue.",
+                        state.MessageId,
+                        state.DeliveryCount);
+                else if (!state.IsBounded || state.DeliveryCount >= UsualMaxDeliveryCount)
+                    state.Logger.LogError(
+                        state.failure,
+                        "Azure Service Bus message handling failed for message {MessageId} on delivery {DeliveryCount}. It is delivered again for as often as the MaxDeliveryCount of its queue allows.",
+                        state.MessageId,
+                        state.DeliveryCount);
+                else
+                    state.Logger.LogWarning(
+                        state.failure,
+                        "Azure Service Bus message handling failed for message {MessageId} on delivery {DeliveryCount}. It is delivered again.",
+                        state.MessageId,
+                        state.DeliveryCount);
+            });
+
+    /// <summary>Counts a message that Service Bus has just taken as a dead letter.</summary>
+    protected void CountDeadLetter()
+        => AsyncResponseDiagnostics.RecordDeadLettered("azure_service_bus", _role is AzureServiceBusSubscriberRole.Worker ? "worker" : "response");
+
     /// <summary>
     /// Service Bus rejects a dead-letter reason or description longer than 4096 characters with
     /// ArgumentOutOfRangeException, thrown client-side before any network call. The surrounding
@@ -168,9 +211,7 @@ internal abstract class AzureServiceBusMessageDispatcher : IAsyncDisposable
             AsyncResponseDiagnostics.SetError(activity, ex);
             if (logFailures)
             {
-                SafeLog.Try(
-                    (Logger, ex, MessageId: delivery.LogId),
-                    static state => state.Logger.LogError(state.ex, "Azure Service Bus message handling failed for message {MessageId}.", state.MessageId));
+                LogFailedAttempt(delivery, ex);
             }
 
             throw;
@@ -296,7 +337,7 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
             // escaping settlement would restart the receive loop. On a lost settle the lock lapses
             // on its own and at-least-once redelivery applies (DeliveryCount still advances
             // broker-side).
-            if (MaxDeliveryAttempts > 0 && delivery.DeliveryCount >= MaxDeliveryAttempts)
+            if (IsLastAttempt(delivery))
             {
                 try
                 {
@@ -306,6 +347,7 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
                     await delivery.DeadLetterAsync(
                         "AsyncResponseHandlerFailed",
                         TruncateDeadLetterDescription(AsyncResponseDiagnostics.SafeDescription(ex, ex.GetType().Name))).ConfigureAwait(false);
+                    CountDeadLetter();
                 }
                 catch (Exception settleEx)
                 {
@@ -339,7 +381,7 @@ internal sealed class AwaitingAzureServiceBusMessageDispatcher(
             return AzureServiceBusDispatchOutcome.Processed;
         }
 
-        // The Complete sits outside the handler's try/catch: a transient settlement failure after
+        // The Complete sits outside the handler's try/catch: a settlement that failed for good after
         // a successful handler must not be misread as a handler failure — dead-lettering or
         // abandoning here would redeliver (or bury) work whose side effects already completed.
         // Swallow and log instead; the peek-lock lapses on its own and at-least-once redelivery

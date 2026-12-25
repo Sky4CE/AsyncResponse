@@ -964,6 +964,7 @@ public class RedisDispatcherTests
         };
         var failureReported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var options = EnqueueSubscriber();
+        options.PendingMessageMinIdleTime = TimeSpan.FromSeconds(1); // how long the copy is repeated
         options.OnBackgroundFailure = _ =>
         {
             failureReported.TrySetResult();
@@ -972,13 +973,7 @@ public class RedisDispatcherTests
         await using var dispatcher = RedisMessageDispatcher.Create(
             (_, _) => throw new InvalidOperationException("background boom"),
             database,
-            new RedisAsyncResponseTransportOptions
-            {
-                DeadLetterStream = "dead",
-                PublishMaxAttempts = 3,
-                PublishRetryBaseDelay = TimeSpan.FromMilliseconds(1),
-                PublishRetryMaxDelay = TimeSpan.FromMilliseconds(5)
-            },
+            new RedisAsyncResponseTransportOptions { DeadLetterStream = "dead", PublishMaxAttempts = 1 },
             options,
             NullLogger.Instance,
             "worker-stream",
@@ -987,9 +982,10 @@ public class RedisDispatcherTests
 
         await dispatcher.HandleAsync(Delivery("1-0", attempt: 1), CancellationToken.None);
 
-        // Redis will not deliver the job again, so a lost connection does not end it at the first attempt.
+        // Redis will not deliver the job again, so a lost connection does not end it at the first attempt, whatever
+        // the retries of a publish are set to.
         await failureReported.Task.WaitAsync(TimeSpan.FromSeconds(30));
-        Assert.Equal(3, database.AddAttempts);
+        Assert.True(database.AddAttempts > 1, $"The copy was tried {database.AddAttempts} time(s).");
     }
 
     [Fact]
@@ -1337,7 +1333,7 @@ public class RedisDispatcherTests
         };
         var logger = new RecordingThrowingLogger<RedisDispatcherTests>();
         var reported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var options = new RedisSubscriberOptions().UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(5));
+        var options = new RedisSubscriberOptions { PendingMessageMinIdleTime = TimeSpan.FromSeconds(1) }.UseAckAfterEnqueue(1, 8, TimeSpan.FromSeconds(5));
         options.OnBackgroundFailure = _ =>
         {
             reported.TrySetResult();
@@ -1354,7 +1350,7 @@ public class RedisDispatcherTests
             RedisSubscriberRole.Worker);
 
         await dispatcher.HandleAsync(Delivery("1-0", attempt: 1), CancellationToken.None);
-        await reported.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await reported.Task.WaitAsync(TimeSpan.FromSeconds(30));
         await dispatcher.DisposeAsync();
 
         Assert.True(logger.HasEntry(LogLevel.Error, "the dead-letter write failed, so the wake-up is lost"));
@@ -1419,7 +1415,8 @@ public class RedisDispatcherTests
                 $"no drop Error for {id}");
         }
 
-        Assert.False(logger.HasEntry(LogLevel.Warning, "writing to dead-letter stream"));
+        Assert.False(logger.HasEntry(LogLevel.Error, "goes to the dead-letter stream"));
+        Assert.False(logger.HasEntry(LogLevel.Error, "dead-lettering it without running it"));
         Assert.False(logger.HasEntry(LogLevel.Error, "dead-lettering and ACKing it"));
     }
 

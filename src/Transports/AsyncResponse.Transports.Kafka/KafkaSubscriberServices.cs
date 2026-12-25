@@ -25,6 +25,9 @@ internal abstract class KafkaSubscriberService : BackgroundService
     private readonly IKafkaProducerClient _producer;
     private readonly IKafkaAdminClient _adminClient;
 
+    /// <summary>The consumer that <see cref="StartAsync"/> has built, for the first attempt.</summary>
+    private IKafkaConsumerClient? _firstConsumer;
+
     private readonly ReleasedKafkaHandlers _released;
     private readonly ChannelRefusals _refusals = new(TimeProvider.System);
 
@@ -57,6 +60,9 @@ internal abstract class KafkaSubscriberService : BackgroundService
     protected KafkaAsyncResponseTransportOptions Options { get; }
     protected ILogger Logger { get; }
 
+    /// <summary>Where this subscriber reports how it is doing; <c>null</c> outside a host.</summary>
+    protected SubscriberStates? States { get; init; }
+
     protected abstract string Topic { get; }
     protected abstract string ConsumerGroup { get; }
     protected abstract KafkaSubscriberOptions SubscriberOptions { get; }
@@ -69,8 +75,16 @@ internal abstract class KafkaSubscriberService : BackgroundService
     /// </summary>
     protected virtual WorkerIntakeGate? IntakeGate => null;
 
+    /// <summary>How long the topic keeps a message, as far as somebody has to know it; <c>null</c> for no limit.</summary>
+    protected virtual TimeSpan? Retention => null;
+
     /// <summary>Handles the delivered message.</summary>
     protected abstract Task HandleMessageAsync(KafkaDelivery delivery, CancellationToken cancellationToken);
+
+    /// <summary>Run beside the first attempt that has found its topic, once per start. Never throws.</summary>
+    protected virtual Task CheckTopicAsync(CancellationToken stoppingToken) => Task.CompletedTask;
+
+    private int _topicIsChecked;
 
     /// <summary>
     /// Validates subscriber options here rather than at the top of <c>ExecuteAsync</c>.
@@ -78,12 +92,29 @@ internal abstract class KafkaSubscriberService : BackgroundService
     /// (Microsoft.Extensions.Hosting.Abstractions 10.0.0 and later), so a throw there would not
     /// fail host startup: it surfaces only through the host's background-exception handling — or
     /// never, when a fast stop discards the queued work.
+    /// <para>
+    /// The clients are built here too, which contacts no broker. Only the client library knows every setting that it
+    /// refuses, and a producer is first needed at the first dead letter where another application publishes the jobs.
+    /// </para>
     /// </summary>
     public override Task StartAsync(CancellationToken cancellationToken)
     {
         KafkaMessageDispatcher.ValidateOptions(Options, SubscriberOptions, SubscriberRole);
         KafkaTransportOptionsValidator.EnsureConsumerConfigAccepted(Options, SubscriberRole);
         KafkaTransportOptionsValidator.EnsureProducerConfigAccepted(Options);
+        _producer.EnsureUsable();
+        if (Options.CreateTopics)
+            _adminClient.EnsureUsable();
+
+        try
+        {
+            _firstConsumer = _consumerFactory.Create(SubscriberRole);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            throw KafkaTransportOptionsValidator.NoClientCanBeBuilt("consumer", nameof(KafkaAsyncResponseTransportOptions.ConfigureConsumer), ex);
+        }
+
         return base.StartAsync(cancellationToken);
     }
 
@@ -122,10 +153,15 @@ internal abstract class KafkaSubscriberService : BackgroundService
     {
         _ = _hostGaveUp.CancelAsync();
         base.Dispose();
+        Interlocked.Exchange(ref _firstConsumer, null)?.Dispose(); // no attempt has come to it
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        using var state = States?.Add("kafka", SubscriberRole is KafkaSubscriberRole.Worker ? "worker" : "response", Topic);
+        if (IntakeGate is { } gate)
+            await gate.WaitUntilOpenAsync(state, Logger, TimeProvider.System, stoppingToken).ConfigureAwait(false);
+
         // The ACK-after-enqueue dispatcher — its queue and workers — belongs to the hosted
         // service, not to one supervised attempt (sibling parity: NATS, SQS, the database
         // transports): each attempt attaches its consumer, and only the host stop drains it. The
@@ -145,7 +181,7 @@ internal abstract class KafkaSubscriberService : BackgroundService
         try
         {
             await SubscriberSupervisor.RunAsync(
-                attemptToken => RunSubscriberAsync(serviceDispatcher, attemptToken),
+                attemptToken => RunSubscriberAsync(serviceDispatcher, state, attemptToken),
                 stoppingToken,
                 failures => AsyncResponseRetry.Backoff(
                     failures,
@@ -153,13 +189,15 @@ internal abstract class KafkaSubscriberService : BackgroundService
                     Options.SubscriberRetryMaxDelay),
                 // Guarded: a logging provider that throws out of this callback would end the
                 // supervisor — and with it the subscriber — instead of retrying.
-                (ex, retryDelay) => SafeLog.Try(() => Logger.LogWarning(
+                (level, ex, retryDelay) => SafeLog.Try(() => Logger.Log(
+                    level,
                     ex,
                     "Kafka subscriber failed for topic {Topic} ({Role}); retrying in {RetryDelay}.",
                     Topic,
                     SubscriberRole,
                     retryDelay)),
-                healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay)).ConfigureAwait(false);
+                healthyRunThreshold: AsyncResponseRetry.MaxAttainableDelay(Options.SubscriberRetryBaseDelay, Options.SubscriberRetryMaxDelay),
+                state: state).ConfigureAwait(false);
         }
         finally
         {
@@ -186,12 +224,15 @@ internal abstract class KafkaSubscriberService : BackgroundService
             released: _released,
             refusals: _refusals);
 
-    private async Task RunSubscriberAsync(KafkaMessageDispatcher? serviceDispatcher, CancellationToken stoppingToken)
+    private async Task RunSubscriberAsync(KafkaMessageDispatcher? serviceDispatcher, SubscriberState? state, CancellationToken stoppingToken)
     {
         if (Options.CreateTopics)
             await EnsureTopicsAsync(stoppingToken).ConfigureAwait(false);
 
-        var consumer = _consumerFactory.Create(SubscriberRole);
+        if (Interlocked.Exchange(ref _topicIsChecked, 1) == 0)
+            _ = CheckTopicAsync(stoppingToken);
+
+        var consumer = Interlocked.Exchange(ref _firstConsumer, null) ?? _consumerFactory.Create(SubscriberRole);
         try
         {
             consumer.Subscribe(Topic);
@@ -206,6 +247,8 @@ internal abstract class KafkaSubscriberService : BackgroundService
             // The service-lifetime dispatcher stores offsets through THIS attempt's consumer until
             // the attempt ends (released before the consumer closes).
             using var attached = serviceDispatcher?.AttachConsumer(consumer);
+            if (state is not null && SubscriberRole is KafkaSubscriberRole.Worker)
+                state.CountWaitingFlows = () => dispatcher.WaitingFlows;
 
             SafeLog.Try(() => Logger.LogInformation(
                 "Kafka subscriber started. Topic: {Topic}. Group: {ConsumerGroup}. Role: {Role}. AckMode: {AckMode}.",
@@ -221,7 +264,7 @@ internal abstract class KafkaSubscriberService : BackgroundService
                 // instead of starving the thread pool; the dispatcher's settlements happen on it too
                 // (the consumer is touched from no other thread while the loop runs).
                 await Task.Factory.StartNew(
-                    () => RunPollLoop(consumer, dispatcher, session.Token),
+                    () => RunPollLoop(consumer, dispatcher, state, session.Token),
                     stoppingToken,
                     TaskCreationOptions.LongRunning,
                     TaskScheduler.Default).ConfigureAwait(false);
@@ -268,6 +311,8 @@ internal abstract class KafkaSubscriberService : BackgroundService
         }
         finally
         {
+            if (state is not null)
+                state.CountWaitingFlows = null;
             await LeaveGroupAsync(consumer).ConfigureAwait(false);
         }
     }
@@ -302,9 +347,41 @@ internal abstract class KafkaSubscriberService : BackgroundService
             SubscriberRole));
     }
 
+    /// <summary>
+    /// Says how the subscriber is doing, after a poll that has not failed. That alone means little: the client goes on trying by
+    /// itself, and a poll without a broker brings nothing, like one of an idle topic.
+    /// </summary>
+    private static void Report(SubscriberState? state, IKafkaConsumerClient consumer, KafkaMessageDispatcher dispatcher)
+    {
+        if (state is null)
+            return;
+
+        if (dispatcher.IntakeClosed)
+            state.Paused();
+        else if (consumer.IsServed is true)
+            state.Receiving();
+        else if (consumer.IsServed is false)
+            state.Failed();
+    }
+
+    /// <summary>
+    /// Kafka deletes by age and size whether a message was handled or not, and the client goes on with the oldest one that is left.
+    /// Nothing else says that jobs or responses were lost by that, and which.
+    /// </summary>
+    private void LogDeleted(KafkaIncomingMessage message, long from)
+        => SafeLog.Try((Logger, Message: message, From: from, Group: ConsumerGroup), static state => state.Logger.LogError(
+            "Kafka has deleted messages of {Topic}[{Partition}] that consumer group {Group} had not handled: offsets {From} to {To}. They are lost, and the subscriber goes on with @{Offset}. A topic deletes what is older than its retention.ms, or exceeds its retention.bytes, whether it was handled or not. Let it keep messages for longer than the group may be away or a durable flow may hold up its partition.",
+            state.Message.Topic,
+            state.Message.Partition,
+            state.Group,
+            state.From,
+            state.Message.Offset - 1,
+            state.Message.Offset));
+
     private void RunPollLoop(
         IKafkaConsumerClient consumer,
         KafkaMessageDispatcher dispatcher,
+        SubscriberState? state,
         CancellationToken stoppingToken)
     {
         var longestPoll = SubscriberOptions.PollTimeout < LongestPoll ? SubscriberOptions.PollTimeout : LongestPoll;
@@ -401,11 +478,15 @@ internal abstract class KafkaSubscriberService : BackgroundService
                     : longestPoll);
             }
 
+            Report(state, consumer, dispatcher);
             if (message is null)
             {
                 dispatcher.WaitBesideWork();
                 continue;
             }
+
+            if (message.DeletedFrom is { } deletedFrom)
+                LogDeleted(message, deletedFrom);
 
             if (dispatcher.IntakeClosed || stoppingToken.IsCancellationRequested)
             {
@@ -485,12 +566,10 @@ internal abstract class KafkaSubscriberService : BackgroundService
                 $"Kafka message {message.Topic}[{message.Partition}]@{message.Offset} does not contain a payload.");
         }
 
-        // Body-path extraction parses the whole payload, so it is gated on the inbound budget;
+        // Body-path extraction parses the whole payload, so it gets none over the inbound budget;
         // the field/header path reads metadata only and is unaffected by payload size.
         var correlationId = SubscriberRole is KafkaSubscriberRole.ResponseIngress
-            ? IsWithinInboundBudget(payload)
-                ? KafkaCorrelationIdExtractor.Extract(message.Headers, payload, Options)
-                : null
+            ? KafkaCorrelationIdExtractor.Extract(message.Headers, IsWithinInboundBudget(payload) ? payload : string.Empty, Options)
             : KafkaCorrelationIdExtractor.TryReadHeader(message.Headers, Options.CorrelationIdHeader);
 
         return new KafkaDelivery(
@@ -500,8 +579,12 @@ internal abstract class KafkaSubscriberService : BackgroundService
             payload,
             correlationId,
             message.Headers,
-            message.Key);
+            message.Key,
+            message.WrittenAtUtc is { } writtenAtUtc && Retention is { } retention ? EndOf(writtenAtUtc, retention) : null);
     }
+
+    private static DateTime? EndOf(DateTime writtenAtUtc, TimeSpan retention)
+        => retention < DateTime.MaxValue - writtenAtUtc ? writtenAtUtc + retention : null;
 
     private void CloseQuietly(IKafkaConsumerClient consumer)
     {
@@ -524,9 +607,18 @@ internal abstract class KafkaSubscriberService : BackgroundService
 
 internal sealed class KafkaWorkerSubscriber : KafkaSubscriberService
 {
+    /// <summary>The first and the longest pause before the topic's configuration is asked for once more.</summary>
+    private static readonly TimeSpan FirstPause = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan LongestPause = TimeSpan.FromMinutes(1);
+
     private readonly IAsyncResponseIngress _ingress;
+    private readonly IKafkaAdminClient _adminClient;
     private readonly KafkaTransportTopicSchema _topics;
     private readonly WorkerIntakeGate _intakeGate;
+    private readonly bool _hasFlows;
+
+    /// <summary>What the topic says itself about how long it keeps a job, in place of the option where that is longer.</summary>
+    private volatile KafkaTopicRetention? _ofTheTopic;
 
     /// <summary>Runs the KafkaWorkerSubscriber operation.</summary>
     public KafkaWorkerSubscriber(
@@ -536,12 +628,108 @@ internal sealed class KafkaWorkerSubscriber : KafkaSubscriberService
         IKafkaAdminClient adminClient,
         IAsyncResponseIngress ingress,
         ILogger<KafkaWorkerSubscriber> logger,
-        IHostApplicationLifetime? hostLifetime = null)
+        IHostApplicationLifetime? hostLifetime = null,
+        SubscriberStates? states = null,
+        IEnumerable<DurableFlowRegistration>? flows = null)
         : base(options, consumerFactory, producer, adminClient, logger)
     {
         _ingress = ingress;
+        _adminClient = adminClient;
+        States = states;
         _topics = new KafkaTransportTopicSchema(options.Value);
-        _intakeGate = new WorkerIntakeGate(hostLifetime);
+        _intakeGate = new WorkerIntakeGate(hostLifetime, states);
+        _hasFlows = flows?.Any() ?? false;
+    }
+
+    /// <summary>
+    /// Starts the subscriber, and says once what durable flows do to the jobs beside them here: a flow that waits holds its
+    /// partition, which nothing shows until all of them stand still.
+    /// </summary>
+    public override Task StartAsync(CancellationToken cancellationToken)
+    {
+        var start = base.StartAsync(cancellationToken);
+        if (_hasFlows && Options.WorkerSubscriber.AckMode is KafkaAckMode.AckAfterHandlerCompletes)
+        {
+            SafeLog.Try((Logger, Topic), static state => state.Logger.LogWarning(
+                "This application runs durable flows over the Kafka topic {Topic}. Kafka settles the messages of a partition only in their order, so a flow that waits for an answer or a timer holds its partition, and the jobs behind it wait as well. No more flows can wait at once than the topic has partitions; then no job runs. Give the topic many partitions, set {Option} so that timers make room, and let no step wait for a job of this application. Another transport does not have this limit.",
+                state.Topic,
+                $"{nameof(DurableFlowOptions)}.{nameof(DurableFlowOptions.MaxInProcessParkDuration)}"));
+        }
+
+        return start;
+    }
+
+    /// <inheritdoc />
+    protected override TimeSpan? Retention
+        => _ofTheTopic?.Time is { } time && !(Options.WorkerTopicRetention < time) ? time : Options.WorkerTopicRetention;
+
+    /// <summary>
+    /// Compares <see cref="KafkaAsyncResponseTransportOptions.WorkerTopicRetention"/> with what the topic says. A durable flow
+    /// waits for as long as the option allows for, and one that waits for longer than the topic keeps its wake-up is lost with
+    /// it when the process ends, along with the jobs behind it.
+    /// </summary>
+    protected override async Task CheckTopicAsync(CancellationToken stoppingToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                if (await _adminClient.GetRetentionAsync(Topic, stoppingToken).ConfigureAwait(false) is { } ofTheTopic)
+                {
+                    _ofTheTopic = ofTheTopic;
+                    WarnOfShortRetention(ofTheTopic);
+                }
+
+                return;
+            }
+            catch (Exception ex) when (KafkaTransportRetry.IsRefusal(ex))
+            {
+                SafeLog.Try((Logger, Error: ex, Topic, Option: RetentionOption, Value: Options.WorkerTopicRetention), static state => state.Logger.LogInformation(
+                    state.Error,
+                    "How long the Kafka topic {Topic} keeps its messages could not be read, which takes the right to describe its configuration. Make sure that {Option} ({Value}) is not longer than the topic's retention.ms.",
+                    state.Topic,
+                    state.Option,
+                    state.Value));
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (stoppingToken.IsCancellationRequested)
+                    return;
+
+                SafeLog.Try((Logger, Error: ex, Topic), static state => state.Logger.LogDebug(
+                    state.Error,
+                    "How long the Kafka topic {Topic} keeps its messages could not be read yet; it is tried again.",
+                    state.Topic));
+            }
+
+            await Task.Delay(AsyncResponseRetry.Backoff(attempt, FirstPause, LongestPause), stoppingToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private const string RetentionOption = $"{nameof(KafkaAsyncResponseTransportOptions)}.{nameof(KafkaAsyncResponseTransportOptions.WorkerTopicRetention)}";
+
+    private void WarnOfShortRetention(KafkaTopicRetention ofTheTopic)
+    {
+        if (ofTheTopic.Time is { } time && !(Options.WorkerTopicRetention <= time))
+        {
+            SafeLog.Try((Logger, Topic, Time: time, Option: RetentionOption, Value: Options.WorkerTopicRetention), static state => state.Logger.LogWarning(
+                "The Kafka topic {Topic} deletes a message after {Retention} (retention.ms), handled or not, but {Option} is {Value}. This subscriber goes by the topic. Set the option to the topic's value, or less, in every host that runs durable flows, or let the topic keep its messages for longer.",
+                state.Topic,
+                state.Time,
+                state.Option,
+                state.Value?.ToString() ?? "null (no limit)"));
+        }
+
+        if (ofTheTopic.BytesPerPartition is { } bytes)
+        {
+            // It takes a partition that stands still, which only flows bring about.
+            SafeLog.Try((Logger, Level: _hasFlows ? LogLevel.Warning : LogLevel.Information, Topic, Bytes: bytes), static state => state.Logger.Log(
+                state.Level,
+                "The Kafka topic {Topic} deletes the oldest messages of a partition once it is larger than {Bytes} bytes (retention.bytes), handled or not. While a durable flow waits, everything written to its partition waits behind it. More than that much of it, and the wake-up of the flow and the jobs behind it are lost. Switch retention.bytes off for this topic (-1), or make sure that it holds what is written during the longest wait.",
+                state.Topic,
+                state.Bytes));
+        }
     }
 
     protected override string Topic => _topics.WorkerTopic;
@@ -567,10 +755,12 @@ internal sealed class KafkaResponseIngressSubscriber : KafkaSubscriberService
         IKafkaProducerClient producer,
         IKafkaAdminClient adminClient,
         IAsyncResponseIngress ingress,
-        ILogger<KafkaResponseIngressSubscriber> logger)
+        ILogger<KafkaResponseIngressSubscriber> logger,
+        SubscriberStates? states = null)
         : base(options, consumerFactory, producer, adminClient, logger)
     {
         _ingress = ingress;
+        States = states;
         _topics = new KafkaTransportTopicSchema(options.Value);
     }
 

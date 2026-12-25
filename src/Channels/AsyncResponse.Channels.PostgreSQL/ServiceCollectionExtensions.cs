@@ -29,7 +29,9 @@ public static class PostgreSqlAsyncResponseChannelServiceCollectionExtensions
 
         services.TryAddSingleton<PostgreSqlRecoveryStateStore>();
         services.Replace(ServiceDescriptor.Singleton<IRecoveryStateStore>(provider => provider.GetRequiredService<PostgreSqlRecoveryStateStore>()));
-        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider => provider.GetRequiredService<PostgreSqlRecoveryStateStore>()));
+        // The watchdog scans the store that the channel writes to, which an application may replace (see WithInMemoryChannel).
+        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider =>
+            provider.GetRequiredService<IRecoveryStateStore>() as IRecoveryStateScanner ?? AsyncResponseWatchdog.NonScanningRecoveryStateScanner.Instance));
 
         services.TryAddSingleton<PostgreSqlAsyncResponseChannel>();
         services.Replace(ServiceDescriptor.Singleton<IAsyncResponsePublisher>(provider => provider.GetRequiredService<PostgreSqlAsyncResponseChannel>()));

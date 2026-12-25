@@ -36,7 +36,11 @@ namespace AsyncResponse;
 /// </summary>
 public interface IDurableFlowContext
 {
-    /// <summary>The flow run id — also usable as an idempotency key for step side effects.</summary>
+    /// <summary>
+    /// The flow run id. Together with the step's name it is the idempotency key for a side effect of that step
+    /// (<c>$"{flow.FlowId}/charge"</c>): the same each time the step is repeated. Alone it is the same for every
+    /// step of the run.
+    /// </summary>
     string FlowId { get; }
 
     /// <summary>
@@ -57,6 +61,8 @@ public interface IDurableFlowContext
     /// everything the flow reads. A lazy sequence (a LINQ query, an iterator) comes back from its JSON
     /// the first time too, because reading it once more would run its code once more. That holds for a
     /// sequence that is the result itself; call <c>ToList()</c> on one inside a tuple or a record.
+    /// An object of a type derived from <typeparamref name="TResult"/> comes back as a plain
+    /// <typeparamref name="TResult"/>, and a warning is logged, unless that is a <c>[JsonPolymorphic]</c> type.
     /// </para>
     /// <para>
     /// A result that JSON cannot read back (an interface or an abstract type, or a client's response
@@ -90,8 +96,12 @@ public interface IDurableFlowContext
     /// (<see cref="AsyncResponseContext.CorrelationId"/>).
     /// </para>
     /// <para>
-    /// The trigger is there to send the request, and runs again under a new correlation id when the step has timed
-    /// out. A local step inside it does not: never send the request in one. An awaited step, a timer longer than
+    /// The trigger is there to send the request, and runs again under a new correlation id when it has failed or the
+    /// step has timed out. So the correlation id is no idempotency key for the request: give the remote system the flow id
+    /// and the step's name (<c>$"{flow.FlowId}/charge"</c>). When the trigger throws although the answer to its request
+    /// is here, the step goes on with that answer and the trigger does not run again: what it does behind its request
+    /// belongs into a step after this one.
+    /// A local step inside the trigger does not run again: never send the request in one. An awaited step, a timer longer than
     /// <c>DurableFlowOptions.TimerInProcessThreshold</c> and an unfinished child flow throw an
     /// <see cref="InvalidOperationException"/> there: await them in a step of their own before this one.
     /// </para>
@@ -109,6 +119,10 @@ public interface IDurableFlowContext
     /// once for the whole wait. An awaited step, a timer and an unfinished child flow throw an
     /// <see cref="InvalidOperationException"/> there, and the message in hand then counts as progress, so an answer
     /// is lost by it.
+    /// <para>
+    /// What the predicate throws fails the step, and the message in hand is lost: the next attempt sends the request
+    /// again. So what has to follow the final message belongs into a step after this one.
+    /// </para>
     /// </summary>
     Task<TResponse> AwaitStepAsync<TResponse>(
         string name,
@@ -134,8 +148,10 @@ public interface IDurableFlowContext
     /// fails. The parent worker is released while the child runs; when the child reaches a terminal
     /// state the executor re-enqueues the parent, which resumes from this checkpoint.
     /// <para>
-    /// The default child id is <c>{FlowId}:{name}</c>. Pass a nonblank <paramref name="flowId"/> when
-    /// the child needs a domain-owned idempotency key. A child id is permanently bound to one parent
+    /// The default child id is <c>{FlowId}:{name}</c>. If another run has that one already, the child gets it with a
+    /// suffix: <see cref="FlowStepState.ChildFlowId"/> of this step says which id the child has. Pass a nonblank
+    /// <paramref name="flowId"/> when the child needs a domain-owned idempotency key; the parent fails when that is
+    /// taken. A child id is permanently bound to one parent
     /// step, flow type, input type, and semantically identical input value; conflicting reuse fails
     /// fast while the child runs. Once the step has completed or its breadcrumbed child has finished
     /// (Succeeded/Failed), only the parent step binding is enforced: like any completed step it answers from its memo, so a child class renamed or an

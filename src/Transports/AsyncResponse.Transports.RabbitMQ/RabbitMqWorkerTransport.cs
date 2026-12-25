@@ -80,8 +80,8 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
     /// starts that clock when it SENDS a delivery, so what a prefetched one has waited for its turn is gone from it:
     /// half of the timeout is advertised, and the other half is left for the jobs in front. With a
     /// <see cref="RabbitMqSubscriberOptions.PrefetchCount"/> of 1 there are none, and it is all of the timeout. Durable
-    /// flows that wait hold up nobody, as far as <see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/> allows; where it
-    /// allows fewer than are prefetched, the rest wait one after the other, and the timeout is divided among them. Never
+    /// flows that wait hold up nobody. Only with a <see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/> of 0 they wait one
+    /// after the other, and the timeout is divided among as many as are prefetched. Never
     /// less than one minute (<see cref="MinInFlightDuration"/>), nor more than the timeout; a <c>PrefetchCount</c> of 0
     /// (AMQP's "unlimited", which the worker subscriber rejects at startup) advertises that floor.
     /// <c>null</c> when that option is <c>null</c>, and when the worker subscriber uses
@@ -117,14 +117,13 @@ public sealed class RabbitMqWorkerTransport : IWorkerTransport, IWorkerTransport
 
     /// <summary>
     /// How many of a subscriber's prefetched deliveries can wait one after the other, should all of them be flows that wait:
-    /// one, unless <see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/> is the lower limit. Then those above it hold their
-    /// places, <see cref="RabbitMqSubscriberOptions.MaxConcurrency"/> at a time. Also asked before the options are validated.
+    /// one, unless <see cref="RabbitMqSubscriberOptions.MaxWaitingJobs"/> is 0. Then each holds its
+    /// place, <see cref="RabbitMqSubscriberOptions.MaxConcurrency"/> at a time. Also asked before the options are validated.
     /// </summary>
     internal static int WaitsOneAfterTheOther(RabbitMqSubscriberOptions options)
     {
         var places = Math.Max(1, options.MaxConcurrency);
-        var inPlace = options.PrefetchCount - Math.Max(0, options.MaxWaitingJobs);
-        return inPlace <= places ? 1 : (inPlace + places - 1) / places;
+        return options.MaxWaitingJobs > 0 || options.PrefetchCount <= places ? 1 : (options.PrefetchCount + places - 1) / places;
     }
 
     /// <summary>Publishes the supplied message.</summary>

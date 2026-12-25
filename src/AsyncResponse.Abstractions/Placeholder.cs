@@ -14,7 +14,10 @@ namespace AsyncResponse;
 /// </summary>
 public static class Placeholder
 {
-    /// <summary>Marks an argument to be replaced by the response payload at invocation time.</summary>
+    /// <summary>
+    /// Marks an argument to be replaced by the response payload at invocation time. A failure callback for an
+    /// exception gets <c>null</c> there, or the default value of a struct, because there is no payload.
+    /// </summary>
     public static TPayload Payload<TPayload>() => throw MarkerInvoked();
 
     /// <summary>Marks an argument to be replaced by the exception at invocation time.</summary>

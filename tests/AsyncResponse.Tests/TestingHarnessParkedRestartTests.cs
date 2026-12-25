@@ -642,10 +642,11 @@ public sealed class TestingHarnessParkedRestartTests
         await using var _ = harness;
         var transport = harness.Services.GetRequiredService<InMemoryWorkerTransport>();
 
+        harness.SettleGrace = TimeSpan.FromSeconds(10); // no stall of this machine is to be taken for a job that runs
         await harness.Builder.EnqueueWorkerAsync<IBackoffWork>(target => target.FailAsync());
         await WaitUntilAsync(() => transport.BackingOffJobs == 1, "the failing job never reached its retry backoff");
 
-        await harness.AdvanceAsync(TimeSpan.FromMilliseconds(10)); // short of the 100 ms backoff
+        await harness.AdvanceAsync(TimeSpan.FromMilliseconds(10)); // short of the backoff
 
         Assert.Equal(0, harness.SettleBudgetLapses);
         Assert.Equal(1, state.FailRuns);

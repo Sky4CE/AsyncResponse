@@ -204,7 +204,9 @@ public sealed class FlowLeaseContentionTests
             NotBeforeUtc = Expiry.AddHours(-1),
             LastRedelayRemaining = TimeSpan.FromMinutes(3),
             RedelayStallCount = 2,
-            JobId = "job-1"
+            JobId = "job-1",
+            TraceParent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            TraceState = "vendor=1"
         };
 
         var copy = DurableFlowExecutor.CopyForRedelay(job, Expiry);

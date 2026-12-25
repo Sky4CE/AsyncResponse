@@ -241,20 +241,17 @@ public sealed class DurableFlowExecutorCoverageTests
     }
 
     [Fact]
-    public async Task TheOperatorsResume_ReadingALaggingSuspendedCopy_LooksAgainAuthoritatively_BeforeIgnoringIt()
+    public async Task TheOperatorsResume_ReadingALaggingFinishedCopy_LooksAgainAuthoritatively_BeforeIgnoringIt()
     {
-        // Fixpoint r2 (S1#2): round 43 gave the executor's ResumeAsync a current re-read, but not
-        // IDurableFlows.ResumeAsync — the documented un-park ("set it back to Running and call
-        // ResumeAsync"). An operator script that set the run back to Running through one process
-        // and resumed it through another, whose replica still showed Suspended, had the resume
-        // ignored: nothing written, so no fence corrected the read, and the run stayed Running with
-        // nothing queued while the operator believed it resumed.
+        // An operator's resume of a run whose id was used before, through a process that still reads the
+        // previous run: ignoring it writes nothing, so no fence corrects the read, and the run would stay
+        // Running with nothing queued while the operator believes it resumed.
         var current = new InMemoryFlowStateStore();
         await CreateAsync(current, State("operator-resume-lag"));
-        await CreateAsync(current, State("operator-resume-suspended", FlowRunStatus.Suspended));
+        await CreateAsync(current, State("operator-resume-finished", FlowRunStatus.Succeeded));
         var store = new LaggingReadStore(current)
         {
-            Stale = { ["operator-resume-lag"] = () => State("operator-resume-lag", FlowRunStatus.Suspended) }
+            Stale = { ["operator-resume-lag"] = () => State("operator-resume-lag", FlowRunStatus.Succeeded) }
         };
         var services = new ServiceCollection();
         services.AddSingleton<IFlowStateStore>(store);
@@ -278,8 +275,8 @@ public sealed class DurableFlowExecutorCoverageTests
             It.IsAny<CancellationToken>()), Times.Once);
         Assert.Equal(1, store.CurrentLoads);
 
-        // A run that really is Suspended is still left alone — after the one current look.
-        await flows.ResumeAsync("operator-resume-suspended");
+        // A run that really has finished is left alone, after the one current look.
+        await flows.ResumeAsync("operator-resume-finished");
 
         builder.Verify(instance => instance.EnqueueWorkerAsync(
             It.IsAny<Expression<Func<IDurableFlowExecutor, Task>>>(),
@@ -710,7 +707,7 @@ public sealed class DurableFlowExecutorCoverageTests
             services => services.AddSingleton<TerminalFailureFlow>(),
             observers: [observer]);
 
-        await Assert.ThrowsAsync<IOException>(() => harness.Executor.ExecuteAsync("terminal-save-rejected"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => harness.Executor.ExecuteAsync("terminal-save-rejected"));
 
         // The ledger is still Running (the terminal save never landed), so the event must say so.
         Assert.Equal(FlowRunStatus.Running, Assert.Single(observer.AttemptFailures).Status);
@@ -740,7 +737,7 @@ public sealed class DurableFlowExecutorCoverageTests
 
         public Task<bool> TryUpdateAsync(string flowId, FlowState state, long expectedRevision, TimeSpan ttl, string? leaseId = null, CancellationToken cancellationToken = default)
             => state.Status == FlowRunStatus.Failed
-                ? throw new IOException("store rejected the terminal save")
+                ? throw new InvalidOperationException("store rejected the terminal save") // no outage, which would be repeated
                 : current.TryUpdateAsync(flowId, state, expectedRevision, ttl, leaseId, cancellationToken);
 
         public Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)

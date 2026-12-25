@@ -1,7 +1,6 @@
 using AsyncResponse.Channels.MongoDB;
 using AsyncResponse.Channels.PostgreSQL;
 using AsyncResponse.Channels.SqlServer;
-using AsyncResponse.Testing;
 using System.Reflection;
 using Xunit;
 
@@ -311,7 +310,7 @@ public sealed class Round69DbChannelOutageTests
         Assert.False(store.RowsMayHaveLapsed);
     }
 
-    /// <summary>A second outage soon after the first leaves the waiters what is left of their time.</summary>
+    /// <summary>A second outage soon after the first leaves the waiters all of their time again: they have lost their rows again.</summary>
     [Fact]
     public void ASecondOutageRightAfterTheFirst_StillLeavesTheWaitersTheirTime()
     {
@@ -324,9 +323,9 @@ public sealed class Round69DbChannelOutageTests
         store.Answers(write: true);
 
         Assert.True(store.RowsMayHaveLapsed);
-        store.Passes(13);
+        store.Passes(19.5);
         Assert.True(store.RowsMayHaveLapsed);
-        store.Passes(2);
+        store.Passes(0.5);
         Assert.False(store.RowsMayHaveLapsed);
     }
 
@@ -417,7 +416,7 @@ public sealed class Round69DbChannelOutageTests
     /// <summary>One package's watch, on a clock of the test's own.</summary>
     internal sealed class WatchedStore
     {
-        private readonly VirtualTimeProvider _clock = new();
+        private readonly JumpingClock _clock = new();
 
         public WatchedStore(Type channel, TimeSpan? heartbeatInterval = null, TimeSpan? heartbeatTimeout = null)
         {
@@ -442,7 +441,7 @@ public sealed class Round69DbChannelOutageTests
         public bool RowsMayHaveLapsed => (bool)Call("RowsMayHaveLapsed")!;
 
         /// <summary>Whether somebody waits for time to pass here: a publish that a count of zero does not satisfy yet.</summary>
-        public bool IsWaitedOn => _clock.NextTimerDueAt is not null;
+        public bool IsWaitedOn => _clock.IsWaitedOn;
 
         public void Passes(double seconds) => _clock.Advance(TimeSpan.FromSeconds(seconds));
 
@@ -452,6 +451,14 @@ public sealed class Round69DbChannelOutageTests
         public bool AnswersTheListener() => (bool)Call("ListenerAnswered")!;
 
         public void Fails(bool write = false) => Call("Failed", Now, write);
+
+        /// <summary>Whether the channel has a call under way. Time that passes meanwhile is time in which it has had no answer.</summary>
+        public bool IsAsked => CallsUnderWay > 0;
+
+        private int CallsUnderWay => (int)Watch.GetType().GetField("_underWay", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Watch)!;
+
+        /// <summary>A call that goes on until it is disposed.</summary>
+        public WatchedCall Begins() => new((IDisposable)Call("Begin")!);
 
         public void FailsSince(long startedAt) => Call("Failed", startedAt, false);
 
@@ -475,5 +482,90 @@ public sealed class Round69DbChannelOutageTests
 
         private object? Call(string name, params object[] arguments)
             => Watch.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.Public)!.Invoke(Watch, arguments);
+
+        /// <summary>One call that is under way, as the channel tells its watch.</summary>
+        internal sealed class WatchedCall(IDisposable call) : IDisposable
+        {
+            public void Answers(bool write = false) => call.GetType().GetMethod("Answered")!.Invoke(call, [write]);
+
+            public void Fails(bool write = false) => call.GetType().GetMethod("Failed")!.Invoke(call, [write]);
+
+            public void Dispose() => call.Dispose();
+        }
+
+        /// <summary>
+        /// A clock on which time passes all at once: whoever it wakes finds all of it over. On the testing package's clock a
+        /// timer fires at its own instant, and a call that begins there would be under way for the rest of the jump, which
+        /// the watch takes for a store that does not answer.
+        /// </summary>
+        private sealed class JumpingClock : TimeProvider
+        {
+            private readonly object _gate = new();
+            private readonly List<Timer> _armed = [];
+            private long _now = TimeSpan.TicksPerDay;
+
+            public bool IsWaitedOn
+            {
+                get { lock (_gate) return _armed.Count > 0; }
+            }
+
+            public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+            public override long GetTimestamp() => Interlocked.Read(ref _now);
+
+            public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddTicks(GetTimestamp());
+
+            public void Advance(TimeSpan time)
+            {
+                Timer[] due;
+                lock (_gate)
+                {
+                    var now = Interlocked.Add(ref _now, time.Ticks);
+                    due = [.. _armed.Where(timer => timer.DueAt <= now)];
+                    _armed.RemoveAll(timer => timer.DueAt <= now);
+                }
+
+                foreach (var timer in due)
+                    timer.Fire();
+            }
+
+            public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            {
+                var timer = new Timer(this, () => callback(state));
+                timer.Change(dueTime, period);
+                return timer;
+            }
+
+            /// <summary>Fires once: the watch arms no other.</summary>
+            private sealed class Timer(JumpingClock clock, Action fire) : ITimer
+            {
+                public long DueAt { get; private set; }
+
+                public void Fire() => fire();
+
+                public bool Change(TimeSpan dueTime, TimeSpan period)
+                {
+                    lock (clock._gate)
+                    {
+                        clock._armed.Remove(this);
+                        if (dueTime != Timeout.InfiniteTimeSpan)
+                        {
+                            DueAt = clock.GetTimestamp() + dueTime.Ticks;
+                            clock._armed.Add(this);
+                        }
+                    }
+
+                    return true;
+                }
+
+                public void Dispose() => Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+
+                public ValueTask DisposeAsync()
+                {
+                    Dispose();
+                    return ValueTask.CompletedTask;
+                }
+            }
+        }
     }
 }

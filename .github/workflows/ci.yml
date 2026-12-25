@@ -32,6 +32,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # For the workflow rules below: one of them compares the project files with the last release.
+          fetch-tags: true
 
       - name: Setup .NET
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -53,6 +56,11 @@ jobs:
       - name: CI retry classifier self-test
         run: ./scripts/tests/ci-retryable-failure.test.sh
 
+      # Runs the test step of both integration jobs below as it stands in this file, against a stub dotnet:
+      # when they begin a second attempt, and what auto-retry.yml makes of their log when they do not.
+      - name: In-job retry self-test
+        run: bash scripts/tests/integration-retry.test.sh
+
       # auto-retry.yml re-runs a failed main run through scripts/auto-retry-failed-jobs.sh; its
       # fixtures — a job no runner picked up, one that ran out of time, a real failure next to
       # either — run here against a stub gh, so an edit cannot silently widen what gets a second try.
@@ -65,6 +73,14 @@ jobs:
       # here against a stub gh, so an edit cannot silently turn the gate into a pass.
       - name: Release gate self-test
         run: bash scripts/tests/require-ci-success.test.sh
+
+      # The other three gates of a release: the settings that protect the NuGet key, what code scanning has
+      # found, and known vulnerabilities of the dependencies. Against stubs, unreadable answers included.
+      - name: Release settings and findings self-test
+        run: |
+          bash scripts/tests/require-protected-environment.test.sh
+          bash scripts/tests/require-no-serious-alerts.test.sh
+          bash scripts/tests/require-no-serious-advisories.test.sh
 
       # The check of the packed packages below (and in publish.yml, before the release), against packages
       # that are missing, lost a framework or their sibling dependency, or are pinned to another version.
@@ -80,8 +96,13 @@ jobs:
       - name: Push self-test
         run: bash scripts/tests/push-packages.test.sh
 
+      # benchmarks.yml runs only on main, so what it does with the reports is tried here.
+      - name: Benchmark report self-test
+        run: bash scripts/tests/merge-benchmark-reports.test.sh
+
       # Rules for the files in .github/workflows that a review misses easily: no foreign code next to a
-      # token that can write or next to the NuGet key, and nothing dropped from what a release waits for.
+      # token that can write or next to the NuGet key, nothing dropped from what a release waits for, and
+      # nothing forgotten after one.
       - name: Workflow rules self-test
         run: bash scripts/tests/workflows.test.sh
 
@@ -176,7 +197,8 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # As in build-and-test: the suite is the same, and these runners are slower.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -255,8 +277,9 @@ jobs:
     # pairs in a trimmed native app against real servers, not every package.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    # Room for the suite twice: the step below repeats it once after an infrastructure flake.
-    timeout-minutes: 60
+    # Room for the set-up and for the suite twice: the test step repeats it once after an infrastructure flake.
+    # JOB_MINUTES there has to say the same.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -301,6 +324,7 @@ jobs:
           # The regular integration job owns the Oracle and Cosmos store contracts. Avoid pulling
           # those two large images again in the job whose distinct purpose is the Native AOT SUT.
           ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS: "true"
+          JOB_MINUTES: "90"
         run: |
           # The suite runs in batches, each booting its own Aspire AppHost; on 2-core hosted runners a
           # boot intermittently times out or a resource fails to start before any test executes. Retry
@@ -330,8 +354,15 @@ jobs:
               2>&1 | tee "${{ github.workspace }}/TestResults/IntegrationAot/itest-console.attempt$1.log"
             return "${PIPESTATUS[0]}"
           }
+          # Out of time, the job would end as "cancelled", which nothing re-runs. SECONDS is what the first
+          # attempt took, and the rest of the job gets ten minutes.
+          time_for_another() { [ $((2 * SECONDS / 60 + 10)) -lt "$JOB_MINUTES" ]; }
           if ! run_integration_tests 1; then
             if evidence=$(./scripts/ci-retryable-failure.sh "${{ github.workspace }}/TestResults/IntegrationAot/itest-console.attempt1.log"); then
+              if ! time_for_another; then
+                echo "::error::Integration run failed on a known hosted-runner infrastructure flake ($evidence), and this job has no time left for a second attempt. On main, auto-retry.yml re-runs it."
+                exit 1
+              fi
               echo "::warning::Integration run failed on a known hosted-runner infrastructure flake ($evidence) with no executed-test or build failure — retrying the suite once. A green second attempt is a flake, not a clean pass; attempt 1's log is in the results artifact."
               run_integration_tests 2
             else
@@ -387,9 +418,9 @@ jobs:
           - matrix-cloud-cosmos
     name: integration-tests (${{ matrix.batch }})
     runs-on: ubuntu-latest
-    # The cross-product shards run hundreds of cells each and boot a larger fleet than the original
-    # batches: database-light alone is 288 cells (~7 minutes of cells locally, plus fleet startup).
-    timeout-minutes: ${{ startsWith(matrix.batch, 'matrix-') && 90 || 45 }}
+    # Room for the set-up and for the longest batch twice: the test step repeats its batch once after an
+    # infrastructure flake. JOB_MINUTES there has to say the same.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -436,6 +467,8 @@ jobs:
         # This leg boots only its own batch's containers and sample apps; the inventory per batch is
         # in docs/operations.md. "none" boots nothing at all — it is the in-memory suite, the Native
         # AOT publish gate, and the batch guards.
+        env:
+          JOB_MINUTES: "90"
         run: |
           # Same retry gate as the AOT integration job — scripts/ci-retryable-failure.sh, shared with
           # auto-retry.yml: rerun once only when the log is a known infrastructure flake AND carries
@@ -454,8 +487,14 @@ jobs:
               2>&1 | tee "${{ github.workspace }}/TestResults/Integration/itest-console.${{ matrix.batch }}.attempt$1.log"
             return "${PIPESTATUS[0]}"
           }
+          # As in the AOT integration job: no second attempt that the time limit would cut off.
+          time_for_another() { [ $((2 * SECONDS / 60 + 10)) -lt "$JOB_MINUTES" ]; }
           if ! run_integration_tests 1; then
             if evidence=$(./scripts/ci-retryable-failure.sh "${{ github.workspace }}/TestResults/Integration/itest-console.${{ matrix.batch }}.attempt1.log"); then
+              if ! time_for_another; then
+                echo "::error::Batch '${{ matrix.batch }}' failed on a known hosted-runner infrastructure flake ($evidence), and this job has no time left for a second attempt. On main, auto-retry.yml re-runs it."
+                exit 1
+              fi
               echo "::warning::Batch '${{ matrix.batch }}' failed on a known hosted-runner infrastructure flake ($evidence) with no executed-test or build failure — retrying once. A green second attempt is a flake, not a clean pass; attempt 1's log is in the results artifact."
               run_integration_tests 2
             else

@@ -316,11 +316,11 @@ public sealed class Round69FlowTransactionTests
             if (leaseId is null)
                 JoinedWithoutALease.Add(Transaction.Current is not null);
             else if (RefusesFencedWrites)
-                throw new TimeoutException("the flow store does not answer");
+                throw new InvalidOperationException("the flow store refuses the write"); // no outage, which would be repeated
 
             var written = await base.TryUpdateAsync(flowId, state, expectedRevision, ttl, leaseId, cancellationToken);
             if (leaseId is not null && AppliesTheBreadcrumbAndThrows)
-                throw new TimeoutException("the flow store does not answer");
+                throw new InvalidOperationException("the flow store refuses the write");
             return written;
         }
     }

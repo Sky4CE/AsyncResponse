@@ -2,160 +2,110 @@
 
 [← Back to README](../README.md)
 
-`AsyncResponse.Channels.SqlServer` and `AsyncResponse.Transports.SqlServer` let one Microsoft SQL
-Server database act as both the durable response/recovery channel and the worker/response-ingress
-transport. They are separate NuGet packages because apps often want only one side: for example,
-SQL Server for recovery but an external broker for worker dispatch, or Redis/NATS for responses but
-SQL Server for a simple durable worker queue. The design mirrors the [PostgreSQL pair](postgresql.md);
-this page covers what differs because of what SQL Server does and does not provide.
+`AsyncResponse.Channels.SqlServer` and `AsyncResponse.Transports.SqlServer` let one Microsoft SQL Server
+database be the response channel with its recovery state, and the transport for jobs and responses. Most of
+it is the same as with PostgreSQL and stands on a page of its own:
+[PostgreSQL and SQL Server](postgresql-and-sqlserver.md) has how a response gets to its waiter, the queue
+table, what happens in an outage, and what a publish in your transaction means. This page has the rest: the
+polling, the scripts, the rights, and the settings of SqlClient.
+
+**On this page**
+
+- [Channel architecture](#channel-architecture) · [Transport architecture](#transport-architecture)
+- [Schema creation](#schema-creation): [channel tables](#creating-the-channel-tables-yourself) ·
+  [transport table](#creating-the-transport-table-yourself) · [rights](#rights-of-the-runtime-login) ·
+  [remote responders](#rights-of-a-remote-responder) · [upgrading](#upgrading-a-manually-managed-schema)
+- [Configuration checklist](#configuration-checklist) · [Operational notes](#operational-notes)
 
 ## Channel architecture
 
-SQL Server has no `LISTEN/NOTIFY`, so the channel wakes active waiters with an **adaptive polling
-sweep** instead of a server push. Service Broker and `SqlDependency` are deliberately not used: DBAs
-frequently disable them, and `SqlDependency` is effectively legacy.
+[How a response gets to its waiter](postgresql-and-sqlserver.md#how-a-response-gets-to-its-waiter) and the
+[recovery state](postgresql-and-sqlserver.md#recovery-state) are the same on both databases. SQL Server has
+no `LISTEN/NOTIFY`, so here the channel polls. Service Broker and `SqlDependency` are left out on purpose:
+many administrators switch them off, and `SqlDependency` is legacy.
 
-- Publishing writes the serialized response envelope to `asyncresponse_channel_messages`.
-- **Same-process delivery never waits for the sweep**: the publisher dispatches directly to local
-  waiters and confirms through an in-memory completion.
-- A single dispatch loop sweeps the message table for the subscribed correlation ids every
-  `ActivePollInterval` (default 250 ms) **while any waiter is subscribed**, and backs off to
-  `IdlePollInterval` (default 2 s) while the channel is idle. Cross-process deliveries normally land
-  on the next active poll; backlog, backpressure, and late-commit reconciliation can add intervals.
-- A new waiter re-arms the tight interval and triggers a targeted scan of its own correlation id, so
-  a response stored before the waiter subscribed is picked up at once.
-- The poll deadline is **absolute**: local publishes and new waiters trigger targeted scans but do
-  not postpone the next sweep, so a process that keeps publishing to its own waiters still sweeps
-  every `ActivePollInterval` and responses written by other processes land on schedule.
-- The sweep keeps a stable `created_at, id` cursor per correlation across passes, with bounded pages
-  per pass and periodic reconciliation for late commits (see [Operational notes](#operational-notes)).
-
-Active waiters write rows to `asyncresponse_channel_subscribers`; one channel-level loop snapshots
-the registrations still active locally and extends only those rows, in bounded SQL batches per
-heartbeat interval. A publisher first checks for live subscribers. If none exist, it routes to
-lost-subscriber recovery, unless waits are registered for the id and none of them has a recovery
-callback: it then stores the response for `MessageRetention`, for a waiter that is alive but cut off
-from the database. Otherwise it inserts a message row and waits for delivery confirmation:
-
-1. Same-process delivery completes an in-memory confirmation immediately.
-2. Cross-process delivery sets `acked_at` (plus `acked_seq`, drawn from the message table's own
-   `SEQUENCE`, `{message_table}_ack_seq`), which the publisher polls as a fallback.
-3. If no waiter confirms before `DeliveryConfirmationTimeout` and a registration of the id has a
-   recovery callback, the publisher atomically sets `recovery_claimed = 1` while `acked_at IS NULL`
-   and dispatches the persisted recovery callback. Without a callback nobody else can take the
-   response, so it stays stored and its waiter takes it when it is ready, for example once a slow
-   `Until` predicate has finished with an earlier message. A response that no registered callback
-   takes, such as progress, is stored again for the waiter.
-
-That last claim is the race guard: a slow live waiter and the recovery callback cannot both own the
-same response. Row expiries and delivery watermarks use the database clock (`SYSUTCDATETIME()`), so
-app-side clock skew cannot drop or resurrect messages. `acked_seq` and each subscription's
-registration draw from the same monotonic sequence, which separates "acked before this waiter
-registered" (history, not redelivered) from "acked to a fan-out group including this waiter"
-(delivered) even within one server-clock tick. The one conservative residual: a claim whose sequence
-draw stalled across ticks resolves as history, never as a replayed response. The same-process fast
-path honors this too: an idempotent duplicate publish (a retry carrying the same message id)
-dispatches with the stored row's settlement columns, so it cannot replay an already-consumed
-response to a waiter that registered after the ack.
-
-## Recovery state
-
-`asyncresponse_recovery_state` stores one row per waiter registration, keyed by correlation id and
-registration id. Shared-correlation waits therefore survive redeploys: if several waiters registered
-callbacks for the same correlation id, a late response dispatches all stored registrations.
-
-A registration is written once, when the waiter is created, and is not refreshed while the waiter
-lives. It expires `RecoveryStateExpiry` later — or, for a waiter whose timeout (explicit, or
-`DefaultTimeout`) is longer than that, when the wait itself ends, so the tail of a long wait keeps
-its recovery.
-
-The Core watchdog scans the same table through `IRecoveryStateScanner` and checks live waiters through
-`IActiveSubscriberProbe`, so `AddAsyncResponseRecoveryCheck()` works with SQL Server exactly like
-Redis, NATS, PostgreSQL, or MongoDB.
+- While anybody waits in the process, it looks for responses every `ActivePollInterval` (250 ms), else every
+  `IdlePollInterval` (2 s). A new wait brings the shorter interval back and has a look at its own id at
+  once, for a response that was stored before it.
+- A response from another process arrives with the next look as a rule. A backlog, a busy waiter or a late
+  commit can take some more.
+- Inside one process nobody waits for a look: the publisher hands the response to the waiter itself.
 
 ## Transport architecture
 
-The transport uses one queue table, `asyncresponse_transport_messages`, with a logical `queue` column:
+[The queue table](postgresql-and-sqlserver.md#the-queue-table), the order of the claims and
+[long transactions](postgresql-and-sqlserver.md#long-transactions) are the same on both databases. What SQL
+Server has of its own:
 
-| Logical queue | Default | Purpose |
-|---|---|---|
-| `WorkerQueue` | `worker` | Serialized `WorkerJobEnvelope` rows consumed by `SqlServerWorkerSubscriber`. |
-| `ResponseQueue` | `response` | Raw response JSON rows consumed by `SqlServerResponseIngressSubscriber`. |
-| `DeadLetterQueue` | `deadletter` | Poison rows and failures that happen after early ACK. |
+**Polling.** A publish wakes the subscribers of its own process. Those of other processes find the row at
+their next poll, `EmptyPollDelay` (250 ms) later at most.
 
-Subscribers claim work with `UPDLOCK, ROWLOCK, READPAST` — SQL Server's equivalent of PostgreSQL's
-`FOR UPDATE SKIP LOCKED` — increment `attempts`, and set a row-local `lock_id`/`locked_until`.
-`AckAfterHandlerCompletes` deletes the row after the handler succeeds and releases it for redelivery
-on failure. Both settlements are fenced on `lock_id`, so they are idempotent, and a transient fault
-on one (a deadlock victim, a timeout, a broken pooled connection) is retried until `LockTimeout` has
-passed. So an outage shorter than about two thirds of the lease does not make a finished job run
-again. Once the host is stopping there is a third of `LockTimeout` for it, but no more than 5 s. A try
-that gets no answer is given up after a quarter of `LockTimeout`, the later ones after half, and
-repeated on another connection. A release while the subscriber is stopping is not retried; the lease
-lapses to the same effect. `AckAfterEnqueue` deletes the row after it enters a bounded background
-queue; if the handler later fails, the original row is already acknowledged, so the dispatcher writes a
-dead-letter row, for which it tries as long as for an ACK, and invokes `OnBackgroundFailure`.
-Dead-lettering a poison row moves it in one transaction. A publish that is retried because its reply
-was lost keeps its id. The insert adds a row only if that id is absent (`WHERE NOT EXISTS`, always
-read at READ COMMITTED), and when two attempts both find it absent the primary key lets one in and
-the other counts as success; so there is no second row while the first is still in the queue. If a
-subscriber has already finished that job and deleted its row, the retry inserts it again and the job
-runs again: delivery is at least once.
+**The claim matches the queue's name exactly**:
+`queue = @queue AND queue + N'.' = @queue + N'.' COLLATE Latin1_General_100_BIN2`. SQL Server pads the
+shorter side of an equality comparison with spaces under *every* collation, binary ones included, so without
+the dot `worker ` would answer a query for `worker`. The explicit collation keeps a column with a
+case-insensitive default from answering with `WORKER`. The plain comparison stays in front, so that the
+index is used. The hint `FORCESEEK` keeps the claim to it. Where a table that you manage yourself has no
+index to seek in, the server refuses the first claim, and the claims go on without the hint.
 
-There is no cross-process publish notification: a publish wakes same-process subscribers through an
-in-process signal, and other processes pick the row up within `WorkerSubscriber.EmptyPollDelay` /
-`ResponseSubscriber.EmptyPollDelay` (default 250 ms). A NAK and a delayed publish raise no wake: the
-row is not claimable until its delay has passed, and the next poll after that picks it up.
+**A repeated publish** inserts its row only if the id is absent (`WHERE NOT EXISTS`, always read at READ
+COMMITTED). When two attempts both find it absent, the primary key lets one in and the other counts as
+success.
 
-After a failover behind a name that moves to the new primary (a failover group, a DNS name),
-connections opened before it moved lead to the former primary, whose database is read-only by now. When
-that refuses a write (3906), the transport clears the pool of its connection string, at most once every
-10 s, and its next attempt goes where the name leads by then. SQL Server refuses a write only when there
-is a row to change, and a database that lags behind may not have the row yet. So an ACK, a release or a
-renewal that finds no row there does not count: it is repeated on another connection. Nor does a claim
-that finds none: it fails there, instead of reporting an empty queue for ever.
+**Against long transactions** in a database that keeps row versions, keep reports on a readable secondary.
 
-The claim orders by `(available_at, created_at)` — availability order, which equals publish order
-for every row that was neither delayed nor released for retry — and the dequeue index
-`{message_table}_ready_idx` is keyed on exactly `(queue, available_at, created_at)`, so a claim is
-one ordered index seek that stops at the first unleased row. It passes over the leased rows ahead of
-that one, but not over those of durable flows that wait: with every renewal of its lease the row of a
-waiting flow moves to the end of the lease (`available_at`).
-
-The three logical queues share one table and are told apart by `queue` alone, so the claim matches
-it exactly: `queue = @queue AND queue + N'.' = @queue + N'.' COLLATE Latin1_General_100_BIN2`. SQL
-Server pads the shorter operand of an equality comparison with spaces under *every* collation,
-binary ones included, so without the sentinel `worker ` would answer a query for `worker`; the
-explicit collation stops a column on a case-insensitive default from answering with `WORKER`. The
-plain comparison is kept as the driver so the index is still seeked.
+**After a failover** behind a name that moves (a failover group, a DNS name) the former primary is
+read-only, and a write there fails with error 3906. SQL Server refuses a write only when there is a row to
+change, though, and a database that lags behind may not have the row yet. So an ACK, a release or a renewal
+that finds no row there does not count: it is repeated on another connection. Nor does a claim that finds
+none: it fails there, instead of reporting an empty queue for ever.
 
 Lease renewal reads its row count from `SELECT @@ROWCOUNT`, so a server-wide `SET NOCOUNT ON`
 (`sp_configure 'user options', 512`) cannot make a successful renewal look like a lost lease.
 
-Response ingress reads the correlation id from `CorrelationIdHeader` first, then from configured JSON
-paths such as `CorrelationId`, `CustomParameters.CorrelationId`, and nested JSON strings.
-
 ## Schema creation
 
-Both packages can create their schema, tables, and indexes on startup (`AutoCreateSchema = true`,
-the default). Channel, transport, and the SQL Server durable-flow store take the same
-transaction-scoped application lock (`sp_getapplock`, resource `asyncresponse:ddl:{SchemaName}`)
-before DDL runs, so concurrent app instances never race each other through the `IF NOT EXISTS`
-guards. The transport holds it only for the schema and the table: its index builds, whose run time
-grows with the table, run afterwards in their own transaction under a table-scoped lock
-(`asyncresponse:ddl:{SchemaName}.{MessageTable}`), so the other stores' startup DDL never waits for
-them. In the transport, one attempt runs at a time, shared by every operation waiting for it; a
-caller's cancellation ends only that caller's wait and does not roll back an index build. The
-channel runs its DDL on the calling operation's own token, one attempt at a time; the operations that
-wait for it share its failure instead of making an attempt each.
+[Tables and the first use](postgresql-and-sqlserver.md#tables-and-the-first-use) has what the packages
+create, what they check, and the rules for names. On SQL Server the lock for the schema is a
+transaction-scoped application lock (`sp_getapplock`, resource `asyncresponse:ddl:{SchemaName}`). The
+transport holds it for the schema and the table only. Its index builds, which take longer the larger the
+table is, run afterwards in a transaction of their own under a lock for that table
+(`asyncresponse:ddl:{SchemaName}.{MessageTable}`), so the other stores never wait for them.
 
-The packages do **not** create the database: point `ConnectionString` at an existing database (the
-sample app ships a small provisioner that creates it for containers/dev). Set
-`AutoCreateSchema = false` when migrations own the schema. Keep channel and transport table names
-distinct even when they share the same schema.
+The packages do **not** create the database: point `ConnectionString` at an existing one (the sample app has
+a small provisioner that creates it for containers and development).
 
-When your migration owns the transport table, match this shape (the channel's tables are in
-[Creating the channel tables yourself](#creating-the-channel-tables-yourself)):
+What the first use checks, with `AutoCreateSchema = false` as with `true`:
+
+- **Column types, including scale.** A bare `datetime2` is `datetime2(7)`; a reduced scale
+  (`datetime2(3)`) is rejected, because SQL Server rounds on store and a lower-scale column could
+  round a timestamp below an already-observed watermark.
+- **Column defaults**, exactly as the scripts show them: `created_at` and `recovery_claimed` in the
+  channel; `headers_json`, `created_at`, `available_at`, and `attempts` in the transport. A login
+  without `VIEW DEFINITION` cannot read their text; then only their existence is checked (see
+  [Rights of the runtime login](#rights-of-the-runtime-login)).
+- **Primary keys by key columns only**, so a clustered index of your own (for example on
+  `created_at`) beside the nonclustered key is accepted. A disabled key counts as none.
+- **Triggers.** An enabled one for `UPDATE` on the queue table, or for `INSERT` or `UPDATE` on the channel's
+  message table, is refused. The packages read what these statements changed from their `OUTPUT` clause, and
+  SQL Server fails them on a table with such a trigger (error 334): no job would ever run. Other triggers,
+  and any on the channel's other two tables, are fine.
+- **Columns the server fills in.** A computed, identity or period column in the place of one that the
+  scripts list is refused, because every insert would fail.
+- **Binary collation on identity columns** — the channel's `correlation_id`, and the durable-flow
+  store's `flow_id` — see [Operational notes](#operational-notes).
+- **The transport's `queue` column and its indexes only on a table the store created.** There `queue` must
+  be exactly `nvarchar(200) COLLATE Latin1_General_100_BIN2`. On a table your migration owns a `varchar` or
+  case-insensitive `queue` is accepted, because the claim brings its own collation (nvarchar is still
+  recommended: queue names are Unicode). The indexes are yours then: they carry speed, not correctness, and
+  the store **warns** when no enabled, unfiltered index has the key `(queue, available_at, created_at)`,
+  under any name, since every claim would then sort all that is due.
+- **The channel's ack sequence**: `bigint`, `INCREMENT BY 1`, `NO CYCLE`, and the `bigint` maximum as
+  `MAXVALUE`. A smaller maximum would pass the start and run out later (error 11728).
+
+### Creating the transport table yourself
+
+With `AutoCreateSchema = false` the transport needs this table and its indexes (names shown for the defaults):
 
 ```sql
 CREATE TABLE dbo.asyncresponse_transport_messages (
@@ -175,37 +125,6 @@ CREATE INDEX asyncresponse_transport_messages_ready_idx
 CREATE INDEX asyncresponse_transport_messages_created_idx
     ON dbo.asyncresponse_transport_messages (created_at);
 ```
-
-Both packages verify their relations against the catalog at first use — with
-`AutoCreateSchema = false` as with `true` (after their own DDL). An absent table is assumed not yet
-migrated and re-checked on the next operation: until then the channel's operations fail naming the
-tables to create, and the transport's with SQL Server's own error. A present table with the wrong
-shape throws with the fix instead of failing at the first publish or claim. What verification checks:
-
-- **Column types, including scale.** A bare `datetime2` is `datetime2(7)`; a reduced scale
-  (`datetime2(3)`) is rejected, because SQL Server rounds on store and a lower-scale column could
-  round a timestamp below an already-observed watermark.
-- **Column defaults**, exactly as the scripts show them: `created_at` and `recovery_claimed` in the
-  channel; `headers_json`, `created_at`, `available_at`, and `attempts` in the transport. A login
-  without `VIEW DEFINITION` cannot read their text; verification then checks only that a default
-  exists (see [Rights of the runtime login](#rights-of-the-runtime-login)).
-- **Primary keys by key columns only**, so adding your own clustered index (for example on
-  `created_at`) beside the nonclustered PK is accepted.
-- **Binary collation on identity columns** — the channel's `correlation_id`, and the durable-flow
-  store's `flow_id` — see [Operational notes](#operational-notes).
-- **The transport's `queue` column only on a table the store created**, where it must be exactly
-  `nvarchar(200) COLLATE Latin1_General_100_BIN2`. On a table your migration owns the claim
-  predicate supplies the binary collation and defeats padding itself, so a `varchar` or
-  case-insensitive `queue` is accepted as-is (nvarchar is still recommended: queue names are
-  Unicode).
-- **Transport indexes only on a table the store created** (the name-only `IF NOT EXISTS` guard would
-  otherwise accept a same-name index with the wrong definition). On a table your migration owns the
-  indexes are yours: they carry claim performance, not correctness, and the store **warns** at
-  first use when no enabled, unfiltered index is keyed `(queue, available_at, created_at)` — under
-  any name — since every claim would then sort the ready set under `UPDLOCK`.
-- **The channel's ack sequence** as the monotonic clock it is: `bigint`, `INCREMENT BY 1`,
-  `NO CYCLE`, and the `bigint` maximum as `MAXVALUE` (a restricted maximum would pass startup and
-  exhaust mid-production with error 11728).
 
 ### Creating the channel tables yourself
 
@@ -280,13 +199,11 @@ the columns that need one, so a table you created yourself with a different one 
 
 ### Rights of a remote responder
 
-A remote system that answers through the response queue has to insert rows into the transport's table.
-The worker queue is in the same table, and a row there is a job: it can call any service registered in
-your container, unless [an allowlist](security.md#callback-authorization-opt-in-allowlist) says
-otherwise. So the right to answer is also the right to run jobs, until the database tells the two apart.
-Give the remote system a login of its own and add a security policy that lets every other user but your
-application insert responses only (names shown for the defaults; `app_user` is the user your application
-connects as, and `dbo` is what a `sysadmin` and the login that owns the database connect as):
+[Whoever may answer through the table may also run
+jobs](postgresql-and-sqlserver.md#a-system-that-answers-through-the-table), until a rule keeps the two
+apart. Give the remote system a login of its own and add a security policy that lets every other user but
+your application insert responses only (names shown for the defaults; `app_user` is the user your
+application connects as, and `dbo` is what a `sysadmin` and the login that owns the database connect as):
 
 ```sql
 CREATE LOGIN responder WITH PASSWORD = 'choose-one';
@@ -306,20 +223,20 @@ CREATE SECURITY POLICY dbo.asyncresponse_responders
     ON dbo.asyncresponse_transport_messages AFTER INSERT;
 ```
 
-If you have [named reply targets](operations.md), list the queue of each. An insert into any other queue
-then fails with error 33504 (`… has a block predicate that conflicts with this operation`). SQL Server
-cannot limit the right to insert to some columns, so a responder can fill in the transport's own columns
-too, such as `attempts`. That only concerns its own row: the claim copes with any value.
+An insert into any other queue then fails with error 33504
+(`… has a block predicate that conflicts with this operation`). SQL Server cannot limit the right to insert
+to some columns, so a responder can fill in the transport's own columns too, such as `attempts`. That only
+concerns its own row: the claim copes with any value. An answer that has become a dead letter still has its
+`id`: [put it back or delete it](dead-letters.md#sql-server) before it is sent again.
 
 ### Upgrading a manually managed schema
 
-Schemas created by earlier builds need the changes below. With `AutoCreateSchema = true` the store
-applies them itself on first start; with `AutoCreateSchema = false` it fails (or, for the dequeue
-index, warns) with the statement to run.
+[What has changed and why](postgresql-and-sqlserver.md#schemas-of-earlier-builds) is the same on both
+databases. With `AutoCreateSchema = true` the store applies these changes itself on first start; with
+`AutoCreateSchema = false` it fails (or, for the dequeue index, warns) with the statement to run.
 
-**Channel ack sequence.** The message table needs `acked_seq` and its sequence (names shown for the
-default `dbo.asyncresponse_channel_messages`; the sequence is always `{message_table}_ack_seq` in the
-same schema):
+**Channel ack sequence** (names shown for the default `dbo.asyncresponse_channel_messages`; the sequence is
+always `{message_table}_ack_seq` in the same schema):
 
 ```sql
 IF COL_LENGTH(N'dbo.asyncresponse_channel_messages', N'acked_seq') IS NULL
@@ -329,17 +246,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.sequences
     CREATE SEQUENCE dbo.asyncresponse_channel_messages_ack_seq AS bigint START WITH 1;
 ```
 
-The column is nullable and the migration is safe to run while older hosts are still up: rows they
-ack carry no sequence and fall back to the timestamp watermark rule.
-
-**Transport dequeue index.** The claim needs `{message_table}_ready_idx` over
-`(queue, available_at, created_at)`. The previous `{message_table}_claim_idx` over
-`(queue, available_at, locked_until, created_at)` cannot serve the claim's order: the plan either
-sorted the whole ready set — U-locking every row it scanned, so competing `READPAST` claimers
-skipped them all and slept — or walked the `created_at` index through other queues' rows, so
-draining a burst of K rows cost O(K²). The previous build's `_claim_idx` does not satisfy the
-missing-index warning. Create the new index, and drop the old one once no host runs the previous
-build:
+**Transport dequeue index.** The index `{message_table}_claim_idx` of the previous build does not satisfy
+the warning about a missing one. Create the new index, and drop the old one once no host runs that build:
 
 ```sql
 CREATE INDEX asyncresponse_transport_messages_ready_idx
@@ -348,21 +256,19 @@ CREATE INDEX asyncresponse_transport_messages_ready_idx
 DROP INDEX IF EXISTS asyncresponse_transport_messages_claim_idx ON dbo.asyncresponse_transport_messages;
 ```
 
-On an auto-created schema the store builds a missing `_ready_idx` (or `_created_idx`) itself and
-never drops the old index. That build is a plain, offline `CREATE INDEX` under the table's own
-application lock: it blocks every write to the queue table (publishes, claims, acks, NAKs, lease
-renewals — older hosts' included) while it runs, under an hour-long command timeout instead of
-SqlClient's 30 s. Its lock wait is bounded by a 5 s `LOCK_TIMEOUT`; on a busy table (a long-running
-transaction, an index rebuild, a bulk load, another host's build) each attempt queues every write
-behind it for those 5 s, then fails without changing anything and retries after a jittered 30–60 s
-window, during which the host's transport operations fail at once, naming the lock wait. A build
-that fails any other way — a full log (9002) or filegroup (1105), an exceeded command timeout — is
-retried after the same window. A transient connection fault on the table-lock step (severity 20 or
-above, a reset connection, an Azure failover error) latches nothing, and the next operation retries
-at once. Find the holder in `sys.dm_tran_locks` joined to `sys.dm_exec_sessions`. On a large table
-(retained dead letters, parked durable-flow timers) create the index **before** rolling out, with
-`ONLINE = ON` where your edition supports it (Enterprise, Developer, Azure SQL); the store then
-builds nothing.
+On an auto-created schema the store builds a missing `_ready_idx` (or `_created_idx`) itself. That build is
+a plain, offline `CREATE INDEX`: it blocks every write to the queue table (publishes, claims, acks, lease
+renewals) while it runs, for up to an hour. It waits 5 s at most for the table. On a busy one (a long
+transaction, an index rebuild, a bulk load, another host's build) each attempt holds up every write behind
+it for those 5 s and then fails without changing anything. The next one comes after 30 to 60 s, and until
+then the host's transport operations fail at once and name the lock. The same pause follows a build that
+fails in another way: a full log (9002) or filegroup (1105), or a command timeout. After a lost connection
+(severity 20 or above, a reset, an Azure failover) the next operation tries again at once. To find who holds
+the table, join `sys.dm_tran_locks` to `sys.dm_exec_sessions`.
+
+On a large table (retained dead letters, sleeping flows) create the index **before** the rollout, with
+`ONLINE = ON` where your edition supports it (Enterprise, Developer, Azure SQL). The store then builds
+nothing.
 
 ## Configuration checklist
 
@@ -402,221 +308,89 @@ builder.Services.AddAsyncResponse()
 Apart from `ConnectionString` (required), the values shown are the defaults. Every option and its
 default is listed in [configuration.md](configuration.md#channel-options).
 
-Connection-string notes:
+Channel, transport and flow store each have a pool of their own, beside your application's, even when all
+use the same connection string. The settings that matter:
 
-| Setting | Why |
+| Setting | What to know |
 |---|---|
-| `Max Pool Size` | Size deliberately for all app instances sharing the same server; early-ACK load can otherwise exhaust SQL Server's worker/connection budget. SqlClient keeps one pool per distinct connection string, and the channel always connects with `Enlist=false` and `Pool Blocking Period=AlwaysBlock`, so it has a pool of its own even when the transport, the durable-flow store, and your application use the same string; the limit applies to each pool, and to the second one the channel uses for a short time after a failed login (see *Failover* below). |
+| `Max Pool Size` | It counts for each of these pools, and for a second one that each of the three uses for a short time after an outage. [Size it for all instances together](postgresql-and-sqlserver.md#connection-pools). |
+| `Min Pool Size` | Does nothing for the pools of the transport and the flow store. |
+| `Pool Blocking Period` | Leave it out. After a failed login SqlClient refuses every open of a pool for 5 s at first and for up to a minute later, whether or not the server is back; that is longer than a claimed message's `LockTimeout`, so a finished job would run again. The packages get around that by themselves ([Failover](#operational-notes)). If your string says `AlwaysBlock` or `NeverBlock`, transport and flow store use it as it is. |
+| `Enlist` | The channel always connects with `Enlist=false`. The transport follows your setting ([publishing in your transaction](postgresql-and-sqlserver.md#publishing-a-job-in-your-transaction)). Such a publish uses your string as it is, because it has to get your connection. |
 | `TrustServerCertificate=True` | Needed against dev/CI containers with self-signed certificates; use a real certificate in production instead. |
 | `Database=...` | Must name an existing database — the packages create schema/tables, never the database. |
 
 ## Operational notes
 
-- **Identifiers.** Use simple SQL Server identifiers for schema/table names: letters, digits, and
-  underscores, not starting with a digit, at most 128 characters (`sysname`). Derived names —
-  `{MessageTable}_ack_seq` and the `*_idx` indexes — reserve their suffix space by truncating the
-  table stem, and validation rejects a channel configuration whose tables collide with each other
-  or with the derived sequence name. Catalog verification also catches a name occupied by another
-  component's object when stores share a schema.
-- **Identity columns need a binary collation.** `correlation_id` (channel) and `flow_id`
-  (durable-flow store) are compared ordinally; any non-binary collation folds something the library
-  treats as distinct (case under `_CI_`, accents under `_AI_`). Auto-created tables get
-  `COLLATE Latin1_General_100_BIN2`; verification rejects an operator-provisioned column whose
-  collation is not `_BIN`/`_BIN2`. Because `=` pads trailing spaces under every collation, the
-  library rejects correlation ids that begin or end with a space.
-- **Correlation id length.** `correlation_id` is `nvarchar(400)`, matching
-  `AsyncResponseChannelOptions.MaxCorrelationIdLength` (400); every channel rejects longer ids.
-- **Poll intervals.** `ActivePollInterval` bounds cross-process response latency; `IdlePollInterval`
-  bounds idle database load. Same-process deliveries never wait for either.
-- **Heartbeats.** Keep `SubscriberHeartbeatInterval` (default 10 s) lower than
-  `SubscriberHeartbeatTimeout` (default 30 s); publishers use the subscriber rows to decide whether
-  to wait for live delivery. Rows no longer in the process's active snapshot are allowed to expire
-  even if cleanup deletion failed. A round renews up to 1,000 rows per statement, and each statement
-  may take half of the time between the interval and the timeout (10 s on defaults, never less than
-  1 s), so one that hangs on a dead connection ends while the rows are still valid. Until then it is
-  repeated beside itself on another connection, after 2.5, 7.5 and 17.5 s on defaults, because one
-  failover can leave a whole pool of dead connections behind. After a statement
-  cut short that way the limit doubles, within the time the rows have left, so a slow database still
-  gets the renewal through. A statement that fails does not stop the round, so the rows behind it are
-  renewed all the same. A failed round is retried on a short backoff (at most 1 s, never later than
-  the interval); the first failure of a run logs a warning, later ones at most one per interval.
-  A publish from the waiter's own process treats its live local subscription as live even while the
-  row has lapsed. A statement locks the rows it writes and no others, so the heartbeat of a busy host
-  does not hold up registrations and heartbeats of the other hosts, and hosts that all create their
-  rows again at the same moment, as after an outage longer than the rows last, do not deadlock (1205).
-- **Forward cursor.** Normal scans keep a forward `created_at, id` cursor per local subscription
-  group. Caught-up polls revisit only the last database-clock tick, so a same-timestamp message with
-  a lower random id is still picked up. A new subscription moves the cursor back to one second before
-  its own start, because its own watermark decides what it can be given (one that ends moves
-  nothing); acknowledged messages remain eligible for legitimate cross-process fan-out. A scan
-  starts reading at the cursor, so a caught-up poll costs the same however many messages the
-  correlation id has kept. To hold the server to that plan it names
-  `{message_table}_correlation_created_idx` in a `FORCESEEK` hint: do not drop, rename or disable
-  that index while hosts are running.
-- **Late-commit lookback.** `created_at` is stamped when a response's INSERT runs, not when it
-  commits, so a response can become visible *behind* a cursor that already read a later row. For a
-  while after the cursor moves (twice the window), a pass revisits a lookback window behind it —
-  half of `DeliveryConfirmationTimeout`, at most 2 s — and the next full sweep (every poll under the
-  default `FullSweepInterval = null`) delivers it within its publisher's confirmation budget. The
-  whole window is revisited at most once per poll interval (or once per lookback, if longer) per
-  correlation id; passes in between read the last tick only and schedule a rescan. A commit slower
-  than the window is left to history reconciliation and can route to recovery. Rows read again are
-  not re-queued.
-- **History reconciliation.** `HistoryReconciliationInterval` (default 5 s after the last completed
-  reconciliation) starts a retained-history pass, one page per dispatch pass, so large histories add
-  poll intervals to the discovery of late commits; it is linear in retained rows. A value above half
-  of `DeliveryConfirmationTimeout` is treated as that half (2.5 s on defaults) unless the half is
-  within one `ActivePollInterval`: without a push wake, a commit slower than the lookback is found by
-  nothing else, and it has to be found before its publisher gives up on live delivery. Size waiter
-  timeouts and `MessageRetention` accordingly. The interval, the lookback window, and seen-message
-  aging run on the real monotonic clock, never on an injected `TimeProvider`.
-- **Read time limit.** One loop looks for the responses of every waiter in the process, so no single
-  read may hold it up. It waits at most half of `DeliveryConfirmationTimeout` (2.5 s on defaults) for
-  a page of one id's messages, counts a longer read as a transient failure of that id, and goes
-  on with the other ids. The read itself goes on without the loop, for the whole
-  `DeliveryConfirmationTimeout` in all, and the id's next pass takes its rows, so a page that is
-  merely slow (large envelopes, an overloaded database) still arrives. That limit doubles for a
-  correlation id each time one of its reads runs into it, at most 16 times. A read that stays silent
-  for three quarters of `DeliveryConfirmationTimeout` is repeated beside it on another connection, again
-  and again, so that dead pooled connections do not cost a command timeout (30 s) each. Pages of retained
-  history, and the envelopes of acknowledged messages, are read in the same way; while a page of history
-  is on its way, the id's new responses arrive as ever.
-  With a `DeliveryConfirmationTimeout` below 2 s the loop waits up to 30 s for any read.
-- **Paging and backpressure.** `PendingMessageBatchSize` (default 64) sets the page size; a
-  correlation gets at most 16 forward pages plus one reconciliation page per pass before yielding, and
-  no further forward page once the pass has read for half of `DeliveryConfirmationTimeout`.
-  Delivery is serialized per correlation id on a bounded (1,024-item) executor that the sweep admits
-  to **without waiting**: when one id's executor is full (a waiter wedged in a slow `Until` predicate
-  under a progress flood), the rest of that id's rows stay unclaimed in order and only that id is
-  rescanned after one poll interval, while every other id keeps delivering. A failed delivery claim
-  rewinds the cursor to its row at once, and a claim without an answer for half of
-  `DeliveryConfirmationTimeout` is repeated beside it on another connection. The payload bodies of
-  acknowledged and recovery-claimed rows are hydrated only when a waiter needs them, in statements of
-  at most 1,000 ids (SQL Server's 2,100-parameter cap).
-- **Sweep failures.** A pass, whether a full sweep or one over the ids this process has just
-  published to, dispatches up to 8 correlation ids at a time, and one id's failure does not stop the
-  others. When the first 8 ids of a pass all fail with a transient fault (the database is down), the
-  rest of the pass is skipped and the logged exception carries the first 3 failures. With
-  `FullSweepInterval` set, a sweep cut short this way, and an id whose own pass failed transiently,
-  is retried after `min(FullSweepInterval, DeliveryConfirmationTimeout / 4)` instead of the full
-  throttle. Pool exhaustion (SqlClient's "Timeout expired … obtaining a connection from the pool", an
-  `InvalidOperationException`) is raised as a transient `TimeoutException`, so the retry policies and
-  this breaker count it. A sweep that visited a waiter without failures is recorded on the
-  `asyncresponse.channel.sweep.duration` histogram; one longer than half of
-  `DeliveryConfirmationTimeout` logs a warning (at most once a minute), because past that point
-  responses only the sweep delivers can be claimed for lost-subscriber recovery under live waiters.
-- **Confirmation budget.** Keep `DeliveryConfirmationTimeout` long enough for the slowest expected
-  live delivery (including one cross-process `ActivePollInterval` and a busy `Until` predicate), but
-  short enough that a truly lost subscriber routes to recovery promptly. It takes responses away
-  only from waits with a recovery callback; the others keep theirs. When a confirmation poll fails, or
-  takes a second or longer, the waiter gets the whole time again from when the database answers, once
-  per publish, which then takes up to three times as long: the waiter's process may notice later that
-  the database is back. The poll sweep is how every
-  cross-process response is delivered, so an `ActivePollInterval` or `FullSweepInterval` above half
-  of `DeliveryConfirmationTimeout` logs a warning when the channel is constructed: a response can
-  then reach its publisher's deadline before a sweep visits it, and is claimed for recovery while
-  its waiter is live.
-- **Stopping the host.** A delivery claim already sent when the channel is disposed is allowed to
-  finish, for up to `DisposalDrainTimeout`, and the waiter receives its response. If that claim
-  fails or does not finish, nobody knows whether the database applied it, so the waiter faults with
-  `AsyncResponseIndeterminateDeliveryException` instead of being cancelled: a durable flow then
-  restarts the step rather than waiting for a response that may already be consumed. So does a
-  waiter that ends, by a stop, its timeout or its disposal, after a claim whose reply was lost,
-  unless a later claim has found out what became of it. A claim not sent yet, because it is still
-  waiting for a connection, has taken nothing: its waiter is cancelled like any other, and the
-  response goes to recovery. A database that does not answer does not hold the waiters up: the
-  channel waits for its own loops for 5 s at most, and then ends the waits.
-- **Database outages.** When a response cannot be published because the database is unreachable or
-  failing over, the ingress retries for a few seconds and then leaves the message to the transport,
-  which delivers it again or dead-letters it by its own policy. The waiter is not failed with the
-  database's error. That covers every failed connection attempt, whatever its reason, and a server
-  that cannot take the write at the moment (see *Transient faults*). An error that retrying cannot
-  fix, such as an envelope the database refuses, is still sent to the waiter as the response's
-  failure. A direct `SetResponse` caller gets the driver's own exception either way, or an
-  `InvalidOperationException` that says so when it was a database without writes that knew of no waiter
-  (see *Failover* below).
-- **After an outage.** A waiter's row expires when no heartbeat reaches the database for
-  `SubscriberHeartbeatTimeout`, and a publisher can be back before the waiter has renewed it. After
-  an outage long enough to cost waiters their rows, a publisher that counts no waiter therefore does
-  not run a recovery callback right away. For the time that a live waiter may need to renew its row
-  (20 s on defaults, see [recovery.md](recovery.md#database-channels-a-subscriber-count-of-zero-after-an-outage))
-  after the database has answered its process again, the publish waits and counts again every second. The response goes to the waiter as soon as
-  its row is back, or to the callback at the end; no delivery attempt is spent on that. When the host
-  stops meanwhile, the publish fails with `RecoveryStateUnconfirmedException`, and the transport
-  delivers the response again. A response transport on the same database only starts to deliver when
-  the database is back; one on another server spends attempts during the outage, except Kafka and
-  RabbitMQ, which count none for up to [four minutes](recovery.md#recovery-state-durability). Outages in quick
-  succession share
-  one such period, so a database that keeps going away does not put callbacks off for ever. The
-  publisher only knows about outages its own process has run into: one that made no store call while
-  the database was away runs the callback at once. A publish whose stored response has disappeared
-  before a waiter took it, as a failover to a replica without the latest commits can do, fails the
-  same way instead of counting as delivered.
+What holds for both databases is on the shared page:
+[looking for responses](postgresql-and-sqlserver.md#looking-for-responses),
+[reads that hang](postgresql-and-sqlserver.md#reads-that-hang),
+[heartbeats](postgresql-and-sqlserver.md#heartbeats),
+[how long a publisher waits](postgresql-and-sqlserver.md#how-long-a-publisher-waits),
+[outages and failover](postgresql-and-sqlserver.md#outages-and-failover),
+[transactions](postgresql-and-sqlserver.md#publishing-a-job-in-your-transaction) and
+[clean-up](postgresql-and-sqlserver.md#clean-up). SQL Server's own points:
+
+- **Identity columns need a binary collation.** `correlation_id` (channel) and `flow_id` (durable-flow
+  store) are compared ordinally; any non-binary collation folds something the library treats as distinct
+  (case under `_CI_`, accents under `_AI_`). Auto-created tables get `COLLATE Latin1_General_100_BIN2`; the
+  first use refuses a column of yours whose collation is not `_BIN`/`_BIN2`. Because `=` pads trailing
+  spaces under every collation, the library rejects correlation ids that begin or end with a space. The
+  column is `nvarchar(400)`, as long as an id may be on any channel.
+- **What open waits cost.** A wait, a durable flow that waits for an answer included, costs next to
+  nothing while nothing arrives: every `ActivePollInterval` one query asks for up to 1,000 waits at
+  once, so a host with 256 waiting flows sends about 4 queries a second on defaults, and one with 2,000
+  about 8. A host with 8 waits or fewer sends one query for each. Something that has arrived costs one
+  more query and the claim. While the common query fails, each open wait costs about 4 queries a second.
+- **The intervals.** `ActivePollInterval` decides how late a response from another process arrives;
+  `IdlePollInterval` how much a host without open waits asks. Every poll looks at all waits
+  (`FullSweepInterval = null`). With a value there the looks come more rarely, at the price of latency. An
+  `ActivePollInterval` or `FullSweepInterval` above half of `DeliveryConfirmationTimeout` is a Warning at
+  the start: a response could reach its publisher's deadline before anybody has looked, and go to the
+  recovery callback although its waiter is alive.
+- **History.** Without a push only the
+  [pass over the history](postgresql-and-sqlserver.md#looking-for-responses) finds a very late commit, so
+  `HistoryReconciliationInterval` counts as half of `DeliveryConfirmationTimeout` at most (2.5 s on
+  defaults), unless that is within one `ActivePollInterval`.
+- **Leave the index `{message_table}_correlation_created_idx` alone while hosts run**: the reads of the
+  channel name it in a `FORCESEEK` hint, so do not drop, rename or disable it.
+- **Locks of the heartbeat.** A statement locks the rows it writes and no others. So the heartbeat of a busy
+  host does not hold up the others, and hosts that all create their rows again at the same moment, as after
+  a long outage, do not deadlock (1205).
+- **Which failures are repeated.** A deadlock (1205), a lock timeout (1222), a snapshot conflict (3960), the
+  throttling codes of Azure SQL, a server that is starting, stopping or failing over (a read-only database
+  3906, one still recovering 922, an availability replica in the wrong role 976 and 983), one that is out of
+  memory, disk or log space (severity 17), an exhausted pool, and broken connections. The channel repeats a
+  publish and the claim for the callback after them, the transport a publish. A wait that cannot be
+  registered is not repeated: it fails before its trigger runs.
 - **Failover.** SqlClient answers every open with the last error for a while after a failed connect
-  (`Pool Blocking Period`, 5 s at first and up to a minute later), whether or not the server is back.
-  That keeps the waiters of a process from trying a login each, so the channel turns it on whatever
-  the configured connection string says; sessions the pool still has go on being used. But the
-  channel's subscriber rows live for 30 s only, so it logs in past the pool by itself, one attempt at
-  a time, at intervals that grow from a few milliseconds to a second, and it starts the pool afresh as
-  soon as that works, at most once every 10 s. When the pool refuses again within that time, the
-  channel's callers take their connections from a second pool until it works again. A login the server
-  refuses (18456) is tried less and less often, every half minute in the end: a lock-out policy counts
-  each attempt. When any statement of the channel is refused because the database is read-only (3906, a
-  former primary that is a readable secondary now), the channel clears both pools, at most once every
-  10 s, and the next attempt goes where the server's name leads by then. A secondary goes on answering
-  reads but may lack the newest rows, so the channel does not believe one that no waiter is there, which
-  waits are registered, or that a response is still stored. Such a question fails like a refused write, and
-  the publish with it, so the transport delivers the response again. The same goes for a write that finds no
-  row there, because SQL Server refuses a write only when there is a row to change: the claim for a recovery
-  callback, or a repeated insert. The delete of a finished wait's rows is repeated once on a new connection.
-  The transport and the durable-flow store keep the connection string's own setting, because they may
-  share your application's pool. Set `Pool Blocking Period=NeverBlock` there: without it a process can
-  stay away from a server that is back for up to a minute, longer than a claimed message's `LockTimeout`
-  (30 s) and about as long as a flow's lease (60 s).
-- **Ambient transactions.** The channel's connections are opened with `Enlist=false`, whatever the
-  configured connection string says, so its statements never join an ambient `System.Transactions`
-  transaction (`TransactionScope`). Every channel statement is its own autocommit by design — a
-  delivery or recovery claim, a subscriber row and a published response must be visible to other
-  processes immediately, and the publish protocol (insert, then wait for another process to claim
-  the row) cannot complete inside a transaction that commits later. So a response published inside
-  a scope is stored and delivered at once and is **not** undone if the scope rolls back; publish it
-  after the commit when it must depend on the outcome. The channel's background loops never run in
-  the context of the request that created the first waiter (its `Activity`, log scope or
-  transaction).
-- **Publishing in a transaction.** The transport's publish does follow the configured `Enlist`
-  setting, so a job published inside a `TransactionScope` commits or rolls back with the scope. This
-  works only while the scope has one connection: use the transport's connection string for your own
-  statements, and close your connection before you publish, so that SqlClient hands the publish the
-  connection you used. A second one needs a distributed transaction, which .NET supports on Windows
-  only, and there only with `TransactionManager.ImplicitDistributedTransactions` turned on;
-  otherwise the publish fails. Inside a scope a publish is tried once, whatever `PublishMaxAttempts`
-  says. If it fails, let the scope roll back and repeat your whole unit of work: after some errors,
-  a deadlock (1205) among them, the server has already rolled the transaction back, and whatever you
-  still run in the scope would commit on its own. A publish locks nothing but its own row, so an
-  open scope holds up neither the publishes nor the acknowledgements of others. The two pieces of
-  work that ride on a publish stay out of the caller's transaction: the dead-letter prune, which
-  starts in the background once the transaction has ended (during it, the prune could wait for locks
-  the transaction holds), and the startup DDL (rolled back with the caller, it would take the table
-  away from a store that believes it exists). A pooled session keeps the isolation level its last
-  user set, and SQL Server refuses `READPAST` under SERIALIZABLE, which a `TransactionScope` has by
-  default; the transport's claim and prune therefore set READ COMMITTED for themselves, so your
-  transactions may share the transport's connection string.
-- **Transient faults.** Deadlock 1205, lock timeout 1222, snapshot conflict 3960, Azure SQL
-  throttling codes, a server that is starting, stopping or failing over (a read-only database 3906,
-  one still recovering 922, an availability replica in the wrong role 976 and 983), one that is out
-  of memory, disk or log space (severity 17), and broken connections are retried with bounded backoff
-  on a publish's count of live waiters, on the response insert, the recovery claim at the end of the
-  confirmation wait, and the transport enqueue; the confirmation poll reads them as "not yet delivered"
-  until its deadline. Subscriber registration is not retried: a failure there fails the waiter
-  registration, before its trigger runs.
-- **Dead-letter retention.** Set the transport's `DeadLetterRetention` if operators do not inspect
-  dead-letter rows indefinitely. The prune runs after a publish at most once a minute per process,
-  in `DELETE TOP (1000)` batches drained for up to 2 s, and never fails the publish it follows. The
-  channel's expired-row prunes use the same bounded loop, throttled by `PruneInterval`. They ride on
-  publishes, registrations and recovery lookups, remove the expired rows of every correlation id,
-  those a crashed process left behind among them, skip rows another session holds, and wait at most
-  half a second for any other lock. In a deadlock with a statement that renews a row they are the ones
-  to give way (`DEADLOCK_PRIORITY LOW`). Each batch turns `NOCOUNT` off for itself, so a server-wide
-  `SET NOCOUNT ON` cannot end a drain after one batch.
-- **Monitoring.** Watch table size, dead-letter count, connection usage, and lock waits from your
-  database tooling. AsyncResponse reports library metrics, not database-native queue depth.
+  (`Pool Blocking Period`), whether or not the server is back. A process could stay away from a server that
+  is back for up to a minute, longer than a claimed message's `LockTimeout` (30 s) or the channel's
+  subscriber rows live. So:
+  - *The channel* keeps that pause for its callers, whatever the connection string says, which spares the
+    server a login from each of them. Sessions that the pool still has go on being used. Beside it the
+    channel logs in past the pool by itself, one attempt at a time, at intervals that grow from a few
+    milliseconds to a second, and starts the pool afresh as soon as that works, at most once every 10 s.
+    When the pool refuses again within that time, the callers take their connections from a second pool
+    until it works again. A login the server refuses (18456) is tried less and less often, every half minute
+    in the end, because a lock-out policy counts each attempt.
+  - *Transport and flow store* take a connection from a second pool when their first one repeats the error
+    of an outage. That one asks the server each time. A login that the server refuses is left to SqlClient's
+    pause: one after 5, 10, 20 and 40 s, then one a minute.
+  - *A former primary* that is a readable secondary now refuses writes (3906), but only when there is a row
+    to change. So a write of the channel that finds no row there does not count either: the claim for a
+    recovery callback, or a repeated insert.
+- **Two connections in one `TransactionScope`** need a distributed transaction, which .NET supports on
+  Windows only, and there only with `TransactionManager.ImplicitDistributedTransactions` turned on;
+  otherwise the publish fails. After some errors, a deadlock (1205) among them, the server has already
+  rolled the transaction back, and whatever you still run in the scope would commit on its own: let the
+  scope roll back.
+- **Isolation levels.** A publish locks nothing but its own row, so an open scope of yours holds up neither
+  the publishes nor the acknowledgements of others. A pooled session keeps the isolation level its last user
+  set, and SQL Server refuses `READPAST` under SERIALIZABLE, which a `TransactionScope` has by default. The
+  transport's claim and prune therefore set READ COMMITTED for themselves, so your transactions may share
+  its connection string.
+- **Clean-up.** The channel's prunes wait half a second at most for a lock, and in a deadlock with a
+  statement that renews a row they are the ones to give way (`DEADLOCK_PRIORITY LOW`). When a page is locked
+  they delete what lies elsewhere and try the rest as long as their budget lasts. Each batch turns `NOCOUNT`
+  off for itself, so a server-wide `SET NOCOUNT ON` cannot end them after one batch.

@@ -768,7 +768,7 @@ public sealed class PostgreSqlDispatcherTests
         var parkTask = dispatcher.HandleAsync(Delivery(parked), CancellationToken.None);
         Assert.False(parkTask.IsCompleted);
 
-        // The heartbeat beats at LockTimeout/2 (50 ms here): the parked claim must be renewed
+        // The heartbeat beats at a third of LockTimeout: the parked claim must be renewed
         // while the park lasts. On the old code no renewal ever fires and this wait times out.
         await WaitUntilAsync(() => Volatile.Read(ref parked.Renew) >= 2);
         Assert.False(parkTask.IsCompleted);
@@ -784,7 +784,7 @@ public sealed class PostgreSqlDispatcherTests
         // The heartbeat stops with the park: no further renewals accrue afterwards.
         var renewalsAfterAck = Volatile.Read(ref parked.Renew);
         await Task.Delay(200);
-        Assert.Equal(renewalsAfterAck, Volatile.Read(ref parked.Renew));
+        Assert.InRange(Volatile.Read(ref parked.Renew), renewalsAfterAck, renewalsAfterAck + 1); // one can be under way as the park ends
     }
 
     private static PostgreSqlTransportDelivery Delivery(

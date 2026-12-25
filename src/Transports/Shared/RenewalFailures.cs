@@ -1,14 +1,14 @@
 namespace AsyncResponse.Transports;
 
-// Shared source for the transports whose subscriber renews the hold on every open delivery by itself (SQS,
-// Azure Service Bus): each csproj pulls this file in via
+// Shared source for the transports whose subscriber keeps and settles every open delivery with calls of their
+// own (SQS, Azure Service Bus, Google Pub/Sub): each csproj pulls this file in via
 // <Compile Include="..\Shared\RenewalFailures.cs" />, so it compiles INTO each provider assembly, like
 // SubscriberSupervisor.cs.
 
 /// <summary>
-/// Tells which of a subscriber's failed renewals is worth a warning. There can be hundreds of open deliveries
-/// while durable flows wait, and an outage fails the renewals of all of them at once: one warning says so, and
-/// one more every few minutes for as long as renewals fail.
+/// Tells which of a subscriber's failed renewals, or settlements, is worth a warning. There can be hundreds of open
+/// deliveries while durable flows wait, and an outage fails the calls for all of them at once: one warning says so, and
+/// one more every few minutes for as long as calls fail.
 /// </summary>
 internal sealed class RenewalFailures
 {
@@ -19,7 +19,7 @@ internal sealed class RenewalFailures
     private long? _lastWarning;
 
     /// <summary>
-    /// Whether to warn about a renewal that has failed just now. Not to be asked about one that nobody hears of:
+    /// Whether to warn about a call that has failed just now. Not to be asked about one that nobody hears of:
     /// the answer <c>true</c> is given only once.
     /// </summary>
     public bool IsToBeWarnedAbout(TimeProvider clock)

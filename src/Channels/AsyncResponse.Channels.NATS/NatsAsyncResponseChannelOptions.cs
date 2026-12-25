@@ -29,11 +29,10 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
     /// it.
     /// <para>
     /// Nothing but the channel's waiters may listen on <c>{SubjectPrefix}.response.&gt;</c>: NATS then
-    /// never reports "no responders", and a response whose waiter is gone passes for a delivered one
-    /// instead of being recovered. A JetStream stream that captures these subjects (<c>orders.&gt;</c>
-    /// next to the prefix <c>orders</c>) keeps the host from starting. A plain subscriber
-    /// (<c>nats sub "&gt;"</c>, an audit service) cannot be detected; a warning names each response that
-    /// nobody acknowledged.
+    /// never reports "no responders", and a response whose waiter is gone is redelivered instead of
+    /// recovered. A JetStream stream that captures these subjects (<c>orders.&gt;</c>
+    /// next to the prefix <c>orders</c>) keeps the host from starting. Of a wildcard subscription
+    /// (<c>nats sub "&gt;"</c>, an audit service) a warning tells at the start.
     /// </para>
     /// </summary>
     public string SubjectPrefix { get; set; } = DefaultSubjectPrefix;
@@ -76,14 +75,15 @@ public sealed class NatsAsyncResponseChannelOptions : DurableAsyncResponseChanne
     /// finds out only when its own wait times out. The definitive "nobody is listening" signal is
     /// NATS no-responders, which returns immediately, is independent of this timeout, and does
     /// route to recovery. Before an unacknowledged publish counts as delivered, the channel takes up
-    /// to two more seconds to ping the server and to ask once more whether anybody is subscribed. If
-    /// nobody is, the publish is handled like no-responders. If a waiter answers, it may have subscribed
-    /// only after the message was sent, so the message is published once more. After a message that nobody
-    /// acknowledged the next ones for the same wait get half a second instead of the whole time, until one
-    /// is acknowledged again. If this process's own connection was
+    /// to two more seconds to ping the server and to ask who is there and has read the message. If
+    /// nobody is, the publish is handled like no-responders. If a waiter is there that has not read it, it may
+    /// have subscribed only after the message was sent, so the message is published once more. After a message
+    /// that nobody acknowledged the next ones for the same wait get half a second instead of the whole time,
+    /// until one is acknowledged again. If this process's own connection was lost or
     /// replaced meanwhile or does not answer, the message may never have reached the server: the
-    /// publish throws <see cref="RecoveryStateUnconfirmedException"/>, to be retried. A publish that
-    /// finds the connection down waits up to 25 more seconds for it and then throws a
+    /// publish throws <see cref="RecoveryStateUnconfirmedException"/>, to be retried. So it does when
+    /// nobody answers and NATS could not have told that nobody listens, see <see cref="SubjectPrefix"/>.
+    /// A publish that finds the connection down waits up to 25 more seconds for it and then throws a
     /// <see cref="TimeoutException"/>. Keep it short. Default: 5 seconds.
     /// </summary>
     public TimeSpan DeliveryConfirmationTimeout { get; set; } = TimeSpan.FromSeconds(5);

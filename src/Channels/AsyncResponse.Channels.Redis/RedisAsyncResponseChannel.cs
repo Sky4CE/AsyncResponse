@@ -1,5 +1,6 @@
 using AsyncResponse.Internal;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using StackExchange.Redis;
@@ -15,7 +16,7 @@ namespace AsyncResponse.Channels.Redis;
 /// Redis-backed response channel:
 /// <list type="bullet">
 /// <item><description>Publishes responses to Redis pub/sub channels keyed by correlation id.</description></item>
-/// <item><description>Subscribes waiters to those channels with per-channel serialized handling.</description></item>
+/// <item><description>Subscribes waiters to those channels; each of them handles its messages one after the other.</description></item>
 /// <item><description>Persists <see cref="RecoveryState"/> so responses arriving after the waiter
 /// died (e.g. a redeploy) are routed through the lost-subscriber dispatcher, which asks the payload's
 /// OnRecovery and invokes the resume or failure callback with the materialized payload
@@ -37,10 +38,15 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     private readonly TimeProvider _timeProvider;
     private readonly RedisEndPointOutages _endPointOutages;
     private readonly byte[]? _channelPrefix;
+    private readonly bool _sharesPubSubConnection;
+
+    // Trips when the host begins to stop, long before this channel is disposed. Never, without a host.
+    private readonly CancellationToken _hostStopping;
 
     // Of PUBSUB NUMSUB, which goes out with every publish.
     private readonly RedisRefusal _countRefusal;
 
+    // One executor per wait (RedisSubscription.ExecutorKey).
     private readonly SerialExecutorRegistry _executors;
 
     /// <summary>Creates a Redis-backed async-response channel.</summary>
@@ -52,9 +58,11 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         AsyncResponseContextPropagation propagation,
         ILogger<RedisAsyncResponseChannel> logger,
         IRedisChannelSubscriber? channelSubscriber = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IHostApplicationLifetime? hostLifetime = null)
     {
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _hostStopping = hostLifetime?.ApplicationStopping ?? CancellationToken.None;
         _subscriber = multiplexer.GetSubscriber();
         _channelSubscriber = channelSubscriber ?? new RedisChannelMessageQueueSubscriber(_subscriber);
         _multiplexer = multiplexer;
@@ -63,9 +71,15 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         _options = options.Value;
         _options.Validate();
         _keys = new RedisKeySchema(_options.KeyPrefix);
-        _channelPrefix = ChannelPrefixOf(multiplexer);
+        if (ConfigurationOf(multiplexer) is { } configuration)
+        {
+            _channelPrefix = configuration.ChannelPrefix;
+            _sharesPubSubConnection = configuration.SharedSubscriptionConnection;
+        }
+
         _countRefusal = new RedisRefusal(_timeProvider);
         _logger = logger;
+        _owedDeletes = new OwedDeletes(logger, "Redis", _timeProvider);
         _lostSubscriberDispatcher = new LostSubscriberCallbackDispatcher(scopeFactory, propagation, logger, _timeProvider);
         _executors = new SerialExecutorRegistry(logger, timeProvider: _timeProvider);
 
@@ -80,7 +94,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         foreach (var endPoint in multiplexer.GetEndPoints() ?? [])
         {
             if (endPoint is not null)
-                _endPointOutages.Observe(endPoint, FindServer(endPoint), _timeProvider.GetTimestamp());
+                _endPointOutages.Observe(endPoint, FindServer(endPoint), _timeProvider.GetTimestamp(), channelBegins: true);
         }
     }
 
@@ -291,16 +305,226 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     /// Joins every executor retirement still in flight, so container disposal at host shutdown
     /// means "every executor is retired" rather than "every retirement was started". The bodies
     /// swallow, so this cannot throw; the drain budgets inside RemoveAsync bound how long it takes.
-    /// Also unhooks the liveness probe's connection events from the (application-owned) multiplexer.
+    /// Also unhooks the channel's connection events from the (application-owned) multiplexer, and tries
+    /// the deletes that are still owed once more.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
         _multiplexer.ConnectionFailed -= OnConnectionFailed;
         _multiplexer.ConnectionRestored -= OnConnectionRestored;
 
+        await EndRepeatedDeletesAsync().ConfigureAwait(false);
+
         var retirements = _pendingRetirements.Keys.ToArray();
         if (retirements.Length > 0)
             await Task.WhenAll(retirements).ConfigureAwait(false);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Registrations that a wait has left behind
+
+    private readonly OwedDeletes _owedDeletes;
+
+    // The loop that repeats the deletes, while there are any, and whether the channel is disposed.
+    private readonly object _repeatGate = new();
+    private Task? _repeating;
+    private bool _isDisposed;
+    private readonly CancellationTokenSource _disposing = new();
+    private readonly Throttle _failedDeletes = new(TimeSpan.FromMinutes(1));
+
+    // Completes when the client reports a connection as restored, and is replaced then.
+    private TaskCompletionSource _redisIsBack = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // How many the round under way has taken out of the list and not deleted yet.
+    private int _beingRepeated;
+
+    /// <summary>How many deletes of a round are on their way at the same time, each a command or two.</summary>
+    private const int DeletesSideBySide = 32;
+
+    /// <summary>What a dispose gives the last try: as long as the client by default waits for an answer.</summary>
+    private static readonly TimeSpan LongestLastTry = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Deletes the registration of a wait that is over. Never throws: a delete that fails is repeated
+    /// (<see cref="RepeatDeletesAsync"/>). That the wait is over only this process knows. To a publisher the
+    /// registration looks like one whose waiter has died, and a late response would run its callback.
+    /// </summary>
+    private async Task DeleteRegistrationAsync(string correlationId, Guid registrationId, TimeSpan lastsFor)
+    {
+        try
+        {
+            await DeleteOnceAsync(correlationId, registrationId).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            var isRepeated = DeleteLater(correlationId, registrationId, lastsFor);
+
+            // Thousands of waits can end during one outage.
+            var level = _failedDeletes.TryPass() ? LogLevel.Warning : LogLevel.Debug;
+            SafeLog.Try(
+                (_logger, ex, correlationId, isRepeated, level),
+                static s => s._logger.Log(
+                    s.level,
+                    s.ex,
+                    "Failed to delete recovery state for correlationId {CorrelationId}, whose wait is over. {WhatFollows} One such warning a minute, for all waits.",
+                    s.correlationId,
+                    s.isRepeated
+                        ? "The delete is repeated until it gets through. Until then a late response still runs the wait's recovery callback."
+                        : "This process is stopping, so the registration stays until it expires, and a late response still runs the wait's recovery callback."));
+        }
+    }
+
+    /// <summary>Throws when the registration may still be there.</summary>
+    private async Task DeleteOnceAsync(string correlationId, Guid registrationId)
+    {
+        if (_recoveryStateStore is RedisRecoveryStateStore store)
+            await store.DeleteAsync(correlationId, registrationId).ConfigureAwait(false);
+        else
+            await _recoveryStateStore.TryDeleteAsync(correlationId, registrationId).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Puts a registration on the list of those that are to be deleted once Redis is back. Returns <c>false</c> when
+    /// nobody will do it any more, because the channel is disposed.
+    /// </summary>
+    private bool DeleteLater(string correlationId, Guid registrationId, TimeSpan lastsFor, bool mayNotExist = false)
+    {
+        // Added first: the loop ends only when it finds the list empty under the gate.
+        _owedDeletes.Add(correlationId, registrationId, lastsFor, mayNotExist);
+        lock (_repeatGate)
+        {
+            if (_isDisposed)
+                return false;
+
+            _repeating ??= StartToRepeatDeletes(Volatile.Read(ref _redisIsBack).Task);
+            return true;
+        }
+    }
+
+    /// <summary>The loop serves every wait whose delete fails, so it does not run in the context of the one that starts it.</summary>
+    private Task StartToRepeatDeletes(Task isBack)
+    {
+        if (ExecutionContext.IsFlowSuppressed())
+            return Task.Run(() => RepeatDeletesAsync(isBack));
+
+        using (ExecutionContext.SuppressFlow())
+            return Task.Run(() => RepeatDeletesAsync(isBack));
+    }
+
+    /// <summary>
+    /// Repeats the failed deletes: at once when the client reports a connection as restored, otherwise after a
+    /// pause that grows. Ends when there are none left, and the next one that fails starts it again. A dispose
+    /// ends it as well, after one last try.
+    /// </summary>
+    /// <param name="isBack">Completes with the next connection that is restored after the delete has failed.</param>
+    private async Task RepeatDeletesAsync(Task isBack)
+    {
+        var deleted = 0;
+        while (true)
+        {
+            TimeSpan pause;
+            lock (_repeatGate)
+            {
+                if (_owedDeletes.UntilDue is not { } untilDue)
+                {
+                    _repeating = null;
+                    break;
+                }
+
+                pause = untilDue;
+            }
+
+            await isBack.WaitAsync(pause, _timeProvider, _disposing.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            var isLast = _disposing.IsCancellationRequested;
+            var round = isLast || isBack.IsCompleted ? _owedDeletes.TakeAll() : _owedDeletes.TakeDue();
+
+            // A connection that is restored from here on is news for the next round.
+            isBack = Volatile.Read(ref _redisIsBack).Task;
+            if (round.Count > 0)
+                deleted += await RepeatAsync(round).ConfigureAwait(false);
+            if (isLast)
+                return;
+        }
+
+        // None, when all of them have expired meanwhile.
+        if (deleted > 0)
+        {
+            SafeLog.Try(
+                (_logger, deleted),
+                static s => s._logger.LogInformation("The recovery registrations of {Count} ended waits, which could not be deleted at first, are gone.", s.deleted));
+        }
+    }
+
+    /// <summary>One round: tries the deletes and puts back what is still there. Returns how many got through.</summary>
+    private async Task<int> RepeatAsync(IReadOnlyList<OwedDelete> round)
+    {
+        var failed = new List<OwedDelete>();
+        var tried = 0;
+        Volatile.Write(ref _beingRepeated, round.Count(static owed => !owed.MayNotExist));
+        try
+        {
+            // When Redis is still away, or none of a batch gets through for another reason, the rest would do no better.
+            for (var goesOn = true; goesOn && tried < round.Count;)
+            {
+                var deletes = new Task[Math.Min(DeletesSideBySide, round.Count - tried)];
+                for (var i = 0; i < deletes.Length; i++)
+                    deletes[i] = DeleteOnceAsync(round[tried + i].CorrelationId, round[tried + i].RegistrationId);
+
+                await Task.WhenAll(deletes).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                var isAway = false;
+                var failedBefore = failed.Count;
+                foreach (var delete in deletes)
+                {
+                    var owed = round[tried++];
+                    if (delete.IsCompletedSuccessfully)
+                    {
+                        if (!owed.MayNotExist)
+                            Interlocked.Decrement(ref _beingRepeated);
+                        continue;
+                    }
+
+                    failed.Add(owed);
+                    isAway |= delete.Exception?.InnerException is { } failure && IsOutage(failure);
+                }
+
+                goesOn = !isAway && failed.Count - failedBefore < deletes.Length;
+            }
+        }
+        finally
+        {
+            // Those that were not tried come first in the next round: one that fails for a reason of its own must
+            // not keep them from their turn.
+            _owedDeletes.PutBack([.. round.Skip(tried), .. failed]);
+            Volatile.Write(ref _beingRepeated, 0);
+        }
+
+        return tried - failed.Count;
+    }
+
+    /// <summary>Lets the loop make its last try, and says how many registrations stay behind.</summary>
+    private async Task EndRepeatedDeletesAsync()
+    {
+        Task? repeating;
+        lock (_repeatGate)
+        {
+            _isDisposed = true;
+            repeating = _repeating;
+        }
+
+        await _disposing.CancelAsync().ConfigureAwait(false);
+        if (repeating is null)
+            return;
+
+        await repeating.WaitAsync(LongestLastTry, _timeProvider).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        var left = _owedDeletes.CountOfStored + Volatile.Read(ref _beingRepeated);
+        if (left > 0)
+        {
+            SafeLog.Try(
+                (_logger, left),
+                static s => s._logger.LogWarning(
+                    "The recovery registrations of {Count} ended waits could not be deleted before this process stops. They stay until they expire, and a late response still runs their recovery callbacks.",
+                    s.left));
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -406,19 +630,25 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
 
         try
         {
-            // Register the executor channel BEFORE the server-side SUBSCRIBE completes: the
-            // subscriber attaches its message pump inside SubscribeAsync, so deliveries can start
-            // before it returns, and on a correlation id reused within the tombstone lifetime the
-            // registry would silently drop them as retirement stragglers until this registration
-            // is visible. The subscribe-failure path below retires it again.
-            _executors.OnSubscriptionRegistered(channelName);
+            // Before the server-side SUBSCRIBE completes: the subscriber attaches its message pump
+            // inside SubscribeAsync, so deliveries can start before it returns. The
+            // subscribe-failure path below retires the executor again.
+            _executors.OnSubscriptionRegistered(subscription.ExecutorKey);
             subscription.ExecutorRegistered = true;
             // Held from BEFORE the subscribe: a failed SubscribeAsync still leaves its queue
             // registered in the multiplexer, and only the release in cleanup can remove it.
             subscription.PubSubHold = AcquirePubSub(channelName, subscription, out var leaving);
             if (leaving is not null)
                 await leaving.ConfigureAwait(false);
-            subscription.Subscription = await _channelSubscriber.SubscribeAsync(channel, subscription.HandleMessageAsync).ConfigureAwait(false);
+            try
+            {
+                subscription.Subscription = await _channelSubscriber.SubscribeAsync(channel, subscription.HandleMessageAsync).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (MarkOutageOfAWait(ex))
+            {
+                throw;
+            }
+
             if (subscription.CleanupStarted)
             {
                 // A message pumped inside SubscribeAsync completed the waiter and ran cleanup to
@@ -459,36 +689,27 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 Context = _propagation.Capture()
             };
             // A wait a pumped-in delivery already settled and cleaned up needs no registration:
-            // writing one would only leave it to a best-effort compensating delete (and, if that
-            // delete fails, to a spurious recovery callback for the id until the expiry).
-            var saveIssued = false;
+            // writing one would only leave it to the compensating delete below.
+            var lastsFor = RegistrationExpiry(timeout.Value);
             if (!subscription.CleanupStarted)
             {
-                saveIssued = true;
-                await _recoveryStateStore.SaveAsync(correlationId, recoveryState, RegistrationExpiry(timeout.Value)).ConfigureAwait(false);
-            }
-
-            // Compensate only where a save was actually issued: a skipped save wrote nothing, and
-            // a delete of a row that never existed is a wasted round trip whose failure would log
-            // a false "registration remains until TTL".
-            if (saveIssued && subscription.CleanupStarted)
-            {
-                // A terminal delivery started cleanup while this registration was still being
-                // written: cleanup's delete ran before the save committed, so the save just
-                // orphaned a callback-armed registration that would resurrect recovery for a wait
-                // that already reached a terminal state. Compensate with a second delete
-                // (mirrors the in-memory channel's post-save check). Best-effort: TTL and the
-                // watchdog back a failed delete.
+                subscription.RegistrationIsIssued(lastsFor);
                 try
                 {
-                    await _recoveryStateStore.TryDeleteAsync(correlationId, subscription.Id).ConfigureAwait(false);
+                    await _recoveryStateStore.SaveAsync(correlationId, recoveryState, lastsFor).ConfigureAwait(false);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (MarkOutageOfAWait(ex))
                 {
-                    SafeLog.Try(
-                        (_logger, ex, correlationId),
-                        static s => s._logger.LogError(s.ex, "Post-save recovery-state compensation delete failed for correlationId {CorrelationId}; the registration remains until TTL.", s.correlationId));
+                    throw;
                 }
+
+                // A terminal delivery may have started cleanup while this registration was still being
+                // written: cleanup's delete, if it made one, ran before the save committed, so the save
+                // just orphaned a callback-armed registration that would resurrect recovery for a wait
+                // that already reached a terminal state. Compensate with a second delete
+                // (mirrors the in-memory channel's post-save check).
+                if (subscription.CleanupStarted)
+                    await DeleteRegistrationAsync(correlationId, subscription.Id, lastsFor).ConfigureAwait(false);
             }
 
             SafeLog.Try(
@@ -508,12 +729,12 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
             // fires" contract: rethrowing would discard a delivered response, the exact loss this
             // library exists to prevent, and the success path for this same interleaving already
             // returns the completed waiter. Cleanup runs on the delivery path, so nothing is
-            // leaked; a save that still committed is compensated above or expires via TTL, with
-            // the recovery watchdog behind it. The filter demands an actual settlement (result
-            // or fault): a canceled task means NO response was delivered — e.g. a future
-            // channel-wide teardown canceling in-flight registrations — and takes the rethrow
-            // path below. The log is guarded for the same reason: a throwing logging provider must
-            // not turn the delivered response into a create failure after all.
+            // leaked. The filter demands an actual settlement (result or fault): a canceled task
+            // means NO response was delivered — e.g. a future channel-wide teardown canceling
+            // in-flight registrations — and takes the rethrow path below. The log is guarded for
+            // the same reason: a throwing logging provider must not turn the delivered response
+            // into a create failure after all.
+            subscription.DeleteLaterWhatMayBeSaved(ex);
             SafeLog.Try(
                 (_logger, ex, correlationId),
                 static s => s._logger.LogWarning(
@@ -528,6 +749,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
             // executor registration survive with no timer, so publish and NUMSUB keep counting a live
             // waiter, and the next response for the id is read as delivered.
             SafeLog.Try(() => AsyncResponseDiagnostics.SetError(activity, "subscribe_failure", ex.Message));
+            subscription.DeleteLaterWhatMayBeSaved(ex);
             await subscription.DrainThenCleanupAsync().ConfigureAwait(false);
 
             // The drain waits for a delivery that was still inside the executor — mid Until
@@ -548,10 +770,11 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
             }
 
             SafeLog.Try(
-                (_logger, ex, channelName, correlationId),
-                static s => s._logger.LogError(
+                (_logger, ex, channelName, correlationId, Level: ChannelOutage.LevelOfFailedWait(ex, _failedWaits)),
+                static s => s._logger.Log(
+                    s.Level,
                     s.ex,
-                    "Failed to subscribe to channel {Channel} for correlationId {CorrelationId}.",
+                    "Failed to subscribe to channel {Channel} for correlationId {CorrelationId}. An outage is reported as an error once a minute, for all waits.",
                     s.channelName,
                     s.correlationId));
 
@@ -567,6 +790,8 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
 
         return new RedisAsyncResponseWaiter<T>(subscription.ResponseTask, () => subscription.DrainThenCleanupAsync(), () => subscription.DrainThenCleanupKeepingRecoveryAsync());
     }
+
+    private readonly Throttle _failedWaits = new(TimeSpan.FromMinutes(1));
 
     /// <summary>
     /// How long a waiter's registration is kept:
@@ -599,9 +824,8 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     /// Per-waiter subscription state and lifecycle. A concrete class rather than closures over the
     /// creating method: the message handler and timeout callback live for the whole wait — days
     /// for a durable-flow await — and must retain only these fields, not a display class holding
-    /// every local of the registration scope. The channel-name string is rendered once here;
-    /// dispatch and cleanup key the executor registry with it instead of re-rendering the
-    /// <see cref="RedisChannel"/> per message.
+    /// every local of the registration scope. The channel-name string is rendered once here,
+    /// instead of re-rendering the <see cref="RedisChannel"/> per message.
     /// </summary>
     private sealed class RedisSubscription<T> : IPubSubHolder where T : IAsyncResponsePayload
     {
@@ -628,6 +852,13 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
 
         // Set by a dispose that leaves the recovery registration behind; never taken back.
         private int _recoveryKept;
+
+        // How long the registration lasts (ticks). Zero until its save is issued: before that there is nothing to
+        // delete.
+        private long _registrationLastsFor;
+
+        // Set when the delete of the registration has been left to the channel's loop.
+        private int _deleteIsOwed;
         private readonly object _cleanupGate = new();
         private Task? _cleanupTask;
         private Task? _pubSubRelease;
@@ -646,6 +877,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
             _correlationId = correlationId;
             _channel = channel;
             ChannelName = channel.ToString()!;
+            ExecutorKey = $"{ChannelName}#{registrationId:N}";
             Id = registrationId;
             _completionPredicate = completionPredicate;
             _capturedContext = capturedContext;
@@ -655,6 +887,13 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         /// <summary>Per-waiter registration id used for recovery-state cleanup.</summary>
         public Guid Id { get; }
         public string ChannelName { get; }
+
+        /// <summary>
+        /// What the wait's serial executor goes by in the registry. Every wait has one of its own, also beside others
+        /// on the same correlation id. The client gives each its own copy of a message, so with a shared one they
+        /// would fill up one buffer together, and wait for each other's predicates and clean-ups.
+        /// </summary>
+        public string ExecutorKey { get; }
         public Task<T> ResponseTask => _tcs.Task;
         public bool CleanupStarted => Volatile.Read(ref _cleanupStarted) != 0;
         public IRedisChannelSubscription? Subscription { get; set; }
@@ -662,6 +901,24 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
 
         /// <summary>The hold on the channel's pub/sub subscription that this waiter has a part in (see <see cref="ReleasePubSubAsync"/>).</summary>
         public PubSubHold? PubSubHold { get; set; }
+
+        /// <summary>Notes that the save of the registration goes out now. Until then a cleanup has nothing to delete.</summary>
+        public void RegistrationIsIssued(TimeSpan lastsFor) => Interlocked.Exchange(ref _registrationLastsFor, lastsFor.Ticks);
+
+        /// <summary>
+        /// For a creation that <paramref name="failure"/> has ended. A save that Redis did not answer may have been made
+        /// all the same, so the registration has to go. That is left to the channel's loop: sent right behind the
+        /// save, the delete would keep the caller waiting for the client's timeout once more.
+        /// </summary>
+        public void DeleteLaterWhatMayBeSaved(Exception failure)
+        {
+            var lastsFor = Interlocked.Read(ref _registrationLastsFor);
+            if (lastsFor == 0 || !IsOutage(failure))
+                return;
+
+            Volatile.Write(ref _deleteIsOwed, 1);
+            _owner.DeleteLater(_correlationId, Id, TimeSpan.FromTicks(lastsFor), mayNotExist: true);
+        }
 
         /// <summary>
         /// Registers the timeout callback on the (not yet armed) token; the creator registers it
@@ -726,14 +983,14 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         }
 
         /// <summary>
-        /// Receives pub/sub messages from the async subscription and admits them to the per-channel
+        /// Receives pub/sub messages from the async subscription and admits them to the wait's
         /// serial executor WITHOUT waiting for capacity. Redis pub/sub is fire-and-forget: the
         /// publisher is never backpressured, and the SDK's <c>ChannelMessageQueue</c> behind this
         /// callback is unbounded. Waiting for executor admission here would not slow anything down,
         /// only move the backlog from the bounded executor into that unbounded SDK queue, where a
         /// progress-message burst behind a slow <c>Until</c> predicate can grow process memory until
         /// failure. So the executor's capacity (<see cref="ChannelSerialExecutor.DefaultCapacity"/>
-        /// messages per correlation id) is the whole buffer: a message that finds it full faults the
+        /// messages per wait) is the whole buffer: a message that finds it full faults the
         /// wait as indeterminate (<see cref="OnOverloadedAsync"/>) instead of being buffered without
         /// bound — and is never silently dropped, since a terminal response may be among the queued
         /// ones.
@@ -746,12 +1003,11 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 _owner.SubscriberSeen(ChannelName);
 
             // The registry coordinates create/enqueue/retire under one lock, so the message is never
-            // enqueued onto an executor that is concurrently being torn down (no lost messages) and a
-            // correlation-id reused mid-drain never produces two live executors for one channel.
-            return _owner._executors.TryEnqueue(ChannelName, () => ProcessUnderCapturedContextAsync(messageValue)) switch
+            // enqueued onto an executor that is concurrently being torn down (no lost messages).
+            return _owner._executors.TryEnqueue(ExecutorKey, () => ProcessUnderCapturedContextAsync(messageValue)) switch
             {
-                // Suppressed = a tombstoned channel with no registration left: the wait is gone and the
-                // message would run against nobody (EnqueueAsync drops these the same way).
+                // Suppressed = the executor has been retired: the wait is gone and the message would
+                // run against nobody (EnqueueAsync drops these the same way).
                 SerialExecutorRegistry.TryEnqueueOutcome.Accepted or SerialExecutorRegistry.TryEnqueueOutcome.Suppressed
                     => Task.CompletedTask,
                 _ => OnOverloadedAsync()
@@ -759,7 +1015,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         }
 
         /// <summary>
-        /// The overload outcome: the bounded per-correlation-id buffer is full and the next response
+        /// The overload outcome: the wait's bounded buffer is full and the next response
         /// cannot be admitted. Faults the wait with the explicit indeterminate contract (a terminal
         /// response may be queued or may be the one refused) and tears the subscription down so the
         /// flood stops here. Deliberately <see cref="CleanupOnceAsync"/> rather than the drain: the
@@ -873,7 +1129,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 else if (!envelope.Success)
                 {
                     finished = true;
-                    var remoteFailure = new Exception(envelope.ExceptionMessage ?? "Unknown error during asynchronous processing.");
+                    var remoteFailure = OversizedResponse.ReadFailure(envelope);
                     if (!string.IsNullOrEmpty(envelope.ExceptionStackTrace))
                     {
                         // Cap on receive too: the publish-side cap only bounds traces we emit, not what
@@ -946,7 +1202,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         }
 
         /// <summary>
-        /// Dispose-path cleanup: DRAINS the per-channel serial executor before settling. A delivery may
+        /// Dispose-path cleanup: DRAINS the wait's serial executor before settling. A delivery may
         /// be mid <c>Until</c>-predicate holding a terminal message whose publisher was told that
         /// somebody received it; the marker work item completes only after that in-flight item
         /// finished, so by the time cleanup cancels, the task is either settled by the delivery or
@@ -973,7 +1229,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 try
                 {
                     using var budget = new CancellationTokenSource(drainTimeout);
-                    var accepted = await _owner._executors.EnqueueAsync(ChannelName, () =>
+                    var accepted = await _owner._executors.EnqueueAsync(ExecutorKey, () =>
                     {
                         drained.TrySetResult();
                         return Task.CompletedTask;
@@ -1012,7 +1268,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 }
             }
 
-            // Settle AFTER the drain, never before it. A delivery already inside the per-correlation
+            // Settle AFTER the drain, never before it. A delivery already inside the wait's
             // executor may hold the response — the publisher was told that somebody received it, so it
             // exists nowhere else. Faulted first, a timeout could beat that in-flight delivery and
             // report a consumed response as a timeout; here TrySet loses if the delivery won. (A lapsed
@@ -1067,27 +1323,25 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
 
             try
             {
-                try
+                // Delete the recovery state BEFORE unsubscribing. In the reverse order a publish
+                // landing in the window sees "no subscriber, state present" and fires a spurious
+                // recovery callback for a wait that already reached a terminal state. In this
+                // order the window shows a subscriber that drops the message — a late or duplicate
+                // terminal message is droppable; a resurrected recovery callback is not.
+                //
+                // Only where a save was issued: a wait that could not even subscribe has none, and to look
+                // for it would keep the caller waiting for a Redis that is away. The creator makes up for a
+                // save that goes out behind this look.
+                //
+                // A dispose that keeps recovery leaves the delete out, unless the wait was settled
+                // after all: by a delivery, or by its own timeout. Judged after the cancel above,
+                // which makes that final.
+                var lastsFor = Interlocked.Read(ref _registrationLastsFor);
+                if (lastsFor > 0
+                    && Volatile.Read(ref _deleteIsOwed) == 0
+                    && (Volatile.Read(ref _recoveryKept) == 0 || SettledByADelivery(_tcs.Task)))
                 {
-                    // Delete the recovery state BEFORE unsubscribing. In the reverse order a publish
-                    // landing in the window sees "no subscriber, state present" and fires a spurious
-                    // recovery callback for a wait that already reached a terminal state. In this
-                    // order the window shows a subscriber that drops the message — a late or duplicate
-                    // terminal message is droppable; a resurrected recovery callback is not.
-                    //
-                    // A dispose that keeps recovery leaves the delete out, unless the wait was settled
-                    // after all: by a delivery, or by its own timeout. Judged after the cancel above,
-                    // which makes that final.
-                    if (Volatile.Read(ref _recoveryKept) == 0 || SettledByADelivery(_tcs.Task))
-                        await _owner._recoveryStateStore.TryDeleteAsync(_correlationId, Id).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    // Best-effort: the state expires on its own, and a transient store failure must
-                    // not skip the unsubscribe and executor teardown below. Logged through SafeLog:
-                    // a throwing logger provider must not escape this catch either, or it skips the
-                    // pub/sub release right below the same way an unguarded store failure would.
-                    SafeLog.Try(() => _owner._logger.LogError(ex, "Failed to delete recovery state for correlationId {CorrelationId}.", _correlationId));
+                    await _owner.DeleteRegistrationAsync(_correlationId, Id, TimeSpan.FromTicks(lastsFor)).ConfigureAwait(false);
                 }
 
                 await ReleasePubSubOnceAsync().ConfigureAwait(false);
@@ -1098,18 +1352,16 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 // cleanup latch is already set, so anything skipped here would leak until process
                 // exit.
                 if (ExecutorRegistered)
-                    _owner._executors.OnSubscriptionRetired(ChannelName);
+                    _owner._executors.OnSubscriptionRetired(ExecutorKey);
 
                 // Schedule the disposal on the thread pool; do not await directly to prevent
                 // deadlocks with work currently running on the executor. Tracked so the channel's
-                // DisposeAsync can join it at host shutdown. Only once no sibling waiter on this
-                // correlation id is still registered: the executor is shared, and a retiring one
-                // reads as full to HandleMessageAsync, which faults the survivor as overloaded.
+                // DisposeAsync can join it at host shutdown.
                 _owner.TrackRetirement(Task.Run(async () =>
                 {
                     try
                     {
-                        await _owner._executors.RetireIfUnreferencedAsync(ChannelName).ConfigureAwait(false);
+                        await _owner._executors.RemoveAsync(ExecutorKey).ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
@@ -1209,35 +1461,6 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
 
     Task IRawAsyncResponsePublisher.SetRawResponseJson(string responseJson, string correlationId, CancellationToken cancellationToken)
         => SetRawResponseJsonCore(responseJson, correlationId, cancellationToken);
-
-    /// <summary>
-    /// Retires the correlation id's serial executor after a recovery-routed publish, bounded by
-    /// <c>DisposalDrainTimeout</c>. The registry's own removal joins the executor's retirement, and
-    /// that retirement can be draining a work item wedged in a user <c>Until</c> predicate: an
-    /// unbounded join here would stall the ingress consumer thread per late/duplicate response for the
-    /// registry's 30 s + 30 s defaults, whatever budget is configured. The retirement itself continues
-    /// in the background once the wait lapses.
-    /// <para>
-    /// Only when no waiter in this process is registered on the channel, like the per-waiter cleanups:
-    /// the recovery route (up to its four-attempt callback ladder) leaves ample time for a waiter to
-    /// re-attach and receive. An unconditional retirement would mark that waiter's executor retiring,
-    /// and its next delivery would read as a full queue and fault it as overloaded.
-    /// </para>
-    /// </summary>
-    private async ValueTask RetireExecutorBoundedAsync(string channel)
-    {
-        try
-        {
-            await _executors.RetireIfUnreferencedAsync(channel).AsTask().WaitAsync(_options.DisposalDrainTimeout).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            SafeLog.Try(() => _logger.LogWarning(
-                "Retiring the serial executor for channel {Channel} did not complete within DisposalDrainTimeout ({DisposalDrainTimeout}); leaving it to finish in the background.",
-                channel,
-                _options.DisposalDrainTimeout));
-        }
-    }
 
     /// <summary>
     /// Sends the envelope, the ordinary way or straight to one node, and returns how many waiters it reached.
@@ -1375,15 +1598,16 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     }
 
     /// <summary>
-    /// The ChannelPrefix the client is configured with. It puts it in front of every channel it sends, and
-    /// computes the slot from the whole name.
+    /// What the client is configured with. Two things matter here. The ChannelPrefix: the client puts it in front
+    /// of every channel it sends, and computes the slot from the whole name. And whether pub/sub shares the
+    /// connection of the commands.
     /// </summary>
-    private static byte[]? ChannelPrefixOf(IConnectionMultiplexer multiplexer)
+    private static ConfigurationOptions? ConfigurationOf(IConnectionMultiplexer multiplexer)
     {
         try
         {
             return multiplexer.Configuration is { Length: > 0 } configuration
-                ? (byte[]?)ConfigurationOptions.Parse(configuration, ignoreUnknown: true).ChannelPrefix
+                ? ConfigurationOptions.Parse(configuration, ignoreUnknown: true)
                 : null;
         }
         catch (Exception)
@@ -1464,7 +1688,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 // Nobody was listening (the waiter died, e.g. with a redeploy): hand the response
                 // over to the lost-subscriber dispatcher, which asks the payload whether to resume
                 // the flow or fail it, and invokes the matching callback.
-                var recheck = new LivenessRecheck(this, correlationId, cancellationToken);
+                var recheck = new LivenessRecheck(this, correlationId, LongestDoubt, cancellationToken);
                 var dispatchResult = await _lostSubscriberDispatcher
                     .DispatchLostResponses(
                         _recoveryStateStore,
@@ -1519,8 +1743,6 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 AsyncResponseDiagnostics.SetLostSubscriberRoute(activity, dispatchResult.Action, dispatchResult.RouteMixed);
                 AsyncResponseDiagnostics.RecordLostSubscriber("response", dispatchResult.Action, dispatchResult.CallbackInvoked, dispatchResult.RouteMixed);
                 activity?.SetTag("asyncresponse.recovery.callback_invoked", dispatchResult.CallbackInvoked);
-
-                await RetireExecutorBoundedAsync(channel.ToString()!).ConfigureAwait(false);
             }
             else
             {
@@ -1574,7 +1796,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
             {
                 var response = new RawJsonResponse(responseJson).DeserializeUntyped();
 
-                var recheck = new LivenessRecheck(this, correlationId, cancellationToken);
+                var recheck = new LivenessRecheck(this, correlationId, LongestDoubtPerIngressTry, cancellationToken);
                 var dispatchResult = await _lostSubscriberDispatcher
                     .DispatchLostResponses(
                         _recoveryStateStore,
@@ -1629,8 +1851,6 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 AsyncResponseDiagnostics.SetLostSubscriberRoute(activity, dispatchResult.Action, dispatchResult.RouteMixed);
                 AsyncResponseDiagnostics.RecordLostSubscriber("response", dispatchResult.Action, dispatchResult.CallbackInvoked, dispatchResult.RouteMixed);
                 activity?.SetTag("asyncresponse.recovery.callback_invoked", dispatchResult.CallbackInvoked);
-
-                await RetireExecutorBoundedAsync(channel.ToString()!).ConfigureAwait(false);
             }
             else
             {
@@ -1673,6 +1893,8 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         if (CorrelationIdGuard.IsUnpublishable(correlationId, _logger, activity, "the exception", exception))
             return;
 
+        UndeliveredResponse.ThrowIfReported(exception, correlationId, activity);
+
         var channel = _keys.Channel(correlationId);
         try
         {
@@ -1683,7 +1905,8 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 // itself must still reach the waiter.
                 ExceptionMessage = AsyncResponseDiagnostics.SafeDescription(exception, exception.GetType().Name),
                 ExceptionStackTrace = RemoteStackTrace.ForWire(AsyncResponseDiagnostics.SafeStackTrace(exception), _options.IncludeRemoteStackTrace, _options.MaxRemoteStackTraceLength),
-                Payload = null
+                Payload = null,
+                IsOversized = OversizedResponse.IsMarked(exception)
             };
             var json = AsyncResponseEnvelopeJson.Serialize(envelope);
             var numSubscribers = await PublishAsync(correlationId, channel, json).ConfigureAwait(false);
@@ -1692,7 +1915,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
             if (numSubscribers == 0)
             {
                 // Nobody was listening: exception envelopes always go to the failure callback.
-                var recheck = new LivenessRecheck(this, correlationId, cancellationToken);
+                var recheck = new LivenessRecheck(this, correlationId, LongestDoubt, cancellationToken);
                 var dispatchResult = await _lostSubscriberDispatcher
                     .DispatchLostExceptions(
                         _recoveryStateStore,
@@ -1746,8 +1969,6 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
 
                 activity?.SetTag("asyncresponse.recovery.callback_invoked", dispatchResult.CallbackInvoked);
                 AsyncResponseDiagnostics.RecordLostSubscriber("exception", action: RecoveryAction.Fail, dispatchResult.CallbackInvoked);
-
-                await RetireExecutorBoundedAsync(channel.ToString()!).ConfigureAwait(false);
             }
             else
             {
@@ -1795,14 +2016,12 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     /// event announced it, at the first probe that finds the endpoint down. The outage of any node
     /// that may have been carrying subscriptions counts (<see cref="RedisEndPointOutages"/> has the
     /// rule), and its grace runs its course after the new topology has made that node a replica or
-    /// stopped listing it. An endpoint this process never saw connected — a replica that never
-    /// connected, a node already down when the channel was created — is no failover in progress here
-    /// and gets no grace. Inside the grace a zero is unknown: the lost-subscriber publish throws, and
-    /// the watchdog leaves the registration alone. The response then survives only through
-    /// redelivery, so the response transport's redelivery budget (<c>MaxDeliveryAttempts</c> ×
-    /// redelivery delay) should exceed the grace during a failover; a response still unrecovered when
-    /// that budget runs out is dead-lettered. A late duplicate of a response that was already received
-    /// is held up the same way, since nothing tells it apart from a lost one.
+    /// stopped listing it. An endpoint this process was never connected to — a replica that never
+    /// connected, a node already down when the process started — is no failover in progress here
+    /// and gets no grace. Inside the grace a zero is unknown: the lost-subscriber publish asks again
+    /// for a while (<see cref="LongestDoubt"/>) and then throws, and the watchdog leaves the
+    /// registration alone. A late duplicate of a response that was already received is held up the
+    /// same way, since nothing tells it apart from a lost one.
     /// </summary>
     internal static readonly TimeSpan DisconnectedEndPointGrace = TimeSpan.FromSeconds(90);
 
@@ -1818,13 +2037,33 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     /// recovery registration: the recovery callback runs, and the waiter, re-subscribed a moment later,
     /// times out as well — or, with no callbacks, the response is dropped. This process cannot observe
     /// the other clients' reconnects, so the window is the failover grace's own 90 s, counted from when
-    /// it saw the endpoint back, and with the same cost: inside it a lost-subscriber publish throws and
-    /// the response survives through redelivery. Only a reconnect starts it, whether an event or the
-    /// endpoint's socket count gave it away — never the first connection. A node that is back as a
-    /// replica keeps the time of its outage instead: the waiters' clients had another primary to go to,
+    /// it saw the endpoint back, and with the same cost for a lost-subscriber publish. Only a reconnect
+    /// starts it, whether an event or the endpoint's socket count gave it away, or a first connection that
+    /// took more than one attempt — never one that stands since the first. When the channel is created after the
+    /// reconnect, the window counts from its creation, because the client does not say how long ago it was. A node
+    /// that is back as a replica keeps the time of its outage instead: the waiters' clients had another primary to go to,
     /// and need no more time because of this node's return.
     /// </summary>
     internal static readonly TimeSpan RestoredEndPointGrace = DisconnectedEndPointGrace;
+
+    /// <summary>
+    /// For how long one publish goes on asking who is live while a zero proves nothing, but will within a
+    /// known time: one of the two graces above runs, or a waiter of this process is on its way back. Refused
+    /// at once, a job that publishes its own response would be run again, with all its side effects, and five
+    /// runs five seconds apart are over long before the grace is. Five of this length outlast it, also where a
+    /// broker delivers again without a pause. It is shorter than the 30 s after which Amazon SQS by default
+    /// delivers a message again, although its handler still runs.
+    /// </summary>
+    internal static readonly TimeSpan LongestDoubt = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// The same for a response from the ingress, which publishes one delivery up to four times: together they
+    /// take as long as one publish by a job.
+    /// </summary>
+    internal static readonly TimeSpan LongestDoubtPerIngressTry = LongestDoubt / 4;
+
+    /// <summary>The pause between two questions: a waiter that is back is noticed within that time.</summary>
+    private static readonly TimeSpan AskAgainAfter = TimeSpan.FromSeconds(1);
 
     private void OnConnectionFailed(object? sender, ConnectionFailedEventArgs e) => OnConnectionEvent(e, failed: true);
 
@@ -1838,9 +2077,54 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         if (e.ConnectionType == ConnectionType.Interactive && e.EndPoint is { } endPoint)
             _endPointOutages.Observe(endPoint, FindServer(endPoint), _timeProvider.GetTimestamp(), failed);
 
-        // Its return does say something about the waiters of this process.
-        if (e.ConnectionType == ConnectionType.Subscription && !failed)
-            PubSubRestored();
+        // The one that carries pub/sub does say something about the waiters of this process.
+        if (CarriesPubSub(e))
+        {
+            if (failed)
+                PubSubLost(e);
+            else
+                PubSubRestored();
+        }
+
+        // Commands get through again: what could not be deleted can go now.
+        if (e.ConnectionType == ConnectionType.Interactive && !failed)
+            Interlocked.Exchange(ref _redisIsBack, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+    }
+
+    private bool CarriesPubSub(ConnectionFailedEventArgs e)
+        => e.ConnectionType == ConnectionType.Subscription
+            || (_sharesPubSubConnection
+                && e is { ConnectionType: ConnectionType.Interactive, EndPoint: { } endPoint }
+                && FindServer(endPoint) is { Protocol: >= RedisProtocol.Resp3 });
+
+    // An outage breaks one connection per node, and a buffer that keeps overflowing breaks the same one again and again.
+    private readonly Throttle _pubSubLosses = new(TimeSpan.FromMinutes(1));
+
+    /// <summary>
+    /// Says that responses may be lost. Redis counts a message as received when it puts it into the
+    /// connection's output buffer, and what is still in there goes with the connection. Its publisher does not
+    /// look for the registration, and nobody else notices: the wait stays open until its timeout.
+    /// </summary>
+    private void PubSubLost(ConnectionFailedEventArgs e)
+    {
+        var openWaits = 0;
+        lock (_pubSubHolds)
+        {
+            foreach (var hold in _pubSubHolds.Values)
+                openWaits += hold.Holders.Count;
+        }
+
+        if (openWaits == 0 || !_pubSubLosses.TryPass())
+            return;
+
+        SafeLog.Try(
+            (_logger, e, openWaits),
+            static s => s._logger.LogWarning(
+                s.e.Exception,
+                "The pub/sub connection to Redis at {EndPoint} was lost ({FailureType}) while {OpenWaits} waits of this process were open. The client subscribes again by itself, but responses that were on their way on this connection are lost, and their waits end with their timeout. If Redis itself was not away, it has probably closed the connection because more was waiting in it than client-output-buffer-limit pubsub allows: raise that limit, or keep large results out of the responses.",
+                s.e.EndPoint,
+                s.e.FailureType,
+                s.openWaits));
     }
 
     /// <summary>The endpoint's server, or <c>null</c> when the multiplexer does not define it (any more). Never throws.</summary>
@@ -1888,15 +2172,23 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         }
     }
 
-    /// <summary>
-    /// The probe behind <see cref="CountActiveSubscribersAsync"/>. With a count above zero it also
-    /// names the nodes a second publish has to be sent to in order to be counted, or <c>null</c> when
-    /// an ordinary publish will do (see <see cref="LivenessRecheck.RepublishAsync"/>).
-    /// </summary>
-    private async ValueTask<(long Subscribers, List<IServer>? RepublishTo)> ProbeSubscribersAsync(string correlationId, CancellationToken cancellationToken)
+    /// <summary>What one look at all nodes has found.</summary>
+    /// <param name="Subscribers">How many waiters are live; negative when the look does not tell.</param>
+    /// <param name="RepublishTo">
+    /// With a count above zero the nodes a second publish has to be sent to in order to be counted, or
+    /// <c>null</c> when an ordinary publish will do (see <see cref="LivenessRecheck.RepublishAsync"/>).
+    /// </param>
+    /// <param name="WillTell">
+    /// With a negative count, whether a later look will tell, because what stands in the way passes within a known
+    /// time (see <see cref="LongestDoubt"/>). It will not when a node has been out of reach for longer, or hangs.
+    /// </param>
+    private readonly record struct SubscriberProbe(long Subscribers, List<IServer>? RepublishTo = null, bool WillTell = false);
+
+    /// <summary>The probe behind <see cref="CountActiveSubscribersAsync"/>.</summary>
+    private async ValueTask<SubscriberProbe> ProbeSubscribersAsync(string correlationId, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(correlationId))
-            return (0L, null);
+            return new SubscriberProbe(0L);
 
         cancellationToken.ThrowIfCancellationRequested();
         var channel = _keys.Channel(correlationId);
@@ -1992,16 +2284,16 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
 
             // One node is enough in a cluster, where the bus carries the message to all the others.
             if (clusterAnswered)
-                return (subscribers, reporting.GetRange(0, 1));
+                return new SubscriberProbe(subscribers, reporting.GetRange(0, 1));
 
-            return (subscribers, primaryReported ? null : reporting);
+            return new SubscriberProbe(subscribers, primaryReported ? null : reporting);
         }
 
         if (!primaryAnswered || holderFailed)
-            return (-1L, null);
+            return new SubscriberProbe(-1L, WillTell: withinGrace is not null || withinRestoredGrace is not null);
 
         if (OwnWaiterWillBeBack(channel.ToString()!))
-            return (-1L, null);
+            return new SubscriberProbe(-1L, WillTell: true);
 
         // A node this process saw go down moments ago may have been carrying the waiter's
         // subscription, which its client has not moved yet (see DisconnectedEndPointGrace): nothing
@@ -2013,7 +2305,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 channel.ToString()!,
                 withinGrace,
                 DisconnectedEndPointGrace));
-            return (-1L, null);
+            return new SubscriberProbe(-1L, WillTell: true);
         }
 
         // A node that is back answers for itself only: the other clients the same outage
@@ -2025,7 +2317,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
                 channel.ToString()!,
                 withinRestoredGrace,
                 RestoredEndPointGrace));
-            return (-1L, null);
+            return new SubscriberProbe(-1L, WillTell: true);
         }
 
         // Every "primary" answered, or — outside a cluster — the unanswered ones are the disconnected
@@ -2034,7 +2326,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         // lost-subscriber publish throw, and the watchdog report every registration as unknown, until
         // the old primary rejoins or the process restarts.
         if (disconnectedPrimaries is null || !clusterAnswered)
-            return (0L, null);
+            return new SubscriberProbe(0L);
 
         // In a cluster the node table decides, with the scan's rule: once every slot owner it
         // lists has answered, a disconnected endpoint is a replica that never connected (still
@@ -2042,7 +2334,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         // cannot hold the subscription. A table that cannot be read keeps the zero unknown.
         var nodes = await RedisClusterNodeTable.TryReadFromAnyAsync(answered!, _logger).ConfigureAwait(false);
         if (nodes is null)
-            return (-1L, null);
+            return new SubscriberProbe(-1L);
 
         var uncovered = RedisClusterNodeTable.UncoveredSlotOwners(
             nodes,
@@ -2050,7 +2342,7 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
             disconnectedPrimaries.ConvertAll(static server => server.EndPoint),
             _logger,
             "Redis subscriber liveness probe");
-        return (uncovered.Count == 0 ? 0L : -1L, null);
+        return new SubscriberProbe(uncovered.Count == 0 ? 0L : -1L);
     }
 
     /// <summary>
@@ -2079,48 +2371,97 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
         }
     }
 
+    // Many publishes can be in doubt at the same time.
+    private readonly Throttle _publishesInDoubt = new(TimeSpan.FromMinutes(1));
+
     /// <summary>
     /// One lost-subscriber publish's second look at the waiter: the liveness answer the dispatcher
     /// asks for before it consumes a registration, and the second publish that a live waiter gets.
     /// </summary>
-    private sealed class LivenessRecheck(RedisAsyncResponseChannel _owner, string _correlationId, CancellationToken _cancellationToken)
+    private sealed class LivenessRecheck(RedisAsyncResponseChannel _owner, string _correlationId, TimeSpan _longestDoubt, CancellationToken _cancellationToken)
     {
         // From the last probe: the nodes the second publish is sent to, or null for an ordinary one.
         private List<IServer>? _republishTo;
 
+        // When this publish asked for the first time. The dispatcher may ask more than once, and a node that hangs
+        // takes the client's whole timeout to give no answer: all of that counts.
+        private long? _askingSince;
+
         /// <summary>
         /// Re-probes waiter liveness for the lost-subscriber dispatcher's snapshot-race re-check,
-        /// using the same PUBSUB NUMSUB-based probe the watchdog uses. An unprobeable result THROWS
-        /// instead of reading as "no live waiter", so the failure propagates to the publisher's catch
-        /// and the publish retries rather than consuming a live waiter's recovery registration
-        /// (parity with the DB channels, whose re-check calls the store directly). It throws
-        /// <see cref="RecoveryStateUnconfirmedException"/>, which the ingress never answers with a
-        /// failure envelope: this state outlasts its retries (<see cref="DisconnectedEndPointGrace"/>),
-        /// and the waiter it is unsure about would receive that envelope in place of the response.
+        /// using the same PUBSUB NUMSUB-based probe the watchdog uses. While a later look will tell more,
+        /// it asks again (<see cref="LongestDoubt"/>), so a waiter that is on its way back is served by the
+        /// same publish. An unprobeable result THROWS instead of reading as "no live waiter", so the
+        /// failure propagates to the publisher's catch and the publish retries rather than consuming a
+        /// live waiter's recovery registration (parity with the DB channels, whose re-check calls the
+        /// store directly). It throws <see cref="RecoveryStateUnconfirmedException"/>, which the ingress
+        /// never answers with a failure envelope: this state outlasts its retries
+        /// (<see cref="DisconnectedEndPointGrace"/>), and the waiter it is unsure about would receive that
+        /// envelope in place of the response.
         /// </summary>
         public async ValueTask<bool> HasLiveSubscriberAsync()
         {
-            long subscribers;
-            try
+            _askingSince ??= _owner._timeProvider.GetTimestamp();
+            var place = new PlaceDuringDoubt();
+            await using var placeBack = place.ConfigureAwait(false);
+            while (true)
             {
-                (subscribers, _republishTo) = await _owner.ProbeSubscribersAsync(_correlationId, _cancellationToken).ConfigureAwait(false);
+                SubscriberProbe probe;
+                try
+                {
+                    probe = await _owner.ProbeSubscribersAsync(_correlationId, _cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !_cancellationToken.IsCancellationRequested)
+                {
+                    // The probe's own failure says nothing about the response either.
+                    throw new RecoveryStateUnconfirmedException(_correlationId, ex);
+                }
+
+                if (probe.Subscribers >= 0)
+                {
+                    // Nobody, but a waiter may come back while this delivery waits for its place.
+                    if (probe.Subscribers == 0 && await place.TakeBackAsync().ConfigureAwait(false))
+                        continue;
+
+                    _republishTo = probe.RepublishTo;
+                    return probe.Subscribers > 0;
+                }
+
+                if (!probe.WillTell || !await WaitToAskAgainAsync(place).ConfigureAwait(false))
+                {
+                    throw new RecoveryStateUnconfirmedException(_correlationId, new InvalidOperationException(
+                        $"Redis subscriber liveness for correlationId '{_correlationId}' could not be probed: a node that may hold the waiter's " +
+                        "subscription is unreachable, did not answer PUBSUB NUMSUB, or was unreachable moments ago (each client re-subscribes " +
+                        "on its own schedule), or this process has a waiter whose subscription Redis does not know at the moment. So the zero " +
+                        "from the nodes that did answer is not proof that no waiter is live. Recovery registrations were left intact; retry the publish."));
+                }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException || !_cancellationToken.IsCancellationRequested)
+        }
+
+        /// <summary>Returns <c>false</c> once the publish has been in doubt for long enough, or the host stops.</summary>
+        private async ValueTask<bool> WaitToAskAgainAsync(PlaceDuringDoubt place)
+        {
+            var clock = _owner._timeProvider;
+            var left = _longestDoubt - clock.GetElapsedTime(_askingSince!.Value);
+            if (left <= TimeSpan.Zero || _owner._hostStopping.IsCancellationRequested)
+                return false;
+
+            if (_owner._publishesInDoubt.TryPass())
             {
-                // The probe's own failure says nothing about the response either.
-                throw new RecoveryStateUnconfirmedException(_correlationId, ex);
+                SafeLog.Try(
+                    (_owner._logger, _correlationId, _longestDoubt),
+                    static s => s._logger.LogWarning(
+                        "A connection to Redis was lost or restored moments ago, so live waiters may not have subscribed again yet. A response that finds no waiter waits for that, for up to {LongestDoubt}, before a recovery callback is run or the publish is refused. One such warning a minute; this one is for correlationId {CorrelationId}.",
+                        s._longestDoubt,
+                        s._correlationId));
             }
 
-            if (subscribers < 0)
-            {
-                throw new RecoveryStateUnconfirmedException(_correlationId, new InvalidOperationException(
-                    $"Redis subscriber liveness for correlationId '{_correlationId}' could not be probed: a node that may hold the waiter's " +
-                    "subscription is unreachable, did not answer PUBSUB NUMSUB, or was unreachable moments ago (each client re-subscribes " +
-                    "on its own schedule), or this process has a waiter whose subscription Redis does not know at the moment. So the zero " +
-                    "from the nodes that did answer is not proof that no waiter is live. Recovery registrations were left intact; retry the publish."));
-            }
+            place.GiveAway();
+            using (var ended = CancellationTokenSource.CreateLinkedTokenSource(_cancellationToken, _owner._hostStopping))
+                await Task.Delay(left < AskAgainAfter ? left : AskAgainAfter, clock, ended.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
-            return subscribers > 0;
+            _cancellationToken.ThrowIfCancellationRequested();
+            return !_owner._hostStopping.IsCancellationRequested;
         }
 
         /// <summary>
@@ -2162,7 +2503,28 @@ internal sealed class RedisAsyncResponseChannel : IAsyncResponsePublisher, IRawA
     /// nothing. It goes around the channel's own commands only, never around a whole publish: a recovery
     /// callback that runs inside one can fail with the same types for reasons of its own.
     /// </summary>
-    internal static bool MarkOutage(Exception exception)
-        => (exception is RedisConnectionException or RedisTimeoutException || RedisReplies.IsTransient(exception))
-            && ChannelOutage.Mark(exception);
+    internal static bool MarkOutage(Exception exception) => IsOutage(exception) && ChannelOutage.Mark(exception);
+
+    /// <summary>
+    /// The same for the two commands with which a wait begins, SUBSCRIBE and the save of its registration: a durable flow
+    /// that reaches its wait while Redis is away then waits for Redis as well, instead of losing an attempt. A login that
+    /// Redis refuses is no outage. Only the operator can end that.
+    /// </summary>
+    private static bool MarkOutageOfAWait(Exception exception) => !IsRefusedLogin(exception) && MarkOutage(exception);
+
+    /// <summary>
+    /// Whether Redis does not let the client in, for its password, user or certificate. A command that finds no connection
+    /// says why in the exception inside its own.
+    /// </summary>
+    private static bool IsRefusedLogin(Exception exception) => exception switch
+    {
+        RedisConnectionException { FailureType: ConnectionFailureType.AuthenticationFailure } => true,
+        AggregateException several => several.InnerExceptions.Any(IsRefusedLogin),
+        { InnerException: { } inner } => IsRefusedLogin(inner),
+        _ => false
+    };
+
+    /// <summary>Whether <paramref name="exception"/> says that Redis is out of reach, or cannot serve anybody for the moment.</summary>
+    internal static bool IsOutage(Exception exception)
+        => exception is RedisConnectionException or RedisTimeoutException || RedisReplies.IsTransient(exception);
 }

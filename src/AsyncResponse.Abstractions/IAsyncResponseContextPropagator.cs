@@ -10,7 +10,9 @@ namespace AsyncResponse;
 /// In-process hops (the built-in response handlers and the in-memory worker) flow ambient
 /// <see cref="System.Threading.AsyncLocal{T}"/> state automatically via a captured
 /// <see cref="System.Threading.ExecutionContext"/>, so propagators are only needed for context that
-/// must cross serialization. Each propagator should namespace its carrier keys to avoid collisions
+/// must cross serialization, and for what a worker job sets itself before it enqueues another one: on the
+/// in-memory transport that one runs in the context its publisher was started in, plus what the propagators
+/// captured. Each propagator should namespace its carrier keys to avoid collisions
 /// with others. Register propagators with <c>AddAsyncResponse().WithContextPropagator&lt;T&gt;()</c>.
 /// </para>
 /// <para>

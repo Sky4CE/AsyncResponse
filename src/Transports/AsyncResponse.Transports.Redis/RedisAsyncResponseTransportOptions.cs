@@ -130,6 +130,9 @@ public sealed class RedisAsyncResponseTransportOptions
     /// <summary>
     /// Named reply targets exposed to Core through <see cref="IAsyncResponseReplyTargetProvider"/>.
     /// When empty, the resolved <see cref="ResponseStream"/> becomes the default target.
+    /// The transport's own response subscriber reads that one only. What is sent to any other target is for a consumer
+    /// of your own, which has to pass it to <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/>; the start warns
+    /// about such a target.
     /// </summary>
     public Dictionary<string, RedisReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 
@@ -163,9 +166,9 @@ public sealed class RedisAsyncResponseTransportOptions
     public TimeSpan OperationTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// Maximum attempts for Redis publish commands, and for the dead-letter copy of a job that was
-    /// acknowledged before it ran (early ACK), which is all that is left of such a job. Set to 1 to disable
-    /// the retries of both.
+    /// Maximum attempts for Redis publish commands. Set to 1 to disable the retries. The dead-letter copy of a job that
+    /// was acknowledged before it ran (early ACK) is all that is left of such a job, and is repeated for
+    /// <see cref="RedisSubscriberOptions.PendingMessageMinIdleTime"/> whatever this says.
     /// </summary>
     public int PublishMaxAttempts { get; set; } = 3;
 

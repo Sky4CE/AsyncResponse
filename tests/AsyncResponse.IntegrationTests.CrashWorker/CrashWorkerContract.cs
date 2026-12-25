@@ -30,6 +30,21 @@ public static class CrashWorkerContract
         /// <summary>Scenario name stamped into the started flow's input (<see cref="Roles.Start"/> only).</summary>
         public const string Scenario = "CRASHSUITE_SCENARIO";
 
+        /// <summary>
+        /// One of <see cref="Waits"/>: starts <c>CrashSuiteWaitingFlow</c>, which waits for that, in place of
+        /// <c>CrashSuiteFlow</c>.
+        /// </summary>
+        public const string WaitsFor = "CRASHSUITE_WAITS_FOR";
+
+        /// <summary>One of <see cref="Transports"/>: what carries the jobs. Default: <see cref="Transports.PostgreSql"/>.</summary>
+        public const string Transport = "CRASHSUITE_TRANSPORT";
+
+        /// <summary>The address of the NATS server or of the SQS service. <see cref="Transports.PostgreSql"/> needs none.</summary>
+        public const string TransportUrl = "CRASHSUITE_TRANSPORT_URL";
+
+        /// <summary>How far ahead the clock of this process is, in milliseconds: what time a sleeping flow finds when it is woken up.</summary>
+        public const string ClockAheadMs = "CRASHSUITE_CLOCK_AHEAD_MS";
+
         /// <summary>Names this process in the journals, e.g. <c>owner</c> / <c>successor</c>.</summary>
         public const string WorkerLabel = "CRASHSUITE_WORKER_LABEL";
 
@@ -42,10 +57,13 @@ public static class CrashWorkerContract
         /// <summary><c>DurableFlowOptions.ExecutionLeaseRenewInterval</c>, in milliseconds.</summary>
         public const string LeaseRenewIntervalMs = "CRASHSUITE_LEASE_RENEW_MS";
 
-        /// <summary>The transport's claim visibility (<c>LockTimeout</c>), in milliseconds.</summary>
+        /// <summary>
+        /// How long the transport leaves a message with a worker that no longer answers, in milliseconds: <c>LockTimeout</c>,
+        /// NATS' <c>AckWait</c>, SQS' <c>VisibilityTimeout</c>.
+        /// </summary>
         public const string LockTimeoutMs = "CRASHSUITE_LOCK_TIMEOUT_MS";
 
-        /// <summary>Worker <c>MaxDeliveryAttempts</c> (0 = unlimited).</summary>
+        /// <summary>Worker <c>MaxDeliveryAttempts</c> (0 = unlimited), or the queue's <c>MaxReceiveCount</c> on SQS.</summary>
         public const string MaxDeliveryAttempts = "CRASHSUITE_MAX_DELIVERY_ATTEMPTS";
 
         /// <summary>Worker <c>RedeliveryDelay</c> after a failed handler, in milliseconds.</summary>
@@ -67,6 +85,32 @@ public static class CrashWorkerContract
         /// <summary>Hosts the worker subscriber until it is killed — by a crash point or by the suite.</summary>
         public const string Worker = "worker";
     }
+
+    /// <summary>What carries the jobs of a scenario. The ledger and the journals are in PostgreSQL in any case.</summary>
+    public static class Transports
+    {
+        /// <summary>A table. The transport takes a delivery back out of its count while a flow only waits.</summary>
+        public const string PostgreSql = "postgresql";
+
+        /// <summary>JetStream, which counts the deliveries of a message itself and cannot deliver one later.</summary>
+        public const string Nats = "nats";
+
+        /// <summary>A queue that counts the receives of a message itself and moves it to its dead letters by itself.</summary>
+        public const string Sqs = "sqs";
+    }
+
+    /// <summary>What a <c>CrashSuiteWaitingFlow</c> waits for.</summary>
+    public static class Waits
+    {
+        /// <summary>The answer to its request, over the PostgreSQL channel.</summary>
+        public const string Answer = "answer";
+
+        /// <summary>A timer of <see cref="Nap"/>, in process on every transport.</summary>
+        public const string Timer = "timer";
+    }
+
+    /// <summary>How long a flow sleeps: far longer than any scenario takes. See <see cref="Env.ClockAheadMs"/>.</summary>
+    public static readonly TimeSpan Nap = TimeSpan.FromMinutes(10);
 
     /// <summary>Where a worker terminates itself. Every one leaves the execution lease persisted and unexpired.</summary>
     public static class CrashPoints
@@ -98,6 +142,15 @@ public static class CrashWorkerContract
         /// published. Nothing but the parent's redelivery can ever make that child runnable.
         /// </summary>
         public const string AfterChildCheckpointBeforePublish = "after-child-checkpoint-before-publish";
+
+        /// <summary>
+        /// While <see cref="Steps.Ask"/> waits for its answer, and the run does nothing else: about two seconds into the wait,
+        /// when the lease has just been renewed.
+        /// </summary>
+        public const string WhileAwaiting = "while-awaiting";
+
+        /// <summary>The same while <see cref="Steps.Nap"/> waits for its time.</summary>
+        public const string WhileSleeping = "while-sleeping";
     }
 
     /// <summary>Step names of <c>CrashSuiteFlow</c>, in execution order, and of its child.</summary>
@@ -114,6 +167,12 @@ public static class CrashWorkerContract
 
         /// <summary>Not a flow step: the handler of the worker job <see cref="Publish"/> publishes.</summary>
         public const string PublishedJob = "published-job";
+
+        /// <summary>The wait of a <c>CrashSuiteWaitingFlow</c> for its answer. <see cref="Last"/> comes after it.</summary>
+        public const string Ask = "ask";
+
+        /// <summary>The wait of a <c>CrashSuiteWaitingFlow</c> for its timer. <see cref="Last"/> comes after it.</summary>
+        public const string Nap = "nap";
     }
 
     /// <summary>Tables inside <see cref="Env.Schema"/>.</summary>
@@ -141,11 +200,19 @@ public static class CrashWorkerContract
     /// <summary>The transport's worker queue name.</summary>
     public const string WorkerQueue = "crashsuite-worker";
 
+    /// <summary>The name of a scenario's queue on SQS, where all scenarios share one service.</summary>
+    /// <param name="schema">The scenario's <see cref="Env.Schema"/>.</param>
+    /// <param name="role"><c>worker</c> or <c>response</c>.</param>
+    public static string SqsQueue(string schema, string role) => $"{schema}-{role}";
+
     /// <summary>The child flow's id for a given parent (the engine's default composition).</summary>
     public static string ChildFlowId(string parentFlowId) => $"{parentFlowId}:{Steps.Child}";
 
     /// <summary>Printed on stdout once a worker's host has started.</summary>
     public const string ReadyMarker = "CRASHSUITE-READY";
+
+    /// <summary>Printed on stdout when a run begins to wait for its answer or its timer.</summary>
+    public const string WaitingMarker = "CRASHSUITE-WAITING";
 
     /// <summary>Printed (and flushed) on stdout immediately before a crash point kills the process.</summary>
     public const string CrashMarker = "CRASHSUITE-CRASHING";

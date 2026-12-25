@@ -5,6 +5,8 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MySqlConnector;
+using System.Data;
+using System.Globalization;
 
 namespace Microsoft.Extensions.DependencyInjection
 {
@@ -71,7 +73,8 @@ public sealed class MySqlDurableFlowOptions : DurableFlowOptions, IFlowStateSize
     /// restart the process after raising it) and from then on also refuses a ledger whose ESCAPED
     /// size exceeds it, less 64 KiB for the rest of the statement. Without that check such a
     /// write would fail at every redelivery with a packet or connection error that names neither
-    /// the ledger nor its size.
+    /// the ledger nor its size. Where the server's limit is a lower one by then, the store learns it from
+    /// the write that fails.
     /// </summary>
     public long? MaxStateBytes { get; set; }
 
@@ -128,7 +131,7 @@ public sealed class MySqlDurableFlowOptions : DurableFlowOptions, IFlowStateSize
 }
 
 /// <summary>MySQL/MariaDB implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe
+public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IFlowStoreFaults
 {
     private readonly ILogger<MySqlFlowStateStore>? _logger;
 
@@ -148,8 +151,14 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     private long _lastPruneTicks;
     private volatile bool _created;
 
-    /// <summary>Whether the server has said that it does not know SKIP LOCKED (see <see cref="PruneExpiredAsync"/>).</summary>
+    /// <summary>Whether the server has said that it does not know SKIP LOCKED (see <see cref="PruneExpiredAsync(CancellationToken)"/>).</summary>
     private volatile bool _lacksSkipLocked;
+
+    /// <summary>Whether the server has refused to write at READ COMMITTED, because its binary log takes statements and not rows.</summary>
+    private volatile bool _logsStatements;
+
+    /// <summary>The unique key on the whole of flow_id, by the name the table gives it (see <see cref="VerifyFlowIdIsUniqueAsync"/>).</summary>
+    private volatile string _flowIdKey = "PRIMARY";
 
     /// <summary>
     /// The escaped ledger bytes a write can carry under the server's <c>max_allowed_packet</c>
@@ -159,58 +168,25 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     /// </summary>
     private long _packetLedgerBudget;
 
-    /// <summary>
-    /// Bytes of every statement kept free for everything but the ledger: the statement text, the
-    /// flow id (up to 400 characters, four UTF-8 bytes each, escaped), the lease id and the
-    /// protocol framing. A few KiB in practice; 64 KiB leaves room for all of it.
-    /// </summary>
-    internal const long PacketStatementHeadroomBytes = 64 * 1024;
+    /// <inheritdoc cref="MySqlPacket.StatementHeadroomBytes"/>
+    internal const long PacketStatementHeadroomBytes = MySqlPacket.StatementHeadroomBytes;
 
-    /// <summary>
-    /// The bytes one INSERT or UPDATE can spend on the ledger under <paramref name="maxAllowedPacket"/>,
-    /// measured the way it travels (<see cref="LedgerBytesInStatement"/>). 0 when the packet leaves no
-    /// room at all (no check is applied then; the server's own error stands).
-    /// </summary>
-    internal static long PacketLedgerBudget(long maxAllowedPacket)
-        => maxAllowedPacket > PacketStatementHeadroomBytes ? maxAllowedPacket - PacketStatementHeadroomBytes : 0;
+    /// <inheritdoc cref="MySqlPacket.LedgerBudget"/>
+    internal static long PacketLedgerBudget(long maxAllowedPacket) => MySqlPacket.LedgerBudget(maxAllowedPacket);
 
-    /// <summary>
-    /// The size <paramref name="stateJson"/> occupies in the statement: MySqlConnector sends an
-    /// unprepared command's parameters inline, escaped, so every quote and backslash is doubled
-    /// (a JSON ledger is full of backslashes — a step result is JSON inside a JSON string). The
-    /// exact count, not a worst-case bound: halving the budget instead would refuse ledgers that
-    /// fit, those of running flows included.
-    /// </summary>
-    internal static long EscapedLedgerBytes(string stateJson)
-    {
-        long escapes = 0;
-        foreach (var c in stateJson)
-        {
-            if (c is '\'' or '\\')
-                escapes++;
-        }
+    /// <inheritdoc cref="MySqlPacket.EscapedBytes"/>
+    internal static long EscapedLedgerBytes(string stateJson) => MySqlPacket.EscapedBytes(stateJson);
 
-        return System.Text.Encoding.UTF8.GetByteCount(stateJson) + escapes;
-    }
-
-    /// <summary>
-    /// <see cref="EscapedLedgerBytes"/> for this store's connection string. With <c>No Backslash
-    /// Escapes=true</c> (for a server running <c>sql_mode=NO_BACKSLASH_ESCAPES</c>) MySqlConnector
-    /// doubles the quotes alone, so each backslash counts once.
-    /// </summary>
-    private long LedgerBytesInStatement(string stateJson)
-    {
-        var escaped = EscapedLedgerBytes(stateJson);
-        return _noBackslashEscapes ? escaped - stateJson.AsSpan().Count('\\') : escaped;
-    }
+    /// <summary><see cref="EscapedLedgerBytes"/> for this store's connection string.</summary>
+    private long LedgerBytesInStatement(string stateJson) => MySqlPacket.EscapedBytes(stateJson, _noBackslashEscapes);
 
     /// <summary>
     /// What the store wants to know before the first flow starts (see
-    /// <see cref="IFlowStateStoreStartupProbe"/>): whether the table is one it refuses, and the server's
-    /// packet limit. Learned only by the first schema verification, the limit would be unknown to the
-    /// starter's pre-publish check (<see cref="ValidateCreate"/>) of the first start in the process, and an
-    /// oversized one would be published and then fail in the worker. No DDL, and an absent table is left to
-    /// the first operation.
+    /// <see cref="IFlowStateStoreStartupProbe"/>): whether the server's settings or the table are ones it
+    /// refuses, and the server's packet limit. Learned only by the first schema verification, the limit would
+    /// be unknown to the starter's pre-publish check (<see cref="ValidateCreate"/>) of the first start in the
+    /// process, and an oversized one would be published and then fail in the worker. No DDL, and an absent
+    /// table is left to the first operation.
     /// </summary>
     Task IFlowStateStoreStartupProbe.VerifyConfigurationAsync(CancellationToken cancellationToken)
         => _created
@@ -224,7 +200,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     {
         if (await OnConnectionAsync(async (connection, token) =>
             {
-                await LearnPacketLedgerBudgetAsync(connection, token).ConfigureAwait(false);
+                await CheckServerSettingsAsync(connection, token).ConfigureAwait(false);
                 return await VerifyFlowTableAsync(connection, mayRepair: false, token).ConfigureAwait(false);
             }, cancellationToken).ConfigureAwait(false))
         {
@@ -232,14 +208,49 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         }
     }
 
-    private async Task LearnPacketLedgerBudgetAsync(MySqlConnection connection, CancellationToken cancellationToken)
+    /// <summary>
+    /// Refuses the server's settings when no ledger can be kept under them, and learns how large one may be. Each
+    /// statement would succeed under them, so nothing else would say why no flow ever runs.
+    /// </summary>
+    private async Task CheckServerSettingsAsync(MySqlConnection connection, CancellationToken cancellationToken)
     {
-        if (Volatile.Read(ref _packetLedgerBudget) != 0)
+        if (Volatile.Read(ref _packetLedgerBudget) != 0
+            || await ReadServerSettingsAsync(connection, cancellationToken).ConfigureAwait(false) is not { } settings)
+        {
             return;
+        }
 
-        var budget = await ReadPacketLedgerBudgetAsync(connection, cancellationToken).ConfigureAwait(false);
-        if (budget > 0)
-            Interlocked.CompareExchange(ref _packetLedgerBudget, budget, 0);
+        if (FindSettingDefect(settings.Autocommit, settings.SqlMode, _noBackslashEscapes) is { } defect)
+            throw new InvalidOperationException(defect);
+
+        Interlocked.CompareExchange(ref _packetLedgerBudget, PacketLedgerBudget(settings.MaxAllowedPacket), 0);
+    }
+
+    /// <summary>
+    /// Why no ledger can be kept on a server with these settings, or <c>null</c>. The store's statements are single
+    /// ones that rely on the server to commit each, and they carry the ledger as a literal, in which client and server
+    /// have to mean the same by a backslash.
+    /// </summary>
+    private static string? FindSettingDefect(bool autocommit, string sqlMode, bool noBackslashEscapes)
+    {
+        if (!autocommit)
+        {
+            return
+                "The MySQL durable-flow store cannot work with autocommit off (@@autocommit = 0, from the server's configuration or its init_connect). " +
+                "It writes with single statements, and none of them would ever be committed although each reports success, so no flow would run. " +
+                "Turn autocommit on for the server, or for the sessions of this user.";
+        }
+
+        var serverHasNone = sqlMode.Contains("NO_BACKSLASH_ESCAPES", StringComparison.OrdinalIgnoreCase);
+        if (serverHasNone == noBackslashEscapes)
+            return null;
+
+        return serverHasNone
+            ? "The MySQL durable-flow store cannot work with this connection string: the server's sql_mode has NO_BACKSLASH_ESCAPES, and MySqlConnector " +
+              $"does not know. It would double every backslash, and each ledger would come back as another text. Add No Backslash Escapes=true to {nameof(MySqlDurableFlowOptions)}.{nameof(MySqlDurableFlowOptions.ConnectionString)}."
+            : "The MySQL durable-flow store cannot work with this connection string: it sets No Backslash Escapes=true, but the server's sql_mode does not have " +
+              "NO_BACKSLASH_ESCAPES. The server would take the backslashes of a ledger for escapes, and each ledger would come back as another text. " +
+              $"Remove No Backslash Escapes from {nameof(MySqlDurableFlowOptions)}.{nameof(MySqlDurableFlowOptions.ConnectionString)}, or add the mode to the server.";
     }
 
     /// <summary>Refuses a ledger that cannot fit the server's packet, by name and size, before any I/O.</summary>
@@ -251,17 +262,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
 
         var size = LedgerBytesInStatement(stateJson);
         if (size > budget)
-        {
-            // The exception's text goes on with "MaxStateBytes limit of N bytes". Nobody configured
-            // this one and raising the option changes nothing, so the server's variable, its value
-            // and what lifts it come first.
-            throw new FlowStateTooLargeException(
-                flowId,
-                size,
-                budget,
-                $"MySQL server's max_allowed_packet ({budget + PacketStatementHeadroomBytes} bytes, {PacketStatementHeadroomBytes} of them kept free for the rest of the statement; " +
-                "the ledger counts as sent, escaped). Raise it on the server and restart this process to lift the resulting");
-        }
+            throw MySqlPacket.TooLarge(flowId, size, budget, "Raise it on the server and restart this process");
     }
 
     public MySqlFlowStateStore(IOptions<MySqlDurableFlowOptions> options, ILogger<MySqlFlowStateStore>? logger = null)
@@ -344,8 +345,11 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
             await DurableFlowStoreShared.PruneQuietlyAsync(() => PruneExpiredAsync(cancellationToken), _options.PruneBudget, "MySQL", _logger, cancellationToken).ConfigureAwait(false);
 
         var revision = state.Revision;
-        return await RunAsync(async (connection, token) =>
+        return await WriteLedgerAsync(flowId, stateJson, async (connection, token) =>
         {
+            if (await HasLiveRunAsync(connection, flowId, token).ConfigureAwait(false))
+                return false;
+
             await using var command = connection.CreateCommand();
             command.Parameters.AddWithValue("@flow_id", flowId);
             command.Parameters.AddWithValue("@state_json", stateJson);
@@ -392,6 +396,33 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
                     return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false) > 0;
                 }).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Whether a live run has the id already. A flow's starter and its job both create the ledger, so at every start one
+    /// of them loses. Unless the two meet behind this look, it costs neither a failed INSERT nor the ledger's way to the
+    /// server.
+    /// <para>
+    /// "Yes" counts only from a server that takes writes (see <see cref="MySqlFormerPrimary"/>): on the primary the run
+    /// may be over, and the id free. That is a second question, for the reason that <see cref="AskAboutRun"/> gives.
+    /// </para>
+    /// </summary>
+    private async Task<bool> HasLiveRunAsync(MySqlConnection connection, string flowId, CancellationToken cancellationToken)
+    {
+        const string isLive = "run.flow_id = @flow_id AND run.expires_at_utc > UTC_TIMESTAMP(6)";
+        await using var command = connection.CreateCommand();
+        command.Parameters.AddWithValue("@flow_id", flowId);
+        command.CommandText = $"SELECT 1 FROM {Table} AS run WHERE {isLive} LIMIT 1;";
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+            return false;
+
+        command.CommandText = AskAboutRun("run.flow_id", isLive);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        if (reader.GetInt64(1) != 0)
+            throw _formerPrimary.Refuse($"The existence of durable flow {DurableFlowStoreShared.Quoted(flowId)}");
+
+        return !reader.IsDBNull(0);
     }
 
     /// <summary>
@@ -482,7 +513,8 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         EnsureFitsPacket(flowId, stateJson);
 
         var newRevision = state.Revision;
-        return await ExecuteAsync(
+        return await WriteLedgerAsync(flowId, stateJson, (connection, token) => ExecuteAsync(
+            connection,
             $"""
             UPDATE {Table}
             SET state_json = @state_json,
@@ -503,7 +535,39 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
                 parameters.AddWithValue("@new_revision", newRevision);
                 parameters.AddWithValue("@lease_id", (object?)leaseId ?? DBNull.Value);
             },
-            cancellationToken).ConfigureAwait(false) > 0;
+            token), cancellationToken).ConfigureAwait(false) > 0;
+    }
+
+    /// <summary>
+    /// Runs a write that carries a ledger. When it may have failed for the ledger's size, the server is asked for its
+    /// limit, and a ledger over it is refused by name: the engine offers one again after any other failure, for as long as
+    /// the step has time. That takes a server that would not name its limit before, or has a lower one by now.
+    /// </summary>
+    private async Task<T> WriteLedgerAsync<T>(string flowId, string stateJson, Func<MySqlConnection, CancellationToken, Task<T>> write, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await RunAsync(write, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && MySqlPacket.MayHaveRefused(ex, LedgerBytesInStatement(stateJson)))
+        {
+            await LearnPacketLimitAsync(cancellationToken).ConfigureAwait(false);
+            EnsureFitsPacket(flowId, stateJson);
+            throw;
+        }
+    }
+
+    private async Task LearnPacketLimitAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (await OnConnectionAsync(ReadServerSettingsAsync, cancellationToken).ConfigureAwait(false) is { } settings)
+                Volatile.Write(ref _packetLedgerBudget, PacketLedgerBudget(settings.MaxAllowedPacket));
+        }
+        catch (Exception)
+        {
+            // It cannot be asked. The failure of the write stands for itself then.
+        }
     }
 
     public Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
@@ -564,6 +628,12 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         }, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Whether the backend is away or cannot take a call now: the engine waits for it then (see <c>FlowStoreOutages</c>).</summary>
+    bool IFlowStoreFaults.IsOutage(Exception error) => error is MySqlException server && ServerOutages.OfMySql(server.Number);
+
+    /// <summary>The refusal that <c>LeaveOn</c> empties the pool for.</summary>
+    bool IFlowStoreFaults.IsRefusedAsReadOnly(Exception error) => error is MySqlException server && ServerOutages.IsReadOnlyMySql(server.Number);
+
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
@@ -590,35 +660,67 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     /// before MySQL 8.0.1 and MariaDB 10.6 do not know the clause at all; there a plain DELETE has to wait. What wait
     /// is left ends after a second, and the batch with it, as a skipped prune. That limit is the session's, so the
     /// session is the prune's own and not one of the pool, which might hand it on.
+    /// <para>
+    /// It runs at READ COMMITTED, where InnoDB lets go of a row that it has read and that does not match. Above that a
+    /// prune which reads more than the expired rows, for want of the expiry index, keeps every live run locked until it
+    /// ends. A server whose binary log takes statements refuses to write there, and is pruned at REPEATABLE READ.
+    /// </para>
     /// </remarks>
     private Task<int> PruneExpiredAsync(CancellationToken cancellationToken)
         => LeavingAFormerPrimaryAsync(async token =>
         {
             await using var connection = await OpenOwnSessionAsync(token).ConfigureAwait(false);
-            await using var command = connection.CreateCommand();
-            command.CommandText = "SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1;";
-            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            await using (var command = connection.CreateCommand())
+            {
+                command.CommandText = "SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1;";
+                await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            }
 
-            if (!_lacksSkipLocked)
+            if (!_logsStatements)
             {
                 try
                 {
-                    return await PruneUnlockedAsync(connection, token).ConfigureAwait(false);
+                    return await PruneExpiredAsync(connection, IsolationLevel.ReadCommitted, token).ConfigureAwait(false);
                 }
-                catch (MySqlException ex) when (ex.ErrorCode is MySqlErrorCode.ParseError or MySqlErrorCode.NotSupportedYet)
+                catch (MySqlException ex) when (ex.Number == RowLoggingRequired)
                 {
-                    _lacksSkipLocked = true;
+                    _logsStatements = true;
                 }
             }
 
-            command.CommandText = $"DELETE FROM {Table} WHERE expires_at_utc <= UTC_TIMESTAMP(6) LIMIT {DurableFlowStoreShared.PruneBatchSize};";
-            return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            return await PruneExpiredAsync(connection, IsolationLevel.RepeatableRead, token).ConfigureAwait(false);
         }, cancellationToken);
 
-    private async Task<int> PruneUnlockedAsync(MySqlConnection connection, CancellationToken cancellationToken)
+    /// <summary>"InnoDB is limited to row-logging when transaction isolation level is READ COMMITTED": the server's refusal under <c>binlog_format = STATEMENT</c>.</summary>
+    private const int RowLoggingRequired = 1665;
+
+    private async Task<int> PruneExpiredAsync(MySqlConnection connection, IsolationLevel isolationLevel, CancellationToken cancellationToken)
+    {
+        if (!_lacksSkipLocked)
+        {
+            try
+            {
+                return await PruneUnlockedAsync(connection, isolationLevel, cancellationToken).ConfigureAwait(false);
+            }
+            catch (MySqlException ex) when (ex.ErrorCode is MySqlErrorCode.ParseError or MySqlErrorCode.NotSupportedYet)
+            {
+                _lacksSkipLocked = true;
+            }
+        }
+
+        await using var transaction = await connection.BeginTransactionAsync(isolationLevel, cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"DELETE FROM {Table} WHERE expires_at_utc <= UTC_TIMESTAMP(6) LIMIT {DurableFlowStoreShared.PruneBatchSize};";
+        var pruned = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return pruned;
+    }
+
+    private async Task<int> PruneUnlockedAsync(MySqlConnection connection, IsolationLevel isolationLevel, CancellationToken cancellationToken)
     {
         // The locks have to last from the one statement to the other.
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(isolationLevel, cancellationToken).ConfigureAwait(false);
         var expired = new List<string>();
         await using (var lockRows = connection.CreateCommand())
         {
@@ -632,11 +734,14 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
         if (expired.Count == 0)
             return 0;
 
+        // By the key, and by nothing else: for so many ids the optimizer may prefer to read the whole table, and the DELETE
+        // would then wait for any run that somebody has locked. Only this form of a DELETE takes the hint.
         await using var delete = connection.CreateCommand();
         delete.Transaction = transaction;
         for (var i = 0; i < expired.Count; i++)
             delete.Parameters.AddWithValue($"@id{i}", expired[i]);
-        delete.CommandText = $"DELETE FROM {Table} WHERE flow_id IN ({string.Join(", ", delete.Parameters.Select(static parameter => parameter.ParameterName))});";
+        delete.CommandText =
+            $"DELETE run FROM {Table} AS run FORCE INDEX ({Quote(_flowIdKey)}) WHERE run.flow_id IN ({string.Join(", ", delete.Parameters.Select(static parameter => parameter.ParameterName))});";
         var pruned = await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return pruned;
@@ -647,13 +752,15 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     /// MySQL refuses a write on a read-only server whether or not it would come to a row.
     /// </summary>
     private Task<int> ExecuteAsync(string sql, Action<MySqlParameterCollection> addParameters, CancellationToken cancellationToken)
-        => RunAsync(async (connection, token) =>
-        {
-            await using var command = connection.CreateCommand();
-            command.CommandText = sql;
-            addParameters(command.Parameters);
-            return await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-        }, cancellationToken);
+        => RunAsync((connection, token) => ExecuteAsync(connection, sql, addParameters, token), cancellationToken);
+
+    private static async Task<int> ExecuteAsync(MySqlConnection connection, string sql, Action<MySqlParameterCollection> addParameters, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        addParameters(command.Parameters);
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Runs one operation on a run, and again when the server has chosen it as the victim of a deadlock (see
@@ -696,7 +803,7 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     {
         // (UseAffectedRows=true, the connection-string half of these checks, is refused by
         // MySqlDurableFlowOptions.Validate in the constructor — at host start.)
-        await LearnPacketLedgerBudgetAsync(connection, cancellationToken).ConfigureAwait(false);
+        await CheckServerSettingsAsync(connection, cancellationToken).ConfigureAwait(false);
 
         // Look first: CREATE TABLE IF NOT EXISTS asks for the right to create whether or not there is
         // anything to create, so a user with data rights only could not use a finished table.
@@ -732,26 +839,31 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     }
 
     /// <summary>
-    /// Reads <c>@@max_allowed_packet</c> (the session value, which is the global value at connect
-    /// time) and turns it into <see cref="PacketLedgerBudget"/>. A server or proxy that will not
-    /// answer leaves the store without this cap, rather than failing every operation over a
-    /// guard.
+    /// The settings of this session that decide what becomes of a ledger: the packet limit (the global value at connect
+    /// time), whether a statement is committed by itself, and the SQL mode. <c>null</c> from a server or proxy that will
+    /// not answer: the store goes on without its checks then, rather than failing every operation over a guard.
     /// </summary>
-    private async Task<long> ReadPacketLedgerBudgetAsync(MySqlConnection connection, CancellationToken cancellationToken)
+    private async Task<(long MaxAllowedPacket, bool Autocommit, string SqlMode)?> ReadServerSettingsAsync(MySqlConnection connection, CancellationToken cancellationToken)
     {
         try
         {
             await using var command = connection.CreateCommand();
-            command.CommandText = "SELECT @@max_allowed_packet;";
-            var value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-            return value is null or DBNull ? 0 : PacketLedgerBudget(Convert.ToInt64(value, System.Globalization.CultureInfo.InvariantCulture));
+            command.CommandText = "SELECT @@max_allowed_packet, @@autocommit, @@sql_mode;";
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) || reader.IsDBNull(0))
+                return null;
+
+            return (
+                Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture),
+                Convert.ToString(reader.GetValue(1), CultureInfo.InvariantCulture) is not ("0" or "OFF"),
+                Convert.ToString(reader.GetValue(2), CultureInfo.InvariantCulture) ?? string.Empty);
         }
         catch (MySqlException ex)
         {
             SafeLog.Try((Logger: _logger, Error: ex), static state => state.Logger?.LogWarning(
                 state.Error,
-                "The MySQL durable-flow store could not read @@max_allowed_packet; ledgers are held only to MaxStateBytes, and one above the server's packet limit fails with the server's own error."));
-            return 0;
+                "The MySQL durable-flow store could not read the server's settings (max_allowed_packet, autocommit, sql_mode) and goes on without checking them. A ledger over the server's packet limit is refused only when it is written."));
+            return null;
         }
     }
 
@@ -1037,13 +1149,14 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
     /// MySQL's key-length limit, so this is a plausible hand-written schema, not a hypothetical.
     /// </description></item>
     /// </list>
+    /// The prune goes by that key, so its name is kept.
     /// </summary>
     private async Task VerifyFlowIdIsUniqueAsync(MySqlConnection connection, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
         command.CommandText =
             """
-            SELECT 1
+            SELECT s.INDEX_NAME
             FROM information_schema.STATISTICS s
             WHERE s.TABLE_SCHEMA = DATABASE() AND s.TABLE_NAME = @table
               AND s.NON_UNIQUE = 0 AND s.COLUMN_NAME = 'flow_id' AND s.SEQ_IN_INDEX = 1
@@ -1052,12 +1165,16 @@ public sealed class MySqlFlowStateStore : IFlowStateStore, IFlowStateStoreStartu
                   SELECT 1 FROM information_schema.STATISTICS o
                   WHERE o.TABLE_SCHEMA = s.TABLE_SCHEMA AND o.TABLE_NAME = s.TABLE_NAME
                     AND o.INDEX_NAME = s.INDEX_NAME AND o.SEQ_IN_INDEX > 1)
+            ORDER BY s.INDEX_NAME = 'PRIMARY' DESC
             LIMIT 1;
             """;
         command.Parameters.AddWithValue("@table", _options.TableName);
 
-        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is { } name)
+        {
+            _flowIdKey = Convert.ToString(name, CultureInfo.InvariantCulture)!;
             return;
+        }
 
         throw new InvalidOperationException(
             $"The MySQL durable-flow table '{_options.TableName}' has no unique key on the whole of flow_id. Starting a flow is an " +

@@ -347,6 +347,6 @@ public sealed class PostgreSqlTransportStoreStatementTests
             .Invoke(null, ["\"s\".\"messages\""])!;
 
         Assert.StartsWith("DELETE FROM \"s\".\"messages\" WHERE ctid IN (", sql, StringComparison.Ordinal);
-        Assert.Contains("expires_at <= now() LIMIT 1000", sql, StringComparison.Ordinal);
+        Assert.Contains("expires_at <= now() LIMIT @batch_size", sql, StringComparison.Ordinal);
     }
 }

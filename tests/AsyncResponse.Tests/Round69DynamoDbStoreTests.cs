@@ -284,7 +284,7 @@ public sealed class Round69DynamoDbStoreTests
         var client = Table(table: null, TimeToLive(TimeToLiveStatus.DISABLED));
         using var store = new DynamoDbFlowStateStore(client.Object, Options.Create(new DynamoDbDurableFlowOptions { TableName = "flows" })) { Clock = clock };
 
-        var lapsed = await Assert.ThrowsAsync<TimeoutException>(() => store.LoadAsync(FlowId).WaitAsync(HangGuard));
+        var lapsed = await Assert.ThrowsAsync<TimeoutException>(() => store.LoadAsync(FlowId).EndsAsync());
 
         Assert.Contains("did not become ACTIVE within 30 seconds", lapsed.Message, StringComparison.Ordinal);
         Assert.Equal(DynamoDbFlowStateStore.TableActiveBudget, clock.Waited);

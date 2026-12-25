@@ -460,7 +460,7 @@ public sealed class Round65CoreTests
             .CreateResponseWaiter<OperationResult>("round65-l01-timeout", timeout: TimeSpan.FromSeconds(1));
         logs.Armed = true;
         time.Advance(TimeSpan.FromSeconds(2));
-        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(10)));
+        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.EndsAsync());
 
         // Disposal drains behind the per-waiter dispatch gate the timeout runs under, so once it
         // returns the timeout path has finished.

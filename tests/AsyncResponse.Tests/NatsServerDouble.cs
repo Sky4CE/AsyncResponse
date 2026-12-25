@@ -48,7 +48,10 @@ internal sealed class NatsServerDouble : IAsyncDisposable
     /// <summary>Runs when the server reads that a subscription to a subject ends, and still has it.</summary>
     public Action<string>? BeforeUnsubscribe { get; set; }
 
-    /// <summary>Every message that was published, whatever became of it.</summary>
+    /// <summary>
+    /// Every message that was published, whatever became of it. It is listed before it is sent on: whoever subscribes to it
+    /// has it for certain only after a ping of their own.
+    /// </summary>
     public ConcurrentQueue<(string Subject, string? ReplyTo, bool Probe, string Body)> Published { get; } = new();
 
     /// <summary>Hands on what was held; from now on nothing is held any more.</summary>

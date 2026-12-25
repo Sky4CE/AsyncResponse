@@ -4,11 +4,11 @@ namespace AsyncResponse.Transports.Kafka;
 
 /// <summary>
 /// The header of a response that was put back to the end of its partition, because the channel was away or could
-/// not tell yet who is to get it (<c>KafkaMessageDispatcher.IsTooEarly</c>). Nothing else of the record is
-/// changed. Anybody who may write to the response topic can write such a header too, so nothing in it may
+/// not tell yet who is to get it, or because this build cannot read it (<c>KafkaMessageDispatcher.IsTooEarly</c>). Nothing
+/// else of the record is changed. Anybody who may write to the response topic can write such a header too, so nothing in it may
 /// hold a response up or keep it from being given up.
 /// </summary>
-/// <param name="RefusedSince">When the channel refused the response for the first time. Once that is long enough ago, its attempts count.</param>
+/// <param name="RefusedSince">When the response was refused for the first time. Once that is long enough ago, its attempts count.</param>
 /// <param name="PutBackAt">When this copy was written. It is not put back again right after that.</param>
 /// <param name="Attempts">The failed attempts counted so far: a copy does not start afresh.</param>
 /// <param name="ConsumerGroup">

@@ -68,7 +68,8 @@ public abstract class AsyncResponseChannelOptions
     /// because SQL Server pads the shorter operand of an equality comparison — even under a binary
     /// collation — so <c>"abc "</c> and <c>"abc"</c> are ONE key to the database while the library
     /// compares them ordinally and would route their responses to different waiters; control
-    /// characters are rejected because the stores disagree about them (see
+    /// characters, line separators and controls of the writing direction are rejected because they
+    /// break the log lines that name the id, and because the stores disagree about U+0000 (see
     /// <see cref="PortableText.IndexOfControlCharacter"/>).
     /// <para>
     /// The id is quoted back through <see cref="DiagnosticText.EscapedExcerpt"/>, never raw: the

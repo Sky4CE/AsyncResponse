@@ -362,9 +362,20 @@ internal static class ReflectionExtensions
     private static InvocationPlan GetInvocationPlan(Type serviceType, string methodName, int parameterCount)
     {
         var planKey = new InvocationPlanKey(serviceType, methodName, parameterCount);
-        return serviceType.IsCollectible
-            ? CreateInvocationPlan(planKey)
-            : InvocationPlans.GetOrAdd(planKey, static key => CreateInvocationPlan(key));
+        try
+        {
+            return serviceType.IsCollectible
+                ? CreateInvocationPlan(planKey)
+                : InvocationPlans.GetOrAdd(planKey, static key => CreateInvocationPlan(key));
+        }
+        catch (Exception ex) when (ex is not (CallbackTargetUnresolvableException or OutOfMemoryException or FileNotFoundException or FileLoadException or BadImageFormatException))
+        {
+            // No code of the application has run yet: the method's signature names a type that this build lacks, and does so
+            // at every try. An assembly that cannot be loaded is a fault of this process, and another replica may have it.
+            throw new CallbackTargetUnresolvableException(
+                $"Method '{DiagnosticText.EscapedExcerpt(methodName, 256)}' on '{serviceType.Name}' cannot be bound by this build; the inner exception says why. {NewerVersionGuidance}",
+                ex);
+        }
     }
 
     // Internal: the durable-flow executor resolves persisted flow/input type names through the
@@ -507,7 +518,7 @@ internal static class ReflectionExtensions
         for (var i = 0; i < parameters.Length; i++)
         {
             var parameterType = parameters[i].ParameterType;
-            if (parameterType.IsByRef)
+            if (parameterType.IsByRef || parameterType.IsByRefLike)
             {
                 throw new CallbackTargetUnresolvableException(
                     $"Callback method '{method.Name}' on '{key.ServiceType.Name}' uses by-ref parameter '{parameters[i].Name}', which is not supported.");
@@ -645,9 +656,10 @@ internal static class ReflectionExtensions
                     modifiers: null);
             }
         }
-        catch (Exception ex) when (ex is NotSupportedException or ArgumentException or TypeLoadException or AmbiguousMatchException)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            // No map on this runtime, or a shape it cannot answer for: fail open.
+            // No map on this runtime, or a shape it cannot answer for: fail open. Whether the method can run shows when it is
+            // called, and this check must not end a call with an exception that reads like one of the method's own.
             implementation = null;
         }
 
@@ -837,6 +849,10 @@ internal static class ReflectionExtensions
         if (ReflectionCallDtoGuard.FindDefect(template) is { } defect)
             throw new CallbackTargetUnresolvableException($"The persisted callback descriptor is malformed: {defect}.");
 
+        // Where an exception has come without a payload, a parameter for the payload gets the default of its type.
+        if (exception is not null)
+            payload ??= NoPayload;
+
         var args = template.Params
             .Select(p => p.Placeholder switch
             {
@@ -854,6 +870,16 @@ internal static class ReflectionExtensions
             Params = args
         };
     }
+
+    /// <summary>
+    /// Stands for the payload that did not come, until the parameter's type is known. A stored <c>null</c> is another
+    /// matter: for a number, say, no build can pass it.
+    /// </summary>
+    private static readonly object NoPayload = new();
+
+    [UnconditionalSuppressMessage("Trimming", "IL2067",
+        Justification = "The default of a value type needs no constructor, and the type is that of a parameter of the method that is about to be called.")]
+    private static object DefaultOf(Type valueType) => RuntimeHelpers.GetUninitializedObject(valueType);
 
     private readonly record struct InvocationPlanKey(Type ServiceType, string MethodName, int ParameterCount);
 
@@ -880,7 +906,7 @@ internal static class ReflectionExtensions
                 {
                     value = converters[i].Convert(raw);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OutOfMemoryException) // the next try may have the memory
                 {
                     throw new CallbackTargetUnresolvableException(
                         $"Argument {i} no longer binds to its parameter type '{converters[i].TargetType.Name}'; the persisted value cannot be converted.",
@@ -933,6 +959,10 @@ internal static class ReflectionExtensions
         /// <summary>Converts the supplied value.</summary>
         public object? Convert(object? value)
         {
+            // Before anything else: a parameter of type object would take the stand-in itself.
+            if (ReferenceEquals(value, NoPayload))
+                return _isNonNullableValueType ? DefaultOf(targetType) : null;
+
             // Handle JSON payloads (contract metadata resolved through the AOT-safe chain; loose
             // case-insensitive matching). Through JsonSafety, not the raw serializer: this is the
             // reader pass that walks the payload's own property names and dictionary keys into the

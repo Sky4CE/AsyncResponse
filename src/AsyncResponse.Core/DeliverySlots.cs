@@ -1,4 +1,5 @@
 using System.Runtime.ExceptionServices;
+using Microsoft.Extensions.Logging;
 
 namespace AsyncResponse;
 
@@ -12,13 +13,16 @@ namespace AsyncResponse;
 /// has been taken already and waits for its first place. So jobs still never run side by side, and a wait of days does not stop the
 /// queue behind it. The delivery itself stays open for the whole wait: it is what wakes the run up again when
 /// this process dies. That costs a renewal of its hold every few seconds, hence the limit on how many may
-/// wait at once.
+/// wait at once. Past it a wait keeps its place while another place is at work. Where waits have every place, one of them
+/// gives its own away a second later (<see cref="PausePastTheLimit"/>): what they wait for may be a job of this very queue,
+/// so the queue always goes on. But a subscriber does not take in a whole backlog, whatever it is that all of it waits for.
 /// </para>
 /// <para>
 /// With several places, deliveries that name the same key still run one after the other, in the order in
 /// which they were taken. One that waits for an earlier one of its key takes no place meanwhile, or a key with
 /// many deliveries and a slow one in front would hold up all others; at most four times as many as there are
-/// places wait like that.
+/// places wait like that. One that only waits still keeps the next one of its key behind it, unless it says that this may be
+/// what it waits for (<see cref="DeliverySlot.LetNextOfKeyRun"/>).
 /// </para>
 /// <para>
 /// One instance lives as long as its subscriber, across the subscriber's reconnects: deliveries that wait
@@ -30,7 +34,8 @@ internal sealed class DeliverySlots
     private readonly object _gate = new();
     private readonly int _places;
     private readonly int _waitingLimit;
-    private readonly Action<int>? _onWaitingLimit;
+    private readonly Action<int>? _onManyWait;
+    private readonly TimeProvider _clock;
 
     // Who wants a place: those who come back from a wait first, but one of them at a time while somebody new
     // waits. Many flows that come back would otherwise hold up a job that no other replica can take any more.
@@ -38,14 +43,18 @@ internal sealed class DeliverySlots
     private readonly LinkedList<DeliverySlot> _entering = new();
     private bool _newOneIsNext;
 
-    // Who waits in its place, because _waitingLimit others have given theirs away.
+    // Who waits in its place, because _waitingLimit others have given theirs away, and another place is at work or the pause
+    // is not over.
     private readonly LinkedList<DeliverySlot> _idle = new();
 
     private Dictionary<string, Task>? _lastOfKey;
     private TaskCompletionSource? _room;
     private TaskCompletionSource? _allEnded;
     private ExceptionDispatchInfo? _fault;
-    private bool _limitReported;
+    private int _reportAt;
+    private long? _pauseBegan; // see LastPlaceMayGo
+    private ITimer? _pauseEnds;
+    private bool _pausesNoMore;
     private int _running;
     private int _waiting;
     private int _behind;
@@ -53,19 +62,56 @@ internal sealed class DeliverySlots
     private int _open;
 
     /// <param name="places">How many deliveries may run at once.</param>
-    /// <param name="waitingLimit">How many may wait without a place. Past it a delivery waits in its place.</param>
-    /// <param name="onWaitingLimit">
-    /// Told, with the limit, when a delivery has to keep its place, and again only after half of them have gone
-    /// on (never again with a limit of zero). For the operator: from here on waits hold up the queue.
+    /// <param name="waitingLimit">
+    /// How many may wait without a second thought. More of them give their places away only when every place is kept by a
+    /// wait, and one a second at most. With zero each one keeps its place, whatever comes of it.
     /// </param>
-    public DeliverySlots(int places, int waitingLimit, Action<int>? onWaitingLimit = null)
+    /// <param name="onManyWait">
+    /// Told how many deliveries wait when they are more than the limit, again each time their number has doubled, and
+    /// anew once half of the limit has been reached from above. With a limit of zero, once, at the first wait. For the
+    /// operator (see <see cref="WarnThatManyWait"/>).
+    /// </param>
+    /// <param name="clock">Measures <see cref="PausePastTheLimit"/>; the system clock when omitted.</param>
+    public DeliverySlots(int places, int waitingLimit, Action<int>? onManyWait = null, TimeProvider? clock = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(places, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(waitingLimit);
         _places = places;
         _waitingLimit = waitingLimit;
-        _onWaitingLimit = onWaitingLimit;
+        _onManyWait = onManyWait;
+        _clock = clock ?? TimeProvider.System;
+        _reportAt = FirstReport;
     }
+
+    /// <summary>
+    /// How long waits past the limit keep every place before one of them lets the next delivery in: long enough that a
+    /// replica does not take in all there is, and short enough for whoever waits for a job further back.
+    /// </summary>
+    internal static readonly TimeSpan PausePastTheLimit = TimeSpan.FromSeconds(1);
+
+    /// <summary>From how many waits on the operator hears of them first.</summary>
+    private int FirstReport => _waitingLimit == int.MaxValue ? int.MaxValue : _waitingLimit + 1;
+
+    /// <summary>How many deliveries only wait right now, with or without a place.</summary>
+    public int Waiting
+    {
+        get
+        {
+            lock (_gate)
+                return _waiting + _idle.Count;
+        }
+    }
+
+    /// <summary>What an operator reads when more deliveries wait in a process than its subscriber was set up for.</summary>
+    /// <param name="logger">The subscriber's.</param>
+    /// <param name="queue">What it reads, in the words of its transport: "the SQS queue orders".</param>
+    /// <param name="option">The option that sets the limit, by its full name.</param>
+    /// <param name="limit">Its value.</param>
+    /// <param name="waiting">How many wait.</param>
+    public static void WarnThatManyWait(ILogger logger, string queue, string option, int limit, int waiting)
+        => SafeLog.Try((logger, queue, option, limit, waiting), static s => s.logger.LogWarning(
+            "{Waiting} messages from {Queue} only wait in this process, more than {Option} ({Limit}) allows for: durable flows for an answer, a timer or their turn, and on a response queue recovery callbacks for another response. What is behind them still runs, but one at a time, and each further one that only waits holds it up for a second. Every one that waits has the hold on its message renewed. Add replicas, or raise the option.",
+            s.waiting, s.queue, s.option, s.limit));
 
     /// <summary>How many more deliveries may be taken right now: what a batched receive should ask for at most.</summary>
     public int Room
@@ -97,16 +143,16 @@ internal sealed class DeliverySlots
     public async Task RunAsync(Func<Task> handle, string? key = null, CancellationToken stopping = default)
     {
         var slot = new DeliverySlot(this);
-        TaskCompletionSource? turn = null;
         lock (_gate)
         {
             _open++;
             if (key is not null)
             {
                 _lastOfKey ??= new Dictionary<string, Task>(StringComparer.Ordinal);
-                turn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                slot.Key = key;
+                slot.Turn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 slot.Previous = _lastOfKey.GetValueOrDefault(key);
-                _lastOfKey[key] = turn.Task;
+                _lastOfKey[key] = slot.Turn.Task;
             }
 
             if (slot.Previous is { IsCompleted: false } && _behind < 4 * _places)
@@ -120,7 +166,7 @@ internal sealed class DeliverySlots
             }
         }
 
-        _ = DriveAsync(slot, handle, key, turn);
+        _ = DriveAsync(slot, handle);
         await WaitForRoomAsync(stopping).ConfigureAwait(false);
     }
 
@@ -151,14 +197,38 @@ internal sealed class DeliverySlots
         }
     }
 
+    /// <summary>Whether a delivery that was started has not ended yet.</summary>
+    public bool HasOpen
+    {
+        get
+        {
+            lock (_gate)
+                return _open > 0;
+        }
+    }
+
+    /// <summary>
+    /// For the subscriber's stop: from here on nothing waits for <see cref="PausePastTheLimit"/>. What has been taken by then
+    /// is to end, and a delivery that waits for its first place finds out only there that its host is stopping.
+    /// </summary>
+    public void PauseNoMore()
+    {
+        lock (_gate)
+        {
+            _pausesNoMore = true;
+            Settle(wakeLoop: false);
+        }
+    }
+
     /// <summary>
     /// Completes when every delivery that was started has ended, those that wait included. For the
-    /// subscriber's stop, after its loop has ended. Never throws: each delivery has settled for itself.
+    /// subscriber's stop, after its loop has ended (<see cref="PauseNoMore"/>). Never throws: each delivery has settled for itself.
     /// </summary>
     public Task WhenAllEndedAsync()
     {
         lock (_gate)
         {
+            PauseNoMore();
             if (_open == 0)
                 return Task.CompletedTask;
 
@@ -166,7 +236,7 @@ internal sealed class DeliverySlots
         }
     }
 
-    private async Task DriveAsync(DeliverySlot slot, Func<Task> handle, string? key, TaskCompletionSource? turn)
+    private async Task DriveAsync(DeliverySlot slot, Func<Task> handle)
     {
         ExceptionDispatchInfo? fault = null;
         try
@@ -189,8 +259,7 @@ internal sealed class DeliverySlots
         {
             _fault ??= fault;
             Release(slot);
-            if (key is not null && _lastOfKey is { } last && last.GetValueOrDefault(key) == turn!.Task)
-                last.Remove(key);
+            LetNextOfKeyRun(slot);
             if (--_open == 0)
             {
                 _allEnded?.TrySetResult();
@@ -200,8 +269,25 @@ internal sealed class DeliverySlots
             // A fault is news for the loop also while every place is taken.
             Settle(wakeLoop: fault is not null);
         }
+    }
 
-        turn?.TrySetResult();
+    /// <summary>For <see cref="DeliverySlot.LetNextOfKeyRun"/>.</summary>
+    internal void EndOrder(DeliverySlot slot)
+    {
+        lock (_gate)
+            LetNextOfKeyRun(slot);
+    }
+
+    /// <summary>The next delivery with the key of <paramref name="slot"/> need not wait for it any longer.</summary>
+    private void LetNextOfKeyRun(DeliverySlot slot)
+    {
+        if (slot is not { Turn: { } turn, Key: { } key } || _lastOfKey is not { } last)
+            return;
+
+        slot.Turn = null;
+        if (last.GetValueOrDefault(key) == turn.Task)
+            last.Remove(key);
+        turn.TrySetResult();
     }
 
     /// <summary>Asks for a place. The task completes once <paramref name="slot"/> has it.</summary>
@@ -224,6 +310,7 @@ internal sealed class DeliverySlots
                 case DeliverySlotState.New when free && _entering.Count == 0:
                     slot.State = DeliverySlotState.Running;
                     _running++;
+                    _pauseBegan = null;
                     return Task.CompletedTask;
                 case DeliverySlotState.New:
                     slot.State = DeliverySlotState.Entering;
@@ -270,12 +357,12 @@ internal sealed class DeliverySlots
     }
 
     /// <summary>
-    /// <paramref name="slot"/> only waits from here on: its place goes to the next one, unless as many as may
-    /// wait do so already. Then it keeps the place until one of them goes on.
+    /// <paramref name="slot"/> only waits from here on: its place goes to the next one. Where as many as may wait do so
+    /// already, it keeps the place while another one is at work, and for <see cref="PausePastTheLimit"/> where none is.
     /// </summary>
     internal void Leave(DeliverySlot slot)
     {
-        var tell = false;
+        var tell = 0;
         lock (_gate)
         {
             if (slot.State is DeliverySlotState.Without)
@@ -283,22 +370,29 @@ internal sealed class DeliverySlots
                 // It went on without a place. Now it waits like any other, and asks for one again afterwards.
                 slot.State = DeliverySlotState.Away;
                 _waiting++;
+            }
+            else if (slot.State is DeliverySlotState.Running)
+            {
+                slot.State = DeliverySlotState.Idle;
+                slot.Node = _idle.AddLast(slot);
+                Settle(wakeLoop: false);
+            }
+            else
+            {
                 return;
             }
 
-            if (slot.State is not DeliverySlotState.Running)
-                return;
-
-            slot.State = DeliverySlotState.Idle;
-            slot.Node = _idle.AddLast(slot);
-            Settle(wakeLoop: false);
-            if (slot.State is DeliverySlotState.Idle && !_limitReported)
-                tell = _limitReported = true;
+            var waiting = _waiting + _idle.Count;
+            if (waiting >= _reportAt)
+            {
+                tell = waiting;
+                _reportAt = _waitingLimit == 0 || waiting > int.MaxValue / 2 ? int.MaxValue : 2 * waiting;
+            }
         }
 
         // A flow's wait begins here: a logger that throws must not end it.
-        if (tell && _onWaitingLimit is { } report)
-            SafeLog.Try((report, limit: _waitingLimit), static s => s.report(s.limit));
+        if (tell > 0 && _onManyWait is { } report)
+            SafeLog.Try((report, tell), static s => s.report(s.tell));
     }
 
     /// <summary>Takes <paramref name="slot"/> out of whatever it was counted in.</summary>
@@ -350,6 +444,8 @@ internal sealed class DeliverySlots
                 next.List!.Remove(next);
                 if (slot.State is DeliverySlotState.Returning)
                     _waiting--;
+                else
+                    _pauseBegan = null;
                 _newOneIsNext = slot.State is DeliverySlotState.Returning && _entering.First is not null;
                 slot.Node = null;
                 slot.State = DeliverySlotState.Running;
@@ -360,7 +456,7 @@ internal sealed class DeliverySlots
 
             // Whoever waits in a place gives it away as soon as it may. Also to one that comes back, however
             // many wait: the two change places, and each would wait for the other for ever if they could not.
-            if (_idle.First is { } idle && (_waiting < _waitingLimit || _returning.First is not null))
+            if (_idle.First is { } idle && (_waiting < _waitingLimit || _returning.First is not null || LastPlaceMayGo()))
             {
                 _idle.RemoveFirst();
                 idle.Value.Node = null;
@@ -374,16 +470,68 @@ internal sealed class DeliverySlots
             break;
         }
 
+        if (_idle.Count < _places)
+            StopPauseTimer();
+
         // Not as soon as one has come back: around the limit that would be a line for every wait. And with a
         // limit of zero, where every wait keeps its place, once is enough.
-        if (_waitingLimit > 0 && _waiting <= _waitingLimit / 2)
-            _limitReported = false;
+        if (_waitingLimit > 0 && _waiting + _idle.Count <= _waitingLimit / 2)
+            _reportAt = FirstReport;
 
         if (_room is not null && (wakeLoop || _taken < _places))
         {
             _room.TrySetResult();
             _room = null;
         }
+    }
+
+    /// <summary>
+    /// Whether waits past the limit have had every place for long enough, so that one of them lets the next delivery in. The time
+    /// runs from when they first had every place since the last new delivery began, also while one of them is at work in between.
+    /// Otherwise a flow that waits for short moments again and again could keep the queue from moving.
+    /// </summary>
+    private bool LastPlaceMayGo()
+    {
+        if (_waitingLimit == 0 || _idle.Count < _places)
+            return false;
+
+        var now = _clock.GetTimestamp();
+        _pauseBegan ??= now;
+        var left = PausePastTheLimit - _clock.GetElapsedTime(_pauseBegan.Value, now);
+        if (left > TimeSpan.Zero && !_pausesNoMore)
+        {
+            try
+            {
+                // In whole milliseconds, rounded up: a timer that ends a moment early would only be set again.
+                _pauseEnds ??= _clock.CreateTimer(
+                    static slots => ((DeliverySlots)slots!).OnPauseOver(),
+                    this,
+                    TimeSpan.FromMilliseconds(Math.Ceiling(left.TotalMilliseconds)),
+                    Timeout.InfiniteTimeSpan);
+                return false;
+            }
+            catch
+            {
+                // A clock that sets no timer must not stop the queue.
+            }
+        }
+
+        return true;
+    }
+
+    private void OnPauseOver()
+    {
+        lock (_gate)
+        {
+            StopPauseTimer();
+            Settle(wakeLoop: false);
+        }
+    }
+
+    private void StopPauseTimer()
+    {
+        _pauseEnds?.Dispose();
+        _pauseEnds = null;
     }
 }
 
@@ -401,7 +549,10 @@ internal enum DeliverySlotState
     /// <summary>Has a place and runs.</summary>
     Running,
 
-    /// <summary>Only waits, but has kept its place: as many as may wait without one do so already.</summary>
+    /// <summary>
+    /// Only waits, but has kept its place: as many as may wait without one do so already, and another place is at work, or
+    /// <see cref="DeliverySlots.PausePastTheLimit"/> is not over.
+    /// </summary>
     Idle,
 
     /// <summary>Only waits, and has given its place away.</summary>
@@ -438,8 +589,13 @@ internal sealed class DeliverySlot(DeliverySlots owner)
     internal LinkedListNode<DeliverySlot>? Node { get; set; }
     internal TaskCompletionSource? Granted { get; set; }
 
-    /// <summary>Completes when the delivery taken before this one with the same key has ended.</summary>
+    /// <summary>Completes when this delivery need not wait any longer for the one taken before it with the same key.</summary>
     internal Task? Previous { get; set; }
+
+    /// <summary>What orders this delivery among others, and what the next one with the same key waits for.</summary>
+    internal string? Key { get; set; }
+
+    internal TaskCompletionSource? Turn { get; set; }
 
     /// <summary>
     /// For the transport, before it runs user code: waits until it is the turn of the delivery on this async
@@ -475,6 +631,20 @@ internal sealed class DeliverySlot(DeliverySlots owner)
     public bool ExecutesRun { get; set; }
 
     /// <summary>
+    /// Whether a recovery callback runs under this delivery. For a transport whose broker hands out only so many deliveries at once:
+    /// what a callback waits for can be behind them, and more of them bring it. A response that waits otherwise does so for its
+    /// channel, which cannot say yet who is to get it.
+    /// </summary>
+    public bool RunsACallback => Volatile.Read(ref _callbacks) > 0;
+
+    private int _callbacks;
+
+    /// <summary>For <see cref="RecoveryCallbackScope"/>. A callback can be called from inside another one.</summary>
+    internal void BeginCallback() => Interlocked.Increment(ref _callbacks);
+
+    internal void EndCallback() => Interlocked.Decrement(ref _callbacks);
+
+    /// <summary>
     /// Set by a transport whose broker counts every delivery and lets nobody set the count back: this is not the first
     /// delivery of its message. A run that only takes up a wait again would lose an attempt for every crash of a process
     /// it waits in. So where an earlier execution began the wait, the engine trades the message in: it publishes the
@@ -492,12 +662,39 @@ internal sealed class DeliverySlot(DeliverySlots owner)
     public bool EarlierHoldIsGone { get; set; }
 
     /// <summary>
+    /// Set by a transport whose broker drops a message at some age, held or not (a stream's <c>max_age</c>, a queue's time
+    /// to live, a subscription's retention): when that is, or <c>null</c>. The wake-up of a waiting flow would be gone then
+    /// without a trace, so the engine hands the wait over to a fresh message in time.
+    /// </summary>
+    public DateTime? MessageEndsUtc { get; set; }
+
+    /// <summary>
+    /// Set by a transport whose broker counts no deliveries, so that its own count begins anew with every process: how many
+    /// attempts it gives a message, or <c>null</c> for no limit. A run whose code ends the process would be woken up again
+    /// without end there, in one process after the other. So the engine goes by the count in the ledger and gives the
+    /// wake-up up once as many executions in a row have led nowhere (<see cref="DurableFlowGivenUpException"/>).
+    /// </summary>
+    public int? AttemptLimit { get; set; }
+
+    /// <summary>
+    /// Set along with <see cref="AttemptLimit"/> when the transport gives the message up as soon as this attempt has failed. The
+    /// count in the ledger begins anew then: whoever wakes the run up after that has all the attempts again.
+    /// </summary>
+    public bool IsLastAttempt { get; set; }
+
+    /// <summary>
     /// Told when the run begins to wait, before the next delivery gets the place. For a transport that takes the
     /// delivery out of its attempts meanwhile and should not wait for its next renewal with that: whoever kills the
     /// process may be the next one to run. Runs on the thread of the run, so it only passes the news on. What it
     /// throws is lost.
     /// </summary>
     public Action? BeginsToWait { get; set; }
+
+    /// <summary>
+    /// Set by a transport that keeps deliveries with the same key in order itself, because its client starts them all at
+    /// once: lets the next one of the key run (see <see cref="LetNextOfKeyRun"/>). May be called more than once.
+    /// </summary>
+    public Action? LetsNextOfKeyRun { get; set; }
 
     /// <summary>
     /// Awaited before a run that has only waited goes on, for a transport that takes the delivery out of its
@@ -551,6 +748,17 @@ internal sealed class DeliverySlot(DeliverySlots owner)
         }
 
         owner.Leave(this);
+    }
+
+    /// <summary>
+    /// The next delivery with the same key may be handled from now on, although this one has not ended: for a recovery callback that
+    /// waits for the next response to its own id. Any other one stays behind, also while this one only waits. A second response to an
+    /// id, or the same one delivered again, must not find the work for the first one unfinished and do it once more.
+    /// </summary>
+    public void LetNextOfKeyRun()
+    {
+        owner.EndOrder(this);
+        LetsNextOfKeyRun?.Invoke();
     }
 
     /// <summary>

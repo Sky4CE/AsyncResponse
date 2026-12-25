@@ -143,7 +143,7 @@ curl      'http://localhost:5000/config'                                    # re
 # Durable flows (the checkpointed multi-step orchestration API):
 curl -X POST 'http://localhost:5000/durable-flow?name=acme'                  # start a 5-step durable flow → {"flowId":"flow-…"}
 curl -X POST 'http://localhost:5000/durable-flow?failAtImport=true'          # a domain failure terminally fails the run
-curl -X POST 'http://localhost:5000/durable-flow?flowId=run-42'              # caller-supplied id → idempotent start
+curl -X POST 'http://localhost:5000/durable-flow?flowId=run-42'              # caller-supplied id → idempotent start (give ids from untrusted callers a prefix of your own)
 curl -X POST 'http://localhost:5000/durable-flow-child?tenant=acme'          # parent flow awaiting a child flow ({parentId}:seed-data)
 curl      'http://localhost:5000/durable-flow/<flowId>'                     # observe state: status, step checkpoints, progress
 curl -X POST 'http://localhost:5000/durable-flow/<flowId>/resume'            # kick a run (no-op when already terminal)

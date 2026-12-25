@@ -43,7 +43,8 @@ public sealed class ScheduledFlowOptions
     /// too, harmlessly: the execution lease keeps the two wake-ups from running the flow at the
     /// same time, and completed steps replay from their checkpoints — though a run that has parked
     /// by then replays once more and carries a second wake-up chain (extra executions, never a
-    /// repeated step). Default: 1 hour; zero disables the probe.
+    /// repeated step). The latest occurrence in the window that has no run at all is named in a warning: it fell due
+    /// while no replica was up, and is skipped. Default: 1 hour; zero disables the probe, and the warning with it.
     /// </summary>
     public TimeSpan StartupRedriveWindow { get; set; } = TimeSpan.FromHours(1);
 }
@@ -59,7 +60,52 @@ internal sealed class ScheduledFlowRegistration
     public required ScheduledFlowOptions Options { get; init; }
     /// <summary>The flow's input type, for the startup validation; <c>null</c> skips it.</summary>
     public Type? InputType { get; init; }
-    public required Func<IDurableFlows, string, DateTimeOffset, CancellationToken, Task> StartOccurrenceAsync { get; init; }
+
+    /// <summary>Starts the run of one occurrence under the id it is given, which nobody else may (see <see cref="OccurrenceIds"/>).</summary>
+    public required Func<IDurableFlows, string, DateTimeOffset, CancellationToken, Task> StartOccurrenceAsync
+    {
+        get => _startOccurrence;
+        init => _startOccurrence = (flows, flowId, occurrence, cancellationToken)
+            => OccurrenceIds.StartAsync(flowId, () => value(flows, flowId, occurrence, cancellationToken));
+    }
+
+    private readonly Func<IDurableFlows, string, DateTimeOffset, CancellationToken, Task> _startOccurrence = null!;
+}
+
+/// <summary>
+/// The ids of scheduled occurrences, <c>sched:{name}:{occurrenceUtc}</c>. They can be foreseen, and an id that is in use
+/// counts as an occurrence that has been started. So only the scheduler may start a run under one.
+/// </summary>
+internal static class OccurrenceIds
+{
+    /// <summary>What every one of them begins with, and no id that a caller of <c>IDurableFlows.StartAsync</c> chooses may.</summary>
+    public const string Prefix = "sched:";
+
+    // The occurrence that the scheduler is starting. Ambient, because the call goes through IDurableFlows, which an
+    // application may have put a decorator around.
+    private static readonly AsyncLocal<string?> BeingStarted = new();
+
+    /// <summary>Runs <paramref name="start"/>, which starts the run of the occurrence <paramref name="flowId"/>.</summary>
+    public static async Task StartAsync(string flowId, Func<Task> start)
+    {
+        // Set in an async method, so it is gone when this one returns.
+        BeingStarted.Value = flowId;
+        await start().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Whether a run may be started under <paramref name="flowId"/>: any other id, or the one that the scheduler is starting.
+    /// To be asked once per start, from an async method: what the start publishes does not carry the permission on.
+    /// </summary>
+    public static bool MayStart(string flowId)
+    {
+        if (!flowId.StartsWith(Prefix, StringComparison.Ordinal))
+            return true;
+
+        var isBeingStarted = string.Equals(BeingStarted.Value, flowId, StringComparison.Ordinal);
+        BeingStarted.Value = null;
+        return isBeingStarted;
+    }
 }
 
 /// <summary>
@@ -67,7 +113,7 @@ internal sealed class ScheduledFlowRegistration
 /// next occurrence in the schedule's time zone, sleeps on the engine clock, and starts the flow
 /// with a <b>deterministic occurrence id</b> (<c>sched:{name}:{occurrenceUtc}</c>).
 /// <para>
-/// <b>Exactly-once per occurrence across replicas, with no coordinator:</b> every replica runs the
+/// <b>At most one run per occurrence across replicas, with no coordinator:</b> every replica runs the
 /// same loop and computes the same occurrence id, given the same time-zone rules (see
 /// <see cref="ScheduledFlowOptions.TimeZone"/>); the flow store's atomic create accepts exactly
 /// one, and the losers re-enqueue the same run. The execution lease keeps those duplicate wake-ups
@@ -75,7 +121,7 @@ internal sealed class ScheduledFlowRegistration
 /// parked replays it (completed steps skip) and re-parks it, so a run that parks early can carry
 /// one wake-up chain per replica (extra executions and ledger writes, never a repeated step).
 /// Occurrences missed while every replica was down are <em>skipped</em> — on restart the
-/// loop resumes from "now", by design (an at-most-once schedule; the run history shows the gap).
+/// loop resumes from "now", by design (an at-most-once schedule), and a warning names the latest of them.
 /// A late timer fire (seconds) still starts its own occurrence, and one that fell due while a slow
 /// start ran is started next — only occurrences whose successor is already due are skipped. A system
 /// clock set back under the loop is noticed at its next turn, within the hour, and the schedule
@@ -87,8 +133,8 @@ internal sealed class ScheduledFlowRegistration
 /// published (<see cref="DurableFlowNotDispatchedException"/>: the broker outage outlasted the
 /// start's retry ladder — nothing was persisted, the publish is the start's commit point) is kept
 /// in an in-process re-drive queue and its idempotent start repeated every
-/// <see cref="ScheduledFlowOptions.RedriveInterval"/> until the job is published. Because that
-/// queue dies with the process, each loop also probes
+/// <see cref="ScheduledFlowOptions.RedriveInterval"/> until the job is published. That queue dies with
+/// the process: a warning at the stop names what is left in it. Each loop also probes
 /// <see cref="ScheduledFlowOptions.StartupRedriveWindow"/> of recent occurrences at startup and
 /// re-drives any whose ledger is Running with zero attempts — a run whose wake-up was lost in
 /// transit (an early-ACK worker subscriber, a broker that dropped it) and that nothing else will
@@ -107,7 +153,8 @@ internal sealed class ScheduledFlowService(
     IEnumerable<ScheduledFlowRegistration> _registrations,
     ILogger<ScheduledFlowService> _logger,
     TimeProvider? _timeProvider = null,
-    DurableFlowOptions? _flowOptions = null) : BackgroundService
+    DurableFlowOptions? _flowOptions = null,
+    IEnumerable<AsyncResponseDurableFlowStoreMarker>? _flowStores = null) : BackgroundService
 {
     /// <summary>
     /// Longest single sleep between checks. Chunking keeps every armed delay far under the BCL
@@ -220,7 +267,7 @@ internal sealed class ScheduledFlowService(
     /// Upper bound on the in-process re-drive queue per schedule. An outage long enough to queue
     /// this many undispatched occurrences (a per-minute schedule down for four hours) is an
     /// operator incident; beyond it the OLDEST entries are dropped with an error log naming the
-    /// flow id, so they stay re-drivable by hand.
+    /// flow id, so that an operator can start the flow for them by hand.
     /// </summary>
     internal const int MaxUndispatchedOccurrences = 256;
 
@@ -286,6 +333,7 @@ internal sealed class ScheduledFlowService(
                 s.Registration.Name, s.Registration.CronExpression, s.Registration.Options.TimeZone.Id, s.Next));
 
         var undispatched = new List<UndispatchedOccurrence>();
+        string? starting = null;
         try
         {
             await ProbeUndispatchedAtStartupAsync(registration, schedule, undispatched, timeProvider, stoppingToken).ConfigureAwait(false);
@@ -327,10 +375,12 @@ internal sealed class ScheduledFlowService(
                     // input built for it, and then skip every newer one.
                     var latest = RecentOccurrences(schedule, now, now - due, 1);
                     var occurrence = latest.Count > 0 ? latest[^1] : due;
-                    if (!CountsAsMissed(registration, occurrence, now)
-                        && !await StartOccurrenceAsync(registration, occurrence, stoppingToken).ConfigureAwait(false))
+                    if (!CountsAsMissed(registration, occurrence, now))
                     {
-                        Enqueue(undispatched, registration, occurrence, timeProvider.GetUtcNow());
+                        starting = OccurrenceFlowId(registration.Name, occurrence);
+                        if (!await StartOccurrenceAsync(registration, occurrence, stoppingToken).ConfigureAwait(false))
+                            Enqueue(undispatched, registration, occurrence, timeProvider.GetUtcNow());
+                        starting = null;
                     }
 
                     // Strictly after the fired occurrence, not after now: one that fell due while the
@@ -373,6 +423,42 @@ internal sealed class ScheduledFlowService(
         {
             // Host shutdown.
         }
+        finally
+        {
+            ReportLeftBehind(registration, undispatched, starting);
+        }
+    }
+
+    /// <summary>How many flow ids a log line names at most.</summary>
+    internal const int MaxNamedOccurrences = 20;
+
+    /// <summary>
+    /// Names the occurrences that the loop, which ends here, was going to start: those in the re-drive queue, and
+    /// <paramref name="starting"/>, whose start the stop has cut short. The last word about them was that they would be
+    /// started, and for most nothing is stored that another process could find.
+    /// </summary>
+    private void ReportLeftBehind(ScheduledFlowRegistration registration, List<UndispatchedOccurrence> undispatched, string? starting)
+    {
+        var count = undispatched.Count + (starting is null ? 0 : 1);
+        if (count == 0)
+            return;
+
+        SafeLog.Try(
+            (Logger: _logger, registration.Name, Undispatched: undispatched, Starting: starting, Count: count),
+            static s =>
+            {
+                var flowIds = s.Undispatched.Select(static entry => entry.FlowId);
+                if (s.Starting is not null)
+                    flowIds = flowIds.Append(s.Starting);
+                var named = string.Join(", ", flowIds.Take(MaxNamedOccurrences));
+                if (s.Count > MaxNamedOccurrences)
+                    named += $" and {s.Count - MaxNamedOccurrences} more";
+
+                s.Logger.LogWarning(
+                    "Scheduled flow '{Schedule}' stops before it could start {Count} occurrence(s) that were due: {FlowIds}. This process does not try again. " +
+                    "Look each one up with IDurableFlows.GetStateAsync. Where there is no run, no other replica has started it: start the flow by hand, under an id of your own. A run that is there and was never executed needs ResumeAsync.",
+                    s.Name, s.Count, named);
+            });
     }
 
     /// <summary>
@@ -388,7 +474,7 @@ internal sealed class ScheduledFlowService(
         SafeLog.Try(
             (Logger: _logger, registration.Name, FlowId: OccurrenceFlowId(registration.Name, occurrence), Late: now - occurrence, options.StateExpiry),
             static s => s.Logger.LogWarning(
-                "Scheduled flow '{Schedule}' reached occurrence {FlowId} {Late} after it was due; it counts as missed. A run's ledger is kept for {StateExpiry} (DurableFlowOptions.StateExpiry), so whether another replica has run it cannot be told any more, and starting it now could run it twice. If it has not run, start it by hand with this id.",
+                "Scheduled flow '{Schedule}' reached occurrence {FlowId} {Late} after it was due; it counts as missed. A run's ledger is kept for {StateExpiry} (DurableFlowOptions.StateExpiry), so whether another replica has run it cannot be told any more, and starting it now could run it twice. If it has not run, start the flow by hand, under an id of your own.",
                 s.Name, s.FlowId, s.Late, s.StateExpiry));
         return true;
     }
@@ -414,9 +500,10 @@ internal sealed class ScheduledFlowService(
         }
         catch (DurableFlowIdConflictException ex)
         {
-            // The deterministic id already exists with a DIFFERENT input: another replica won the
-            // create with a value this replica's input factory did not reproduce. The occurrence
-            // ran (exactly once) — only the factory's determinism is at fault, so say exactly that.
+            // The deterministic id already exists with a DIFFERENT input. As a rule another replica won
+            // the create with a value this replica's input factory did not reproduce, and the
+            // occurrence runs once. Only a look at the run tells it from one that somebody has put
+            // under this id past IDurableFlows, so the line does not claim it.
             // ONLY the dedicated conflict type gets this benign reading: the delegate also runs
             // the user's input factory, and a plain InvalidOperationException from it (or from the
             // store) means nothing was started — that is the generic failure logged below.
@@ -424,7 +511,7 @@ internal sealed class ScheduledFlowService(
                 (Logger: _logger, Error: ex, registration.Name, FlowId: flowId),
                 static s => s.Logger.LogWarning(
                     s.Error,
-                    "Scheduled flow '{Schedule}' occurrence {FlowId} was already started with different input — the input factory is not deterministic across replicas. The occurrence still ran exactly once.",
+                    "Scheduled flow '{Schedule}' did not start occurrence {FlowId}: a run with different input has this id already. As a rule another replica has started the occurrence and the input factory is not deterministic across replicas; it runs once then, with that replica's input. If the run is not one of this schedule's, the occurrence has not run.",
                     s.Name, s.FlowId));
             return true;
         }
@@ -477,7 +564,7 @@ internal sealed class ScheduledFlowService(
             SafeLog.Try(
                 (Logger: _logger, registration.Name, dropped.FlowId),
                 static s => s.Logger.LogError(
-                    "Scheduled flow '{Schedule}' has {Count} undispatched occurrences queued for re-drive; dropping the oldest, {FlowId}. Nothing was persisted for it (the publish is the start's commit point) — start the same occurrence id by hand once the worker transport is back.",
+                    "Scheduled flow '{Schedule}' has {Count} undispatched occurrences queued for re-drive; dropping the oldest, {FlowId}. Nothing was persisted for it (the publish is the start's commit point) — start the flow by hand, under an id of your own, once the worker transport is back.",
                     s.Name, MaxUndispatchedOccurrences, s.FlowId));
         }
 
@@ -630,8 +717,8 @@ internal sealed class ScheduledFlowService(
     /// nothing else would ever look for, because the store has no enumeration. The in-process
     /// re-drive queue above does not survive a restart, and an occurrence whose publish was still
     /// failing when the process died left nothing persisted — this probe cannot find it either, so
-    /// it is skipped like any other occurrence missed while no replica was up (documented; the run
-    /// history shows the gap). Best-effort: a failed load ends the probe (the loop starts
+    /// it is skipped like any other occurrence missed while no replica was up. The probe names the latest
+    /// one of those (<see cref="ReportMissed"/>). Best-effort: a failed load ends the probe (the loop starts
     /// regardless).
     /// </summary>
     private async Task ProbeUndispatchedAtStartupAsync(
@@ -647,6 +734,11 @@ internal sealed class ScheduledFlowService(
 
         var now = timeProvider.GetUtcNow();
         var candidates = RecentOccurrences(schedule, now, window, MaxStartupProbes);
+        var startedAt = _startedAt?.Utc ?? now;
+        // A flow store in memory cannot say what the process before this one has run.
+        var knowsOfRunsBefore = _flowStores?.Any(static store => store.StoreType == typeof(InMemoryFlowStateStore)) is not true;
+        string? latestMissed = null;
+        var missed = 0;
 
         foreach (var occurrence in candidates)
         {
@@ -668,6 +760,17 @@ internal sealed class ScheduledFlowService(
                 return;
             }
 
+            // Not one that has fallen due since the start: the loop starts that itself. Nor one so old that its ledger
+            // may have expired.
+            if (state is null
+                && knowsOfRunsBefore
+                && occurrence <= startedAt
+                && !(_flowOptions is { } options && now - occurrence >= options.StateExpiry))
+            {
+                latestMissed = flowId;
+                missed++;
+            }
+
             if (state is not { Status: FlowRunStatus.Running, Attempts: 0 })
                 continue;
 
@@ -678,7 +781,22 @@ internal sealed class ScheduledFlowService(
                     "Scheduled flow '{Schedule}' found occurrence {FlowId} created but never executed (Running, 0 attempts) — its start job was published and then lost in transit (an early-ACK worker subscriber, a broker that dropped it). Re-driving it.",
                     s.Name, s.FlowId));
         }
+
+        if (latestMissed is not null)
+            ReportMissed(registration, latestMissed, missed);
     }
+
+    /// <summary>
+    /// Names the latest occurrence before this start that has no run. A schedule is at-most-once, and an occurrence that falls
+    /// into a time without any replica is skipped by design. But nobody would hear of it otherwise.
+    /// </summary>
+    private void ReportMissed(ScheduledFlowRegistration registration, string latest, int count)
+        => SafeLog.Try(
+            (Logger: _logger, Registration: registration, Latest: latest, Count: count),
+            static s => s.Logger.LogWarning(
+                "Scheduled flow '{Schedule}': {Count} occurrence(s) in the {Window} before this start have no run, the latest is {FlowId}. Occurrences that fall due while no replica is up are skipped. " +
+                "If the work of one is still wanted, start the flow by hand, under an id of your own. (Nothing is missing if the schedule is new, or another replica is about to start it.)",
+                s.Registration.Name, s.Count, s.Registration.Options.StartupRedriveWindow, s.Latest));
 
     /// <summary>First look-back <see cref="RecentOccurrences"/> tries; doubled until it holds enough occurrences.</summary>
     private static readonly TimeSpan InitialProbeLookback = TimeSpan.FromHours(1);
@@ -724,5 +842,5 @@ internal sealed class ScheduledFlowService(
         // Invariant culture: interpolation formats with CurrentCulture, whose default calendar can
         // rewrite the digits (Buddhist 25730615, UmAlQura 14520214) — replicas with different
         // cultures would then mint different ids for the same occurrence and both would run.
-        => string.Create(CultureInfo.InvariantCulture, $"sched:{name}:{occurrence.UtcDateTime:yyyyMMdd'T'HHmmss'Z'}");
+        => string.Create(CultureInfo.InvariantCulture, $"{OccurrenceIds.Prefix}{name}:{occurrence.UtcDateTime:yyyyMMdd'T'HHmmss'Z'}");
 }

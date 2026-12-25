@@ -34,9 +34,18 @@ internal static class VirtualClockSteps
         }
     }
 
-    /// <summary>Waits until the clock's next timer is the one due at <paramref name="due"/>, then moves the clock to it.</summary>
-    public static Task AdvanceToTimerAsync(this VirtualTimeProvider clock, DateTimeOffset due, string otherwise)
-        => clock.AdvanceToTimerAsync(due, due, otherwise);
+    /// <summary>
+    /// Waits until the clock's next timer is the one due at <paramref name="due"/>, then moves the clock to it. Where several
+    /// waits end at that moment <paramref name="timers"/> says how many: one that has yet to begin would read the moved clock,
+    /// and end later than the test means.
+    /// </summary>
+    public static async Task AdvanceToTimerAsync(this VirtualTimeProvider clock, DateTimeOffset due, string otherwise, int timers = 1)
+    {
+        await UntilAsync(
+            () => clock.NextTimerDueAt == due && clock.TimersDueAt(due) >= timers,
+            () => $"{otherwise} (it is {Time(clock.GetUtcNow())}, the next timer is due {Time(clock.NextTimerDueAt)}, and {clock.TimersDueAt(due)} of {timers} at {Time(due)})");
+        clock.AdvanceTo(due);
+    }
 
     /// <summary>
     /// The same for a timer whose time is only known roughly, such as a backoff with jitter. No other
@@ -51,7 +60,9 @@ internal static class VirtualClockSteps
         DateTimeOffset? next = null;
         await UntilAsync(
             () => (next = clock.NextTimerDueAt) >= earliest && next <= latest,
-            () => $"{otherwise} (it is {clock.GetUtcNow():HH:mm:ss.fff}, the next timer is due {(next is { } due ? due.ToString("HH:mm:ss.fff") : "never")})");
+            () => $"{otherwise} (it is {Time(clock.GetUtcNow())}, the next timer is due {Time(next)})");
         clock.AdvanceTo(next!.Value);
     }
+
+    private static string Time(DateTimeOffset? moment) => moment?.ToString("HH:mm:ss.fff") ?? "never";
 }

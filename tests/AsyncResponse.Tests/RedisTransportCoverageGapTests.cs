@@ -57,6 +57,7 @@ public sealed class RedisTransportCoverageGapTests
 
         var claimed = await seam.StreamClaimIdsOnlyAsync("s", "g", "c", 0, ["1-0", "2-0"], CancellationToken.None);
         Assert.Empty(claimed);
+        Assert.Empty(await seam.StreamGiveBackAsync("s", "g", "c", ["1-0", "2-0"], TimeSpan.FromMinutes(1), 0, CancellationToken.None));
 
         // The default idempotent append is a plain pass-through: it ignores the dedup key and the
         // capacity (a capacity is a refusal, never a length trim) and forwards the append.
@@ -794,7 +795,7 @@ public sealed class RedisTransportCoverageGapTests
             lock (_gate)
             {
                 return Task.FromResult(_pending
-                    .Where(item => minId is not { } only || maxId is not { } last || only != last || item.Id == only)
+                    .Where(item => RedisStreamModel.IsInRange(item.Id, minId, maxId))
                     .Take(count)
                     .Select(item => PendingInfo(item.Id))
                     .ToArray());

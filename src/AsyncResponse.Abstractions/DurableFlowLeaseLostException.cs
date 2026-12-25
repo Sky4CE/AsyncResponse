@@ -18,12 +18,13 @@ namespace AsyncResponse;
 /// Context calls made after it keep throwing it, so a swallowed one cannot checkpoint anything.
 /// </para>
 /// <para>
-/// Two kinds of failure pass that filter although no step failed: a checkpoint the store could not
-/// write (a timeout, a dropped connection), and a failed call the engine made on its own account: on a
-/// child's or a parent's ledger, or to register a wait with the channel. Both surface as the driver's own
-/// exception, and either way this attempt is over. So compensate through the context, first of all by storing the
+/// Three kinds of failure pass that filter although no step failed: a checkpoint the store could not
+/// write (a timeout, a dropped connection), a failed call the engine made on its own account (on a
+/// child's or a parent's ledger, or to register a wait with the channel), and what an
+/// <see cref="IDurableFlowExecutionObserver"/> has thrown. The first two surface as the driver's own
+/// exception, and in each case this attempt is over. So compensate through the context, first of all by storing the
 /// decision (<see cref="IDurableFlowContext.SetValueAsync{TValue}"/>): that call then throws (this exception,
-/// or the driver's once more) instead of doing its work. A direct call would undo work the replay
+/// or the other one once more) instead of doing its work. A direct call would undo work the replay
 /// then carries on from.
 /// </para>
 /// <para>

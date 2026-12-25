@@ -114,8 +114,7 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
         await using var waiter = await CreateWaiterAsync(provider, "own");
         await TakeTheSubscriptionAwayAsync(user, provider, "own");
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
-            () => publisher.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "own"));
+        await AssertHeldUpAsync(publisher, "own");
         Assert.False(waiter.ResponseTask.IsCompleted);
         Assert.Empty(_flow.Calls);
 
@@ -153,8 +152,7 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
         var publisher = provider.GetRequiredService<IAsyncResponsePublisher>();
         await using var waiter = await CreateWaiterAsync(provider, "own");
         await TakeTheSubscriptionAwayAsync(user, provider, "own");
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
-            () => publisher.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "own"));
+        await AssertHeldUpAsync(publisher, "own");
 
         clock.SetAhead(TimeSpan.FromSeconds(90));
         await publisher.SetResponse(new OperationResult { Status = OperationStatus.Completed }, "own");
@@ -187,8 +185,7 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
         await user.KillAsync("TYPE", "pubsub");
         await PollUntilAsync(async () => await user.CountSubscribersAsync($"{prefix}:response:own") == 0, "the subscription survived the kill");
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(
-            () => provider.GetRequiredService<IAsyncResponsePublisher>().SetResponse(new OperationResult { Status = OperationStatus.Completed }, "own"));
+        await AssertHeldUpAsync(provider.GetRequiredService<IAsyncResponsePublisher>(), "own");
         Assert.Empty(_flow.Calls);
     }
 
@@ -508,6 +505,16 @@ public sealed class Round69RedisIntegrationTests(DataBatchFixture fixture)
             Callback(nameof(IRound69RedisFlow.ResumeAsync), PlaceholderType.Payload),
             Callback(nameof(IRound69RedisFlow.FailAsync), PlaceholderType.Exception),
             timeout: TimeSpan.FromHours(1));
+
+    /// <summary>
+    /// A publish now asks again and again who is live, instead of running a callback. After two seconds the caller gives it up.
+    /// </summary>
+    private static async Task AssertHeldUpAsync(IAsyncResponsePublisher publisher, string correlationId)
+    {
+        using var enough = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => publisher.SetResponse(new OperationResult { Status = OperationStatus.Completed }, correlationId, enough.Token));
+    }
 
     /// <summary>
     /// Closes the pub/sub connection of the user's client, which may not subscribe any more, and waits until that is back:

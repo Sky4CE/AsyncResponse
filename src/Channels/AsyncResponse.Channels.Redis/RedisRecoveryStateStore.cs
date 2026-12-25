@@ -34,6 +34,9 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     // Of the script that removes the only registration of an id.
     private readonly RedisRefusal _scriptRefusal;
 
+    // The ids that a registration is being removed from right now, with the removal that comes after that one, if any.
+    private readonly Dictionary<string, JointRemoval?> _removals = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Deletes the key while it still holds what was read, in one step. DELEX … IFEQ would do the same,
     /// but only Redis 8.4 has it.
@@ -185,9 +188,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             throw new ArgumentException("Registration id cannot be empty.", nameof(registrationId));
         cancellationToken.ThrowIfCancellationRequested();
 
-        var removed = await RemoveRegistrationsAsync(correlationId, candidate => candidate == registrationId, cancellationToken).ConfigureAwait(false);
-        if (removed is not null)
-            return removed > 0;
+        if (await RemoveWithOthersAsync(correlationId, registrationId, cancellationToken).ConfigureAwait(false) is { } removed)
+            return removed;
 
         // Leave the registration for expiry rather than risking a lost concurrent registration
         // with an unconditional rewrite; the caller treats false as "nothing deleted".
@@ -197,6 +199,18 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
                 "Recovery-state delete for correlationId {CorrelationId} registration {RegistrationId} exhausted {Attempts} optimistic attempts; leaving the registration for expiry.",
                 s.correlationId, s.registrationId, RecoveryStateContention.MaxAttempts));
         return false;
+    }
+
+    /// <summary>
+    /// <see cref="TryDeleteAsync"/> for a caller that tries again later: when this returns, the registration is gone.
+    /// </summary>
+    public async Task DeleteAsync(string correlationId, Guid registrationId)
+    {
+        if (await RemoveWithOthersAsync(correlationId, registrationId, CancellationToken.None).ConfigureAwait(false) is null)
+        {
+            throw new InvalidOperationException(
+                $"Recovery-state delete for correlationId '{correlationId}' could not commit after {RecoveryStateContention.MaxAttempts} optimistic attempts.");
+        }
     }
 
     /// <inheritdoc />
@@ -215,7 +229,7 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         // re-read, re-parse and re-write everything that remains.
         var removed = await RemoveRegistrationsAsync(correlationId, targets.Contains, cancellationToken).ConfigureAwait(false);
         if (removed is not null)
-            return removed.Value;
+            return removed.Count;
 
         SafeLog.Try(
             (_logger, correlationId, targets.Count),
@@ -226,11 +240,93 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     }
 
     /// <summary>
+    /// Removes one registration, together with those of the same id that others in this process want to remove
+    /// meanwhile. Returns whether it was there; <c>null</c> when every optimistic attempt lost to a concurrent
+    /// writer.
+    /// <para>
+    /// The waits of one id in one process end together, with the same response. Side by side, their removals would
+    /// all rewrite the one value they share. Only one of them can win each time, and every attempt, a lost one
+    /// too, holds the application's connection for a round trip. So those that come while one is on its way wait
+    /// for it, and are then made as one.
+    /// </para>
+    /// </summary>
+    private async Task<bool?> RemoveWithOthersAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken)
+    {
+        JointRemoval? joint = null;
+        lock (_removals)
+        {
+            if (_removals.TryGetValue(correlationId, out var next))
+            {
+                joint = next ?? new JointRemoval();
+                joint.RegistrationIds.Add(registrationId);
+            }
+
+            _removals[correlationId] = joint;
+        }
+
+        if (joint is not null)
+            return (await joint.Removed.Task.WaitAsync(cancellationToken).ConfigureAwait(false))?.Contains(registrationId);
+
+        Exception? outage = null;
+        try
+        {
+            var removed = await RemoveRegistrationsAsync(correlationId, candidate => candidate == registrationId, cancellationToken).ConfigureAwait(false);
+            return removed is null ? null : removed.Count > 0;
+        }
+        catch (Exception ex) when (RedisAsyncResponseChannel.IsOutage(ex))
+        {
+            outage = ex;
+            throw;
+        }
+        finally
+        {
+            GoOnWithTheNextRemoval(correlationId, outage);
+        }
+    }
+
+    /// <summary>
+    /// Starts the removal that has waited for the one that has just ended, if there is one. After an
+    /// <paramref name="outage"/> it fails with it: it would only wait in vain just as long.
+    /// </summary>
+    private void GoOnWithTheNextRemoval(string correlationId, Exception? outage)
+    {
+        JointRemoval? joint;
+        lock (_removals)
+        {
+            if (_removals.Remove(correlationId, out joint) && joint is not null && outage is null)
+                _removals[correlationId] = null;
+        }
+
+        if (outage is not null)
+            joint?.Fail(outage);
+        else if (joint is not null)
+            _ = RemoveJointlyAsync(correlationId, joint);
+    }
+
+    /// <summary>Never faults: a failure goes to all who wait for the removal.</summary>
+    private async Task RemoveJointlyAsync(string correlationId, JointRemoval joint)
+    {
+        Exception? outage = null;
+        try
+        {
+            joint.Removed.SetResult(await RemoveRegistrationsAsync(correlationId, joint.RegistrationIds.Contains, CancellationToken.None).ConfigureAwait(false));
+        }
+        catch (Exception ex)
+        {
+            joint.Fail(ex);
+            if (RedisAsyncResponseChannel.IsOutage(ex))
+                outage = ex;
+        }
+
+        GoOnWithTheNextRemoval(correlationId, outage);
+    }
+
+    /// <summary>
     /// Removes the registrations <paramref name="isTarget"/> selects in one conditional rewrite of
-    /// the shared value; returns how many were removed, or <c>null</c> when every optimistic
+    /// the shared value; returns the ones that were removed, or <c>null</c> when every optimistic
     /// attempt lost to a concurrent writer.
     /// </summary>
-    private async Task<int?> RemoveRegistrationsAsync(string correlationId, Func<Guid, bool> isTarget, CancellationToken cancellationToken)
+    private async Task<List<Guid>?> RemoveRegistrationsAsync(string correlationId, Func<Guid, bool> isTarget, CancellationToken cancellationToken)
     {
         var recoveryKey = _keys.RecoveryKey(correlationId);
 
@@ -245,14 +341,22 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
 
             var nowUtc = _timeProvider.GetUtcNow();
             var previous = await _database.StringGetAsync(recoveryKey).ConfigureAwait(false);
+            var removed = new List<Guid>();
             if (previous.IsNullOrEmpty)
-                return 0;
+                return removed;
 
             var (stored, legacy) = DeserializeEntries(previous, recoveryKey, correlationId, logAsError: true, nowUtc, preserveUnreadable: true);
             var entries = stored.Registrations!;
-            var removed = entries.RemoveAll(entry => entry.State is { } state && isTarget(state.RegistrationId));
-            if (removed == 0)
-                return 0;
+            entries.RemoveAll(entry =>
+            {
+                if (entry.State is not { } state || !isTarget(state.RegistrationId))
+                    return false;
+
+                removed.Add(state.RegistrationId);
+                return true;
+            });
+            if (removed.Count == 0)
+                return removed;
 
             // The way every wait with an id of its own ends. For the reason SaveAsync gives, without a
             // transaction where the server allows it.
@@ -338,6 +442,7 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         var seenKeys = new HashSet<string>(StringComparer.Ordinal);
         var batch = new List<string>(ScanReadBatchSize);
         var unreadable = 0;
+        using var log = new RecoveryScanLog(_logger);
 
         foreach (var server in await ResolveScanTargetsAsync().ConfigureAwait(false))
         {
@@ -357,7 +462,7 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
                 if (batch.Count < ScanReadBatchSize)
                     continue;
 
-                var (states, batchUnreadable) = await ReadScanBatchAsync(batch, cancellationToken).ConfigureAwait(false);
+                var (states, batchUnreadable) = await ReadScanBatchAsync(batch, log, cancellationToken).ConfigureAwait(false);
                 unreadable += batchUnreadable;
                 foreach (var state in states)
                     yield return state;
@@ -367,7 +472,7 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             if (batch.Count == 0)
                 continue;
 
-            var (remaining, remainingUnreadable) = await ReadScanBatchAsync(batch, cancellationToken).ConfigureAwait(false);
+            var (remaining, remainingUnreadable) = await ReadScanBatchAsync(batch, log, cancellationToken).ConfigureAwait(false);
             unreadable += remainingUnreadable;
             foreach (var state in remaining)
                 yield return state;
@@ -395,7 +500,7 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     /// </summary>
     private const int ScanReadBatchSize = 128;
 
-    private async Task<(List<RecoveryState> States, int Unreadable)> ReadScanBatchAsync(List<string> recoveryKeys, CancellationToken cancellationToken)
+    private async Task<(List<RecoveryState> States, int Unreadable)> ReadScanBatchAsync(List<string> recoveryKeys, RecoveryScanLog log, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -403,21 +508,38 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         for (var i = 0; i < reads.Length; i++)
             reads[i] = _database.StringGetAsync(recoveryKeys[i]);
 
-        // A failed read fails the scan (see ResolveScanTargetsAsync): skipping the key would report the
-        // registrations behind it as absent.
-        var values = await Task.WhenAll(reads).ConfigureAwait(false);
+        await ((Task)Task.WhenAll(reads)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
-        var states = new List<RecoveryState>(values.Length);
+        var states = new List<RecoveryState>(reads.Length);
         var unreadable = 0;
         var nowUtc = _timeProvider.GetUtcNow();
-        for (var i = 0; i < values.Length; i++)
+        for (var i = 0; i < reads.Length; i++)
         {
-            if (values[i].IsNullOrEmpty)
+            var recoveryKey = recoveryKeys[i];
+            RedisValue value;
+            try
+            {
+                value = await reads[i].ConfigureAwait(false);
+            }
+            catch (RedisServerException ex) when (ex.Kind is RedisErrorKind.WrongType)
+            {
+                // Somebody else's hash, list or stream under the prefix: this library writes strings. Any other
+                // failed read fails the scan (see ResolveScanTargetsAsync), because skipping the key would report
+                // the registrations behind it as absent.
+                unreadable++;
+                SafeLog.Try(
+                    (Store: this, log, recoveryKey),
+                    static s => s.log.LogWarning(
+                        "The key {RecoveryKey} holds no recovery registration but another type of value, which this library never writes. Move it away from the channel's KeyPrefix, or give the channel a prefix of its own.",
+                        s.Store.Shown(s.recoveryKey)));
+                continue;
+            }
+
+            if (value.IsNullOrEmpty)
                 continue;
 
-            var recoveryKey = recoveryKeys[i];
             var correlationId = _keys.CorrelationIdFromRecoveryKey(recoveryKey);
-            var (stored, _) = DeserializeEntriesCore(values[i], recoveryKey, correlationId, logAsError: false, nowUtc, preserveUnreadable: false, throwOnUnreadableEnvelope: false, out var blobUnreadable);
+            var (stored, _) = DeserializeEntriesCore(value, recoveryKey, correlationId, logAsError: false, nowUtc, preserveUnreadable: false, throwOnUnreadableEnvelope: false, out var blobUnreadable, log);
             unreadable += blobUnreadable;
             foreach (var entry in stored.Registrations!)
                 states.Add(entry.State!);
@@ -641,7 +763,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
     /// <summary>
     /// <see cref="DeserializeEntries"/>, also reporting how many unexpired registrations the read
     /// dropped as unreadable — a blob that will not parse at all counts once. The write paths
-    /// ignore it: they carry unreadable entries through instead of dropping them.
+    /// ignore it: they carry unreadable entries through instead of dropping them. What is refused is
+    /// logged, during a scan to <paramref name="scanLog"/>, which makes one line of all.
     /// </summary>
     private (StoredRecoveryState Stored, bool Legacy) DeserializeEntriesCore(
         RedisValue value,
@@ -651,9 +774,11 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         DateTimeOffset nowUtc,
         bool preserveUnreadable,
         bool throwOnUnreadableEnvelope,
-        out int unreadable)
+        out int unreadable,
+        RecoveryScanLog? scanLog = null)
     {
         unreadable = 0;
+        var log = scanLog ?? (ILogger)_logger;
         var json = value.ToString();
         try
         {
@@ -667,7 +792,7 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
                 {
                     // A legacy entry has no expiry of its own; it lives until the key's TTL (SaveAsync
                     // stamps one when it rewrites the blob enveloped).
-                    if (preserveUnreadable || IsStateReadable(state, recoveryKey, correlationId))
+                    if (preserveUnreadable || IsStateReadable(state, recoveryKey, correlationId, log))
                         legacyEntries.Add(new StoredRegistration { State = state });
                     else
                         unreadable++;
@@ -685,8 +810,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
                 // for. Guarded, like every line below: a logging provider that throws would replace the
                 // refusal with its own exception, which the ingress answers by failing the waiter.
                 SafeLog.Try(
-                    (Store: this, logAsError, recoveryKey),
-                    static s => s.Store._logger.Log(
+                    (Store: this, log, logAsError, recoveryKey),
+                    static s => s.log.Log(
                         s.logAsError ? LogLevel.Error : LogLevel.Warning,
                         "Recovery state at {RecoveryKey} holds no registration list; refusing it as unreadable.",
                         s.Store.Shown(s.recoveryKey)));
@@ -714,8 +839,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             if (incomplete > 0)
             {
                 SafeLog.Try(
-                    (Store: this, logAsError, recoveryKey, incomplete),
-                    static s => s.Store._logger.Log(
+                    (Store: this, log, logAsError, recoveryKey, incomplete),
+                    static s => s.log.Log(
                         s.logAsError ? LogLevel.Error : LogLevel.Warning,
                         "Recovery state at {RecoveryKey} has {Incomplete} registration(s) without an expiry; refusing them as unreadable rather than treating them as expired.",
                         s.Store.Shown(s.recoveryKey),
@@ -739,7 +864,7 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             // entry is gone rather than counted (or logged) as unreadable.
             entries.RemoveAll(entry => entry.ExpiresAtUtc is { } expiresAtUtc && expiresAtUtc <= nowUtc);
             if (!preserveUnreadable)
-                unreadable += entries.RemoveAll(entry => !IsStateReadable(entry.State, recoveryKey, correlationId));
+                unreadable += entries.RemoveAll(entry => !IsStateReadable(entry.State, recoveryKey, correlationId, log));
             return (stored, false);
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
@@ -749,13 +874,13 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             // the stored registration's context keys — tenant and auth baggage — and this log line
             // would carry them into the application log.
             SafeLog.Try(
-                (Store: this, ex, logAsError, recoveryKey),
+                (Store: this, log, ex, logAsError, recoveryKey),
                 static s =>
                 {
                     if (s.logAsError)
-                        s.Store._logger.LogError(s.ex, "Failed to deserialize recovery state at {RecoveryKey}.", s.Store.Shown(s.recoveryKey));
+                        s.log.LogError(s.ex, "Failed to deserialize recovery state at {RecoveryKey}.", s.Store.Shown(s.recoveryKey));
                     else
-                        s.Store._logger.LogWarning(s.ex, "Unreadable recovery state at {RecoveryKey}; skipping.", s.Store.Shown(s.recoveryKey));
+                        s.log.LogWarning(s.ex, "Unreadable recovery state at {RecoveryKey}; skipping.", s.Store.Shown(s.recoveryKey));
                 });
 
             // The rewrite path must refuse, not overwrite: an empty result here would make SaveAsync
@@ -782,13 +907,13 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         return false;
     }
 
-    private bool IsStateReadable(RecoveryState? state, string recoveryKey, string correlationId)
+    private bool IsStateReadable(RecoveryState? state, string recoveryKey, string correlationId, ILogger log)
     {
         if (state is null || state.RegistrationId == Guid.Empty)
         {
             SafeLog.Try(
-                (Store: this, recoveryKey),
-                static s => s.Store._logger.LogWarning(
+                (Store: this, log, recoveryKey),
+                static s => s.log.LogWarning(
                     "Recovery state at {RecoveryKey} has no registration id; rejecting it because it cannot be deleted safely.",
                     s.Store.Shown(s.recoveryKey)));
             return false;
@@ -797,8 +922,8 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
         if (!RecoveryStateSchema.IsReadable(state.SchemaVersion))
         {
             SafeLog.Try(
-                (Store: this, recoveryKey, state.SchemaVersion),
-                static s => s.Store._logger.LogWarning(
+                (Store: this, log, recoveryKey, state.SchemaVersion),
+                static s => s.log.LogWarning(
                     "Recovery state at {RecoveryKey} has unsupported schema version {SchemaVersion} (current: {Current}); rejecting it instead of risking a misinterpreted recovery.",
                     s.Store.Shown(s.recoveryKey), s.SchemaVersion, RecoveryStateSchema.Current));
             return false;
@@ -808,13 +933,29 @@ internal sealed class RedisRecoveryStateStore : IRecoveryStateStore, IRecoverySt
             return true;
 
         SafeLog.Try(
-            (Store: this, recoveryKey, Stored: state.CorrelationId, correlationId),
-            static s => s.Store._logger.LogWarning(
+            (Store: this, log, recoveryKey, Stored: state.CorrelationId, correlationId),
+            static s => s.log.LogWarning(
                 "Recovery state at {RecoveryKey} has correlationId {StoredCorrelationId}, expected {CorrelationId}; rejecting it.",
                 s.Store.Shown(s.recoveryKey),
                 s.Stored is null ? null : DiagnosticText.EscapedExcerpt(s.Stored, AsyncResponseChannelOptions.MaxCorrelationIdLength),
                 DiagnosticText.EscapedExcerpt(s.correlationId, AsyncResponseChannelOptions.MaxCorrelationIdLength)));
         return false;
+    }
+
+    /// <summary>Registrations of one id that are removed in one go, once the removal under way has ended.</summary>
+    private sealed class JointRemoval
+    {
+        /// <summary>Written under the lock on <see cref="_removals"/>, and only until the removal begins.</summary>
+        public HashSet<Guid> RegistrationIds { get; } = [];
+
+        /// <summary>Those that were there, or <c>null</c> when every attempt lost to a concurrent writer.</summary>
+        public TaskCompletionSource<List<Guid>?> Removed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Fail(Exception failure)
+        {
+            Removed.SetException(failure);
+            _ = Removed.Task.Exception; // Observed, in case nobody waits any more.
+        }
     }
 
     /// <summary>

@@ -13,7 +13,11 @@ public sealed class GooglePubSubAsyncResponseOptions
     /// <summary>Topic id used by <see cref="GooglePubSubWorkerTransport"/> to publish worker jobs.</summary>
     public string? WorkerTopicId { get; set; }
 
-    /// <summary>Subscription id consumed by the worker subscriber hosted service.</summary>
+    /// <summary>
+    /// Subscription id consumed by the worker subscriber hosted service. An application that only receives responses
+    /// leaves it out: the subscriber does not start then, and a warning says so. Without
+    /// <see cref="ResponseSubscriptionId"/> either, the host does not start.
+    /// </summary>
     public string? WorkerSubscriptionId { get; set; }
 
     /// <summary>
@@ -30,7 +34,11 @@ public sealed class GooglePubSubAsyncResponseOptions
     /// </summary>
     public string? ResponseTopicId { get; set; }
 
-    /// <summary>Subscription id consumed by the response-ingress hosted service.</summary>
+    /// <summary>
+    /// Subscription id consumed by the response-ingress hosted service. An application that only runs jobs leaves it
+    /// out: the subscriber does not start then, and a warning says so. Without <see cref="WorkerSubscriptionId"/>
+    /// either, the host does not start.
+    /// </summary>
     public string? ResponseSubscriptionId { get; set; }
 
     /// <summary>
@@ -45,6 +53,9 @@ public sealed class GooglePubSubAsyncResponseOptions
     /// <summary>
     /// Named reply targets exposed to Core through <see cref="IAsyncResponseReplyTargetProvider"/>.
     /// When empty, <see cref="ResponseTopicId"/> becomes the default reply target.
+    /// The transport's own response subscriber reads that one only. What is sent to any other target is for a consumer
+    /// of your own, which has to pass it to <see cref="IAsyncResponseIngress.HandleResponseMessageAsync"/>; the start warns
+    /// about such a target.
     /// </summary>
     public Dictionary<string, GooglePubSubReplyTargetOptions> ReplyTargets { get; } = new(StringComparer.Ordinal);
 

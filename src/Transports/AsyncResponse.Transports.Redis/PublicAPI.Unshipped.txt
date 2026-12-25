@@ -59,6 +59,7 @@ AsyncResponse.Transports.Redis.RedisBackgroundFailureContext.ConsumerGroup.get -
 AsyncResponse.Transports.Redis.RedisBackgroundFailureContext.CorrelationId.get -> string?
 AsyncResponse.Transports.Redis.RedisBackgroundFailureContext.Exception.get -> System.Exception!
 AsyncResponse.Transports.Redis.RedisBackgroundFailureContext.MessageId.get -> string!
+AsyncResponse.Transports.Redis.RedisBackgroundFailureContext.Payload.get -> string!
 AsyncResponse.Transports.Redis.RedisBackgroundFailureContext.Stream.get -> string!
 AsyncResponse.Transports.Redis.RedisBackgroundFailureContext.SubscriberRole.get -> string!
 AsyncResponse.Transports.Redis.RedisReplyTargetOptions

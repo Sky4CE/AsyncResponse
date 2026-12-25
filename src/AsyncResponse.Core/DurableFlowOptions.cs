@@ -27,8 +27,9 @@ public class DurableFlowOptions
     /// a 400-character id cannot be assumed to satisfy: characters outside the Basic Latin range
     /// cost two to four bytes each, so 400 CJK characters are 1200 bytes.
     /// <para>
-    /// Ids must also avoid <c>/</c>, <c>\</c>, <c>?</c> and <c>#</c> (Cosmos rejects them outright)
-    /// and control characters. Ids are compared ORDINALLY everywhere, and the relational stores
+    /// Ids must also avoid <c>/</c>, <c>\</c>, <c>?</c> and <c>#</c> (Cosmos rejects them outright),
+    /// control characters, line and paragraph separators (U+2028, U+2029) and controls of the writing
+    /// direction (such as U+200E). Ids are compared ORDINALLY everywhere, and the relational stores
     /// pin a binary collation on the column so the database agrees — two ids differing only in
     /// case are two different flows.
     /// </para>
@@ -54,7 +55,8 @@ public class DurableFlowOptions
 
     /// <summary>
     /// Distributed execution-lease duration. A worker renews the lease while flow code is running;
-    /// another replica may take over after this interval if the worker disappears. Default: 1 minute.
+    /// another replica may take over after this interval if the worker disappears. A checkpoint that the flow store cannot
+    /// take because it is down is repeated for as long. Default: 1 minute.
     /// </summary>
     public TimeSpan ExecutionLeaseDuration { get; set; } = TimeSpan.FromMinutes(1);
 
@@ -79,6 +81,12 @@ public class DurableFlowOptions
     /// This host's own lease window (<see cref="ExecutionLeaseDuration"/> +
     /// <see cref="ExecutionLeaseRenewInterval"/>) is always waited, whatever this is set to. Raise
     /// it when a deployment legitimately issues leases longer than the default. Default: 1 hour.
+    /// <para>
+    /// Also how long one delivery waits for a flow store that is down, while other jobs run: a wake-up or a start from its
+    /// first call on, a flow that only waits from the end of its lease on. Past it the delivery goes back to the worker
+    /// transport, as a failed attempt as a rule: it may be this host alone that cannot reach the store, and another one takes
+    /// the run then.
+    /// </para>
     /// </summary>
     public TimeSpan MaxLeaseContentionWait { get; set; } = TimeSpan.FromHours(1);
 
@@ -122,7 +130,7 @@ public class DurableFlowOptions
     /// of that length). A value can only shorten a transport-derived hop (the shorter of the two
     /// applies) or supply one for a transport that advertises no ceiling, e.g. a custom transport
     /// or a broker policy the library cannot see. Must be positive and at most the .NET timer
-    /// ceiling (~49.7 days). Awaited-response steps are not hopped; see the durable-flows guide.
+    /// ceiling (~49.7 days). For timers only; the guide on timers says when an awaited step is handed over.
     /// </para>
     /// </summary>
     public TimeSpan? MaxInProcessParkDuration { get; set; }

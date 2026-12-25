@@ -4,7 +4,9 @@
 in-memory channel (with full lost-subscriber recovery), the in-memory worker transport (with
 native delayed delivery), the in-memory flow store, and every background service. Tests script
 the remote side, skip time instead of sleeping, inject crashes at exact checkpoints, and simulate
-process restarts — against production-sized timeouts, leases, timers, and schedules.
+process restarts — against production-sized timeouts, leases, timers, and schedules. What a green
+test leaves open all the same is listed under
+[What the harness cannot show](#what-the-harness-cannot-show).
 
 ```bash
 dotnet add package AsyncResponse.Testing   # test projects only
@@ -19,6 +21,7 @@ dotnet add package AsyncResponse.Testing   # test projects only
 - [AsyncResponseTestHarness — testing direct awaits](#asyncresponsetestharness--testing-direct-awaits)
 - [Simulated restarts and lost-subscriber recovery](#simulated-restarts-and-lost-subscriber-recovery)
 - [Ambient context, and what a broker does not carry](#ambient-context-and-what-a-broker-does-not-carry)
+- [What the harness cannot show](#what-the-harness-cannot-show)
 - [Sizing and guard rails](#sizing-and-guard-rails)
 
 ## The virtual clock
@@ -95,15 +98,16 @@ harness either.
 observer seam at the exact boundary — before a step's first side effect, or right after its
 checkpoint persisted. The execution attempt fails exactly like a process death at that point, the
 transport redelivers (backoff on the virtual clock), and the run resumes from the last
-checkpoint. One crash can be armed at a time, and arming another while one is pending throws. A crash
-that has not fired when the harness is disposed fails the disposal, naming the step, the side and the
-flow id: with a misspelled or renamed step the run just succeeds, and the test would be green without
+checkpoint. A `catch` in the flow does not get past it: whatever the flow does with the exception, its next
+context call throws it again. One crash can be armed at a time, and arming another while one is pending
+throws. A crash that has not fired when the harness is disposed fails the disposal, naming the step, the side
+and the flow id: with a misspelled or renamed step the run just succeeds, and the test would be green without
 having crashed anything.
 
 ```csharp
 harness.CrashAfterStep("create-workspace");   // die between the checkpoint and the next step
 var run = await harness.StartFlowAsync<TenantOnboardingFlow, OnboardingInput>(input);
-await harness.AdvanceAsync(TimeSpan.FromSeconds(2));      // let the redelivery backoff elapse
+await harness.AdvanceAsync(TimeSpan.FromSeconds(5));      // let the redelivery backoff elapse (2.5 s at first)
 // … script replies … then:
 Assert.Equal(FlowRunStatus.Succeeded, await run.WaitForFinishedAsync());
 Assert.Equal(1, run.StepExecutions("create-workspace")); // a crash costs a delivery, never a duplicate side effect
@@ -182,14 +186,35 @@ await Assert.ThrowsAsync<TimeoutException>(() => wait);    // …so the producti
 
 `PublishAsync` / `PublishExceptionAsync` play the remote side; `Builder` is the recoverable
 builder — the in-memory channel implements the full `IRecoverableAsyncResponseSubscriber`
-contract, including the `OnRecovery()`-override guard, so what passes here passes on Redis.
+contract, including the `OnRecovery()`-override guard, so what passes here passes on Redis. One value
+differs: a string that you hand to an `object` or interface parameter of a recovery callback arrives as that
+string here, and as a `JsonElement` from every durable store.
+
+**The clock waits for worker jobs and schedules, and for no other code.** Code that awaits directly, as
+above, gets a few milliseconds of real time per step of the clock. When it does real work between two waits
+(a fake HTTP server with a little latency is enough), the clock overtakes it: its next wait begins too late,
+and the test hangs on its own `await`. So advance in steps and wait for a sign of that code in between, or
+tell the harness when it works. The clock stands still while the callback returns `true`, and the advance
+throws `TimeoutException` when that lasts for the whole `RealTimeGuard`:
+
+```csharp
+var polling = poller.PollAsync(); // the code under test
+await harness.AdvanceAsync(
+    TimeSpan.FromMinutes(15),
+    busy: () => !polling.IsCompleted && harness.Clock.GetUtcNow() >= poller.WaitsUntil);
+```
+
+Answer from what the code has reached by the present time, as here, and not from a flag that it sets when
+it begins to work: right after a timer has fired, it has not begun yet. And code that has ended is not busy any
+more, or the clock waits for it in vain.
 
 A webhook of yours that feeds `IAsyncResponseIngress` can be tested as it is: register it in
 `options.ConfigureServices` and take it from `harness.Services`. While a recovery callback fails, the
 ingress and the two publish methods try again after short pauses on the virtual clock, and they move the
-clock over these pauses themselves, by less than two seconds. Any other publish does not, such as one your
-own code makes through `IAsyncResponsePublisher`, or a call to the ingress from inside a worker job:
-advance the clock while it is pending.
+clock over these pauses themselves, by less than two seconds. After the fourth try they throw
+`RecoveryCallbackFailedException`; a broker would keep the response and deliver it again later. Any other
+publish leaves the clock to you, such as one your own code makes through `IAsyncResponsePublisher`, or a call
+to the ingress from inside a worker job: advance the clock while it is pending.
 
 ## Simulated restarts and lost-subscriber recovery
 
@@ -239,7 +264,9 @@ User code still executing after the stop lapsed — a step body that ignored its
 blocked on something the test controls, a `BackgroundService` that does not stop — would keep
 running beside the new incarnation and perform its side effects after the restart returned, so
 `SimulateRestartAsync` refuses with `InvalidOperationException`. It makes no difference who drives the run:
-the worker, `ExecuteDirectAsync()`, or `harness.Engine.FlowExecutor`. Let that code observe its
+the worker, `ExecuteDirectAsync()`, or `harness.Engine.FlowExecutor`. (An execution that only waits is left
+behind and never goes on. A test that still awaits its `ExecuteDirectAsync()` gets an
+`OperationCanceledException` when that wait ends.) Let that code observe its
 cancellation token or finish before restarting; for crash-*at-a-checkpoint* semantics use
 `CrashBeforeStep` / `CrashAfterStep`, which fail the attempt at the exact boundary with nothing left
 running. A test that deliberately wants the overlap sets
@@ -272,13 +299,15 @@ visible: `WaitForStepCompletedAsync` returns for a checkpoint persisted before t
 old incarnation's graceful drain, too), and `WaitForTimerStepAsync` for a suspended timer, whose
 wake-up the restart carried over. `ReplyAsync` answers the new incarnation's wait once the run has
 recorded anything in it; until then it answers the wait that survived the restart — a response
-arriving while the process is down. A wait a failed attempt released (an awaited step that timed
-out, or received a failure the flow does not treat as terminal) is not live either: `ReplyAsync`
-and `WaitForAwaitingStepAsync` wait for the retry to park the step again under a fresh correlation
-id, so advance the clock past the redelivery backoff. Nor is a wait whose failure the flow caught
-and went on from (a best-effort step): `ReplyAsync` answers the step the flow waits on next, and
-`WaitForAwaitingStepAsync` waits for the named step to park again. `Events` and `StepExecutions` keep
-the whole history across restarts — but not across runs: starting a flow with `StartFlowAsync` under
+arriving while the process is down, or before the resumed run listens again. The run goes on with it either
+way, so nothing has to be awaited between `ResumeAsync()` and the reply. Only when the step's deadline may
+have lapsed while the engine was down, wait for the step first: it then has a fresh correlation id. A wait a
+failed attempt released (an awaited step that timed out, or received a failure the flow does not treat as
+terminal) is not live either: `ReplyAsync` and `WaitForAwaitingStepAsync` wait for the retry to park the step
+again under a fresh correlation id, so advance the clock past the redelivery backoff. Nor is a wait whose
+failure the flow caught and went on from (a best-effort step): `ReplyAsync` answers the step the flow waits
+on next, and `WaitForAwaitingStepAsync` waits for the named step to park again. `Events` and `StepExecutions`
+keep the whole history across restarts — but not across runs: starting a flow with `StartFlowAsync` under
 an id whose earlier run is gone from the store (expired after `StateExpiry`, or deleted) forgets what
 was recorded for that run, so the handle answers for the new one only.
 
@@ -293,9 +322,9 @@ of an execution that no longer exists. The library's own suite for that window f
 process. It launches `tests/AsyncResponse.IntegrationTests.CrashWorker` as a subprocess on the
 PostgreSQL worker transport and PostgreSQL flow-state store (one container, a private schema per
 scenario). The worker SIGKILLs itself at an armed crash point — after lease acquisition, after a
-step checkpoint, after a publish but before its checkpoint, or after a child checkpoint but before
-the child is published. No `finally` runs, the lease is not released, and the queue claim is not
-settled. A successor process then starts against the unchanged database; one scenario gives it a
+step checkpoint, after a publish but before its checkpoint, after a child checkpoint but before
+the child is published, or in the middle of a wait. No `finally` runs, the lease is not released, and the
+queue claim is not settled. A successor process then starts against the unchanged database; one scenario gives it a
 much shorter `ExecutionLeaseDuration` than the dead owner's (see
 [lease contention](durable-flow-state-stores.md#lease-contention-and-deployments-that-change-the-lease-duration)).
 
@@ -312,8 +341,13 @@ persisted checkpoint never re-runs; a publish that died before its checkpoint ru
 dotnet run --project tests/AsyncResponse.IntegrationTests -f net10.0 -- --filter-class "*DurableFlowAbruptCrashRecoveryTests"
 ```
 
-It takes about two minutes plus the data fleet's boot (each scenario waits out a 20-second owner
-lease). Every worker's stdout and stderr is attached to the test output; crash points, environment
+A run that waits for an answer or for a timer is killed five times in a row, as often as its message may be
+delivered at all, on the PostgreSQL transport and on NATS and SQS, which count deliveries themselves. Then it
+gets its answer, or a process whose clock is ahead finds the timer up: the request was sent once, the run ends
+once, and nothing was dead-lettered.
+
+The suite takes about six minutes plus the data fleet's boot (each scenario waits out a 20-second owner
+lease, or five times the few seconds until its message comes back). Every worker's stdout and stderr is attached to the test output; crash points, environment
 variables, and table names live in `CrashWorkerContract`. To model your own crash points against your own broker and store, copy the
 shape: a store wrapped in a `DispatchProxy` (a hand-written decorator silently drops
 default-interface members such as `ObserveLeaseAsync`), `IDurableFlowExecutionObserver` for step
@@ -330,16 +364,19 @@ exact `TargetPath` into its assembly metadata (`EmbedCrashWorkerPath` in its csp
 ## Ambient context, and what a broker does not carry
 
 The in-memory transport runs a job in the process that published it, and hands it the publisher's
-`ExecutionContext`. What your application keeps in an `AsyncLocal` — the tenant, the user, a culture —
-can therefore reach a step or a job by itself, even across a simulated restart. No broker does that:
+`ExecutionContext` (a job that another job publishes gets the one
+[its publisher was started in](transport-semantics.md#in-memory)). What your application keeps in an
+`AsyncLocal` — the tenant, the user, a culture — can therefore reach a step or a job by itself, even across
+a simulated restart. No broker does that:
 there, a job arrives in another process, and only a registered `IAsyncResponseContextPropagator`
 brings the state along (`.WithContextPropagator<T>()`). A test that passes in the harness says
 nothing about a missing one.
 
 If your application keeps such state and runs on a broker, set `options.DropAmbientContext = true`.
-Worker jobs then run without their publisher's ambient state, and hosted services and the recovery
-callbacks of a harness reply run without the test's. A callback authorizer is asked before the job's own
-context is in force, as on a broker. What a propagator carries still arrives:
+Worker jobs then run without their publisher's ambient state, and hosted services, the recovery
+callbacks of a harness reply and runs that the test drives itself run without the test's. A callback
+authorizer is asked before the job's own context is in force, as on a broker. What a propagator carries
+still arrives:
 
 ```csharp
 await using var harness = await FlowTestHarness.StartAsync(options =>
@@ -351,6 +388,32 @@ await using var harness = await FlowTestHarness.StartAsync(options =>
 });
 ```
 
+## What the harness cannot show
+
+It runs the real engine, so what a test shows about your flows, payloads and callbacks holds. What the
+broker, the database and other replicas add is not there:
+
+| In the harness | On a real transport |
+|---|---|
+| A step may wait for a worker job of the same application. | On Kafka a waiting flow keeps its partition, and the job may be behind it there. The step then waits until its time-out ([why](transport-semantics.md#kafka)). |
+| There is one process. | There are several replicas, and during a deploy the old version runs beside the new one. A response reaches a replica that has no waiter for it, and two replicas want the same run or occurrence. |
+| A job that succeeds has run once, and jobs start in the order in which they were published. | A job can run twice, and there is no order across replicas. RabbitMQ, SQS and Google Pub/Sub also deliver a job again while it still runs, once it takes longer than their limit. |
+| An execution that a restart interrupts is not delivered again. The test resumes it. | It is delivered again, and that can count towards `MaxDeliveryAttempts`. |
+| A job that has failed on every attempt is gone. | It is in the dead-letter queue or topic. |
+| A queued job stays for as long as the test runs, and can be of any size. | A retention or time to live drops an old message, and the brokers refuse a large one (from 256 KB on, depending on the broker). |
+| Channel, transport and flow store always answer. | They can be away for a while, during a failover for example. Test that against a real server. |
+| A job published inside a `TransactionScope` runs even if that rolls back. | On PostgreSQL, SQL Server and Azure Service Bus the job rolls back with it. |
+
+For the first row the harness has a stand-in. When no flow may wait without its worker, the queue stands
+still behind a waiting flow, as a Kafka partition does:
+
+```csharp
+options.Transport = transport => transport.MaxWaitingJobs = 0;   // a waiting flow keeps its worker
+```
+
+A test whose step waits for a job of its own application times out then, and the message names the step.
+If your application runs on Kafka, use the setting in all its tests.
+
 ## Sizing and guard rails
 
 - Every harness wait (`WaitFor*`, `WaitForWorkerIdleAsync`, `ExecuteDirectAsync`) is bounded by
@@ -358,16 +421,20 @@ await using var harness = await FlowTestHarness.StartAsync(options =>
   tells you it hung and why, usually "advance the clock first". `Timeout.InfiniteTimeSpan` removes
   the bound, for stepping through a test in a debugger; any other value must be positive.
 - The in-memory transport has **one** worker by default, so the code of one job runs at a time. A run
-  that waits (for a reply, a timer, a lease) does not keep it, so a test can have several runs in flight
-  (up to `MaxWaitingJobs`, 256) and answer them in any order. An answered run goes on once the worker is
-  free. What does keep the worker is code that runs or waits for something else, a plain worker job that
-  awaits a response through the builder, and two waits that end when the clock moves: a failed job's retry
-  backoff, and a short timer inside the trigger of a step. When a harness wait times out behind one of
+  that waits (for a reply, a timer, a lease) does not keep it, so a test can have thousands of runs in
+  flight (up to `MaxWaitingJobs`, 4096; past that each further one starts only when the clock moves on by a second)
+  and answer them in any order. An answered run goes on once the worker is free. What does keep the
+  worker is code that runs or waits for something else, a plain worker job that awaits a response through the
+  builder, and two waits that end when the clock moves: a failed job's retry backoff, and a short timer inside
+  the trigger of a step. When a harness wait times out behind one of
   these, its message says so. Raise the count if jobs are to run side by side:
   `options.Transport = transport => transport.WorkerCount = 4`.
 - Hosted services you register are run the way the Generic Host runs them: all constructed first,
   then options registered with `ValidateOnStart` validated, then started — and stopped in reverse —
-  with the `IHostedLifecycleService` callbacks around both. A background service whose
+  with the `IHostedLifecycleService` callbacks around both. Worker jobs run once all services have started,
+  as in a host. A service that waits for the result of a job in its `StartAsync` needs
+  `AsyncResponseOptions.TakeJobsBeforeHostStarted`; without it the start of the harness fails after
+  `RealTimeGuard` and names the service. A background service whose
   `ExecuteAsync` throws stops a real host; here the message of a harness wait that times out names
   it, and disposing the harness throws `InvalidOperationException`. There is no host beyond that:
   no `IHostApplicationLifetime` (nothing signals `ApplicationStopping`), no `HostOptions` (services
@@ -375,8 +442,11 @@ await using var harness = await FlowTestHarness.StartAsync(options =>
   unless you register them.
 - The body of a `BackgroundService` starts on the thread pool, a moment after `StartAsync` has returned
   — in the harness as in a real host. If yours reads the clock or arms a timer first, wait for a sign
-  that it did before you advance the clock. For the schedules of `WithScheduledFlow` the harness does
-  that itself: its start returns once each of them waits for its first occurrence, or once
+  that it did before you advance the clock. `AdvanceAsync` does not wait for the work it does at a tick
+  either: a `PeriodicTimer` whose ticks take 20 ms of real time misses some, unless you say while it is busy
+  (`busy: () => service.TicksDone < TicksDueByNow()`, see
+  [direct awaits](#asyncresponsetestharness--testing-direct-awaits)). For the schedules of `WithScheduledFlow`
+  the harness does that itself: its start returns once each of them waits for its first occurrence, or once
   `RealTimeGuard` has run out, and `AdvanceAsync` waits for one that is still starting a run, up to half
   a second of real time once per start.
 - The recovery watchdog scans without its random jitter (`IntervalJitter` is zero unless your own
@@ -394,17 +464,21 @@ await using var harness = await FlowTestHarness.StartAsync(options =>
   (three 1 ms delays at least — about 15 ms each on Windows' default timer resolution). Anything
   that holds its execution lease while the clock crosses days renews that lease every
   `ExecutionLeaseRenewInterval` (20 s by default): a long **in-process** sleep, and an **awaited
-  step** with a long timeout (awaited steps are never hopped). `AdvanceAsync(TimeSpan.FromDays(3))`
+  step** with a long timeout (on the in-memory transport it stays with its delivery). `AdvanceAsync(TimeSpan.FromDays(3))`
   past either walks about 13,000 renewals — tens of seconds of real time on Linux, minutes on
   Windows. Widen the lease cadence (`ExecutionLeaseDuration` / `ExecutionLeaseRenewInterval`) in
   such tests so the walk is a few steps, not thousands. Suspend-path timers (the default for long
   sleeps) don't have this concern — a 3-day sleep is one timer.
+- A flow store of your own that throws a `TimeoutException`, a `SocketException` or an `IOException` is down for the
+  engine, which waits for it and repeats the call after a pause on the virtual clock: advance the clock to go on
+  ([what happens when things die](durable-flows.md#what-happens-when-things-die)). Throw anything else, an
+  `InvalidOperationException` for example, for a failure that ends the attempt at once.
 - The in-memory flow store has no ledger-size budget by default. Set `options.MaxStateBytes` to
   your production store's `MaxStateBytes` (DynamoDB 350 000 bytes by default, Cosmos DB
   1 900 000, MongoDB 15 000 000) so a ledger that store would refuse fails the test that grows it:
   a start whose initial state is over it throws `FlowStateTooLargeException` before anything is
-  published, and a checkpoint over it fails the attempt with that exception (retried, then
-  dead-lettered, as in production). A `LedgerSizeWarningBytes` left at its default is fitted under
+  published, and a checkpoint over it fails the attempt with that exception (retried, then given
+  up). A `LedgerSizeWarningBytes` left at its default is fitted under
   the budget; one set at or above it fails `StartAsync`.
 - The in-memory channel's default wait timeout is 30 minutes (its `RecoveryStateExpiry`, used
   while `DefaultTimeout` is unset); drive scripted conversations with advances smaller than that

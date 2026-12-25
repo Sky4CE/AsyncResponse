@@ -492,7 +492,7 @@ public sealed class Round68FlowEngineTests
         Assert.True(await inner.TryCreateAsync(FlowId, Ledger<OneStepFlow>(), TimeSpan.FromDays(1)));
         var observer = new RunRecorder();
 
-        await Assert.ThrowsAsync<IOException>(() => Executor(provider, observer).ExecuteAsync(FlowId));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Executor(provider, observer).ExecuteAsync(FlowId));
 
         var failed = Assert.Single(observer.AttemptFailed);
         Assert.Equal(FlowRunStatus.Running, failed.Status);
@@ -931,7 +931,7 @@ public sealed class Round68FlowEngineTests
         parked.Clock.Advance(DurableFlowContext.FirstLedgerLook);
 
         await Assert.ThrowsAsync<DurableFlowLeaseLostException>(() => parked.Run.WaitAsync(Guard));
-        Assert.IsType<IOException>(Assert.Single(parked.Log.Entries, LookFailure).Exception);
+        Assert.IsType<InvalidOperationException>(Assert.Single(parked.Log.Entries, LookFailure).Exception);
         Assert.True(channel.KeptRecovery);
         var step = (await parked.Ledger.LoadAsync(FlowId))!.Steps!["remote"];
         Assert.Equal(parked.Flow.CorrelationId, step.PendingCorrelationId);
@@ -1223,7 +1223,7 @@ public sealed class Round68FlowEngineTests
     {
         public override Task<bool> TryUpdateAsync(string flowId, FlowState state, long expectedRevision, TimeSpan ttl, string? leaseId = null, CancellationToken cancellationToken = default)
             => refuse(state)
-                ? Task.FromException<bool>(new IOException("the store refused the save"))
+                ? Task.FromException<bool>(new InvalidOperationException("the store refused the save")) // no outage, which would be repeated
                 : base.TryUpdateAsync(flowId, state, expectedRevision, ttl, leaseId, cancellationToken);
     }
 

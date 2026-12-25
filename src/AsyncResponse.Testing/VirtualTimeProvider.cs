@@ -24,6 +24,8 @@ namespace AsyncResponse.Testing;
 /// <see cref="CreateTimer"/> and <see cref="ITimer.Change"/> accept and reject exactly the
 /// arguments the system timer does — whole milliseconds, <c>-1</c> for "never", and the
 /// 4294967294 ms (~49.7-day) ceiling — so a timer the virtual clock arms is one production arms too.
+/// Its callback runs under the <see cref="ExecutionContext"/> in which it was created, as the system's does, and
+/// not under that of whoever moves the clock.
 /// </para>
 /// </summary>
 public sealed class VirtualTimeProvider : TimeProvider
@@ -196,6 +198,16 @@ public sealed class VirtualTimeProvider : TimeProvider
     }
 
     /// <summary>
+    /// How many armed timers are due at exactly <paramref name="due"/>. <see cref="NextTimerDueAt"/> shows one of them only,
+    /// and a wait that begins after the clock has moved there ends later than those beside it.
+    /// </summary>
+    internal int TimersDueAt(DateTimeOffset due)
+    {
+        lock (_gate)
+            return _armed.Count(timer => timer.DueAt == due);
+    }
+
+    /// <summary>
     /// Advances to <paramref name="target"/>, or — when another driver already moved the clock past
     /// it — only fires what is due at the current instant: never backwards. Decided under the
     /// advance gate, so two drivers (a pending harness publish and the test's own advance) cannot
@@ -262,13 +274,25 @@ public sealed class VirtualTimeProvider : TimeProvider
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
         ArgumentNullException.ThrowIfNull(callback);
-        var timer = new VirtualTimer(this, callback, state) { Owner = InMemoryWorkerTransport.TimerAttribution.Current };
+        var timer = new VirtualTimer(this, callback, state, ExecutionContext.Capture()) { Owner = InMemoryWorkerTransport.TimerAttribution.Current };
         timer.Change(dueTime, period);
         return timer;
     }
 
+    /// <summary>The context of a thread that was given none, where a timer's callback runs that was created with the flow suppressed.</summary>
+    internal static ExecutionContext EmptyContext => _emptyContext.Value;
+
+    private static readonly Lazy<ExecutionContext> _emptyContext = new(static () =>
+    {
+        ExecutionContext? context = null;
+        var thread = new Thread(() => context = ExecutionContext.Capture());
+        thread.UnsafeStart();
+        thread.Join();
+        return context!;
+    });
+
     /// <summary>A manually-driven timer; visible only through <see cref="ITimer"/>.</summary>
-    internal sealed class VirtualTimer(VirtualTimeProvider _owner, TimerCallback _callback, object? _state) : ITimer
+    internal sealed class VirtualTimer(VirtualTimeProvider _owner, TimerCallback _callback, object? _state, ExecutionContext? _context) : ITimer
     {
         /// <summary><c>System.Threading.Timer</c>'s largest due time and period, in milliseconds (~49.7 days).</summary>
         private const long MaxSupportedTimeoutMilliseconds = 0xFFFFFFFE;
@@ -340,7 +364,10 @@ public sealed class VirtualTimeProvider : TimeProvider
             rearmed = false;
         }
 
-        internal void Invoke() => _callback(_state);
+        internal void Invoke()
+            => ExecutionContext.Run(_context ?? EmptyContext, static timer => ((VirtualTimer)timer!).Call(), this);
+
+        private void Call() => _callback(_state);
 
         public void Dispose()
         {

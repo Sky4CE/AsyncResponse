@@ -56,6 +56,7 @@ public sealed class Round70TestkitTests
             WaitsForTheRemote(ship: () => Interlocked.Increment(ref shipped)),
             options => options.Transport = transport => transport.RetryBaseDelay = transport.RetryMaxDelay = TimeSpan.FromSeconds(backoffSeconds),
             job: _ => Interlocked.Increment(ref attempts) == 1 ? throw new InvalidOperationException("the first attempt fails") : Task.CompletedTask);
+        harness.Engine.SettleGrace = TimeSpan.FromSeconds(10); // no stall of this machine is to be taken for a job that runs
         var run = await RunAsync(harness, "waits");
         await run.WaitForAwaitingStepAsync("remote");
         var transport = harness.Engine.Services.GetRequiredService<InMemoryWorkerTransport>();
@@ -128,6 +129,7 @@ public sealed class Round70TestkitTests
     {
         var ran = 0;
         await using var harness = await StartAsync(WaitsForTheRemote(), job: _ => { Interlocked.Increment(ref ran); return Task.CompletedTask; });
+        harness.Engine.SettleGrace = TimeSpan.FromSeconds(10); // no stall of this machine is to be taken for a job that runs
         var answered = await RunAsync(harness, "waits");
         await answered.WaitForAwaitingStepAsync("remote");
         var pausing = await RunAsync(harness, "pauses first");

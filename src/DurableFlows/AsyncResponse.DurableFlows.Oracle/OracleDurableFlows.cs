@@ -115,11 +115,12 @@ public sealed class OracleDurableFlowOptions : DurableFlowOptions, IFlowStateSiz
 }
 
 /// <summary>Oracle implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe
+public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IFlowStoreFaults
 {
     private const int ObjectAlreadyExists = 955;
     private const int ColumnListAlreadyIndexed = 1408;
     private const int UniqueConstraintViolated = 1;
+    private const int CannotSerialize = 8177;
 
     /// <summary>The limit of a command, in seconds, unless the application has set one (see <see cref="LimitCommands"/>).</summary>
     private const int DefaultCommandTimeoutSeconds = 30;
@@ -353,6 +354,7 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                       AND expires_at_utc > {UtcNowSql}
                       AND (:lease_id IS NULL OR (lease_id = :lease_id AND lease_expires_at_utc > {UtcNowSql}))
                 """,
+                () =>
                 [
                     NationalId("flow_id", flowId),
                     new OracleParameter("state_json", OracleDbType.NClob) { Value = stateJson },
@@ -439,7 +441,7 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             "lease release",
             $"UPDATE {Table} SET lease_id = NULL, lease_expires_at_utc = NULL",
             "flow_id = :flow_id AND lease_id = :lease_id",
-            [NationalId("flow_id", flowId), NationalId("lease_id", leaseId)],
+            () => [NationalId("flow_id", flowId), NationalId("lease_id", leaseId)],
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -474,12 +476,18 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
         }, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Whether the backend is away or cannot take a call now: the engine waits for it then (see <c>FlowStoreOutages</c>).</summary>
+    bool IFlowStoreFaults.IsOutage(Exception error) => error is OracleException server && (server.IsRecoverable || ServerOutages.OfOracle(server.Number));
+
+    /// <summary>The refusal that <c>LeaveOn</c> empties the pool for.</summary>
+    bool IFlowStoreFaults.IsRefusedAsReadOnly(Exception error) => error is OracleException server && ServerOutages.IsReadOnlyOracle(server.Number);
+
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
-        return await ChangeRowAsync("delete", $"DELETE FROM {Table}", "flow_id = :flow_id", [NationalId("flow_id", flowId)], cancellationToken).ConfigureAwait(false);
+        return await ChangeRowAsync("delete", $"DELETE FROM {Table}", "flow_id = :flow_id", () => [NationalId("flow_id", flowId)], cancellationToken).ConfigureAwait(false);
     }
 
     private Task<int> PruneExpiredAsync(CancellationToken cancellationToken)
@@ -901,7 +909,7 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// the table is reached through a synonym: they either go blank (silently skipping every
     /// check) or report the synonym itself as a disqualifying non-TABLE. Returns null when nothing
     /// resolves (table absent) or the chain leaves this database (a DB link, unverifiable here);
-    /// throws when the name resolves to a non-TABLE object.
+    /// throws when the name resolves to a non-TABLE object, or is a synonym for one the user cannot see.
     /// </summary>
     private async Task<(string Owner, string Name)?> ResolveBaseTableAsync(OracleConnection connection, CancellationToken cancellationToken)
     {
@@ -943,6 +951,16 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
 
             if (objectTypes.Count == 0)
             {
+                // What a synonym names is looked for in the schema it names, and nowhere else. ALL_OBJECTS shows only what
+                // the user has a right on.
+                if (hop > 0)
+                {
+                    throw new InvalidOperationException(
+                        $"The Oracle durable-flow table name '{_options.TableName}' is a synonym that leads to {owner}.{name}, and this user can see no table there: there is none, or the user has no " +
+                        $"rights on it. Create the table, or grant the user SELECT, INSERT, UPDATE and DELETE on {owner}.{name}; or point " +
+                        $"{nameof(OracleDurableFlowOptions)}.{nameof(OracleDurableFlowOptions.TableName)} at another table.");
+                }
+
                 // Nothing in this schema: an unqualified name falls through to a PUBLIC synonym.
                 if (await ResolveSynonymAsync(connection, "PUBLIC", name, cancellationToken).ConfigureAwait(false) is not { } publicTarget)
                     return null;
@@ -1227,6 +1245,7 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
                 (acquire
                     ? $"(lease_id IS NULL OR lease_expires_at_utc <= {UtcNowSql} OR lease_id = :lease_id)"
                     : $"lease_id = :lease_id AND lease_expires_at_utc > {UtcNowSql}"),
+            () =>
             [
                 NationalId("flow_id", flowId),
                 NationalId("lease_id", leaseId),
@@ -1248,9 +1267,9 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// <summary>
     /// Changes the row that <paramref name="where"/> matches, if there is one (see <see cref="RowChangeSql"/>), and says
     /// whether there was. Within <paramref name="limitSeconds"/> altogether, where that is less than an ordinary
-    /// operation may take.
+    /// operation may take. The parameters are made anew for each attempt: ODP.NET lets one belong to a single command.
     /// </summary>
-    private Task<bool> ChangeRowAsync(string what, string change, string where, OracleParameter[] parameters, CancellationToken cancellationToken, int? limitSeconds = null)
+    private Task<bool> ChangeRowAsync(string what, string change, string where, Func<OracleParameter[]> parameters, CancellationToken cancellationToken, int? limitSeconds = null)
     {
         var commandTimeout = Math.Min(CommandTimeoutSeconds, limitSeconds ?? int.MaxValue);
         return RunAsync(
@@ -1258,7 +1277,7 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
             commandTimeout,
             async (connection, token) =>
             {
-                var changed = await ExecuteBlockAsync(connection, RowChangeSql(Table, change, where, commandTimeout), parameters, token).ConfigureAwait(false);
+                var changed = await ExecuteBlockAsync(connection, RowChangeSql(Table, change, where, commandTimeout), parameters(), token).ConfigureAwait(false);
                 return changed == NoneOnAStandby ? throw _formerPrimary.Refuse($"The {what} of a durable flow") : changed > 0;
             },
             cancellationToken,
@@ -1329,18 +1348,34 @@ public sealed class OracleFlowStateStore : IFlowStateStore, IFlowStateStoreStart
     /// proxy or a firewall on the way may drop that signal, and a server that is gone does not answer it:
     /// the command, and the worker behind it, would then wait for as long as the connection lives.
     /// </para>
+    /// <para>
+    /// Oracle's level is READ COMMITTED unless a session is told otherwise, by a logon trigger or by somebody who shares the
+    /// pool. At SERIALIZABLE a change that meets another of the same row is refused (ORA-08177) instead of waiting for it;
+    /// nothing of it was applied, so it is run again (see <see cref="DurableFlowStoreShared.RepeatRolledBackAsync{T}"/>).
+    /// </para>
     /// </summary>
     /// <param name="what">The operation, as the end of the sentence "The Oracle durable-flow store's …".</param>
     /// <param name="commandTimeout">The limit of its commands together, in seconds. Each of them has it too, unless the application has set one.</param>
     /// <param name="operation">The work. It may still be running when this method has given up, so it must own what it uses.</param>
     /// <param name="cancellationToken">The caller's token.</param>
-    /// <param name="limit">The limit of the whole operation, where <see cref="LimitOf"/> is more than its caller can wait.</param>
-    private async Task<T> RunAsync<T>(
+    /// <param name="limit">The limit of one attempt at the whole operation, where <see cref="LimitOf"/> is more than its caller can wait.</param>
+    private Task<T> RunAsync<T>(
         string what,
         int commandTimeout,
         Func<OracleConnection, CancellationToken, Task<T>> operation,
         CancellationToken cancellationToken,
         TimeSpan? limit = null)
+        => DurableFlowStoreShared.RepeatRolledBackAsync(
+            token => RunOnceAsync(what, commandTimeout, operation, limit, token),
+            static failure => failure is OracleException { Number: CannotSerialize },
+            cancellationToken);
+
+    private async Task<T> RunOnceAsync<T>(
+        string what,
+        int commandTimeout,
+        Func<OracleConnection, CancellationToken, Task<T>> operation,
+        TimeSpan? limit,
+        CancellationToken cancellationToken)
     {
         try
         {

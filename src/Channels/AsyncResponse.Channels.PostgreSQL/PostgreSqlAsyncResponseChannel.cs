@@ -60,10 +60,10 @@ internal sealed class PostgreSqlAsyncResponseChannel : DbAsyncResponseChannelBas
     protected override TimeSpan CurrentPollInterval() => _options.ListenerPollInterval;
 
     // True only while a LISTEN is established AND carrying notifications: set once a delivery
-    // probe (a NOTIFY the listen connection sends itself) has come back through it — a LISTEN that
-    // merely succeeded proves nothing behind a transaction-mode pooler — and cleared as soon as
-    // that connection or a later probe fails, until the next proven LISTEN. Read on every poll
-    // tick, so volatile.
+    // probe (a NOTIFY sent over another connection) has arrived on it — a LISTEN that merely
+    // succeeded proves nothing behind a transaction-mode pooler — and cleared as soon as that
+    // connection or a later probe fails, until the next proven LISTEN. Read on every poll tick, so
+    // volatile.
     private volatile bool _listening;
 
     /// <summary>

@@ -24,6 +24,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     private readonly ILogger<NatsRecoveryStateStore> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly int _maxRegistrationsPerCorrelationId;
+    private readonly int _maxScanEntries;
 
     /// <summary>
     /// The longest a publish waits for this store, to look registrations up or to remove the ones
@@ -37,13 +38,15 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         INatsKvStore store,
         IOptions<NatsAsyncResponseChannelOptions> options,
         ILogger<NatsRecoveryStateStore> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IOptions<AsyncResponseOptions>? engineOptions = null)
     {
         options.Value.Validate();
         _store = store;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _maxRegistrationsPerCorrelationId = options.Value.MaxRecoveryRegistrationsPerCorrelationId;
+        _maxScanEntries = (engineOptions?.Value.Watchdog ?? new AsyncResponseWatchdogOptions()).MaxScanEntries;
     }
 
     /// <inheritdoc />
@@ -75,10 +78,18 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         for (var attempt = 0; attempt < RecoveryStateContention.MaxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (attempt > 0)
-                await RecoveryStateContention.PauseAsync(attempt, cancellationToken).ConfigureAwait(false);
 
-            var entry = await _store.GetAsync(key, cancellationToken).ConfigureAwait(false);
+            // Nearly every wait has a correlation id of its own, and then one conditional create is all it
+            // takes. So the first attempt reads nothing. When it fails, the id has registrations already, which
+            // is no contention yet, and the next one follows at once.
+            NatsKvEntry? entry = null;
+            if (attempt > 0)
+            {
+                if (attempt > 1)
+                    await RecoveryStateContention.PauseAsync(attempt - 1, cancellationToken).ConfigureAwait(false);
+                entry = await _store.GetAsync(key, cancellationToken).ConfigureAwait(false);
+            }
+
             var stored = entry is { } existing ? TryDeserialize(existing.Value, key) : null;
 
             // The rewrite path must refuse, not overwrite: an unparseable envelope deserializing to "no
@@ -187,7 +198,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     private async Task<IReadOnlyList<RecoveryState>> ReadAllAsync(string correlationId, CancellationToken cancellationToken)
     {
         var key = NatsSubjectSchema.RecoveryKey(correlationId);
-        var loaded = await LoadStoredAsync(key, cancellationToken).ConfigureAwait(false);
+        var loaded = await LoadStoredAsync(key, scanLog: null, cancellationToken).ConfigureAwait(false);
 
         // The ENVELOPE itself is unreadable — a truncated or corrupt value, or a shape a newer
         // build wrote whose JSON this one cannot parse at all (so the per-registration schema check
@@ -261,6 +272,18 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         return false;
     }
 
+    /// <summary>
+    /// <see cref="TryDeleteAsync"/> for a caller that tries again later: when this returns, the registration is gone.
+    /// </summary>
+    public async Task DeleteAsync(string correlationId, Guid registrationId, CancellationToken cancellationToken)
+    {
+        if (await RemoveRegistrationsAsync(correlationId, candidate => candidate == registrationId, cancellationToken).ConfigureAwait(false) is null)
+        {
+            throw new InvalidOperationException(
+                $"Recovery-state delete for correlationId '{correlationId}' could not commit after {RecoveryStateContention.MaxAttempts} optimistic attempts.");
+        }
+    }
+
     /// <inheritdoc />
     public async Task<int> TryDeleteManyAsync(string correlationId, IReadOnlyCollection<Guid> registrationIds, CancellationToken cancellationToken = default)
     {
@@ -276,8 +299,8 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         // One read and one revision-conditioned rewrite for the whole set: one at a time, each delete
         // would re-read, re-parse and re-write everything that remains.
         //
-        // With a limit, unlike a waiter's own delete above: a publish waits for this one. The delete
-        // of a wait that has ended is worth the wait for the reconnect, and nobody is held by it.
+        // With a limit: a publish waits for this one. The delete of a wait that has ended, above, is
+        // limited and repeated by the channel.
         var removed = await BoundedCall.RunAsync(
             token => RemoveRegistrationsAsync(correlationId, targets.Contains, token),
             PublishPathLimit,
@@ -359,29 +382,19 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     {
         StartDeleteMarkerPurge(cancellationToken);
 
-        var batch = new List<string>(ScanReadBatchSize);
+        using var log = new RecoveryScanLog(_logger);
+        var listed = new HashSet<string>(StringComparer.Ordinal);
         var unreadable = 0;
-        await foreach (var key in _store.GetKeysAsync(cancellationToken).ConfigureAwait(false))
+        for (var complete = false; !complete;)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            batch.Add(key);
-            if (batch.Count < ScanReadBatchSize)
-                continue;
-
-            var (states, batchUnreadable) = await ReadScanBatchAsync(batch, cancellationToken).ConfigureAwait(false);
-            unreadable += batchUnreadable;
-            foreach (var state in states)
-                yield return state;
-            batch.Clear();
-        }
-
-        if (batch.Count > 0)
-        {
-            var (states, batchUnreadable) = await ReadScanBatchAsync(batch, cancellationToken).ConfigureAwait(false);
-            unreadable += batchUnreadable;
-            foreach (var state in states)
-                yield return state;
+            (var keys, complete) = await ListKeysAsync(listed, cancellationToken).ConfigureAwait(false);
+            foreach (var batch in keys.Chunk(ScanReadBatchSize))
+            {
+                var (states, batchUnreadable) = await ReadScanBatchAsync(batch, log, cancellationToken).ConfigureAwait(false);
+                unreadable += batchUnreadable;
+                foreach (var state in states)
+                    yield return state;
+            }
         }
 
         // The watchdog scan reports; it does not settle a delivery, so an unreadable envelope or
@@ -394,22 +407,55 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     }
 
     /// <summary>
+    /// The next keys of the bucket, without those in <paramref name="listed"/>, to which it adds them, and whether that
+    /// was all of them.
+    /// <para>
+    /// The listing is read to its end before anybody works on its keys. The client keeps only so many messages of it
+    /// (<c>NatsOpts.SubPendingChannelCapacity</c>, 16,384). When its reader is slower than the server, it throws the rest
+    /// away and asks for them again, or, with <c>SubPendingChannelFullMode.Wait</c>, stops reading the connection, and the
+    /// answers to every request of the process with it.
+    /// </para>
+    /// <para>
+    /// So the keys are in memory at once, as many as the watchdog keeps at most
+    /// (<see cref="AsyncResponseWatchdogOptions.MaxScanEntries"/>) and one more, by which it notices that there are more. It
+    /// goes on for them only when some of these turned out to be gone, expired or unreadable.
+    /// </para>
+    /// </summary>
+    private async Task<(List<string> Keys, bool Complete)> ListKeysAsync(HashSet<string> listed, CancellationToken cancellationToken)
+    {
+        var keys = new List<string>();
+        await foreach (var key in _store.GetKeysAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (!listed.Add(key))
+                continue;
+
+            keys.Add(key);
+            if (keys.Count > _maxScanEntries)
+                return (keys, false);
+        }
+
+        // The client ends a listing quietly when its token trips, which is not the end of the bucket.
+        cancellationToken.ThrowIfCancellationRequested();
+        return (keys, true);
+    }
+
+    /// <summary>
     /// Values read concurrently per scan batch. One after the other, each read waits out a KV round
     /// trip: at 5 ms, a 100,000-key bucket takes over eight minutes on latency alone before the first
     /// liveness probe (and ProbeConcurrency, which applies to the probes after the scan, cannot help).
     /// The reads are independent requests on one connection, so a batch is issued together and awaited
-    /// together; the bound keeps the scan streaming instead of holding the bucket's values in memory
-    /// (the Redis scanner's batch, for the same reason).
+    /// together; the bound keeps the scan from holding the bucket's values in memory (the Redis scanner's
+    /// batch, for the same reason).
     /// </summary>
     internal const int ScanReadBatchSize = 128;
 
-    private async Task<(List<RecoveryState> States, int Unreadable)> ReadScanBatchAsync(List<string> keys, CancellationToken cancellationToken)
+    private async Task<(List<RecoveryState> States, int Unreadable)> ReadScanBatchAsync(string[] keys, RecoveryScanLog log, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var reads = new Task<(StoredRecoveryState? Stored, ulong Revision, bool Unreadable)>[keys.Count];
+        var reads = new Task<(StoredRecoveryState? Stored, ulong Revision, bool Unreadable)>[keys.Length];
         for (var i = 0; i < reads.Length; i++)
-            reads[i] = LoadStoredAsync(keys[i], cancellationToken);
+            reads[i] = LoadStoredAsync(keys[i], log, cancellationToken);
 
         // A failed read fails the scan: skipping the key would report the registrations behind it
         // as absent (the scanner contract — see IRecoveryStateScanner).
@@ -446,7 +492,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
                     continue;
 
                 var correlationId = NatsSubjectSchema.CorrelationIdFromRecoveryKey(key);
-                if (!IsStateReadable(state, key, correlationId, ref unreadable))
+                if (!IsStateReadable(state, key, correlationId, ref unreadable, log))
                     continue;
 
                 states.Add(state!);
@@ -496,7 +542,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     /// Tri-state load: the key is absent, or it holds an envelope this build can read, or it holds
     /// an envelope it cannot. The third case is NOT absence — see the note in <see cref="GetAllAsync"/>.
     /// </summary>
-    private async Task<(StoredRecoveryState? Stored, ulong Revision, bool Unreadable)> LoadStoredAsync(string key, CancellationToken cancellationToken)
+    private async Task<(StoredRecoveryState? Stored, ulong Revision, bool Unreadable)> LoadStoredAsync(string key, RecoveryScanLog? scanLog, CancellationToken cancellationToken)
     {
         NatsKvEntry? entry;
         try
@@ -514,7 +560,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         if (entry is not { } existing)
             return (null, 0, false);
 
-        var stored = TryDeserialize(existing.Value, key);
+        var stored = TryDeserialize(existing.Value, key, scanLog);
         return stored is null ? (null, existing.Revision, true) : (stored, existing.Revision, false);
     }
 
@@ -633,13 +679,15 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
     /// Readability check that also counts rows this build could not INTERPRET. A row carrying another
     /// correlation id is deliberately NOT counted: it is readable and belongs elsewhere. Guarded log
     /// lines, here and in <see cref="TryDeserialize"/>: a logging provider's exception in place of
-    /// <see cref="RecoveryStateUnreadableException"/> would make the ingress fail the waiter.
+    /// <see cref="RecoveryStateUnreadableException"/> would make the ingress fail the waiter. During a scan they go to
+    /// <paramref name="scanLog"/>, which makes one line of all.
     /// </summary>
-    private bool IsStateReadable(RecoveryState? state, string key, string correlationId, ref int unreadable)
+    private bool IsStateReadable(RecoveryState? state, string key, string correlationId, ref int unreadable, RecoveryScanLog? scanLog = null)
     {
+        var log = scanLog ?? (ILogger)_logger;
         if (state is null || state.RegistrationId == Guid.Empty)
         {
-            SafeLog.Try(() => _logger.LogWarning(
+            SafeLog.Try(() => log.LogWarning(
                 "Recovery state at key {RecoveryKey} has no registration id; rejecting it because it cannot be deleted safely.",
                 key));
             unreadable++;
@@ -648,7 +696,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
 
         if (!RecoveryStateSchema.IsReadable(state.SchemaVersion))
         {
-            SafeLog.Try(() => _logger.LogWarning(
+            SafeLog.Try(() => log.LogWarning(
                 "Recovery state at key {RecoveryKey} has unsupported schema version {SchemaVersion} (current: {Current}); rejecting it instead of risking a misinterpreted recovery.",
                 key, state.SchemaVersion, RecoveryStateSchema.Current));
             unreadable++;
@@ -659,7 +707,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
             return true;
 
         // Both can be another writer's text: a scan reads the expected id from the key.
-        SafeLog.Try(() => _logger.LogWarning(
+        SafeLog.Try(() => log.LogWarning(
             "Recovery state at key {RecoveryKey} has correlationId {StoredCorrelationId}, expected {CorrelationId}; rejecting it.",
             key,
             DiagnosticText.EscapedExcerpt(state.CorrelationId ?? string.Empty, AsyncResponseChannelOptions.MaxCorrelationIdLength),
@@ -667,8 +715,9 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         return false;
     }
 
-    private StoredRecoveryState? TryDeserialize(string json, string key)
+    private StoredRecoveryState? TryDeserialize(string json, string key, RecoveryScanLog? scanLog = null)
     {
+        var log = scanLog ?? (ILogger)_logger;
         StoredRecoveryState? stored;
         try
         {
@@ -680,13 +729,13 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
         {
-            SafeLog.Try(() => _logger.LogWarning(ex, "Unreadable recovery state at key {RecoveryKey}; skipping.", key));
+            SafeLog.Try(() => log.LogWarning(ex, "Unreadable recovery state at key {RecoveryKey}; skipping.", key));
             return null;
         }
 
         if (stored is null)
         {
-            SafeLog.Try(() => _logger.LogWarning("Recovery state at key {RecoveryKey} holds no envelope; refusing it as unreadable.", key));
+            SafeLog.Try(() => log.LogWarning("Recovery state at key {RecoveryKey} holds no envelope; refusing it as unreadable.", key));
             return null;
         }
 
@@ -695,7 +744,7 @@ internal sealed class NatsRecoveryStateStore : IRecoveryStateStore, IRecoverySta
         // expired, so nothing deletes or rewrites it (see ExpiryDefect).
         if (ExpiryDefect(stored) is { } defect)
         {
-            SafeLog.Try(() => _logger.LogWarning(
+            SafeLog.Try(() => log.LogWarning(
                 "Recovery state at key {RecoveryKey} {Defect}; refusing it as unreadable rather than treating it as expired.",
                 key, defect));
             return null;

@@ -24,9 +24,9 @@ namespace AsyncResponse.IntegrationTests;
 // everything else — oracle 2,180 MiB, the two SQL Servers ~1,328 MiB each, cosmos 1,031 MiB — so the
 // split is mostly about keeping those apart. Oracle and SQL Server are also capped in the AppHost.
 //
-//   data          10 containers,  9 apps, 706 tests   every database-backed test
-//   oracle-cosmos  2 containers,  0 apps,  39 tests   the two heavyweight stores, isolated
-//   brokers        5 containers, 10 apps,  95 tests   message brokers (all small)
+//   data          10 containers,  9 apps, 880 tests   every database-backed test
+//   oracle-cosmos  2 containers,  0 apps,  42 tests   the two heavyweight stores, isolated
+//   brokers        5 containers, 10 apps, 120 tests   message brokers (all small)
 //   cloud          4 containers,  4 apps,  18 tests   Service Bus + SQS emulators
 //
 // Tests needing no AppHost (in-memory suite, AOT publish gate, these guards) belong to no batch and
@@ -196,8 +196,8 @@ public sealed class DataBatchFixture : DriverOnlyBatchFixture
 
 /// <summary>
 /// Oracle and Cosmos, alone. Together they measured 3.2 GiB — more than half a default Docker VM —
-/// against only 17 tests (OracleCosmosStoreContractTests), so they get a batch to themselves rather
-/// than making every other store test share a fleet that cannot reliably start.
+/// against a few dozen tests, so they get a batch to themselves rather than making every other store
+/// test share a fleet that cannot reliably start.
 /// </summary>
 public sealed class OracleCosmosBatchFixture : IntegrationFixture
 {

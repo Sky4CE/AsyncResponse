@@ -15,13 +15,30 @@ internal static class GooglePubSubCorrelationIdExtractor
         string messageJson,
         GooglePubSubAsyncResponseOptions options)
     {
-        if (!string.IsNullOrWhiteSpace(options.CorrelationIdAttribute)
-            && message.Attributes.TryGetValue(options.CorrelationIdAttribute, out var attributeValue)
-            && !string.IsNullOrWhiteSpace(attributeValue))
-        {
+        if (ReadAttribute(message, options) is { } attributeValue && !string.IsNullOrWhiteSpace(attributeValue))
             return attributeValue;
-        }
 
         return CorrelationIdJsonPaths.Extract(messageJson, options.CorrelationIdJsonPaths);
+    }
+
+    /// <summary>
+    /// The correlation id in the message's attributes, if there is one. An attribute whose name is written in another case
+    /// counts only where the exact one is missing: Pub/Sub takes the two for different ones.
+    /// </summary>
+    public static string? ReadAttribute(PubsubMessage message, GooglePubSubAsyncResponseOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(options.CorrelationIdAttribute))
+            return null;
+
+        if (message.Attributes.TryGetValue(options.CorrelationIdAttribute, out var value))
+            return value;
+
+        foreach (var attribute in message.Attributes)
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(attribute.Key, options.CorrelationIdAttribute))
+                return attribute.Value;
+        }
+
+        return null;
     }
 }

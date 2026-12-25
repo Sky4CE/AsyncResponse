@@ -350,10 +350,10 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                         "Response for correlationId {CorrelationId} kept racing subscriber churn; recovery registrations are left intact.",
                         state.CorrelationId));
                     activity?.SetTag("asyncresponse.recovery.liveness_contradiction", true);
-                    throw new InvalidOperationException(
+                    throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
                         $"In-memory delivery for correlationId '{correlationId}' found no subscribers twice while a live subscriber kept " +
                         "appearing; the payload was not delivered and recovery registrations were left intact. Retry the publish once " +
-                        "the waiter's subscription is stable.");
+                        "the waiter's subscription is stable."));
                 }
             }
 
@@ -447,10 +447,10 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                         "Response for correlationId {CorrelationId} kept racing subscriber churn; recovery registrations are left intact.",
                         state.CorrelationId));
                     activity?.SetTag("asyncresponse.recovery.liveness_contradiction", true);
-                    throw new InvalidOperationException(
+                    throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
                         $"In-memory delivery for correlationId '{correlationId}' found no subscribers twice while a live subscriber kept " +
                         "appearing; the payload was not delivered and recovery registrations were left intact. Retry the publish once " +
-                        "the waiter's subscription is stable.");
+                        "the waiter's subscription is stable."));
                 }
             }
 
@@ -488,6 +488,8 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
         AsyncResponseDiagnostics.SetCorrelationId(activity, correlationId);
         if (CorrelationIdGuard.IsUnpublishable(correlationId, _logger, activity, "the exception", exception))
             return;
+
+        UndeliveredResponse.ThrowIfReported(exception, correlationId, activity);
 
         try
         {
@@ -543,10 +545,10 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                         "Response for correlationId {CorrelationId} kept racing subscriber churn; recovery registrations are left intact.",
                         state.CorrelationId));
                     activity?.SetTag("asyncresponse.recovery.liveness_contradiction", true);
-                    throw new InvalidOperationException(
+                    throw new RecoveryStateUnconfirmedException(correlationId, new InvalidOperationException(
                         $"In-memory delivery for correlationId '{correlationId}' found no subscribers twice while a live subscriber kept " +
                         "appearing; the payload was not delivered and recovery registrations were left intact. Retry the publish once " +
-                        "the waiter's subscription is stable.");
+                        "the waiter's subscription is stable."));
                 }
             }
 
@@ -1039,6 +1041,8 @@ internal sealed class InMemoryAsyncResponseChannel : IAsyncResponsePublisher, IR
                 _owner._options.MaxRemoteStackTraceLength);
             if (!string.IsNullOrEmpty(remoteStackTrace))
                 remoteFailure.Data["RemoteStackTrace"] = remoteStackTrace;
+            if (OversizedResponse.IsMarked(exception))
+                OversizedResponse.Mark(remoteFailure);
 
             if (!TryBeginTerminal())
                 return Task.CompletedTask;

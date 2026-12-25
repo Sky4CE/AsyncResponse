@@ -553,13 +553,10 @@ try
     if (!gateBreached && failTotal > 0)
         Console.WriteLine("All failures were within tolerance; load test passes.");
 
-    // Emit github-action-benchmark series so the CI dashboard tracks throughput and latency per commit.
+    // Emit github-action-benchmark series so the CI dashboard tracks latency per commit. No throughput: the load is
+    // injected at a fixed rate, so all a scenario can show there is the rate it was given.
     if (ghJsonPrefix is not null)
     {
-        var throughput = nodeStats.ScenarioStats
-            .Select(s => new { name = $"{s.ScenarioName} throughput", unit = "req/s", value = s.Ok.Request.RPS })
-            .ToArray();
-
         var latency = nodeStats.ScenarioStats
             .SelectMany(s => new[]
             {
@@ -573,9 +570,8 @@ try
         if (!string.IsNullOrEmpty(outputDirectory))
             Directory.CreateDirectory(outputDirectory);
 
-        File.WriteAllText($"{ghJsonPrefix}.bigger.json", JsonSerializer.Serialize(throughput, jsonOptions));
         File.WriteAllText($"{ghJsonPrefix}.smaller.json", JsonSerializer.Serialize(latency, jsonOptions));
-        Console.WriteLine($"Wrote {ghJsonPrefix}.bigger.json + {ghJsonPrefix}.smaller.json for github-action-benchmark.");
+        Console.WriteLine($"Wrote {ghJsonPrefix}.smaller.json for github-action-benchmark.");
     }
 }
 finally

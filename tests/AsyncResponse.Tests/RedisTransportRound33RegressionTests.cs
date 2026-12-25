@@ -1274,7 +1274,7 @@ public sealed class RedisTransportRound33RegressionTests
             {
                 _pendingCounts.Add(count);
                 return Task.FromResult(_pending
-                    .Where(item => minId is not { } only || maxId is not { } last || only != last || item.Id == only)
+                    .Where(item => RedisStreamModel.IsInRange(item.Id, minId, maxId))
                     .Take(count)
                     .Select(item => PendingInfo(item.Id, item.DeliveryCount))
                     .ToArray());

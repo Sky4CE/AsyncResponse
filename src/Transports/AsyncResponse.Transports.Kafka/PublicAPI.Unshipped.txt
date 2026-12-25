@@ -112,3 +112,8 @@ AsyncResponse.Transports.Kafka.KafkaSubscriberOptions.DetachHandlerAfter.get -> 
 AsyncResponse.Transports.Kafka.KafkaSubscriberOptions.DetachHandlerAfter.set -> void
 AsyncResponse.Transports.Kafka.KafkaSubscriberOptions.FaultDrainTimeout.get -> System.TimeSpan
 AsyncResponse.Transports.Kafka.KafkaSubscriberOptions.FaultDrainTimeout.set -> void
+AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions.FormerResponseConsumerGroups.get -> string![]!
+AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions.FormerResponseConsumerGroups.set -> void
+AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions.WorkerTopicRetention.get -> System.TimeSpan?
+AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions.WorkerTopicRetention.set -> void
+AsyncResponse.Transports.Kafka.KafkaWorkerTransport.MaxInFlightDuration.get -> System.TimeSpan?

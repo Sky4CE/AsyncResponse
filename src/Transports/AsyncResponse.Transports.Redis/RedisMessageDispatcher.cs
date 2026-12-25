@@ -22,7 +22,7 @@ internal enum RedisDispatchOutcome
 
     /// <summary>
     /// The flow engine handed the delivery back because the host is stopping
-    /// (<see cref="DurableFlowInterruptedException"/>): it was left pending, unsettled, for
+    /// (<see cref="DurableFlowInterruptedException"/>): it is unsettled, and the subscriber gives it back for
     /// redelivery — not progress, and nothing further in the batch should start.
     /// </summary>
     HandedBack,
@@ -97,6 +97,10 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
     protected CancellationToken Stopping { get; }
 
     protected int MaxDeliveryAttempts => _subscriberOptions.MaxDeliveryAttempts;
+
+    /// <summary>For the counter of dead-lettered messages.</summary>
+    private void CountDeadLetter()
+        => AsyncResponseDiagnostics.RecordDeadLettered("redis", _role is RedisSubscriberRole.Worker ? "worker" : "response");
 
     /// <summary>Creates the configured dispatcher.</summary>
     /// <param name="handler">Handles a delivery.</param>
@@ -326,20 +330,50 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         catch (Exception ex)
         {
             if (logFailures)
-            {
-                // Guarded: a provider that throws here would replace the handler's failure with its own.
-                SafeLog.Try(
-                    (Logger, ex, _stream, Id: delivery.MessageId.ToString()),
-                    static s => s.Logger.LogError(
-                        s.ex,
-                        "Redis stream message handling failed for {Stream}/{MessageId}.",
-                        s._stream,
-                        s.Id));
-            }
+                LogFailedAttempt(delivery, ex);
 
             AsyncResponseDiagnostics.SetError(activity, ex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// One line for each failed attempt, at the level that alerts go by: a Warning when the job is tried again and its last
+    /// attempt will be an Error, and else an Error. So each one is an Error without a limit. Guarded: a provider that throws
+    /// here would replace the handler's failure with its own.
+    /// </summary>
+    private void LogFailedAttempt(RedisStreamDelivery delivery, Exception failure)
+    {
+        var wasLast = ReachedDeliveryAttempts(delivery);
+
+        // With dead-lettering disabled the burial itself logs the drop, with this failure attached.
+        if (wasLast && !TransportOptions.DeadLetterEnabled)
+            return;
+
+        SafeLog.Try(
+            (Logger, failure, Id: delivery.MessageId.ToString(), _stream, delivery.Attempt, wasLast, HasLimit: MaxDeliveryAttempts > 0),
+            static s =>
+            {
+                if (s.wasLast)
+                {
+                    s.Logger.LogError(
+                        s.failure,
+                        "Redis message {MessageId} on {Stream} failed on attempt {Attempt}, the last one that MaxDeliveryAttempts allows. It goes to the dead-letter stream.",
+                        s.Id,
+                        s._stream,
+                        s.Attempt);
+                }
+                else
+                {
+                    s.Logger.Log(
+                        s.HasLimit ? LogLevel.Warning : LogLevel.Error,
+                        s.failure,
+                        "Redis message {MessageId} on {Stream} failed on attempt {Attempt}. It stays pending and is tried again.",
+                        s.Id,
+                        s._stream,
+                        s.Attempt);
+                }
+            });
     }
 
     /// <summary>
@@ -487,30 +521,65 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
 
     /// <summary>
     /// <see cref="WriteDeadLetterAsync"/> for a job that Redis will not deliver again. The copy is all that
-    /// is left of it, so a transient fault is retried like a publish (<c>PublishMaxAttempts</c> and its
-    /// backoff), under one identity: an attempt that timed out may have been applied all the same.
+    /// is left of it, and the outage that failed the job often refuses the copy as well. So it is repeated for as
+    /// long as the acknowledgement of a finished job is, or until <paramref name="limit"/> trips, and always under one
+    /// identity: an attempt that timed out may have been applied all the same. Whoever waits for it starts no other
+    /// job meanwhile, which would most likely fail like this one.
     /// </summary>
     private async Task<bool> WriteOnlyCopyAsync(
         RedisStreamDelivery delivery,
         Exception exception,
         string reason,
-        CancellationToken cancellationToken)
+        CancellationToken limit)
     {
         if (!TransportOptions.DeadLetterEnabled)
             return false;
 
         var fields = DeadLetterFields(delivery, exception, reason);
         var identity = _keys.DeadLetterDedupKey(Guid.NewGuid().ToString("N"));
-        await RedisTransportRetry.ExecuteAsync(
-            token => AppendCopyAsync(identity, fields, token),
-            TransportOptions.PublishMaxAttempts,
-            TransportOptions.PublishRetryBaseDelay,
-            TransportOptions.PublishRetryMaxDelay,
-            cancellationToken).ConfigureAwait(false);
-        return true;
+        var budget = _subscriberOptions.PendingMessageMinIdleTime;
+        Exception? lastFailure = null;
+        try
+        {
+            // Bounded from outside, because a stop does not wait for the end of a pause between two tries.
+            await BoundedCall.RunAsync(
+                givenUp => SettlementRetry.RunAsync(
+                    () => AppendCopyAsync(identity, budget, fields, givenUp),
+                    failure =>
+                    {
+                        if (!limit.IsCancellationRequested)
+                            lastFailure = failure;
+                        return RedisTransportRetry.IsTransientForTheOnlyCopy(failure);
+                    },
+                    budget,
+                    stopBudget: TimeSpan.Zero,
+                    TheOnlyCopy,
+                    givenUp,
+                    Clock,
+                    (failure, failing) => SafeLog.Try(
+                        (Logger, failure, Id: delivery.MessageId.ToString(), _stream, failing, budget),
+                        static s => s.Logger.LogWarning(
+                            s.failure,
+                            "The dead-letter copy of already-ACKed Redis message {MessageId} on {Stream} has been failing for {Elapsed}. It is repeated for up to {Budget} in all, and its background worker starts no other job meanwhile.",
+                            s.Id,
+                            s._stream,
+                            s.failing,
+                            s.budget))),
+                Timeout.InfiniteTimeSpan,
+                TheOnlyCopy,
+                limit,
+                Clock).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException ex) when (limit.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{TheOnlyCopy} was given up, because the time that a stop has for it is over.", lastFailure ?? ex);
+        }
     }
 
-    private async Task<RedisValue> AppendCopyAsync(RedisKey? identity, NameValueEntry[] fields, CancellationToken cancellationToken)
+    private const string TheOnlyCopy = "The write of a dead-letter copy";
+
+    private async Task<RedisValue> AppendCopyAsync(RedisKey? identity, TimeSpan repeatedFor, NameValueEntry[] fields, CancellationToken cancellationToken)
     {
         if (identity is { } dedupKey)
         {
@@ -519,7 +588,7 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
                 return await _database.StreamAddTrimmedOnceAsync(
                     _keys.DeadLetterStream,
                     dedupKey,
-                    RedisTransportRetry.DedupTtl(TransportOptions),
+                    repeatedFor + RedisTransportRetry.DedupTtl(TransportOptions),
                     fields,
                     TransportOptions.DeadLetterStreamMaxLength,
                     TransportOptions.UseApproximateStreamTrimming,
@@ -596,7 +665,13 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
     {
         var copied = await WriteDeadLetterAsync(delivery, exception, reason, cancellationToken).ConfigureAwait(false);
         await SettleAsync(delivery).ConfigureAwait(false);
-        if (!copied)
+
+        // Not before: an entry that stays pending is buried once more.
+        if (copied)
+        {
+            CountDeadLetter();
+        }
+        else
         {
             SafeLog.Try(
                 (Logger, exception, Id: delivery.MessageId.ToString(), Stream: delivery.Stream.ToString(), reason),
@@ -626,6 +701,8 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
         try
         {
             copied = await WriteOnlyCopyAsync(delivery, exception, reason, cancellationToken).ConfigureAwait(false);
+            if (copied)
+                CountDeadLetter();
         }
         catch (Exception deadLetterException)
         {
@@ -709,6 +786,31 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
     }
 
     /// <summary>
+    /// Buries an entry that has been handed out more often than <see cref="MaxDeliveryAttempts"/> allows, without running
+    /// its job again. A job that ends its process each time leaves no failure in any log, so this line is what names it.
+    /// </summary>
+    protected Task BuryUnrunAsync(RedisStreamDelivery delivery)
+    {
+        // With dead-lettering disabled the burial itself logs the drop, with this failure attached.
+        if (TransportOptions.DeadLetterEnabled)
+        {
+            SafeLog.Try(
+                (Logger, Id: delivery.MessageId.ToString(), _stream, delivery.Attempt, MaxDeliveryAttempts),
+                static s => s.Logger.LogError(
+                    "Redis message {MessageId} on {Stream} arrived on attempt {Attempt} with a cap of {MaxDeliveryAttempts}; dead-lettering it without running it.",
+                    s.Id,
+                    s._stream,
+                    s.Attempt,
+                    s.MaxDeliveryAttempts));
+        }
+
+        return TryDeadLetterAndAckAsync(
+            delivery,
+            new InvalidOperationException($"Redis message exceeded {MaxDeliveryAttempts} delivery attempts: this was attempt {delivery.Attempt}, and it was not run."),
+            "max_delivery_attempts_exceeded");
+    }
+
+    /// <summary>
     /// Burial that never throws ("a burial that throws is a burial that failed" — DB-transport
     /// parity). Unguarded, a dead-letter XADD that fails — MISCONF/OOM, the adapter's timeout, a
     /// WRONGTYPE on the dead-letter key — would escape past the XACK to the supervisor, which
@@ -771,6 +873,7 @@ internal abstract class RedisMessageDispatcher : IAsyncDisposable
                 _role.ToString(),
                 delivery.MessageId.ToString(),
                 delivery.CorrelationId,
+                delivery.Payload,
                 exception));
             if (!cancellationToken.CanBeCanceled || notification.IsCompleted)
             {
@@ -839,10 +942,7 @@ internal sealed class AwaitingRedisMessageDispatcher(
     {
         if (AlreadyExceededDeliveryAttempts(delivery))
         {
-            await TryDeadLetterAndAckAsync(
-                delivery,
-                new InvalidOperationException($"Redis message exceeded {MaxDeliveryAttempts} delivery attempts."),
-                "max_delivery_attempts_exceeded").ConfigureAwait(false);
+            await BuryUnrunAsync(delivery).ConfigureAwait(false);
             return RedisDispatchOutcome.Processed;
         }
 
@@ -850,25 +950,27 @@ internal sealed class AwaitingRedisMessageDispatcher(
         {
             await ExecuteHandlerAsync(delivery, subscriberCancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (subscriberCancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
         catch (DurableFlowInterruptedException)
         {
             // Host stop, recognised by type rather than by token: ApplicationStopping fires before
             // hosted services stop, so the flow engine interrupts the run while this subscriber's
             // token is still live. Read as a handler failure it would be logged as one and — at
             // MaxDeliveryAttempts — dead-lettered and ACKed: a flow's only wake-up buried because
-            // of a deploy. Leave it pending, unsettled, for redelivery after the restart.
+            // of a deploy. The caller gives the entry back, unsettled, for redelivery.
+            // Comes before the catch for a cancelled token, whose exceptions include this one: a step
+            // that is at work when the host stops may end after this subscriber's own stop.
             SignalHandBack();
             SafeLog.Try(
                 (Logger, Id: delivery.MessageId.ToString(), Stream: delivery.Stream.ToString()),
                 static s => s.Logger.LogInformation(
-                    "Redis message {MessageId} on {Stream} was handed back by the flow engine because the host is stopping; it stays pending for redelivery.",
+                    "Redis message {MessageId} on {Stream} was handed back by the flow engine because the host is stopping; it goes back to the queue.",
                     s.Id,
                     s.Stream));
             return RedisDispatchOutcome.HandedBack;
+        }
+        catch (OperationCanceledException) when (subscriberCancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (DurableFlowLeaseContendedException ex) when (ex.IsHeldByOwnJob)
         {
@@ -883,18 +985,6 @@ internal sealed class AwaitingRedisMessageDispatcher(
         }
         catch (Exception ex) when (ReachedDeliveryAttempts(delivery))
         {
-            // With dead-lettering disabled the burial itself logs the drop, with this failure attached.
-            if (TransportOptions.DeadLetterEnabled)
-            {
-                SafeLog.Try(
-                    (Logger, ex, Id: delivery.MessageId.ToString(), MaxDeliveryAttempts),
-                    static s => s.Logger.LogWarning(
-                        s.ex,
-                        "Redis message {MessageId} reached max delivery attempts ({MaxDeliveryAttempts}); writing to dead-letter stream.",
-                        s.Id,
-                        s.MaxDeliveryAttempts));
-            }
-
             await TryDeadLetterAndAckAsync(delivery, ex, "handler_failed_max_attempts").ConfigureAwait(false);
             return RedisDispatchOutcome.Processed;
         }
@@ -1026,10 +1116,7 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
         // re-executed forever, with nothing ever consulting MaxDeliveryAttempts to bury it.
         if (AlreadyExceededDeliveryAttempts(delivery))
         {
-            await TryDeadLetterAndAckAsync(
-                delivery,
-                new InvalidOperationException($"Redis message exceeded {MaxDeliveryAttempts} delivery attempts."),
-                "max_delivery_attempts_exceeded").ConfigureAwait(false);
+            await BuryUnrunAsync(delivery).ConfigureAwait(false);
             return RedisDispatchOutcome.Processed;
         }
 
@@ -1278,7 +1365,7 @@ internal sealed class QueuedRedisMessageDispatcher : RedisMessageDispatcher
     }
 
     /// <summary>
-    /// What ends the attempt to write the copy of a job that has run, if Redis does not answer during a stop.
+    /// What ends the attempts to write the copy of a job that has run, if Redis does not take it during a stop.
     /// The log and the callback then have to do, and they need a share of the reserve too. Nobody waits for a job
     /// that ends after the reserve.
     /// </summary>

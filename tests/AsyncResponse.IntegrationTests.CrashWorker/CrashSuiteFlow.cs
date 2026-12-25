@@ -4,7 +4,7 @@ namespace AsyncResponse.IntegrationTests.CrashWorker;
 internal sealed record CrashSuiteInput(string Scenario);
 
 /// <summary>
-/// The flow the suite crashes. Plain checkpointed steps only — no awaited step, so no response
+/// The flow the suite crashes at its checkpoints. Plain steps only — no awaited step, so no response
 /// channel is involved and the whole scenario lives in one PostgreSQL database: the queue that
 /// delivers the wake-up, the ledger that holds the lease, and the journal the steps write to.
 /// It still crosses every boundary a crash can land on: a lease acquisition, checkpoints between
@@ -47,6 +47,34 @@ internal sealed class CrashSuiteChildFlow(CrashSuiteJournal journal) : IDurableF
     /// <inheritdoc />
     public Task ExecuteAsync(IDurableFlowContext flow, CrashSuiteInput input)
         => flow.StepAsync(CrashWorkerContract.Steps.ChildWork, () => journal.RecordEffectAsync(flow.FlowId, CrashWorkerContract.Steps.ChildWork));
+}
+
+/// <summary>Input of <see cref="CrashSuiteWaitingFlow"/>: what it waits for, one of <see cref="CrashWorkerContract.Waits"/>.</summary>
+internal sealed record CrashSuiteWaitInput(string WaitsFor);
+
+/// <summary>
+/// The flow whose processes die while it only waits: for the answer to its request, or for a timer. The request is
+/// journaled like a step, so one that is sent again shows.
+/// </summary>
+internal sealed class CrashSuiteWaitingFlow(CrashSuiteJournal journal) : IDurableFlow<CrashSuiteWaitInput>
+{
+    /// <inheritdoc />
+    public async Task ExecuteAsync(IDurableFlowContext flow, CrashSuiteWaitInput input)
+    {
+        if (input.WaitsFor == CrashWorkerContract.Waits.Timer)
+            await flow.DelayAsync(CrashWorkerContract.Steps.Nap, CrashWorkerContract.Nap);
+        else
+            await flow.AwaitStepAsync<CrashSuiteAnswer>(CrashWorkerContract.Steps.Ask, _ => journal.RecordEffectAsync(flow.FlowId, CrashWorkerContract.Steps.Ask));
+
+        await flow.StepAsync(CrashWorkerContract.Steps.Last, () => journal.RecordEffectAsync(flow.FlowId, CrashWorkerContract.Steps.Last));
+    }
+}
+
+/// <summary>The answer to a <see cref="CrashSuiteWaitingFlow"/>, which the suite sends.</summary>
+public sealed class CrashSuiteAnswer : IAsyncResponsePayload
+{
+    /// <inheritdoc />
+    public RecoveryAction OnRecovery() => RecoveryAction.Resume;
 }
 
 /// <summary>Target of the worker job <see cref="CrashSuiteFlow"/>'s publish step enqueues.</summary>

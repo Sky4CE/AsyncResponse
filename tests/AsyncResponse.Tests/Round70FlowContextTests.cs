@@ -1019,7 +1019,7 @@ public sealed class Round70FlowContextTests
         var sent = 0;
         var first = AskAsync(await run.NextExecutionAsync());
         run.Channel.Last<OperationResult>().Fail(new TimeoutException("nobody answers"));
-        await Assert.ThrowsAsync<TimeoutException>(() => first.WaitAsync(Guard));
+        await Assert.ThrowsAsync<TimeoutException>(() => first.EndsAsync());
         Assert.DoesNotContain(run.Log.Messages, Tells);
 
         _ = AskAsync(await run.NextExecutionAsync());
@@ -1136,7 +1136,7 @@ public sealed class Round70FlowContextTests
 
     /// <summary>
     /// The write of the completed step lands and only its reply is lost, the most ordinary failure of a checkpoint.
-    /// The response is in the ledger, and nobody is told that it was discarded.
+    /// The response is in the ledger, and nobody is told that it was discarded. The execution finds it there and goes on.
     /// </summary>
     [Fact]
     public async Task AResponseWhoseCheckpointLanded_IsNotReportedAsDiscarded()
@@ -1147,8 +1147,10 @@ public sealed class Round70FlowContextTests
         // The call takes time, as real ones do.
         run.Store.LoseNextFencedReplyAfter = () => run.Clock.Advance(TimeSpan.FromSeconds(1));
         run.Channel.Last<OperationResult>().Respond(Answer("42"));
+        await WaitForArmedTimerAsync(run.Clock, TimeSpan.FromSeconds(1));
+        run.Clock.Advance(TimeSpan.FromSeconds(1));
 
-        Assert.IsType<DurableFlowLeaseLostException>(await Record.ExceptionAsync(() => awaiting.WaitAsync(Guard)));
+        Assert.Equal("42", (await awaiting.WaitAsync(Guard)).Message);
 
         Assert.True(await run.IsCompletedAsync("ask"));
         Assert.DoesNotContain(run.Log.Messages, message => message.Contains("discarded", StringComparison.Ordinal));
@@ -1386,7 +1388,7 @@ public sealed class Round70FlowContextTests
         Assert.False(first.IsCompleted, "the trigger was not waited for");
         world.Clock.AdvanceTo(isOver);
 
-        Assert.Contains("'approval'", (await Assert.ThrowsAsync<TimeoutException>(() => first.WaitAsync(Guard))).Message, StringComparison.Ordinal);
+        Assert.Contains("'approval'", (await Assert.ThrowsAsync<TimeoutException>(() => first.EndsAsync())).Message, StringComparison.Ordinal);
         var ledger = await world.LedgerAsync(flowId);
         Assert.Equal((FlowRunStatus.Running, requests[0], false), (ledger.Status, ledger.Steps!["approval"].PendingCorrelationId, ledger.Steps["approval"].Faulted));
         Assert.NotEmpty(await registrations.GetAllAsync(requests[0]));
@@ -1947,7 +1949,7 @@ public sealed class Round70FlowContextTests
 
         public string? FailNextLoadOf { get; set; }
 
-        /// <summary>The next write under a lease fails, and nothing is written.</summary>
+        /// <summary>The next write under a lease fails, and nothing is written. No outage, which would be repeated: this costs the lease.</summary>
         public bool FailNextFencedWrite { get; set; }
 
         /// <summary>The next write under a lease lands, and its reply is lost once this has run.</summary>
@@ -1978,7 +1980,7 @@ public sealed class Round70FlowContextTests
             if (leaseId is not null && FailNextFencedWrite)
             {
                 FailNextFencedWrite = false;
-                throw new TimeoutException("the flow store does not answer");
+                throw new InvalidOperationException("the flow store refuses the write");
             }
 
             var written = await base.TryUpdateAsync(flowId, state, expectedRevision, ttl, leaseId, cancellationToken);
@@ -2208,18 +2210,24 @@ public sealed class Round70FlowContextTests
             var token = CancellationToken.None;
 
             // Sample: best effort
-            try
+            // The failure, asked for first: a step that threw has left nothing behind, and every replay would
+            // send the request, and wait for its time-out, once more.
+            if (flow.GetValue<string>("lineage-failed") is null)
             {
-                await flow.AwaitStepAsync<DagRunResult>("run-lineage",
-                    trigger: cid => _dags.TriggerLineageAsync(cid, token),
-                    until: r => r.State is not DagRunState.Queued and not DagRunState.Running,
-                    timeout: TimeSpan.FromMinutes(30),
-                    cancellationToken: token);
-            }
-            catch (Exception ex) when (ex is not (DurableFlowInterruptedException or DurableFlowLeaseLostException)
-                && !token.IsCancellationRequested)
-            {
-                await flow.ReportProgressAsync($"lineage failed ({ex.Message}); continuing");
+                try
+                {
+                    await flow.AwaitStepAsync<DagRunResult>("run-lineage",
+                        trigger: cid => _dags.TriggerLineageAsync(cid, token),
+                        until: r => r.State is not DagRunState.Queued and not DagRunState.Running,
+                        timeout: TimeSpan.FromMinutes(30),
+                        cancellationToken: token);
+                }
+                catch (Exception ex) when (ex is not (DurableFlowInterruptedException or DurableFlowLeaseLostException)
+                    && !token.IsCancellationRequested)
+                {
+                    await flow.SetValueAsync("lineage-failed", ex.Message);
+                    await flow.ReportProgressAsync($"lineage failed ({ex.Message}); continuing");
+                }
             }
             // Sample ends
 

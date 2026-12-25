@@ -90,6 +90,11 @@ internal static class GooglePubSubOptionsValidator
     {
         ValidateMaxTotalAckExtension(subscriberOptions, optionPath);
 
+        if (subscriberOptions.RedeliveryDelay < TimeSpan.Zero || subscriberOptions.RedeliveryDelay >= subscriberOptions.MaxTotalAckExtension)
+            throw new InvalidOperationException(
+                $"{optionPath}.{nameof(GooglePubSubSubscriberOptions.RedeliveryDelay)} must be zero or positive, and shorter than {nameof(GooglePubSubSubscriberOptions.MaxTotalAckExtension)}: " +
+                "the client keeps a failed message for that long, and extends its ack deadline no further than that.");
+
         if (subscriberOptions.ClientCount is < 1 or > MaximumClientCount)
             throw new InvalidOperationException(
                 $"{optionPath}.{nameof(GooglePubSubSubscriberOptions.ClientCount)} must be between 1 and {MaximumClientCount} (the Pub/Sub client's range).");

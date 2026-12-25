@@ -1,5 +1,6 @@
 using AsyncResponse.Channels.PostgreSQL;
 using AsyncResponse.Channels.SqlServer;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -97,11 +98,14 @@ public sealed class RelationalChannelSubscriptionCoverageTests
         var success = Subscription(channelType, subscriptionTypeName, channel, payload =>
             new ValueTask<bool>(payload.Status == OperationStatus.Completed));
         var seenId = Guid.NewGuid();
-        Assert.True(Invoke<bool>(success.Instance, "MarkSeen", seenId));
+        var laterId = Guid.NewGuid();
+        Assert.True(Invoke<bool>(success.Instance, "MarkSeen", laterId, TimeSpan.FromHours(1)));
+        Assert.True(Invoke<bool>(success.Instance, "MarkSeen", seenId, TimeSpan.Zero));
         Assert.True(Invoke<bool>(success.Instance, "HasSeen", seenId));
-        Assert.False(Invoke<bool>(success.Instance, "MarkSeen", seenId));
-        Invoke(success.Instance, "PruneSeen", TimeSpan.Zero); // Evicts every entry: none is younger than a zero age.
+        Assert.False(Invoke<bool>(success.Instance, "MarkSeen", seenId, TimeSpan.Zero));
+        Invoke(success.Instance, "PruneSeen"); // Evicts what has had its time, in whatever order it was marked.
         Assert.False(Invoke<bool>(success.Instance, "HasSeen", seenId));
+        Assert.True(Invoke<bool>(success.Instance, "HasSeen", laterId));
         await ProcessAsync(success.Instance, message(SuccessEnvelope(OperationStatus.Running, "progress")));
         Assert.False(success.Completion.Task.IsCompleted);
         await ProcessAsync(success.Instance, message(SuccessEnvelope(OperationStatus.Completed, "done")));
@@ -322,7 +326,7 @@ public sealed class RelationalChannelSubscriptionCoverageTests
 
         // The batch statement itself still fails against the unreachable server...
         var tableBatch = typeof(SqlServerChannelSql).GetMethod("PruneExpiredBatchAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        await Assert.ThrowsAnyAsync<Exception>(() => (Task)tableBatch.Invoke(sql, [sql.MessageTable, CancellationToken.None])!);
+        await Assert.ThrowsAsync<SqlException>(() => (Task)tableBatch.Invoke(sql, [sql.MessageTable, new[] { "id" }, CancellationToken.None])!);
 
         // ...but the opportunistic prunes that wrap it swallow the failure (see the prune facts in
         // OpportunisticPruneTests): they ride on publishes, registrations, and probes.

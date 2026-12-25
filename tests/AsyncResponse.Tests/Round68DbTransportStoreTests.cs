@@ -696,11 +696,13 @@ public sealed class Round68DbTransportStoreTests
             BsonSerializer.LookupSerializer<MongoTransportMessageDocument>(),
             BsonSerializer.SerializerRegistry);
         var set = update.Render(arguments).AsBsonArray[0]["$set"].AsBsonDocument;
-        var headers = set["headers"]["$ifNull"].AsBsonArray[1]["$literal"].AsBsonArray.Select(entry => entry.AsBsonDocument);
         return new Copy(
             filter.Render(arguments)["_id"].AsGuid,
-            set["dead_letter_reason"]["$ifNull"].AsBsonArray[1]["$literal"].AsString,
-            headers.Single(entry => entry["k"].AsString == "AR-DeadLetter-Reason")["v"].AsString);
+            Literal("dead_letter_reason").AsString,
+            Literal("headers").AsBsonArray.Single(static entry => entry["k"].AsString == "AR-DeadLetter-Reason")["v"].AsString);
+
+        // The upsert of a copy keeps what is there already.
+        BsonValue Literal(string field) => (set[field].AsBsonDocument.TryGetValue("$ifNull", out var either) ? either.AsBsonArray[1] : set[field])["$literal"];
     }
 
     private enum Outcome
@@ -777,8 +779,16 @@ public sealed class Round68DbTransportStoreTests
                         .Returns((FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update, FindOneAndUpdateOptions<MongoTransportMessageDocument, BsonDocument> _, CancellationToken _)
                             => rig.AnswerMongo(filter, update));
                     messages
-                        .Setup(collection => collection.DeleteOneAsync(It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(), It.IsAny<CancellationToken>()))
-                        .ReturnsAsync(new DeleteResult.Acknowledged(1));
+                        .Setup(collection => collection.UpdateOneAsync(
+                            It.IsAny<FilterDefinition<MongoTransportMessageDocument>>(),
+                            It.IsAny<UpdateDefinition<MongoTransportMessageDocument>>(),
+                            It.IsAny<UpdateOptions>(),
+                            It.IsAny<CancellationToken>()))
+                        .Returns(async (FilterDefinition<MongoTransportMessageDocument> filter, UpdateDefinition<MongoTransportMessageDocument> update, UpdateOptions _, CancellationToken _) =>
+                        {
+                            await rig.AnswerMongo(filter, update);
+                            return new UpdateResult.Acknowledged(1, 1, BsonNull.Value);
+                        });
                     var raw = new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Loose).SelfPinning().ClaimsInOrder(
                         new MongoTransportMessageDocument { Id = Guid.NewGuid(), Queue = "worker", Payload = "{}", Attempts = 1 }.ToBsonDocument());
                     var store = MongoStore(messages, raw);
@@ -797,43 +807,37 @@ public sealed class Round68DbTransportStoreTests
         private PgServer.Reply AnswerPostgreSql(PgServer.Statement statement)
         {
             if (statement.Contains("WITH next AS"))
-            {
-                return PgServer.Reply.Rows(
-                    [("id", PgServer.Uuid), ("queue", PgServer.Text), ("payload_json", PgServer.Text), ("headers_json", PgServer.Text), ("attempts", PgServer.Int4)],
-                    [Guid.NewGuid(), "worker", "{}", "{}", 1]);
-            }
+                return DbClaimReply.PostgreSql(statement, new(Guid.NewGuid(), "{}"));
 
-            if (!statement.Contains("INSERT INTO"))
+            // Parameters arrive in the order the statement first names them. A burial changes the row, a copy adds one.
+            var buries = statement.Contains("SET queue =");
+            if (!buries && !statement.Contains("INSERT INTO"))
                 return PgServer.Reply.Command(statement.Sql);
 
-            // Parameters arrive in the order the statement first names them, and a burial that also
-            // deletes the original names that row's id and lock first.
-            var first = statement.Contains("WITH removed AS") ? 2 : 0;
-            return Record(new Copy(statement.Uuid(first), statement.Text(first + 4)!, HeaderReason(statement.Text(first + 3)!))) switch
+            return Record(buries
+                ? new Copy(statement.Uuid(3), statement.Text(2)!, HeaderReason(statement.Text(1)!))
+                : new Copy(statement.Uuid(0), statement.Text(4)!, HeaderReason(statement.Text(3)!))) switch
             {
                 Outcome.TransientFault => PgServer.Reply.Error("40P01", "deadlock detected"),
                 Outcome.PermanentFault => PgServer.Reply.Error("22P02", "invalid input syntax"),
-                _ => PgServer.Reply.Command("INSERT")
+                _ => PgServer.Reply.Command(statement.Sql)
             };
         }
 
         private TdsServer.Reply AnswerSqlServer(TdsServer.Statement statement)
         {
             if (statement.Contains("WITH next AS"))
-            {
-                return TdsServer.Reply.Rows(
-                    [("id", TdsServer.Type.Guid), ("payload_json", TdsServer.Type.NVarCharMax), ("headers_json", TdsServer.Type.NVarCharMax), ("attempts", TdsServer.Type.Int)],
-                    [Guid.NewGuid(), "{}", "{}", 1]);
-            }
+                return DbClaimReply.SqlServer(statement, new(Guid.NewGuid(), "{}"));
 
-            if (!statement.Contains("INSERT INTO"))
+            var buries = statement.Contains("SET queue =");
+            if (!buries && !statement.Contains("INSERT INTO"))
                 return TdsServer.Reply.Affected(1);
 
             return Record(new Copy((Guid)statement["id"]!, (string)statement["dead_letter_reason"]!, HeaderReason((string)statement["headers_json"]!))) switch
             {
                 Outcome.TransientFault => TdsServer.Reply.Error(1205, "chosen as the deadlock victim"),
                 Outcome.PermanentFault => TdsServer.Reply.Error(208, "Invalid object name"),
-                _ => TdsServer.Reply.Affected(1)
+                _ => buries ? TdsServer.Reply.Rows([("rows", TdsServer.Type.Int)], [[1]]) : TdsServer.Reply.Affected(1)
             };
         }
 
@@ -1068,10 +1072,10 @@ public sealed class Round68DbTransportStoreTests
                 .Setup(collection => collection.FindOneAndUpdateAsync(
                     It.IsAny<FilterDefinition<BsonDocument>>(),
                     It.IsAny<UpdateDefinition<BsonDocument>>(),
-                    It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                    It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                     It.IsAny<CancellationToken>()))
                 .Callback(() => Interlocked.Increment(ref _mongoClaims))
-                .ReturnsAsync((BsonDocument)null!);
+                .ReturnsAsync((RawBsonDocument)null!);
             var store = MongoStore(messages, raw);
             _resources.Add(() =>
             {

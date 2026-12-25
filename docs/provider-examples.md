@@ -11,7 +11,8 @@ AsyncResponse has three independent infrastructure choices:
 Choose exactly one of each. Even applications that do not yet start durable flows select a store;
 `.WithInMemoryDurableFlows()` is the zero-infrastructure choice. The provider snippets below are
 deliberately small and copyable; option defaults live in [configuration.md](configuration.md) and
-delivery semantics in [transport-semantics.md](transport-semantics.md).
+delivery semantics in [transport-semantics.md](transport-semantics.md). Which versions of the servers the
+packages need is in [server versions](before-production.md#server-versions).
 
 **On this page**
 
@@ -44,7 +45,8 @@ exists only for this process's lifetime.
 ## Channel examples
 
 Each channel example uses the in-memory transport and flow store to isolate the channel choice.
-Replace either one independently when jobs or flow ledgers must leave the process.
+Replace either one independently when jobs or flow ledgers must leave the process. Flows that must outlive it need
+both replaced: a run whose wake-up was in the in-memory transport stands still after a restart.
 
 | Channel | NuGet package | Required infrastructure |
 |---|---|---|
@@ -90,12 +92,13 @@ builder.Services.AddAsyncResponse()
 ```
 
 Reuse the same multiplexer when the Redis Streams transport is also selected. `KeyPrefix` is a
-deployment contract: every publisher and waiter must use the same value.
+deployment contract: every publisher and waiter must use the same value. Run Redis with
+`maxmemory-policy noeviction`: under any other policy a full Redis deletes recovery registrations.
 
 In processes that hold waiters, add `sharedSubscriptionConnection=true` to the connection string. A
 waiter whose connection died silently is then back after about 21 seconds instead of 65, as long as the
 process keeps sending commands. It needs RESP3, and it puts command replies under Redis's pub/sub
-output limits: see [Redis pub/sub connection](configuration.md#channel-options).
+output limits: see [Redis pub/sub connection](configuration.md#redis-pubsub-connection).
 
 ### NATS channel
 
@@ -128,15 +131,12 @@ The response path uses NATS Core request/reply. Lost-waiter recovery uses a JetS
 bucket, so JetStream must be enabled. Use one replica for a single-node development server.
 
 Nothing but the channel's waiters may listen on `{SubjectPrefix}.response.>`, neither a JetStream
-stream nor a wildcard subscriber (`nats sub ">"`, an audit service): it passes for a live waiter, and
-lost responses are no longer recovered. A stream keeps the host from starting, with an error that names
-it; a subscriber cannot be detected. See [recovery-state durability](recovery.md#recovery-state-durability).
+stream nor a wildcard subscriber (`nats sub ">"`, an audit service): while one does, lost responses are
+redelivered instead of recovered. A stream keeps the host from starting, with an error that names it; of a
+subscriber a warning tells at the start. See [recovery-state durability](recovery.md#recovery-state-durability).
 
 The connection may have a serializer registry of your own (`NatsOpts.SerializerRegistry`). The channel
-and the transport always write and read plain UTF-8 text. Earlier builds used that registry instead: when
-you upgrade such an application, stop every host with an earlier build first, because it acknowledges new
-jobs and responses without being able to read them (and if the registry does not write strings as JSON,
-let the streams run empty before that).
+and the transport always write and read plain UTF-8 text.
 
 Set `NatsOpts.IgnoreAuthErrorAbort = true` wherever the server checks logins. Without it NATS.Net gives a
 connection up for good when the same login is refused twice in a row, which a server whose authentication
@@ -212,13 +212,14 @@ builder.Services.AddAsyncResponse()
 
 The channel requires MongoDB 4.4 or newer. Change-stream wake needs a replica set (a single-node
 replica set is enough); on a standalone server, or with `UseChangeStreams = false`, it falls back
-to polling (see [`UseChangeStreams`](configuration.md#channel-options)). A registered
+to polling, with one query for up to 1,000 open waits per poll (see
+[MongoDB channel](configuration.md#mongodb-channel)). A registered
 `IMongoDatabase`, or an `IMongoClient` plus `DatabaseName`, is reused automatically.
 
 The MongoDB driver waits for a reply without a limit unless you configure one (`socketTimeoutMS`),
 so the channel limits its calls itself and drops the connection of one that runs over: 30 s for a
 read, 30 s plus the `wtimeout` (10 s by default) for a write, half of `DeliveryConfirmationTimeout`,
-at least 1 s, for a poll for the acknowledgement, and 5 minutes for the watchdog's scan. An insert
+at least 1 s and at most 2.5 s, for a poll for the acknowledgement, and 5 minutes for the watchdog's scan. An insert
 that is given up is repeated under the same message id, as often as `PublishMaxAttempts` allows, so
 the waiter receives one copy. The first use waits 30 s for its indexes. A build that takes longer goes
 on in the background, and so does the channel, whose lookups are slower until it is done.
@@ -226,7 +227,9 @@ on in the background, and so does the channel, whose lookups are slower until it
 ## Transport examples
 
 Each transport example uses the in-memory channel and flow store to isolate worker delivery.
-Replace either one independently when waiter recovery or flow ledgers must survive a restart.
+Replace either one independently when waiter recovery or flow ledgers must survive a restart. Replace the channel as
+well before you run a second replica: any replica may take a response from the queue, and an in-memory channel knows only
+the waits of its own process, so what another replica takes is acknowledged and lost (startup warns about it).
 
 | Transport | NuGet package | Required infrastructure |
 |---|---|---|
@@ -280,14 +283,18 @@ builder.Services.AddAsyncResponse()
 
 The transport uses consumer groups, pending-entry reclaim, and a dead-letter stream. It requires
 Redis 6.2 or later, or a [compatible server](configuration.md#redis-compatible-servers) that
-implements the Streams command set. Reuse the same multiplexer when the Redis channel is selected.
+implements the Streams command set. Reuse the same multiplexer when the Redis channel is selected. Run
+Redis with `maxmemory-policy noeviction`: under an `allkeys-*` policy a full Redis deletes whole streams
+with every job in them.
 
 `StreamMaxLength` is the worker stream's capacity. Once the worker consumer group has that many
 unsettled entries, a publish is **refused** (`RedisServerException` starting
 `ASYNCRESPONSE_STREAM_FULL`, after `PublishMaxAttempts`) and nothing is evicted, so size it well
 above the deepest backlog a worker outage can build, or set `null` for no limit (see
 [Redis semantics](transport-semantics.md#redis)). Jobs that are running may enqueue further ones up to
-twice that number, so plan the memory for it. Leave `ConsumerName` unset (a unique name
+twice that number, so plan the memory for it. The library does not bound the response stream. Whoever
+writes to it trims it, by age (`XADD … MINID ~ …`) and never by length, which would take responses
+that nobody has read yet. Leave `ConsumerName` unset (a unique name
 is generated per process, and a stopping subscriber removes it from the group once it has no
 pending entries) unless your orchestrator guarantees a unique value per running process.
 
@@ -310,6 +317,8 @@ builder.Services.AddAsyncResponse()
         options.ResponseRoutingKey = "orders.response";
         options.DeadLetterExchange = "orders.dead"; // without one, a message that is given up is dropped
         options.DeadLetterQueue = "orders.dead";
+        options.WorkerSubscriber.MaxDeliveryAttempts = 5; // the default, 0, never gives up; needs quorum queues, see below
+        options.ResponseSubscriber.MaxDeliveryAttempts = 5;
         options.DeclareTopology = true;
     })
     .WithInMemoryDurableFlows();
@@ -323,12 +332,12 @@ Give every deployment that shares a virtual host all six names of its own. Queue
 separate two deployments: both queues are bound to the one default exchange with the one default
 routing key, so each gets a copy of every job, and both run it.
 
-`WorkerSubscriber.MaxDeliveryAttempts` defaults to `0` (unlimited requeues, `RedeliveryDelay` apart) on
-RabbitMQ; on RabbitMQ 4.0-4.2 a quorum queue ends them after 20 by itself. A quorum queue counts the attempts
-of a failing handler, so a cap of 5 works there; on a classic queue a cap above 2 also needs a TTL-retry
-dead-letter cycle, which the library never declares. A durable flow that waits keeps one of
-`WorkerSubscriber.PrefetchCount` (16) messages: raise it above the number of flows that wait at the same time on
-one replica (see [RabbitMQ semantics](transport-semantics.md#rabbitmq)).
+`MaxDeliveryAttempts` is `0` by default, and a message that fails then comes back for ever, `RedeliveryDelay`
+apart (on RabbitMQ 4.0-4.2 a quorum queue ends that after 20). The cap of 5 needs **quorum queues**, which
+count the attempts of a failing handler. `DeclareTopology` names no queue type, and a queue keeps the type it
+was created with: so set the default queue type of the virtual host to `quorum` before the first start. On a
+classic queue a cap above 2 also needs a TTL-retry dead-letter cycle, which the library never declares (see
+[RabbitMQ semantics](transport-semantics.md#rabbitmq)).
 
 ### Azure Service Bus transport
 
@@ -368,7 +377,8 @@ builder.Services.AddAsyncResponse()
 ```
 
 Provision the topics and subscriptions separately. Google application-default credentials are used
-by the client libraries. Configure redelivery limits with each subscription's `DeadLetterPolicy`.
+by the client libraries. Give each subscription a `DeadLetterPolicy`, which limits redelivery, and a
+`RetryPolicy` with a minimum backoff of 10 s, so that a short outage does not use the limit up.
 
 ### AWS SQS transport
 
@@ -382,13 +392,17 @@ builder.Services.AddAsyncResponse()
         options.ResponseQueue = "orders-response";
         options.CreateQueues = true;  // convenient for development; prefer IaC in production
         options.MaxReceiveCount = 5;  // redrive to the provisioned DLQs after five receives
+        // Off by default: another replica then gets the message of a long job, or of a flow that waits.
+        options.WorkerSubscriber.VisibilityTimeout = TimeSpan.FromMinutes(5);
+        options.WorkerSubscriber.VisibilityRenewalInterval = TimeSpan.FromMinutes(1);
+        options.WorkerSubscriber.RedeliveryDelay = TimeSpan.FromSeconds(30); // for a failed job, not the five minutes
     })
     .WithInMemoryDurableFlows();
 ```
 
-Omit endpoint and credentials to use the AWS SDK default chain, or register one `IAmazonSQS` for the
-application. Queue names ending in `.fifo` opt into FIFO publishing; the correlation id becomes the
-message-group id.
+Omit endpoint and credentials to use the AWS SDK default chain, set `ServiceUrl` for LocalStack or a proxy,
+or register one `IAmazonSQS` for the application (with `AWSSDK.Extensions.NETCore.Setup`, for example).
+Queue names ending in `.fifo` opt into FIFO publishing; the correlation id becomes the message-group id.
 
 ### Kafka transport
 
@@ -580,11 +594,12 @@ builder.Services.AddAsyncResponse()
         options.ResponseExchange = "orders-response";
         options.ResponseRoutingKey = "orders-response";
         options.ResponseQueue = "orders-response";
-        // Without a dead-letter exchange a message that is given up is dropped.
+        // Without a dead-letter exchange a message that is given up is dropped, and without a cap
+        // none is ever given up. The cap needs quorum queues (see below).
         options.DeadLetterExchange = "orders-dead";
         options.DeadLetterQueue = "orders-dead";
-        // More than the flows that wait for an answer or a timer at the same time on one replica.
-        options.WorkerSubscriber.PrefetchCount = 64;
+        options.WorkerSubscriber.MaxDeliveryAttempts = 5;
+        options.ResponseSubscriber.MaxDeliveryAttempts = 5;
     })
     .WithPostgreSqlDurableFlows(options =>
     {
@@ -599,6 +614,11 @@ builder.Services.AddAsyncResponse()
         options.TableName = "asyncresponse_flow_state";
     });
 ```
+
+Two settings are on the servers. The cap of five attempts needs quorum queues: set the default queue type of
+the RabbitMQ virtual host to `quorum` before the first start (see [RabbitMQ transport](#rabbitmq-transport)).
+Redis needs `maxmemory-policy noeviction`, or it deletes recovery registrations when it is full. The other
+rules are in the checklist [Before production](before-production.md).
 
 Durable flows are checkpointed and replica-fenced, but their external side effects remain
 at-least-once. Make step bodies and remote triggers idempotent.

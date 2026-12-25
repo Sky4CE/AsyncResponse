@@ -13,6 +13,7 @@ internal sealed class DurableFlowService : IDurableFlows
     private readonly DurableFlowOptions _options;
     private readonly ILogger<DurableFlowService> _logger;
     private readonly TimeProvider _timeProvider;
+    private readonly FlowLedgerWrites? _ledgerWrites;
 
     /// <summary>Creates the durable-flows starter.</summary>
     public DurableFlowService(
@@ -21,8 +22,10 @@ internal sealed class DurableFlowService : IDurableFlows
         AsyncResponseContextPropagation propagation,
         DurableFlowOptions options,
         ILogger<DurableFlowService> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        FlowLedgerWrites? ledgerWrites = null)
     {
+        _ledgerWrites = ledgerWrites;
         _scopeFactory = scopeFactory;
         _builder = builder;
         _propagation = propagation;
@@ -49,9 +52,20 @@ internal sealed class DurableFlowService : IDurableFlows
         cancellationToken.ThrowIfCancellationRequested();
         var explicitId = flowId is not null;
         if (flowId is null)
+        {
             flowId = $"flow-{AsyncResponseContext.GenerateCorrelationId()}";
+        }
         else
+        {
             ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+            if (!OccurrenceIds.MayStart(flowId))
+            {
+                throw new ArgumentException(
+                    $"Flow id '{DiagnosticText.EscapedExcerpt(flowId)}' begins with '{OccurrenceIds.Prefix}', which is reserved for the occurrences of scheduled flows. " +
+                    "A run under such an id would take the place of an occurrence. Start the flow under another id; ids that come from outside need a prefix of the application's own.",
+                    nameof(flowId));
+            }
+        }
 
         // Every id is validated BEFORE anything is published: the publish below is the start's
         // commit point, and a job for an id every store would reject must never leave the process.
@@ -320,39 +334,107 @@ internal sealed class DurableFlowService : IDurableFlows
     /// <inheritdoc />
     public async Task ResumeAsync(string flowId, CancellationToken cancellationToken = default)
     {
+        // Before the first await (see StartAsync).
+        var callers = CallersTransaction.Current;
         ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
 
+        // The run is read, and its suspension lifted, outside the caller's transaction. Read inside, the row could stay
+        // locked against the write from outside for as long as that transaction is open.
+        using var outside = DurableFlowContext.LeaveAmbientTransaction();
         await using var scope = new FlowServiceScope(_scopeFactory, flowId, _logger);
         var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
 
-        var state = await store.LoadAsync(flowId, cancellationToken).ConfigureAwait(false);
+        // Read currently: no write follows that would notice an older copy, which a plain load may serve (a Cosmos
+        // session read from another process). One from before the run was suspended would leave it suspended behind a
+        // wake-up that is ignored. One of the finished run that had this id before would drop the resume, with the run
+        // left Running and nothing queued. A null look falls back to a plain load: a test double that mocks the
+        // store (Moq answers the default interface member with null) must not make a run unknown.
+        var state = await store.LoadCurrentAsync(flowId, cancellationToken).ConfigureAwait(false)
+            ?? await store.LoadAsync(flowId, cancellationToken).ConfigureAwait(false);
 
-        // Ignoring the resume writes nothing, so no fence corrects a stale read behind it (the
-        // executor's ResumeAsync does the same). A store whose loads can serve an older copy of a
-        // present ledger (Cosmos session reads from another process) may still show the Suspended
-        // run an operator has just set back to Running — the documented un-park is exactly this
-        // call — and the resume would be dropped with the run left Running and nothing queued. A
-        // null look falls back to the first read: a ledger that vanished in between makes ignoring
-        // the resume harmless, and a test double mocking the store (Moq answers the default
-        // interface member with null) keeps ignoring a finished run instead of reporting it
-        // unknown.
-        if (state is not null && state.Status != FlowRunStatus.Running)
-            state = await store.LoadCurrentAsync(flowId, cancellationToken).ConfigureAwait(false) ?? state;
+        var status = state?.Status;
+        var lifts = status is FlowRunStatus.Suspended;
+        if (lifts)
+            status = await ChangeStatusAsync(store, flowId, FlowRunStatus.Suspended, FlowRunStatus.Running, cancellationToken).ConfigureAwait(false);
 
-        if (state is null)
+        if (status is null)
             throw new InvalidOperationException($"No flow state found for '{flowId}' (unknown or expired).");
 
-        if (state.Status != FlowRunStatus.Running)
+        if (status != FlowRunStatus.Running)
         {
-            SafeLog.Try((Logger: _logger, FlowId: flowId, state.Status), static s => s.Logger.LogDebug(
+            SafeLog.Try((Logger: _logger, FlowId: flowId, Status: status), static s => s.Logger.LogDebug(
                 "Durable flow {FlowId} is already {Status}; ignoring resume.", s.FlowId, s.Status));
             return;
         }
 
+        // Once the suspension is lifted, that stays, so the wake-up has to follow, whatever becomes of the caller's
+        // transaction or token. Without one to lift, it is a job like any other.
         var id = flowId;
-        await _builder.EnqueueWorkerAsync<IDurableFlowExecutor>(
-            executor => executor.ExecuteAsync(id),
-            cancellationToken).ConfigureAwait(false);
+        Task WakeUpAsync()
+            => _builder.EnqueueWorkerAsync<IDurableFlowExecutor>(
+                executor => executor.ExecuteAsync(id),
+                lifts ? CancellationToken.None : cancellationToken);
+        await (lifts ? WakeUpAsync() : callers.RunInsideAsync(WakeUpAsync)).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> SuspendAsync(string flowId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(flowId);
+
+        // The answer is about the run, not about the caller's transaction. And a write that waited in one would hold up
+        // the lease and the checkpoints of an execution that is under way.
+        using var outside = DurableFlowContext.LeaveAmbientTransaction();
+        await using var scope = new FlowServiceScope(_scopeFactory, flowId, _logger);
+        var store = scope.ServiceProvider.GetRequiredService<IFlowStateStore>();
+
+        return await ChangeStatusAsync(store, flowId, FlowRunStatus.Running, FlowRunStatus.Suspended, cancellationToken).ConfigureAwait(false)
+            is FlowRunStatus.Suspended;
+    }
+
+    /// <summary>
+    /// Sets the run from one status to the other and returns the status it has then, which is another one still where it was
+    /// not in <paramref name="from"/>; <c>null</c> when there is no such run. Written past the lease of an execution that is
+    /// under way, whose next checkpoint is refused for it.
+    /// </summary>
+    private async Task<FlowRunStatus?> ChangeStatusAsync(
+        IFlowStateStore store,
+        string flowId,
+        FlowRunStatus from,
+        FlowRunStatus to,
+        CancellationToken cancellationToken)
+    {
+        FlowRunStatus? status = null;
+        var changed = false;
+
+        // Read currently: that the run is in another status is concluded without a write.
+        var found = await FlowStateConcurrency.MutateAsync(
+            new CurrentReadFlowStateStore(store),
+            flowId,
+            _options.StateExpiry,
+            _timeProvider,
+            state =>
+            {
+                changed = state.Status == from;
+                if (changed)
+                    state.Status = to;
+                status = state.Status;
+                return changed;
+            },
+            cancellationToken,
+            FlowStateConcurrency.MakeRoom).ConfigureAwait(false);
+        if (!found)
+            return null;
+
+        if (changed)
+        {
+            // An execution that waits in this process looks at the ledger now, not at its next turn.
+            _ledgerWrites?.Announce(flowId);
+            SafeLog.Try((Logger: _logger, FlowId: flowId, From: from, To: to), static s => s.Logger.LogInformation(
+                "Durable flow {FlowId} has been set from {From} to {To} through IDurableFlows.", s.FlowId, s.From, s.To));
+        }
+
+        return status;
     }
 
     /// <inheritdoc />

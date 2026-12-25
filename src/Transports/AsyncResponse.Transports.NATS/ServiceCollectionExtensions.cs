@@ -60,7 +60,13 @@ public static class NatsAsyncResponseTransportServiceCollectionExtensions
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == NatsAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(NatsAsyncResponseTransportOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == NatsAckMode.AckAfterEnqueue,
-                ResponseAckModePath = $"{nameof(NatsAsyncResponseTransportOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}"
+                ResponseAckModePath = $"{nameof(NatsAsyncResponseTransportOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}",
+                UnreadReplyTargets = AsyncResponseTransportMarker.NotRead(
+                    options.ReplyTargets,
+                    static target => target.ResponseSubject,
+                    target => target.ResponseSubject == new NatsTransportSubjectSchema(options).ResponseSubject),
+                // Which subjects a stream has is known to the server only (see NatsResponseIngressSubscriber.FurtherSubjects).
+                ReadsReplyTargetIf = $"the stream {new NatsTransportSubjectSchema(options).ResponseStream} captures its subject"
             };
         });
 

@@ -254,15 +254,15 @@ public sealed class TransportStoreHeaderRegressionTests
             .Returns(collection.Object);
         var raw = database.WithRawTransportMessages();
         var claimUpdates = new List<UpdateDefinition<BsonDocument>>();
-        var claims = new Queue<BsonDocument>([unreadable, next.ToBsonDocument()]);
+        var claims = new Queue<byte[]>([unreadable.ToBson(), next.ToBson()]);
         raw
             .Setup(c => c.FindOneAndUpdateAsync(
                 It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<UpdateDefinition<BsonDocument>>(),
-                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .Callback((FilterDefinition<BsonDocument> _, UpdateDefinition<BsonDocument> update, FindOneAndUpdateOptions<BsonDocument, BsonDocument> _, CancellationToken _) => claimUpdates.Add(update))
-            .ReturnsAsync(() => claims.Dequeue());
+            .Callback((FilterDefinition<BsonDocument> _, UpdateDefinition<BsonDocument> update, FindOneAndUpdateOptions<BsonDocument, RawBsonDocument> _, CancellationToken _) => claimUpdates.Add(update))
+            .ReturnsAsync(() => new RawBsonDocument(claims.Dequeue()));
         var deletes = new List<BsonDocument>();
         raw
             .Setup(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<BsonDocument>>(), It.IsAny<CancellationToken>()))

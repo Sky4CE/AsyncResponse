@@ -11,8 +11,10 @@ internal static class RedisReplies
 {
     /// <summary>
     /// Whether the server says that it cannot serve the command for the moment: it is failing over, loading
-    /// its data, moving the slot, or busy with somebody's script. It answers so instead of running the
-    /// command, which can therefore be sent again. Lost connections and timeouts are the caller's to add.
+    /// its data, moving the slot, busy with somebody's script, or takes no writes because it has too few
+    /// replicas or could not write its snapshot. It answers so instead of running the command, which can
+    /// therefore be sent again. So can one that a cluster has redirected and the client could not follow: the
+    /// node it asked has not run it either. Lost connections and timeouts are the caller's to add.
     /// </summary>
     public static bool IsTransient(Exception exception)
         => exception is RedisServerException reply
@@ -21,8 +23,13 @@ internal static class RedisReplies
                    or RedisErrorKind.MasterDown
                    or RedisErrorKind.TryAgain
                    or RedisErrorKind.ReadOnly
+                   or RedisErrorKind.NoReplicas
+                   or RedisErrorKind.Misconfigured
                    or RedisErrorKind.Busy
-               || StoppedAScriptOnAReplica(reply.Message));
+                   or RedisErrorKind.Moved
+                   or RedisErrorKind.Ask
+                   or RedisErrorKind.UnknownRedirectTarget
+               || RefusedTheWriteOfAScript(reply.Message));
 
     /// <summary>
     /// Whether the client (its command map) or the server refuses the command itself, and will again: the
@@ -45,10 +52,13 @@ internal static class RedisReplies
                && !IsTransient(exception));
 
     /// <summary>
-    /// Redis 6.2 words a READONLY that a script runs into as
+    /// Redis 6.2 words a refused write that a script runs into as
     /// <c>ERR Error running script (call to f_…): @user_script:41: @user_script: 41: -READONLY You can't write …</c>,
-    /// and StackExchange.Redis goes by the first word. Later versions begin with <c>READONLY</c> here too.
+    /// and StackExchange.Redis goes by the first word. Later versions begin with <c>READONLY</c> here too. The first
+    /// write of a script is the one that is refused, so the script has changed nothing.
     /// </summary>
-    private static bool StoppedAScriptOnAReplica(string reply)
-        => reply.Contains(": -READONLY ", StringComparison.Ordinal);
+    private static bool RefusedTheWriteOfAScript(string reply)
+        => reply.Contains(": -READONLY ", StringComparison.Ordinal)
+           || reply.Contains(": -MISCONF ", StringComparison.Ordinal)
+           || reply.Contains(": -NOREPLICAS ", StringComparison.Ordinal);
 }

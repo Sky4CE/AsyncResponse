@@ -135,6 +135,34 @@ begin half-of-the-package-without-siblings-is-missing
 package AsyncResponse.Abstractions 0.2.0 "$(group net8.0)"
 verdict 1 "AsyncResponse.Abstractions.0.2.0.nupkg: is not built for net10.0"
 
+# What the props file asks for is not what stands in one of its comments.
+begin half-of-a-package-is-missing-and-a-comment-asks-for-the-other-half-only
+package AsyncResponse.Abstractions 0.2.0 "$(group net10.0)"
+cat > "$dir/src/Directory.Build.props" <<'XML'
+<Project>
+  <PropertyGroup>
+    <!-- Once .NET 8 is out of support:
+    <TargetFrameworks>net10.0</TargetFrameworks>
+    -->
+    <TargetFrameworks Condition="'$(TargetFrameworks)' == ''">net8.0;net10.0</TargetFrameworks>
+  </PropertyGroup>
+</Project>
+XML
+verdict 2 "names no TargetFrameworks"
+
+begin a-comment-that-asks-for-one-framework-more
+package AsyncResponse.Abstractions 0.2.0 "$(group net8.0)" "$(group net10.0)"
+cat > "$dir/src/Directory.Build.props" <<'XML'
+<Project>
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <!-- Once all providers build for it:
+    <TargetFrameworks>net8.0;net10.0;net11.0</TargetFrameworks> -->
+  </PropertyGroup>
+</Project>
+XML
+verdict 0 "1 package(s)"
+
 begin a-package-for-one-framework-more
 package AsyncResponse.Abstractions 0.2.0 "$(group net8.0)" "$(group net10.0)" "$(group net11.0)"
 verdict 0 "1 package(s)"

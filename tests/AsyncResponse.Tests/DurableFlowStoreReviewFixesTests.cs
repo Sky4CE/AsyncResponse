@@ -44,8 +44,13 @@ public sealed class DurableFlowStoreReviewFixesTests
         // delete from the count, so it asks the server, right behind the statement.
         var store = new SqlServerFlowStateStore(Options.Create(new SqlServerDurableFlowOptions { ConnectionString = "Server=unused" }));
 
-        foreach (var sql in new[] { store.CreateSql, store.UpdateSql, store.DeleteSql, store.PruneSql, store.LeaseSql(acquire: true), store.LeaseSql(acquire: false) })
-            Assert.Matches(@"(MERGE|UPDATE|DELETE)\b[^;]*;\s*SELECT @@ROWCOUNT;", sql);
+        foreach (var sql in new[] { store.UpdateSql, store.DeleteSql, store.PruneSql, store.LeaseSql(acquire: true), store.LeaseSql(acquire: false) })
+            Assert.Matches(@"(UPDATE|DELETE)\b[^;]*;\s*SELECT @@ROWCOUNT;", sql);
+
+        // The create has two statements that may do it.
+        Assert.Matches(@"UPDATE\b[^;]*;\s*DECLARE @changed int = @@ROWCOUNT;", store.CreateSql);
+        Assert.Matches(@"INSERT INTO\b[^;]*;\s*SET @changed = @@ROWCOUNT;", store.CreateSql);
+        Assert.Contains("SELECT @changed;", store.CreateSql, StringComparison.Ordinal);
     }
 
     [Fact]

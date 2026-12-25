@@ -1,3 +1,6 @@
+using System.Net;
+using Amazon.Runtime;
+using Amazon.SQS;
 using AsyncResponse.Testing;
 using AsyncResponse.Transports.SQS;
 using Microsoft.Extensions.DependencyInjection;
@@ -113,7 +116,7 @@ public sealed class Round70FlowQueueTests
     /// Hosts that share one queue and the ledger of one run. It is known how many jobs they handle, and how many of those
     /// only wait, so the clock moves on when nobody is at work any more.
     /// </summary>
-    private sealed class Hosts : IDurableFlowExecutionObserver, IInProcessTimerParkObserver, IAsyncDisposable
+    internal sealed class Hosts : IDurableFlowExecutionObserver, IInProcessTimerParkObserver, IAsyncDisposable
     {
         private readonly List<ServiceProvider> _hosts = [];
         private readonly Func<IDurableFlowContext, Task> _flow;
@@ -129,17 +132,23 @@ public sealed class Round70FlowQueueTests
             Queue = new LapsingQueue(Clock);
         }
 
+        public InMemoryFlowStateStore Ledgers => _ledgers;
+
+        /// <summary>What each host has in its container.</summary>
+        public IReadOnlyList<IServiceProvider> Services => _hosts;
+
         public VirtualTimeProvider Clock { get; } = new();
 
         public LapsingQueue Queue { get; }
 
-        public async Task<FlowState> LedgerAsync() => (await _ledgers.LoadAsync(FlowId))!;
+        public async Task<FlowState> LedgerAsync(string flowId = FlowId) => (await _ledgers.LoadAsync(flowId))!;
 
-        public async Task StartAsync(string queue, int hosts = 1)
+        public async Task StartAsync(string queue, int hosts = 1, params string[] flowIds)
         {
             for (var host = 0; host < hosts; host++)
                 await StartHostAsync(queue);
-            await _hosts[0].GetRequiredService<IDurableFlows>().StartAsync<ScriptedFlow, string>("input", FlowId);
+            foreach (var flowId in flowIds is [] ? [FlowId] : flowIds)
+                await _hosts[0].GetRequiredService<IDurableFlows>().StartAsync<ScriptedFlow, string>("input", flowId);
             await UntilNobodyWorksAsync();
         }
 
@@ -175,12 +184,12 @@ public sealed class Round70FlowQueueTests
             Interlocked.Decrement(ref _waiting);
         }
 
-        public async Task AdvanceAsync(TimeSpan time)
+        public async Task AdvanceAsync(TimeSpan time, TimeSpan? step = null)
         {
-            var step = TimeSpan.FromSeconds(5);
-            for (var passed = TimeSpan.Zero; passed < time; passed += step)
+            var stride = step ?? TimeSpan.FromSeconds(5);
+            for (var passed = TimeSpan.Zero; passed < time; passed += stride)
             {
-                Clock.Advance(step);
+                Clock.Advance(stride);
                 await Task.Delay(1); // for whoever was woken just now
                 await UntilNobodyWorksAsync();
             }
@@ -194,7 +203,9 @@ public sealed class Round70FlowQueueTests
 
         ValueTask IDurableFlowExecutionObserver.OnStepWaitingAsync(DurableFlowStepEvent step)
         {
-            Interlocked.Increment(ref _waiting);
+            // A timer suspends the run here: nobody waits for it in hand.
+            if (step.Kind is DurableFlowStepKind.Awaited)
+                Interlocked.Increment(ref _waiting);
             return default;
         }
 
@@ -234,7 +245,7 @@ public sealed class Round70FlowQueueTests
     /// The worker queue. A message that was received is visible again after 30 seconds, or after what the receiver has set;
     /// only the receipt of its latest receive settles it; and after five receives it goes to the dead letters.
     /// </summary>
-    private sealed class LapsingQueue(VirtualTimeProvider clock) : ISqsClient
+    internal sealed class LapsingQueue(VirtualTimeProvider clock) : ISqsClient
     {
         private const int MaxReceives = 5;
         private static readonly TimeSpan Visibility = TimeSpan.FromSeconds(30);
@@ -257,6 +268,19 @@ public sealed class Round70FlowQueueTests
 
         public int Takes { get; private set; }
 
+        /// <summary>
+        /// For so many receives, one of them must not be deleted any more, however often that is tried; zero for none. Never the last
+        /// one a message has: by an unlucky order it could hit the same message every time, and make a dead letter of it.
+        /// </summary>
+        public int KeepsOneIn { get; set; }
+
+        /// <summary>How many messages there are of one flow.</summary>
+        public int CountOf(string flowId)
+        {
+            lock (_messages)
+                return _messages.Count(message => message.Sent.Body.Contains($"\"{flowId}\"", StringComparison.Ordinal));
+        }
+
         public int Left
         {
             get
@@ -271,9 +295,14 @@ public sealed class Round70FlowQueueTests
             get
             {
                 lock (_messages)
-                    return _messages.Exists(message => message.VisibleAt <= clock.GetUtcNow());
+                    return _messages.Exists(IsAvailable);
             }
         }
+
+        /// <summary>On a FIFO queue nobody gets a message as long as there is an earlier one of its group.</summary>
+        private bool IsAvailable(Message message)
+            => message.VisibleAt <= clock.GetUtcNow()
+                && (message.Sent.MessageGroupId is not { } group || _messages.Find(other => other.Sent.MessageGroupId == group) == message);
 
         public Task<string> GetQueueUrlAsync(string queueName, CancellationToken cancellationToken = default) => Task.FromResult(queueName);
 
@@ -281,6 +310,9 @@ public sealed class Round70FlowQueueTests
             => throw new NotSupportedException();
 
         public Task<string> GetQueueArnAsync(string queueUrl, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<string?> GetRedrivePolicyAsync(string queueUrl, CancellationToken cancellationToken = default)
+            => Task.FromResult<string?>($$"""{"maxReceiveCount":{{MaxReceives}}}""");
 
         public Task SetQueueAttributesAsync(string queueUrl, IReadOnlyDictionary<string, string> attributes, CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
@@ -317,7 +349,7 @@ public sealed class Round70FlowQueueTests
         {
             lock (_messages)
             {
-                while (_messages.Find(message => message.VisibleAt <= clock.GetUtcNow()) is { } message)
+                while (_messages.Find(IsAvailable) is { } message)
                 {
                     if (message.Receives == MaxReceives)
                     {
@@ -328,6 +360,7 @@ public sealed class Round70FlowQueueTests
 
                     Takes++;
                     var receipt = ++message.Receives;
+                    var isKept = KeepsOneIn > 0 && Takes % KeepsOneIn == 0 && receipt < MaxReceives;
                     MostReceives = Math.Max(MostReceives, receipt);
                     message.VisibleAt = clock.GetUtcNow() + Visibility;
                     _ = TellAsync(Visibility);
@@ -340,6 +373,8 @@ public sealed class Round70FlowQueueTests
                         new Dictionary<string, string>(),
                         () =>
                         {
+                            if (isKept)
+                                throw new AmazonSQSException("not allowed to delete", ErrorType.Sender, "AccessDenied", "request", HttpStatusCode.Forbidden);
                             Settle(message, receipt, () => _messages.Remove(message));
                             return ValueTask.CompletedTask;
                         },
@@ -362,6 +397,9 @@ public sealed class Round70FlowQueueTests
                 if (message.Receives == receipt)
                     settle();
             }
+
+            // The next one of its group may be available now.
+            _ = TellAsync(TimeSpan.Zero);
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;

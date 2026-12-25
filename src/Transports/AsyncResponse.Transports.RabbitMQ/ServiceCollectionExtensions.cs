@@ -51,7 +51,13 @@ public static class RabbitMqAsyncResponseServiceCollectionExtensions
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == RabbitMqAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(RabbitMqAsyncResponseOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == RabbitMqAckMode.AckAfterEnqueue,
-                ResponseAckModePath = $"{nameof(RabbitMqAsyncResponseOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}"
+                ResponseAckModePath = $"{nameof(RabbitMqAsyncResponseOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}",
+                UnreadReplyTargets = AsyncResponseTransportMarker.NotRead(
+                    options.ReplyTargets,
+                    static target => string.IsNullOrWhiteSpace(target.Exchange) || string.IsNullOrWhiteSpace(target.RoutingKey) ? null : $"{target.Exchange}:{target.RoutingKey}",
+                    target => target.Queue == options.ResponseQueue
+                        || (target.Exchange == options.ResponseExchange && target.RoutingKey == options.ResponseRoutingKey)),
+                ReadsReplyTargetIf = $"its routing key is bound to the queue {options.ResponseQueue}"
             };
         });
 

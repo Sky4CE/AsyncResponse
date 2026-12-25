@@ -412,7 +412,7 @@ public sealed class InMemoryCoreCoverageGapTests
         clock.Advance(TimeSpan.FromSeconds(11));
 
         await logger.WaitForAsync("Timed out waiting for response for correlationId gap-timeout-logger");
-        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(30)));
+        await Assert.ThrowsAsync<TimeoutException>(() => waiter.ResponseTask.EndsAsync());
 
         // Round 65: the timeout warning is guarded (and logged after the metric and span), so
         // its throw no longer escapes to the timer body's error report.

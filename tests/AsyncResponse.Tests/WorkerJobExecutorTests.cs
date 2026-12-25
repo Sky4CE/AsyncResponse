@@ -1,5 +1,6 @@
 using AsyncResponse.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -157,11 +158,9 @@ public class WorkerJobExecutorTests
         var probe = new WorkerProbe();
         var provider = new ServiceCollection().AddSingleton<IWorkerProbe>(probe).BuildServiceProvider();
 
-        // The failed job rides the whole default retry ladder (5 attempts, 100/200/400/800 ms of
-        // backoff) before the job behind it can run. On the system clock that was ~1.5 s of REAL
-        // sleep inside a 2 s real-time window, so the test failed whenever the machine was loaded.
-        // The backoff now runs on a virtual clock the test moves itself: it elapses exactly when
-        // advanced, whatever the load.
+        // The failed job rides the whole default retry ladder (5 attempts, 2.5/5/5/5 s of
+        // backoff) before the job behind it can run. The backoff runs on a virtual clock the test
+        // moves itself: it elapses exactly when advanced, whatever the load.
         var clock = new VirtualTimeProvider();
         var logger = new CollectingLogger();
         var transport = new InMemoryWorkerTransport(Options.Create(new InMemoryWorkerTransportOptions()), clock);
@@ -229,9 +228,9 @@ public class WorkerJobExecutorTests
         Assert.Equal("cid-direct", probe.SeenCorrelationId);
 
         // The failed job was retried to the end of its budget and dropped — the worker loop kept
-        // serving — and every backoff was spent on the virtual clock: exactly 100+200+400+800 ms.
+        // serving — and every backoff was spent on the virtual clock: exactly 2.5+5+5+5 s.
         Assert.Contains(logger.Messages, message => message.Contains("failed after 5 attempts; dropping it", StringComparison.Ordinal));
-        Assert.Equal(TimeSpan.FromMilliseconds(1500), clock.GetUtcNow() - start);
+        Assert.Equal(TimeSpan.FromSeconds(17.5), clock.GetUtcNow() - start);
     }
 
     public interface IExecutorEdgeProbe
@@ -307,6 +306,57 @@ public class WorkerJobExecutorTests
         lock (outcomes) Assert.DoesNotContain("failed", outcomes);
         var span = activities.Single("asyncresponse.worker.execute", "asyncresponse.correlation_id", "cid-interrupted");
         Assert.NotEqual(System.Diagnostics.ActivityStatusCode.Error, span.Status);
+    }
+
+    /// <summary>
+    /// The engine hands a delivery back when the host stops, and only then: a NATS or Redis subscriber takes nothing more from
+    /// then on, and other transports give the message back at once. Application code that throws the type on a host which goes on
+    /// working is to get neither, but a failed job.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnInterruption_IsAHandBackOnlyWhileTheHostStops(bool stopping)
+    {
+        using var stop = new CancellationTokenSource();
+        await using var provider = new ServiceCollection()
+            .AddSingleton<IExecutorEdgeProbe>(new ExecutorEdgeProbe())
+            .AddSingleton<IHostApplicationLifetime>(new HostLifetime(stop.Token))
+            .AddLogging()
+            .AddSingleton<WorkerJobExecutor>()
+            .BuildServiceProvider();
+        if (stopping)
+            await stop.CancelAsync();
+        using var activities = new AsyncResponseActivityCollector();
+        using var outcomes = new WorkerOutcomeRecorder();
+
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => provider.GetRequiredService<WorkerJobExecutor>()
+            .ExecuteAsync(EdgeJob(nameof(IExecutorEdgeProbe.InterruptedAsync), "cid-handed-back")));
+
+        var span = activities.Single("asyncresponse.worker.execute", "asyncresponse.correlation_id", "cid-handed-back");
+        if (stopping)
+        {
+            Assert.IsType<DurableFlowInterruptedException>(error);
+            Assert.Empty(outcomes.Snapshot());
+            Assert.NotEqual(System.Diagnostics.ActivityStatusCode.Error, span.Status);
+            return;
+        }
+
+        Assert.IsNotType<OperationCanceledException>(error, exactMatch: false);
+        Assert.IsType<DurableFlowInterruptedException>(error.InnerException);
+        Assert.Equal(["failed"], outcomes.Snapshot());
+        Assert.Equal(System.Diagnostics.ActivityStatusCode.Error, span.Status);
+    }
+
+    private sealed class HostLifetime(CancellationToken stopping) : IHostApplicationLifetime
+    {
+        public CancellationToken ApplicationStarted => new(canceled: true);
+
+        public CancellationToken ApplicationStopping => stopping;
+
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+
+        public void StopApplication() => throw new NotSupportedException();
     }
 
     [Fact]

@@ -398,9 +398,12 @@ public sealed class PostgreSqlRelationVerifierTests
 
             try
             {
-                (absentOptional, notReadyOptional) =
-                    ((IReadOnlyList<string>, IReadOnlyList<string>))_evaluate.Invoke(null, ["catalog_test", "channel", expected, relationRows, columnRows])!;
+                var findings = _evaluate.Invoke(null, ["catalog_test", "channel", expected, relationRows, columnRows])!;
+                absentOptional = Reported("Absent");
+                notReadyOptional = Reported("NotReady");
                 return null;
+
+                IReadOnlyList<string> Reported(string name) => (IReadOnlyList<string>)findings.GetType().GetProperty(name)!.GetValue(findings)!;
             }
             catch (TargetInvocationException wrapped)
             {

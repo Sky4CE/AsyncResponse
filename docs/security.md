@@ -69,7 +69,8 @@ What you must do:
 - Authenticate and authorize access to your channel store and transport broker — Redis (or Valkey /
   Dragonfly / Garnet), NATS, PostgreSQL, SQL Server, MongoDB, Azure Service Bus, AWS SQS, Google
   Pub/Sub, RabbitMQ, Kafka — and isolate it from untrusted networks. On the managed clouds prefer IAM/managed
-  identity (SQS IAM roles, Azure Service Bus Azure AD, Pub/Sub service accounts) over static keys.
+  identity (SQS IAM roles, Azure Service Bus Azure AD, Pub/Sub service accounts) over static keys. What the
+  application itself has to be allowed is [listed below](#rights-of-the-application).
 - Authenticate whoever calls the ingress. `IAsyncResponseIngress` takes what it is given and cannot tell
   who sent it. A webhook or a subscription of your own that feeds it has to check the sender first (a
   signature, a token, mutual TLS). Whoever reaches `HandleResponseMessageAsync` and knows a correlation
@@ -102,6 +103,9 @@ What you must do:
   would not let run jobs no access to the collection there. Let it answer through an endpoint of your
   application that calls `SetResponse`, or use a broker transport. The allowlist below limits what such a
   job can call, on every transport.
+- On NATS, whoever may publish a response can also stop the host's NATS connection for a while, with one large
+  message that consists of header lines. Where you do not trust them, keep the server's `max_payload` small
+  ([how much that helps](configuration.md#nats-permissions)).
 - Enable transport-level TLS and credentials end to end. For NATS that means `tls://` URLs: a
   `nats://` URL can stay in plaintext (see the [NATS channel example](provider-examples.md#nats-channel)).
 - Mind local conveniences too: the repository's `docker-compose.yml` binds its Redis to
@@ -112,6 +116,27 @@ What you must do:
   `requirepass`/ACLs and network isolation, never a wider bind.
 
 The callback authorizer below is a second layer on top of this — not a replacement for it.
+
+### Rights of the application
+
+Give its user these rights and no others. The last column is needed only where the package creates what is missing.
+
+| Server | Always | To create what is missing |
+|---|---|---|
+| PostgreSQL, SQL Server | [PostgreSQL](postgresql.md#rights-of-the-runtime-role), [SQL Server](sqlserver.md#rights-of-the-runtime-login) | the same pages |
+| MySQL, MariaDB | `SELECT`, `INSERT`, `UPDATE`, `DELETE` on the flow table | `CREATE`, `INDEX`, `ALTER` |
+| Oracle | `SELECT`, `INSERT`, `UPDATE`, `DELETE` on the flow table ([details](durable-flow-state-stores.md#oracle)) | `CREATE TABLE` |
+| MongoDB | the built-in role `readWrite` on the database | nothing more |
+| Azure Cosmos DB, DynamoDB | [Cosmos DB](durable-flow-state-stores.md#rights), [DynamoDB](durable-flow-state-stores.md#rights-1) | the same pages |
+| Redis | the commands under [Redis-compatible servers](configuration.md#redis-compatible-servers), on its own prefix | nothing more |
+| NATS | the subjects under [NATS permissions](configuration.md#nats-permissions) | the same list |
+| RabbitMQ | `read` on both queues; `write` on `WorkerExchange`, `DeadLetterExchange` and `amq.default` | `configure` on its exchanges and queues, `write` on the queues, `read` on the exchanges |
+| Kafka | `Read` and `Write` on the worker and the response topic, `Write` on the dead-letter topics, `Read` on both groups, `DescribeConfigs` on the worker topic (without it a Warning) | `Create` on the topics |
+| Azure Service Bus | the roles *Azure Service Bus Data Sender* on the worker queue and *Data Receiver* on both queues | it creates nothing |
+| Amazon SQS | `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility` on both queues, `sqs:SendMessage` on the worker queue | `sqs:CreateQueue`, `sqs:SetQueueAttributes` |
+| Google Pub/Sub | `roles/pubsub.publisher` on the worker topic, `roles/pubsub.subscriber` on both subscriptions | it creates nothing |
+
+A remote system that answers needs the right to send to the response queue, topic or stream, and nothing else.
 
 ## Callback authorization (opt-in allowlist)
 
@@ -237,8 +262,9 @@ deliberately, where you intend to.
 At any log level, `Debug` included. This matters most at the ingress, which every inbound response
 and worker job passes through: a worker envelope carries the job's arguments and whatever the
 context propagators captured (tenant, auth, trace baggage). What is logged instead is a size plus
-routing metadata that is safe by construction — the correlation id, the reply target, and the target
-service and method.
+routing metadata: the correlation id, the flow id, the reply target, and the target service and method. A
+name or id that nobody has checked yet is cut to a fixed length and its control characters are escaped; an
+id that was accepted holds none.
 
 **Nor a hash of one.** A content digest is deterministic: equal digests prove two payloads identical
 across messages, hosts and days, and a payload drawn from a small set (a status enum, an account id,
@@ -339,9 +365,12 @@ await publisher.SetResponse(result, correlationId);
 
 Correlation ids follow one **portable contract** on every channel: at most 400 UTF-16 code units
 (`AsyncResponseChannelOptions.MaxCorrelationIdLength`), no leading or trailing space, well-formed
-UTF-16, and no control characters. An id outside it would be truncated or rejected at its first
-database write, or — space-padded — match its trimmed form in SQL Server and surface at another
-waiter. How each case is handled:
+UTF-16, no control characters, no line or paragraph separators (U+2028, U+2029), and no controls of
+the writing direction (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069). An id outside it would
+be truncated or rejected at its first database write, match its trimmed form in SQL Server and
+surface at another waiter (a padded one), or break up and reorder the log lines that name it.
+Separators and controls are invisible and often come along with text copied from a web page or a
+chat, so clean an id that somebody types or pastes. How each case is handled:
 
 | Id | Wait (`For<T>(id)`) | `SetResponse`/`SetException` | Broker ingress |
 |---|---|---|---|
@@ -351,6 +380,9 @@ waiter. How each case is handled:
 The ingress acknowledges rather than throws because such a message can never route, so redelivery
 would loop; each drop is logged at error level and counted on
 `asyncresponse.ingress.unroutable_responses`.
+
+The ids of durable flows share one namespace as well. Put a prefix of your own in front of one that a caller may choose
+([why](durable-flows.md#child-flows)).
 
 ## Type resolution for plugins / AssemblyLoadContext
 

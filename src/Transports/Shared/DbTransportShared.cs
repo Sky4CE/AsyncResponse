@@ -50,11 +50,18 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     private readonly CancellationToken _hostStopping;
     private readonly DeliverySlots _slots;
 
+    /// <summary>
+    /// Under early ACK, for the messages that are too large to be taken in. To refuse one takes as long as its waiter's
+    /// callback, so there is one place more than background workers: the claim loop goes on beside the first ones.
+    /// </summary>
+    private readonly DeliverySlots? _refusals;
+
     // What a settlement gets in all, counted from its first try, once the subscriber or the host is stopping.
     private readonly TimeSpan _settlementStopBudget;
 
     // Each delivery in hand has a heartbeat of its own, and in an outage they all fail together.
     private readonly Throttle _renewalWarnings = new(TimeSpan.FromSeconds(10));
+    private readonly RenewalTurns _renewalTurns;
 
     // What this subscriber has in hand, each from its claim to the end of its settlement. Also the lock of their
     // state, and of the two below.
@@ -107,6 +114,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         // Clocks the lease-renewal beat, the age of a waiting claim's lease and the settlements (a test
         // seam; the system clock when omitted).
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _renewalTurns = new RenewalTurns(options.LockTimeout, _timeProvider);
 
         // A worker subscriber's WorkerIntakeGate.HostStopping: once it fires, a delivery is handed
         // back instead of started or early-ACKed. It never fires for a response subscriber (host
@@ -114,18 +122,14 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         _hostStopping = hostStopping;
 
         // Under early ACK the background workers run the handlers, and the claim loop hands them one delivery at a
-        // time. Only jobs wait without a place: a response has nothing to give one away for. Nobody is told of a
-        // limit of zero, which would be reached with every wait.
-        _slots = (subscriberOptions.AckMode, role) switch
-        {
-            (DbAckMode.AckAfterEnqueue, _) => new DeliverySlots(places: 1, waitingLimit: 0),
-            (_, DbSubscriberRole.Worker) => new DeliverySlots(
-                subscriberOptions.MaxConcurrency, subscriberOptions.MaxWaitingJobs, subscriberOptions.MaxWaitingJobs > 0 ? LogWaitingLimit : null),
-            _ => new DeliverySlots(subscriberOptions.MaxConcurrency, waitingLimit: 0)
-        };
+        // time. Nobody is told of a limit of zero, which would be reached with every wait.
+        _slots = subscriberOptions.AckMode is DbAckMode.AckAfterEnqueue
+            ? new DeliverySlots(places: 1, waitingLimit: 0)
+            : new DeliverySlots(subscriberOptions.MaxConcurrency, subscriberOptions.MaxWaitingJobs, subscriberOptions.MaxWaitingJobs > 0 ? WarnThatManyWait : null);
 
         if (subscriberOptions.AckMode is DbAckMode.AckAfterEnqueue)
         {
+            _refusals = new DeliverySlots(subscriberOptions.BackgroundWorkerCount + 1, waitingLimit: 0);
             _backgroundQueue = Channel.CreateBounded<DbTransportDelivery>(new BoundedChannelOptions(subscriberOptions.BackgroundQueueCapacity)
             {
                 SingleReader = false,
@@ -159,7 +163,8 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     {
         DatabaseAnswers();
         var hold = Take(delivery);
-        return _slots.RunAsync(() => HandleAsync(hold, stopping), KeyOf(delivery, keyOf), stopping);
+        var slots = delivery.TooLarge is null ? _slots : _refusals ?? _slots;
+        return slots.RunAsync(() => HandleAsync(hold, stopping), KeyOf(delivery, keyOf), stopping);
     }
 
     /// <summary>
@@ -228,15 +233,31 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
     }
 
-    private void LogWaitingLimit(int limit)
-        => SafeLog.Try((Self: this, Limit: limit), static s => s.Self._logger.LogWarning(
-            "{Limit} durable flows wait in this process without holding up the {Provider} worker queue, which is all that WorkerSubscriber.MaxWaitingJobs allows. " +
-            "The next one that waits holds up the jobs behind it until another one goes on. Raise MaxWaitingJobs or add replicas.",
-            s.Limit,
-            s.Self._providerName));
+    /// <summary>How many deliveries only wait right now.</summary>
+    public int Waiting => _slots.Waiting;
+
+    private void WarnThatManyWait(int waiting)
+        => DeliverySlots.WarnThatManyWait(
+            _logger,
+            $"the {_providerName} {(_role is DbSubscriberRole.Worker ? "worker" : "response")} queue",
+            $"{(_role is DbSubscriberRole.Worker ? "WorkerSubscriber" : "ResponseSubscriber")}.{nameof(DbSubscriberOptions.MaxWaitingJobs)}",
+            _subscriberOptions.MaxWaitingJobs,
+            waiting);
 
     /// <summary>Handles one claimed queue item.</summary>
     public Task HandleAsync(DbTransportDelivery delivery, CancellationToken cancellationToken) => HandleAsync(Take(delivery), cancellationToken);
+
+    /// <summary>
+    /// The correlation id for a log line, or <c>null</c> without one. Anybody who may write to the queue can have
+    /// chosen it, so it is cut and escaped: it can neither end the line nor flood the log.
+    /// </summary>
+    private string? CorrelationIdOf(DbTransportDelivery delivery)
+    {
+        var correlationId = delivery.CorrelationId?.Value;
+        return correlationId is null && !delivery.Headers.TryGetValue(_options.CorrelationIdHeader, out correlationId)
+            ? null
+            : DiagnosticText.EscapedExcerpt(correlationId, AsyncResponseChannelOptions.MaxCorrelationIdLength);
+    }
 
     private Hold Take(DbTransportDelivery delivery)
     {
@@ -296,8 +317,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 if (s.Self._options.DeadLetterEnabled)
                 {
                     s.Self._logger.LogError(
-                        "{Provider} message on queue {Queue} ({Role}) arrived on attempt {Attempt} with a cap of {MaxDeliveryAttempts}; dead-lettering without executing it.",
+                        "{Provider} message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) arrived on attempt {Attempt} with a cap of {MaxDeliveryAttempts}; dead-lettering without executing it.",
                         s.Self._providerName,
+                        s.Delivery.Id,
+                        s.Self.CorrelationIdOf(s.Delivery),
                         s.Delivery.Queue,
                         s.Self._role,
                         s.Delivery.Attempt,
@@ -306,8 +329,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 else
                 {
                     s.Self._logger.LogError(
-                        "{Provider} message on queue {Queue} ({Role}) arrived on attempt {Attempt} with a cap of {MaxDeliveryAttempts}; dropping it without executing it (DeadLetterEnabled is false, so no dead-letter copy is written).",
+                        "{Provider} message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) arrived on attempt {Attempt} with a cap of {MaxDeliveryAttempts}; dropping it without executing it (DeadLetterEnabled is false, so no dead-letter copy is written).",
                         s.Self._providerName,
+                        s.Delivery.Id,
+                        s.Self.CorrelationIdOf(s.Delivery),
                         s.Delivery.Queue,
                         s.Self._role,
                         s.Delivery.Attempt,
@@ -325,8 +350,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             if (buried is false)
             {
                 SafeLog.Try((Self: this, Delivery: delivery), static s => s.Self._logger.LogWarning(
-                    "{Provider} dead-letter publish failed for over-cap message on queue {Queue} ({Role}); releasing for retry.",
+                    "{Provider} dead-letter publish failed for over-cap message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}); releasing for retry.",
                     s.Self._providerName,
+                    s.Delivery.Id,
+                    s.Self.CorrelationIdOf(s.Delivery),
                     s.Delivery.Queue,
                     s.Self._role));
                 await NakSwallowingFailureAsync(delivery, cancellationToken).ConfigureAwait(false);
@@ -335,7 +362,9 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             return;
         }
 
-        if (_subscriberOptions.AckMode is DbAckMode.AckAfterEnqueue)
+        // A message that is too large to be fetched has nothing to run, and its row is all there is of it. So under
+        // early ACK, too, its waiter is told first.
+        if (_subscriberOptions.AckMode is DbAckMode.AckAfterEnqueue && delivery.TooLarge is null)
         {
             await HandleEarlyAckAsync(hold, cancellationToken).ConfigureAwait(false);
             return;
@@ -360,8 +389,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             try
             {
                 started = await MayStartAsync(turn, hold, cancellationToken).ConfigureAwait(false);
-                if (started)
+                if (started && _refusals is null)
                     await ExecuteHandlerAsync(delivery, cancellationToken).ConfigureAwait(false);
+                else if (started)
+                    started = await RefuseUnlessStoppedAsync(delivery, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -511,8 +542,8 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         // The retries back off from there (RenewRetryDelay): at a fixed second apart, a database
         // outage would have every delivery in hand renewing once a second for as long as it lasts, past
         // locked_until too.
-        var interval = TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMillisecond, _options.LockTimeout.Ticks / 3));
-        var retryInterval = TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMillisecond, Math.Min(TimeSpan.TicksPerSecond, _options.LockTimeout.Ticks / 10)));
+        var interval = RenewalInterval(_options.LockTimeout);
+        var retryInterval = RenewalRetryInterval(_options.LockTimeout);
         var failures = 0;
         hold.RenewIn(interval, from: hold.LeaseStart);
         try
@@ -529,6 +560,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     continue;
                 }
 
+                using var place = await _renewalTurns.TakeAsync(hold.LeaseStart, atOnce: woken).ConfigureAwait(false);
                 if (!hold.TryBeginRenewal(out var ended))
                     return; // The handler finished, or the wait before it.
 
@@ -611,7 +643,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     return;
                 }
 
-                hold.EndRenewal(attemptStart, interval);
+                hold.EndRenewal(attemptStart, NextBeat(interval));
                 failures = 0;
             }
         }
@@ -620,6 +652,17 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             hold.End();
         }
     }
+
+    private static TimeSpan RenewalInterval(TimeSpan lockTimeout) => TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMillisecond, lockTimeout.Ticks / 3));
+
+    private static TimeSpan RenewalRetryInterval(TimeSpan lockTimeout)
+        => TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMillisecond, Math.Min(TimeSpan.TicksPerSecond, lockTimeout.Ticks / 10)));
+
+    /// <summary>
+    /// From the last quarter of the interval. After an outage all renewals land at the same moment, and with a fixed pause
+    /// they would go on together, each time with a connection for every one of them.
+    /// </summary>
+    private static TimeSpan NextBeat(TimeSpan interval) => interval * (0.75 + (Random.Shared.NextDouble() / 4));
 
     /// <summary>
     /// The wait before the next renew after <paramref name="failures"/> consecutive failed ones:
@@ -638,6 +681,103 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             delay = untilLastRetry;
 
         return TimeSpan.FromTicks(Math.Max(TimeSpan.TicksPerMillisecond, delay.Ticks));
+    }
+
+    /// <summary>
+    /// Lets the renewals of one subscriber go out a few at a time. After an outage all of them are due at once, and each
+    /// takes a connection: the last of the pool, and of the server.
+    /// <para>
+    /// A place is held for a second at most. A renewal that takes longer is on a connection that has died without a word, or
+    /// on a database that hardly answers, and does not hold up the others for that. So at least sixteen go out in each second.
+    /// </para>
+    /// <para>
+    /// Two kinds go out without a place. One is a renewal that somebody waits for, a flow that goes on or a job that starts:
+    /// there are no more of these than jobs that may run at once. The other has waited for as long as it can: should it meet
+    /// such a connection, its lease still leaves time for one more try.
+    /// </para>
+    /// </summary>
+    private sealed class RenewalTurns(TimeSpan lockTimeout, TimeProvider clock)
+    {
+        private const int Limit = 16;
+        private readonly TimeSpan _longestHold = TimeSpan.FromTicks(Math.Min(TimeSpan.TicksPerSecond, lockTimeout.Ticks / 30));
+        private readonly TimeSpan _latest = lockTimeout - RenewalInterval(lockTimeout) - (2 * RenewalRetryInterval(lockTimeout));
+
+        // Also the lock of the count. Whoever has left without a place is still in it, completed.
+        private readonly Queue<TaskCompletionSource> _waiting = new();
+        private int _taken;
+
+        /// <param name="leaseStart">When the lease that is to be renewed began.</param>
+        /// <param name="atOnce">Trips when somebody waits for the renewal, and when it is not needed any more.</param>
+        /// <returns>The place, to be given back once the renewal has ended. <c>null</c> for one that goes out without.</returns>
+        public async ValueTask<Place?> TakeAsync(long leaseStart, CancellationToken atOnce)
+        {
+            if (atOnce.IsCancellationRequested)
+                return null;
+
+            TaskCompletionSource? turn = null;
+            lock (_waiting)
+            {
+                if (_taken < Limit)
+                    _taken++;
+                else
+                    _waiting.Enqueue(turn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            }
+
+            if (turn is not null)
+            {
+                await turn.Task.WaitAsync(Patience(clock.GetElapsedTime(leaseStart)), clock, atOnce).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (turn.TrySetResult())
+                    return null;
+            }
+
+            return new Place(this, clock, _longestHold);
+        }
+
+        /// <summary>How long a renewal waits for its place at most.</summary>
+        private TimeSpan Patience(TimeSpan leaseAge)
+        {
+            // Its lease is over, and a second more or less makes no difference.
+            if (leaseAge >= lockTimeout)
+                return Timeout.InfiniteTimeSpan;
+
+            // Often all of them have become late together, by an outage. So even now each waits for a moment.
+            var moment = (lockTimeout - leaseAge) / 2;
+            return leaseAge < _latest ? _latest - leaseAge : moment < _longestHold ? moment : _longestHold;
+        }
+
+        private void GiveBack()
+        {
+            lock (_waiting)
+            {
+                while (_waiting.TryDequeue(out var next))
+                {
+                    if (next.TrySetResult())
+                        return;
+                }
+
+                _taken--;
+            }
+        }
+
+        public sealed class Place : IDisposable
+        {
+            private readonly ITimer _end;
+            private RenewalTurns? _turns;
+
+            public Place(RenewalTurns turns, TimeProvider clock, TimeSpan longestHold)
+            {
+                _turns = turns;
+                _end = clock.CreateTimer(static place => ((Place)place!).GiveBack(), this, longestHold, Timeout.InfiniteTimeSpan);
+            }
+
+            public void Dispose()
+            {
+                GiveBack();
+                _end.Dispose();
+            }
+
+            private void GiveBack() => Interlocked.Exchange(ref _turns, null)?.GiveBack();
+        }
     }
 
     /// <summary>
@@ -663,6 +803,8 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         /// </summary>
         private static readonly TimeSpan TakeOutAfter = TimeSpan.FromSeconds(1);
 
+        private static readonly CancellationToken AtOnce = new(canceled: true);
+
         private (long From, TimeSpan Wait) _nextBeat;
         private (long From, TimeSpan Wait)? _takeOut;
         private CancellationTokenSource _pause = new();
@@ -671,6 +813,8 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         private TaskCompletionSource? _next;
         private bool? _sending;
         private bool _asleep;
+        private bool _inLine;
+        private bool _isAwaited;
         private bool _onlyWaits;
         private bool _mayBeTakenOut;
         private bool _fails;
@@ -785,16 +929,17 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
 
         /// <summary>
-        /// Has the heartbeat renew at once. The task completes when a renewal has ended, well or not, that says what is the
-        /// case now.
+        /// Has the heartbeat renew at once, for somebody who waits for that: the renewal does not wait for its turn either. The
+        /// task completes when a renewal has ended, well or not, that says what is the case now.
         /// </summary>
         public Task RenewNow()
         {
             if (_ended)
                 return Task.CompletedTask;
-            return _sending == _onlyWaits
-                ? (_underWay ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task
-                : RenewOnceMore();
+            if (_sending == _onlyWaits)
+                return (_underWay ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            _isAwaited = true;
+            return RenewOnceMore();
         }
 
         /// <summary>Not after the pause that follows a failure, but at once, or as soon as a try that is under way has ended.</summary>
@@ -816,26 +961,31 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         // The callbacks of the pause, and with them the heartbeat, do not run on this thread.
         private void Wake()
         {
-            if (!_asleep)
+            if (!_asleep && !(_inLine && _isAwaited))
                 return;
-            _asleep = false;
+            (_asleep, _inLine) = (false, false);
             _ = _pause.CancelAsync();
             _pause = new CancellationTokenSource();
         }
 
-        /// <summary>For the heartbeat: how long to wait, and what ends that early. <c>null</c> when there is something to do.</summary>
+        /// <summary>For the heartbeat: how long to wait. <c>null</c> when a renewal is due.</summary>
+        /// <param name="woken">
+        /// What ends that early. Without a pause, what ends the wait for the turn of the renewal: somebody waits for it, or the
+        /// hold has ended.
+        /// </param>
         public TimeSpan? Pause(out CancellationToken woken)
         {
             var now = owner._timeProvider.GetTimestamp();
             lock (owner._holds)
             {
-                woken = _pause.Token;
                 var left = Left(_nextBeat);
                 if (_takeOut is { } takeOut && Left(takeOut) < left)
                     left = Left(takeOut);
 
                 // Task.Delay cuts off what is less than a millisecond.
                 _asleep = !_ended && _next is null && left >= TimeSpan.FromMilliseconds(1);
+                _inLine = !_asleep && !_isAwaited;
+                woken = _asleep || _inLine ? _pause.Token : AtOnce;
                 return _asleep ? left : null;
             }
 
@@ -852,6 +1002,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     return false;
 
                 (_underWay, _next, _takeOut) = (_next, null, null);
+                (_inLine, _isAwaited) = (false, false);
                 _sending = delivery.Count.OnlyWaits = _onlyWaits;
                 _mayBeTakenOut |= _onlyWaits;
                 return true;
@@ -940,6 +1091,29 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             pause.Cancel();
             underWay?.TrySetResult();
             next?.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// Has a message refused that is too large. A stop does not wait for that: validation has given the time of an early-ACK
+    /// subscriber's stop to its drain. The row is still there, so another host refuses the message once more.
+    /// </summary>
+    /// <returns><c>false</c> when the stop came first.</returns>
+    private async Task<bool> RefuseUnlessStoppedAsync(DbTransportDelivery delivery, CancellationToken stopping)
+    {
+        try
+        {
+            await BoundedCall.RunAsync(
+                token => ExecuteHandlerAsync(delivery, token),
+                Timeout.InfiniteTimeSpan,
+                "The refusal of a message",
+                stopping,
+                _timeProvider).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+        {
+            return false;
         }
     }
 
@@ -1247,9 +1421,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     {
                         s.Self._logger.LogWarning(
                             s.Error,
-                            "{Provider} background handler for already-ACKed message {MessageId} on queue {Queue} ({Role}) was handed back by the flow engine because the host is stopping; the early ACK already removed its row. Dead-lettered a copy ({Reason}) and surfacing via OnBackgroundFailure.",
+                            "{Provider} background handler for already-ACKed message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) was handed back by the flow engine because the host is stopping; the early ACK already removed its row. Dead-lettered a copy ({Reason}) and surfacing via OnBackgroundFailure.",
                             s.Self._providerName,
                             s.Delivery.Id,
+                            s.Self.CorrelationIdOf(s.Delivery),
                             s.Delivery.Queue,
                             s.Self._role,
                             HandedBackAfterCommitReason);
@@ -1258,9 +1433,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                     {
                         s.Self._logger.LogError(
                             s.Error,
-                            "{Provider} background handler for already-ACKed message {MessageId} on queue {Queue} ({Role}) was handed back by the flow engine because the host is stopping, and no dead-letter copy was written ({Cause}): the wake-up is lost unless OnBackgroundFailure records it — resume the flow explicitly.",
+                            "{Provider} background handler for already-ACKed message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) was handed back by the flow engine because the host is stopping, and no dead-letter copy was written ({Cause}): the wake-up is lost unless OnBackgroundFailure records it — resume the flow explicitly.",
                             s.Self._providerName,
                             s.Delivery.Id,
+                            s.Self.CorrelationIdOf(s.Delivery),
                             s.Delivery.Queue,
                             s.Self._role,
                             s.Self._options.DeadLetterEnabled ? "the burial failed" : "DeadLetterEnabled is false");
@@ -1275,22 +1451,31 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 var buried = await DeadLetterSwallowingFailureAsync(delivery, ex, deleteOriginal: false, cancellationToken).ConfigureAwait(false);
                 SafeLog.Try((Self: this, Delivery: delivery, Error: ex, Buried: buried), static s =>
                 {
-                    s.Self._logger.LogError(s.Error, "{Provider} background handler failed for {Role} on queue {Queue} after early ACK.", s.Self._providerName, s.Self._role, s.Delivery.Queue);
+                    s.Self._logger.LogError(
+                        s.Error,
+                        "{Provider} background handler failed for {Role} message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} after early ACK.",
+                        s.Self._providerName,
+                        s.Self._role,
+                        s.Delivery.Id,
+                        s.Self.CorrelationIdOf(s.Delivery),
+                        s.Delivery.Queue);
                     if (!s.Self._options.DeadLetterEnabled)
                     {
                         s.Self._logger.LogError(
-                            "No dead-letter copy of already-ACKed {Provider} message {MessageId} on queue {Queue} ({Role}) is written (DeadLetterEnabled is false); the failure is only observable via logs and OnBackgroundFailure.",
+                            "No dead-letter copy of already-ACKed {Provider} message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) is written (DeadLetterEnabled is false); the failure is only observable via logs and OnBackgroundFailure.",
                             s.Self._providerName,
                             s.Delivery.Id,
+                            s.Self.CorrelationIdOf(s.Delivery),
                             s.Delivery.Queue,
                             s.Self._role);
                     }
                     else if (!s.Buried)
                     {
                         s.Self._logger.LogError(
-                            "Failed to dead-letter already-ACKed {Provider} message {MessageId} on queue {Queue} ({Role}); the failure is only observable via logs and OnBackgroundFailure.",
+                            "Failed to dead-letter already-ACKed {Provider} message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}); the failure is only observable via logs and OnBackgroundFailure.",
                             s.Self._providerName,
                             s.Delivery.Id,
+                            s.Self.CorrelationIdOf(s.Delivery),
                             s.Delivery.Queue,
                             s.Self._role);
                     }
@@ -1342,9 +1527,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             if (!s.Self._options.DeadLetterEnabled)
             {
                 s.Self._logger.LogError(
-                    "{Provider} background handler for already-ACKed message {MessageId} on queue {Queue} ({Role}) was not started: {Why}, and no dead-letter copy is written (DeadLetterEnabled is false). The job is lost unless OnBackgroundFailure records it.",
+                    "{Provider} background handler for already-ACKed message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) was not started: {Why}, and no dead-letter copy is written (DeadLetterEnabled is false). The job is lost unless OnBackgroundFailure records it.",
                     s.Self._providerName,
                     s.Delivery.Id,
+                    s.Self.CorrelationIdOf(s.Delivery),
                     s.Delivery.Queue,
                     s.Self._role,
                     s.Why);
@@ -1352,9 +1538,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             else if (s.Buried)
             {
                 s.Self._logger.LogWarning(
-                    "{Provider} background handler for already-ACKed message {MessageId} on queue {Queue} ({Role}) was not started: {Why}. Dead-lettered a copy and surfacing via OnBackgroundFailure.",
+                    "{Provider} background handler for already-ACKed message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) was not started: {Why}. Dead-lettered a copy and surfacing via OnBackgroundFailure.",
                     s.Self._providerName,
                     s.Delivery.Id,
+                    s.Self.CorrelationIdOf(s.Delivery),
                     s.Delivery.Queue,
                     s.Self._role,
                     s.Why);
@@ -1362,9 +1549,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             else
             {
                 s.Self._logger.LogError(
-                    "Failed to dead-letter undrained {Provider} message {MessageId} on queue {Queue} ({Role}), which was not started: {Why}; the loss is only observable via logs and OnBackgroundFailure.",
+                    "Failed to dead-letter undrained {Provider} message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}), which was not started: {Why}; the loss is only observable via logs and OnBackgroundFailure.",
                     s.Self._providerName,
                     s.Delivery.Id,
+                    s.Self.CorrelationIdOf(s.Delivery),
                     s.Delivery.Queue,
                     s.Self._role,
                     s.Why);
@@ -1407,8 +1595,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 {
                     s.Self._logger.LogError(
                         s.Error,
-                        "{Provider} message on queue {Queue} ({Role}) failed after {Attempts} attempts; dead-lettering.",
+                        "{Provider} message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) failed after {Attempts} attempts; dead-lettering.",
                         s.Self._providerName,
+                        s.Delivery.Id,
+                        s.Self.CorrelationIdOf(s.Delivery),
                         s.Delivery.Queue,
                         s.Self._role,
                         s.Delivery.Attempt);
@@ -1417,8 +1607,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
                 {
                     s.Self._logger.LogError(
                         s.Error,
-                        "{Provider} message on queue {Queue} ({Role}) failed after {Attempts} attempts; dropping it (DeadLetterEnabled is false, so no dead-letter copy is written).",
+                        "{Provider} message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) failed after {Attempts} attempts; dropping it (DeadLetterEnabled is false, so no dead-letter copy is written).",
                         s.Self._providerName,
+                        s.Delivery.Id,
+                        s.Self.CorrelationIdOf(s.Delivery),
                         s.Delivery.Queue,
                         s.Self._role,
                         s.Delivery.Attempt);
@@ -1430,8 +1622,10 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
             {
                 SafeLog.Try((Self: this, Delivery: delivery, Error: exception), static s => s.Self._logger.LogWarning(
                     s.Error,
-                    "{Provider} dead-letter publish failed for queue {Queue} ({Role}); releasing for retry.",
+                    "{Provider} dead-letter publish failed for message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}); releasing for retry.",
                     s.Self._providerName,
+                    s.Delivery.Id,
+                    s.Self.CorrelationIdOf(s.Delivery),
                     s.Delivery.Queue,
                     s.Self._role));
                 await NakSwallowingFailureAsync(delivery, stopping).ConfigureAwait(false);
@@ -1439,10 +1633,14 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         }
         else
         {
-            SafeLog.Try((Self: this, Delivery: delivery, Error: exception), static s => s.Self._logger.LogWarning(
+            // Alerts go by the level. Without a limit no attempt is the last one, so each is an Error.
+            SafeLog.Try((Self: this, Delivery: delivery, Error: exception, Level: maxAttempts > 0 ? LogLevel.Warning : LogLevel.Error), static s => s.Self._logger.Log(
+                s.Level,
                 s.Error,
-                "{Provider} message on queue {Queue} ({Role}) failed on attempt {Attempt}; releasing for redelivery.",
+                "{Provider} message {MessageId} (correlationId: {CorrelationId}) on queue {Queue} ({Role}) failed on attempt {Attempt}; releasing for redelivery.",
                 s.Self._providerName,
+                s.Delivery.Id,
+                s.Self.CorrelationIdOf(s.Delivery),
                 s.Delivery.Queue,
                 s.Self._role,
                 s.Delivery.Attempt));
@@ -1510,7 +1708,12 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
     {
         try
         {
-            return await delivery.DeadLetterAsync(exception, deleteOriginal, stopping).ConfigureAwait(false);
+            var buried = await delivery.DeadLetterAsync(exception, deleteOriginal, stopping).ConfigureAwait(false);
+
+            // A store that writes no dead letters reports success all the same.
+            if (buried && _options.DeadLetterEnabled)
+                AsyncResponseDiagnostics.RecordDeadLettered(_transportTag, _role is DbSubscriberRole.Worker ? "worker" : "response");
+            return buried;
         }
         catch (Exception ex)
         {
@@ -1582,6 +1785,7 @@ internal abstract class DbMessageDispatcherBase : IAsyncDisposable
         await _slots.WhenAllEndedAsync().ConfigureAwait(false);
         if (_backgroundQueue is null)
             return;
+        await _refusals!.WhenAllEndedAsync().ConfigureAwait(false);
 
         // BackgroundDrainTimeout is the whole spend the shutdown-budget validator sums for this
         // dispatcher, so it is split rather than exceeded: most of it lets queued and running
@@ -1945,7 +2149,7 @@ internal static class DbCorrelationIdExtractor
 }
 
 /// <summary>
-/// The time limits of the calls that settle one claim: its ACK, its release. The first gets a quarter of
+/// The time limits of the calls that settle one claim: its ACK, its release, its burial. The first gets a quarter of
 /// the lease, so that a connection which has died without a word costs only a part of it; those after it
 /// half, for a server that answers, but slowly. At least 5 s, since a short lease says nothing about how
 /// long a busy server needs, and at most the 30 s of the SQL drivers' command timeout. The dispatcher
@@ -2027,6 +2231,357 @@ internal sealed class DbAttemptCount(int claimed)
 
     /// <summary>What the release writes.</summary>
     public int OnceReleased => WasNoAttempt ? claimed - 1 : claimed;
+}
+
+/// <summary>
+/// What a claim loop asks of its claims. One per subscriber, since it remembers where the last claim has found its row.
+/// </summary>
+/// <param name="maxAttempts">
+/// <c>MaxDeliveryAttempts</c>; 0 for no limit. The payload of a row that has been attempted more often stays in the database:
+/// the row is buried, and may be the one that kills every process which reads it.
+/// </param>
+/// <param name="maxChars">
+/// <c>MaxInboundMessageChars</c>; <c>null</c> for no limit. A document that has to be longer stays in the database (see
+/// <see cref="DbOversizedMessage"/>).
+/// </param>
+/// <param name="exceptFor">
+/// Names the rows to leave alone (see <see cref="DbMessageDispatcherBase.RowsInDoubt"/>). It is asked at the last
+/// moment, once the claim has its connection: in an outage that can take so long that leases end meanwhile.
+/// </param>
+internal sealed class DbClaimTerms(int maxAttempts = 0, int? maxChars = null, Func<IReadOnlyCollection<Guid>?>? exceptFor = null)
+{
+    public int MaxAttempts => maxAttempts;
+
+    /// <summary>Where the claims begin.</summary>
+    public DbClaimPosition Position { get; } = new();
+
+    public IReadOnlyCollection<Guid>? ExceptFor() => exceptFor?.Invoke();
+
+    /// <summary>What a document may measure in the database to be fetched.</summary>
+    /// <param name="bytesPerChar">The most that a character of an allowed message takes there.</param>
+    public long MaxBytes(int bytesPerChar) => maxChars is { } chars ? (long)chars * bytesPerChar : long.MaxValue;
+}
+
+/// <summary>
+/// The time limit of the claims, whatever the connection string says: as long as the lease they ask for, and between 5 and
+/// 30 s. A claim on a connection that has died without a word would otherwise hold up its queue until the operating system
+/// gives the connection up.
+/// <para>
+/// A claim can also need longer than that, without its index for instance, when it reads the whole table. The server ends it
+/// at the limit then, and says so. The next one gets twice the time, or the queue would stand still.
+/// </para>
+/// </summary>
+/// <param name="most">No limit gets longer than this in that way.</param>
+internal sealed class DbClaimLimit(TimeSpan most)
+{
+    private int _cutShort;
+
+    public int Seconds(TimeSpan lockTimeout) => Seconds(lockTimeout, _cutShort);
+
+    /// <summary>That of the next claim, should the server have to end this one.</summary>
+    public int NextSeconds(TimeSpan lockTimeout) => Seconds(lockTimeout, _cutShort + 1);
+
+    public void WasTooShort() => _cutShort++;
+
+    /// <param name="took">How long a claim took that has got through.</param>
+    /// <param name="lockTimeout">The lease it has asked for.</param>
+    public void WasEnough(TimeSpan took, TimeSpan lockTimeout)
+    {
+        if (took.TotalSeconds < Seconds(lockTimeout, cutShort: 0))
+            _cutShort = 0;
+    }
+
+    private int Seconds(TimeSpan lockTimeout, int cutShort)
+    {
+        var usual = (int)Math.Clamp(Math.Ceiling(lockTimeout.TotalSeconds), 5, 30);
+        return (int)Math.Min((long)usual << Math.Min(cutShort, 10), Math.Max(usual, (long)most.TotalSeconds));
+    }
+}
+
+/// <summary>What one claim is to do.</summary>
+/// <param name="reach">
+/// How far back it looks for a row that is due, by the server's clock. <c>null</c> to begin at the front of the queue. To be asked at the
+/// last moment, once the claim has its connection.
+/// </param>
+/// <param name="limitSeconds">Its command timeout.</param>
+/// <param name="nextLimitSeconds">That of the next one, should the server have to end this one.</param>
+internal sealed class DbClaimLook(Func<TimeSpan?> reach, int limitSeconds, int nextLimitSeconds)
+{
+    public TimeSpan? Reach() => reach();
+
+    public int LimitSeconds => limitSeconds;
+
+    /// <summary>
+    /// The error of a claim that the server has ended at the limit. One without an answer is something else: its connection is
+    /// dead, and the next claim needs no more time than usual.
+    /// </summary>
+    /// <param name="provider">The provider's name.</param>
+    /// <param name="queue">The queue.</param>
+    /// <param name="index">The index that serves the claims.</param>
+    /// <param name="timeout">What the driver says.</param>
+    public DbClaimCutShortException CutShort(string provider, string queue, string index, Exception timeout)
+        => new(
+            $"A claim on {provider} queue '{queue}' found no message within {limitSeconds} s, and the server has ended it. The next one gets {nextLimitSeconds} s. " +
+            $"Usually the index {index} is missing, so that each claim reads the whole table. " +
+            "It can also be a transaction that has been open for hours, or a lock on the table.",
+            timeout);
+}
+
+/// <summary>The server has ended a claim at its time limit (see <see cref="DbClaimLook.CutShort"/>). Nothing was changed.</summary>
+internal sealed class DbClaimCutShortException(string message, Exception inner) : TimeoutException(message, inner);
+
+/// <summary>
+/// Where in the order of the queue a claim begins to look. Not at the front: the entries of finished jobs stay in the index
+/// for as long as any transaction is open that began before they went, a report or a dump for instance. They are the oldest
+/// of the queue, and each claim that began there would read all of them, more with every job.
+/// <para>
+/// A claim begins at the place before which the last one has left nothing: that of the job it took, or, when it found none,
+/// where it began itself, but no further back than a minute. And a second before that, for a publish that was still being
+/// committed. So the messages of one publisher stay in their order.
+/// </para>
+/// <para>
+/// A job can become due further back all the same: its transaction took longer to commit, or its host has died. It is found by
+/// a look from the front. While jobs are coming in there is one a second, and while none are, every second claim is one.
+/// Where such a look costs something, it takes a tenth of the time at most. And while no jobs come, it is made less and less
+/// often: each pause is as long as it is since the last job, up to a thousand times what the look costs, but no more than a
+/// minute because of that. An idle subscriber leaves the database in peace then.
+/// </para>
+/// </summary>
+/// <remarks>
+/// The place is an age and not a time, and the server counts it back from its own clock. So it holds on another server too, whose
+/// clock may be behind, and whoever has found no job yet needs none to have a place.
+/// </remarks>
+internal sealed class DbClaimPosition
+{
+    private static readonly TimeSpan Second = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan Minute = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan Decade = TimeSpan.FromDays(3_650);
+
+    // How old the place was when the look that has shown it began.
+    private (long LookedAt, TimeSpan Age)? _place;
+    private bool _foundNothing;
+    private long _lastJobAt;
+
+    private long _frontAt; // the end of the last look from the front
+    private TimeSpan? _shortestSince; // of the looks from the place that came after it
+
+    // What the looks from the front took longer than that. Uneven answers count as well, and make the pauses longer.
+    private (TimeSpan OfTheLast, TimeSpan LesserOfTwo) _frontCosts;
+
+    private readonly DbClaimLimit _limit = new(most: TimeSpan.FromHours(1));
+
+    // From the front, while other claims find their jobs from the place on: those would wait for a longer one.
+    private readonly DbClaimLimit _frontLimit = new(most: Minute);
+
+    /// <param name="claim">
+    /// Claims the first row that is due, and says how old it is: for how long it had been available by the server's clock. Zero
+    /// without a row.
+    /// </param>
+    /// <param name="lockTimeout">The lease the claim asks for.</param>
+    /// <param name="clock">The store's clock.</param>
+    public async Task<DbTransportDelivery?> ClaimAsync(
+        Func<DbClaimLook, Task<(DbTransportDelivery? Delivery, TimeSpan Age)>> claim,
+        TimeSpan lockTimeout,
+        TimeProvider clock)
+    {
+        if (_place is not null && !FrontIsDue())
+        {
+            var fromThePlace = await LookAsync(fromTheFront: false).ConfigureAwait(false);
+
+            // The next claim can look from the front, unless the subscriber's pauses are longer than a second.
+            if (fromThePlace is not null || !FrontIsDue() || clock.GetElapsedTime(_frontAt) < Second)
+                return fromThePlace;
+        }
+
+        return await LookAsync(fromTheFront: true).ConfigureAwait(false);
+
+        async Task<DbTransportDelivery?> LookAsync(bool fromTheFront)
+        {
+            var limit = fromTheFront && _place is not null ? _frontLimit : _limit;
+            var look = new DbClaimLook(
+                () => fromTheFront ? null : Reach(),
+                Math.Max(limit.Seconds(lockTimeout), _limit.Seconds(lockTimeout)),
+                Math.Max(limit.NextSeconds(lockTimeout), _limit.Seconds(lockTimeout)));
+            var began = clock.GetTimestamp();
+            try
+            {
+                var (delivery, age) = await claim(look).ConfigureAwait(false);
+                var took = clock.GetElapsedTime(began);
+                limit.WasEnough(took, lockTimeout);
+
+                // Also when that is further back: behind a job that has come late there may be more of its kind.
+                _foundNothing = delivery is null;
+                if (delivery is not null || _place is null)
+                    (_place, _lastJobAt) = ((began, age), began);
+                else
+                    _place = (began, Shorter(AgeOfThePlace(began), Minute));
+                if (!fromTheFront)
+                    _shortestSince = Shorter(_shortestSince ?? TimeSpan.MaxValue, took);
+                return delivery;
+            }
+            catch (DbClaimCutShortException)
+            {
+                limit.WasTooShort();
+                throw;
+            }
+            finally
+            {
+                // Also when it has failed. With enough finished jobs in front it takes longer than a claim may, and the
+                // claims of the queue would do nothing else.
+                if (fromTheFront)
+                {
+                    _frontAt = clock.GetTimestamp();
+                    var cost = Longer(clock.GetElapsedTime(began, _frontAt) - (_shortestSince ?? TimeSpan.Zero), TimeSpan.Zero);
+                    _frontCosts = (cost, Shorter(cost, _frontCosts.OfTheLast)); // one alone can be chance
+                    _shortestSince = null;
+                }
+            }
+        }
+
+        // Nobody knows what a look from the front costs without one from the place to compare it with.
+        bool FrontIsDue() => _shortestSince is not null && clock.GetElapsedTime(_frontAt) >= FrontPause();
+
+        TimeSpan FrontPause()
+        {
+            var cost = _frontCosts.LesserOfTwo;
+            var pause = !_foundNothing ? Second : Shorter(Shorter(clock.GetElapsedTime(_lastJobAt, _frontAt), Minute), 1_000 * cost);
+            return Longer(pause, 10 * cost);
+        }
+
+        TimeSpan AgeOfThePlace(long now) => _place!.Value.Age + clock.GetElapsedTime(_place.Value.LookedAt, now);
+
+        // Whoever writes a row chooses its time, and the servers cannot calculate with every one.
+        TimeSpan? Reach() => AgeOfThePlace(clock.GetTimestamp()) + Second is var back && back < Decade ? back : null;
+    }
+
+    private static TimeSpan Shorter(TimeSpan one, TimeSpan other) => one < other ? one : other;
+
+    private static TimeSpan Longer(TimeSpan one, TimeSpan other) => one > other ? one : other;
+}
+
+/// <summary>
+/// A message that its claim has left in the database because it is over <c>MaxInboundMessageChars</c>, with what its
+/// documents measure there. Its delivery has no payload, and headers only if those are within the limit.
+/// </summary>
+internal sealed record DbOversizedMessage(long HeaderBytes, long PayloadBytes)
+{
+    private long Size => Math.Max(HeaderBytes, PayloadBytes);
+
+    /// <summary>
+    /// Has the ingress refuse a response, and tell its waiter. The dispatcher acknowledges the message after that; if this
+    /// throws, the waiter does not know yet.
+    /// </summary>
+    /// <param name="ingress">The subscriber's ingress.</param>
+    /// <param name="correlationId">The id from the headers, if they have one.</param>
+    /// <param name="logger">For an ingress of the application's own, which knows nothing of messages that were not fetched.</param>
+    public Task RefuseResponseAsync(IAsyncResponseIngress ingress, string? correlationId, ILogger logger)
+        => ingress is IOversizedMessageIngress informed
+            ? informed.RefuseResponseAsync(Size, "bytes", correlationId)
+            : DropAsync("response", logger);
+
+    /// <summary>Has the ingress refuse a job.</summary>
+    /// <param name="ingress">The subscriber's ingress.</param>
+    /// <param name="logger">As above.</param>
+    public Task RefuseWorkerJobAsync(IAsyncResponseIngress ingress, ILogger logger)
+    {
+        if (ingress is not IOversizedMessageIngress informed)
+            return DropAsync("worker", logger);
+
+        informed.RefuseWorkerJob(Size, "bytes");
+        return Task.CompletedTask;
+    }
+
+    private Task DropAsync(string route, ILogger logger)
+    {
+        AsyncResponseDiagnostics.RecordOversizedInboundMessage(route);
+        SafeLog.Try((Logger: logger, Route: route, Size), static state => state.Logger.LogError(
+            "A {Route} message of {Size} bytes is over AsyncResponseOptions.MaxInboundMessageChars. It was left in the database and is acknowledged without dispatch.",
+            state.Route,
+            state.Size));
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// What a subscriber says of itself: that it has started, once a claim has got through; that it fails, and once a minute that
+/// it still does; and that it works again. A retry in between is a Debug line. Each has the error's stacks with it, and many
+/// subscribers fail at the same time, when the log is needed for other things as well.
+/// </summary>
+internal sealed class DbSubscriberLog(ILogger logger, string providerName, string queue, DbSubscriberRole role, DbAckMode ackMode, TimeProvider clock)
+{
+    private readonly DbOutageLog _outage = new(clock);
+    private bool _started;
+
+    /// <summary>To be told of every claim that the database has answered.</summary>
+    public void Answered()
+    {
+        var outage = _outage.Ended();
+        if (_started && outage is null)
+            return;
+
+        // SafeLog, also below: a logging provider that throws would end the claim loop again and again.
+        var isStart = !_started;
+        _started = true;
+        if (isStart)
+        {
+            SafeLog.Try((Logger: logger, Provider: providerName, Queue: queue, Role: role, AckMode: ackMode), static state => state.Logger.LogInformation(
+                "{Provider} subscriber started. Queue: {Queue}. Role: {Role}. AckMode: {AckMode}.",
+                state.Provider,
+                state.Queue,
+                state.Role,
+                state.AckMode));
+        }
+        else
+        {
+            SafeLog.Try((Logger: logger, Provider: providerName, Queue: queue, Role: role, Outage: outage), static state => state.Logger.LogInformation(
+                "{Provider} subscriber for queue {Queue} ({Role}) works again after {Outage}.",
+                state.Provider,
+                state.Queue,
+                state.Role,
+                state.Outage));
+        }
+    }
+
+    /// <summary>To be told of every failure of the claim loop, with the level it has by its duration.</summary>
+    public void Failed(LogLevel level, Exception exception, TimeSpan retryDelay)
+        => SafeLog.Try(
+            (Logger: logger, Level: _outage.LevelOf(level), Error: exception, Provider: providerName, Queue: queue, Role: role, Delay: retryDelay),
+            static state => state.Logger.Log(
+                state.Level,
+                state.Error,
+                "{Provider} subscriber failed for queue {Queue} ({Role}); retrying in {RetryDelay}.",
+                state.Provider,
+                state.Queue,
+                state.Role,
+                state.Delay));
+}
+
+/// <summary>The levels of the lines about one thing that fails again and again: the first and then one a minute at its own, the rest at Debug.</summary>
+internal sealed class DbOutageLog(TimeProvider clock)
+{
+    private static readonly TimeSpan Interval = TimeSpan.FromMinutes(1);
+    private (long Since, long LastSaid, LogLevel At)? _outage;
+
+    /// <summary>The level for the line about a failure. One that is worse than the last line's is said at once.</summary>
+    public LogLevel LevelOf(LogLevel level)
+    {
+        var now = clock.GetTimestamp();
+        if (_outage is { } known && level <= known.At && clock.GetElapsedTime(known.LastSaid, now) < Interval)
+            return LogLevel.Debug;
+
+        _outage = (_outage?.Since ?? now, now, level);
+        return level;
+    }
+
+    /// <summary>To be told of every success. For how long it had failed before that, or <c>null</c> if it had not.</summary>
+    public TimeSpan? Ended()
+    {
+        if (_outage is not { } outage)
+            return null;
+
+        _outage = null;
+        return clock.GetElapsedTime(outage.Since);
+    }
 }
 
 /// <summary>

@@ -53,7 +53,9 @@ public static class NatsAsyncResponseChannelServiceCollectionExtensions
         // Durable recovery store; also the watchdog's recovery-state scanner.
         services.TryAddSingleton<NatsRecoveryStateStore>();
         services.Replace(ServiceDescriptor.Singleton<IRecoveryStateStore>(provider => provider.GetRequiredService<NatsRecoveryStateStore>()));
-        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider => provider.GetRequiredService<NatsRecoveryStateStore>()));
+        // The watchdog scans the store that the channel writes to, which an application may replace (see WithInMemoryChannel).
+        services.Replace(ServiceDescriptor.Singleton<IRecoveryStateScanner>(provider =>
+            provider.GetRequiredService<IRecoveryStateStore>() as IRecoveryStateScanner ?? AsyncResponseWatchdog.NonScanningRecoveryStateScanner.Instance));
 
         // NATS Core request/reply client adapter (raw extension calls isolated in NatsRawRequester).
         services.TryAddSingleton<INatsResponseChannelClient>(provider => new NatsResponseChannelClient(

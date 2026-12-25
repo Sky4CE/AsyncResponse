@@ -114,15 +114,15 @@ public sealed class MongoWriteConcernTests
 
         // Every handle answers every operation, so a write on the wrong handle fails the Verify below
         // rather than some unrelated null.
-        var document = new MongoTransportMessageDocument { Id = Guid.NewGuid(), Queue = "worker", Payload = "{}", Attempts = 1 }.ToBsonDocument();
+        var document = new MongoTransportMessageDocument { Id = Guid.NewGuid(), Queue = "worker", Payload = "{}", Attempts = 1 }.ToBson();
         foreach (var raw in new[] { rawPrimary, rawLease, rawMajority })
         {
             raw.Setup(c => c.FindOneAndUpdateAsync(
                     It.IsAny<FilterDefinition<BsonDocument>>(),
                     It.IsAny<UpdateDefinition<BsonDocument>>(),
-                    It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                    It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
                     It.IsAny<CancellationToken>()))
-                .ReturnsAsync(document);
+                .ReturnsAsync(() => new RawBsonDocument(document));
         }
 
         foreach (var typed in new[] { typedPrimary, typedLease, typedMajority })
@@ -154,17 +154,18 @@ public sealed class MongoWriteConcernTests
         typedLease.Verify(UpdateCall(), Times.Exactly(2));
         typedMajority.Verify(UpdateCall(), Times.Never);
 
-        // The publish upsert and a burial's dead-letter insert: majority. The ack and the burial's
-        // source delete: w=1.
+        // The publish upsert and the dead-letter copy of a job already acknowledged: majority. The ack, and a
+        // burial, which changes the document where it lies: w=1. One that is rolled back leaves the claim.
         await store.PublishAsync(Guid.NewGuid(), "worker", "{}", headers: null, CancellationToken.None);
         await delivery.AckAsync();
         Assert.True(await delivery.DeadLetterAsync(new InvalidOperationException("poison"), true, CancellationToken.None));
+        Assert.True(await delivery.DeadLetterAsync(new InvalidOperationException("poison"), false, CancellationToken.None));
 
-        typedLease.Verify(UpdateCall(), Times.Exactly(2));
+        typedLease.Verify(UpdateCall(), Times.Exactly(3));
         typedLease.Verify(WriteCall(), Times.Never);
         typedMajority.Verify(UpdateCall(), Times.Never);
         typedMajority.Verify(WriteCall(), Times.Exactly(2));
-        typedLease.Verify(DeleteCall(), Times.Exactly(2));
+        typedLease.Verify(DeleteCall(), Times.Once);
         typedMajority.Verify(DeleteCall(), Times.Never);
         typedPrimary.Verify(UpdateCall(), Times.Never);
         typedPrimary.Verify(WriteCall(), Times.Never);
@@ -252,11 +253,11 @@ public sealed class MongoWriteConcernTests
         rawPrimary.Verify(c => c.DeleteOneAsync(It.IsAny<FilterDefinition<BsonDocument>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
-    private static System.Linq.Expressions.Expression<Func<IMongoCollection<BsonDocument>, Task<BsonDocument>>> ClaimCall()
+    private static System.Linq.Expressions.Expression<Func<IMongoCollection<BsonDocument>, Task<RawBsonDocument>>> ClaimCall()
         => c => c.FindOneAndUpdateAsync(
             It.IsAny<FilterDefinition<BsonDocument>>(),
             It.IsAny<UpdateDefinition<BsonDocument>>(),
-            It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+            It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
             It.IsAny<CancellationToken>());
 
     private static readonly System.Linq.Expressions.Expression<Func<WriteConcern, bool>> IsPrimaryAcknowledgedKeepingJournal

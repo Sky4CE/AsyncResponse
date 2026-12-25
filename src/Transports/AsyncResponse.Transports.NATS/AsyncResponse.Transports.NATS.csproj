@@ -27,7 +27,9 @@
     <Compile Include="..\Shared\StopBudget.cs" Link="StopBudget.cs" />
     <Compile Include="..\Shared\SettlementRetry.cs" Link="SettlementRetry.cs" />
     <Compile Include="..\Shared\WorkerIntakeGate.cs" Link="WorkerIntakeGate.cs" />
+    <Compile Include="..\..\Shared\NatsConnectionNews.cs" Link="NatsConnectionNews.cs" />
     <Compile Include="..\..\Shared\NatsGivenUpConnection.cs" Link="NatsGivenUpConnection.cs" />
+    <Compile Include="..\..\Shared\NatsOwnCancellation.cs" Link="NatsOwnCancellation.cs" />
     <Compile Include="..\..\Shared\NatsPublishPermissions.cs" Link="NatsPublishPermissions.cs" />
   </ItemGroup>
 

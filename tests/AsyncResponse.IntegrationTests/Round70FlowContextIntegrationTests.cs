@@ -8,6 +8,7 @@ using AsyncResponse.Transports.PostgreSQL;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using StackExchange.Redis;
 using Xunit;
@@ -27,7 +28,8 @@ public sealed class Round70FlowContextIntegrationTests(DataBatchFixture fixture,
     /// <summary>
     /// The channel is down for the moment in which a flow reaches its first awaited step, while its store and its
     /// transport are up. The driver's exception must not reach the documented compensation as a failed step:
-    /// nothing has been sent. Once the channel is back, the run goes on.
+    /// nothing has been sent. The run waits for the channel instead, as part of the same attempt, and once the
+    /// channel is back, it goes on.
     /// </summary>
     [Theory]
     [InlineData("redis")]
@@ -47,11 +49,12 @@ public sealed class Round70FlowContextIntegrationTests(DataBatchFixture fixture,
 
             proxy.Cut();
             charge.GoOn.SetResult();
-            var reached = await Task.WhenAny(charge.AttemptFailed.Task, charge.Refunded.Task).WaitAsync(Guard);
-            output.WriteLine($"the attempt ended with: {charge.Failure}");
+            var reached = await Task.WhenAny(charge.WaitsForChannel.Task, charge.AttemptFailed.Task, charge.Refunded.Task).WaitAsync(Guard);
+            output.WriteLine($"flow code was told: {charge.Failure ?? "nothing"}");
             proxy.Restore();
 
-            Assert.True(reached == charge.AttemptFailed.Task, "a run was refunded for a request that was never sent");
+            Assert.False(reached == charge.Refunded.Task, "a run was refunded for a request that was never sent");
+            Assert.True(reached == charge.WaitsForChannel.Task, "the outage has cost the run an attempt");
             var correlationId = await charge.Sent.Task.WaitAsync(Guard);
             await host.Services.GetRequiredService<IAsyncResponsePublisher>().SetResponse(new Charged { Receipt = "r-1" }, correlationId);
 
@@ -59,6 +62,7 @@ public sealed class Round70FlowContextIntegrationTests(DataBatchFixture fixture,
             Assert.Equal(FlowRunStatus.Succeeded, finished.Status);
             Assert.Equal("\"r-1\"", finished.Values!["receipt"]);
             Assert.False(charge.Refunded.Task.IsCompleted);
+            Assert.False(charge.AttemptFailed.Task.IsCompleted);
             Assert.Equal(1, charge.Requests);
         }
         finally
@@ -91,6 +95,7 @@ public sealed class Round70FlowContextIntegrationTests(DataBatchFixture fixture,
         var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
         builder.Services.AddSingleton(charge);
         builder.Services.AddSingleton<IDurableFlowExecutionObserver>(charge);
+        builder.Logging.AddProvider(charge);
         builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(fixture.PostgreSqlConnectionString));
         var asyncResponse = builder.Services.AddAsyncResponse();
         if (channel == "sqlserver")
@@ -226,8 +231,8 @@ public sealed class Round70FlowContextIntegrationTests(DataBatchFixture fixture,
         }
     }
 
-    /// <summary>What the flow of one test does and reports.</summary>
-    internal sealed class ChargeProbe : IDurableFlowExecutionObserver
+    /// <summary>What the flow of one test does and reports, and what the engine logs about it.</summary>
+    internal sealed class ChargeProbe : IDurableFlowExecutionObserver, ILoggerProvider, ILogger
     {
         private int _requests;
 
@@ -236,6 +241,9 @@ public sealed class Round70FlowContextIntegrationTests(DataBatchFixture fixture,
         public TaskCompletionSource GoOn { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public TaskCompletionSource AttemptFailed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>The engine has said that the run waits until the channel is back.</summary>
+        public TaskCompletionSource WaitsForChannel { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public TaskCompletionSource Refunded { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -257,6 +265,22 @@ public sealed class Round70FlowContextIntegrationTests(DataBatchFixture fixture,
         {
             AttemptFailed.TrySetResult();
             return default;
+        }
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (IsEnabled(logLevel) && formatter(state, exception).Contains("cannot wait for the response to step", StringComparison.Ordinal))
+                WaitsForChannel.TrySetResult();
+        }
+
+        public void Dispose()
+        {
         }
     }
 }

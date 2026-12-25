@@ -31,10 +31,16 @@ namespace AsyncResponse.Channels.Redis;
 /// connection replaced in between shows in the socket count, which grows by one with every
 /// connection attempt.
 /// </para>
+/// <para>
+/// The count also tells of an outage from before the first look: the channel can be younger than the client,
+/// and the process can have started while Redis was away. A connection that stands since the first attempt has
+/// had none. After more attempts the node was out of reach, and as nobody can say how long ago, that counts as if
+/// it were now.
+/// </para>
 /// </summary>
 internal sealed class RedisEndPointOutages(TimeProvider _timeProvider)
 {
-    // Only endpoints this process has seen connected.
+    // Only endpoints this process has been connected to.
     private readonly Dictionary<EndPoint, EndPointState> _endPoints = new();
 
     /// <summary>What one look at an endpoint found.</summary>
@@ -47,26 +53,34 @@ internal sealed class RedisEndPointOutages(TimeProvider _timeProvider)
     /// Looks at one endpoint: records what changed since the look before and returns where it
     /// stands. <paramref name="server"/> is <c>null</c> for an endpoint the multiplexer no longer
     /// defines; <paramref name="failureReported"/> says that a <c>ConnectionFailed</c> prompted the
-    /// look.
+    /// look, and <paramref name="channelBegins"/> that the channel is only being created.
     /// </summary>
-    public Observation Observe(EndPoint endPoint, IServer? server, long now, bool failureReported = false)
+    public Observation Observe(EndPoint endPoint, IServer? server, long now, bool failureReported = false, bool channelBegins = false)
     {
         lock (_endPoints)
         {
             // The count is read first: a connection replaced between the two reads then leaves the
             // older count behind, and the next look notices.
-            var sockets = server?.GetCounters()?.Interactive?.SocketCount;
+            var counters = server?.GetCounters()?.Interactive;
+            var sockets = counters?.SocketCount;
             var connected = server is { IsConnected: true };
             var primary = server is { IsReplica: false };
 
             if (!_endPoints.TryGetValue(endPoint, out var state))
             {
-                // Never seen connected, so there is no outage either way: nobody else is coming
-                // back to a node this process reaches for the first time, and a node it never
-                // reached is no failover in progress.
-                if (connected)
-                    _endPoints[endPoint] = new EndPointState { MayCarrySubscriptions = primary, Sockets = sockets };
-                return new Observation(connected, InGrace: false, MayCarrySubscriptions: connected && primary);
+                // Nobody else is coming back to a node that this process has reached at its first attempt, and
+                // one that it has never reached is no failover in progress: no command was ever written to it. When
+                // the channel begins, a replica's outage counts as well, since it may have been a primary then. Later
+                // it does not: the waiters' clients had another primary to go to all the while.
+                var hadAnOutage = sockets > 1 && (channelBegins ? connected || counters!.OperationCount > 0 : connected && primary);
+                if (connected || hadAnOutage)
+                {
+                    _endPoints[endPoint] = state = new EndPointState { MayCarrySubscriptions = connected && primary, Sockets = sockets };
+                    if (hadAnOutage)
+                        state.BeginInGrace(connected, now);
+                }
+
+                return new Observation(connected, hadAnOutage, MayCarrySubscriptions: connected && primary);
             }
 
             // Up now as at the look before, but on another connection: it went down and came back
@@ -184,6 +198,19 @@ internal sealed class RedisEndPointOutages(TimeProvider _timeProvider)
 
         /// <summary>Its socket count when it was last seen up; <c>null</c> when none is reported.</summary>
         public long? Sockets { get; set; }
+
+        /// <summary>
+        /// Records an outage from before the first look, which has ended or still goes on. It gives no mark: nobody
+        /// knows whether the node carried subscriptions.
+        /// </summary>
+        public void BeginInGrace(bool connected, long now)
+        {
+            GraceFrom = now;
+            if (connected)
+                UpSince = now;
+            else
+                DownSince = now;
+        }
 
         /// <summary>
         /// Records that the endpoint is down, once per outage. Its role now counts too: it may have

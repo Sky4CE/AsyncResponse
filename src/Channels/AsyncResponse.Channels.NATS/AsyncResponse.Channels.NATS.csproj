@@ -12,7 +12,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\Shared\NatsConnectionNews.cs" Link="NatsConnectionNews.cs" />
     <Compile Include="..\..\Shared\NatsGivenUpConnection.cs" Link="NatsGivenUpConnection.cs" />
+    <Compile Include="..\..\Shared\NatsOwnCancellation.cs" Link="NatsOwnCancellation.cs" />
     <Compile Include="..\..\Shared\NatsPublishPermissions.cs" Link="NatsPublishPermissions.cs" />
   </ItemGroup>
 

@@ -202,9 +202,9 @@ internal static class SqsOptionsValidator
         switch (subscriberOptions.AckMode)
         {
             case SqsAckMode.AckAfterHandlerCompletes:
-                // ShutdownTimeout is spent at shutdown even without a background drain: against a
-                // degraded endpoint, settling what is in hand, joining the visibility renewals and
-                // handing back what never started wait it out between them.
+                // ShutdownTimeout is spent at shutdown even without a background drain: the receive that is
+                // under way has a part of it, and against a degraded endpoint settling what is in hand,
+                // joining the visibility renewals and handing back what never started wait out the rest.
                 ShutdownBudgetValidator.Validate(
                     "SQS",
                     $"{nameof(SqsAsyncResponseOptions)}.{nameof(SqsAsyncResponseOptions.HostShutdownTimeout)}",
@@ -229,9 +229,9 @@ internal static class SqsOptionsValidator
 
                 AsyncResponseChannelOptions.EnsureTimerBacked(subscriberOptions.BackgroundDrainTimeout, optionPath, nameof(SqsSubscriberOptions.BackgroundDrainTimeout));
 
-                // The receive loop stops with the host token and the SDK client needs no bounded
-                // close, but shutdown spends BOTH the background drain and one ShutdownTimeout for a
-                // delete still in flight and handing a batch's unstarted messages back (there is no
+                // The SDK client needs no bounded close, but shutdown spends BOTH the background drain
+                // and one ShutdownTimeout for the receive that is under way, a delete still in flight and
+                // handing a batch's unstarted messages back (there is no
                 // renewal to join in early ACK). With the drain alone counted, a raised
                 // ShutdownTimeout could overrun the host budget and cut the drain off.
                 // The worker and response subscribers are two hosted services that the host stops ONE

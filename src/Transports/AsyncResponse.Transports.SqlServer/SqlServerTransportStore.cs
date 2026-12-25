@@ -2,6 +2,7 @@ using AsyncResponse.Internal;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using System.Data;
 using System.Runtime.CompilerServices;
 
 namespace AsyncResponse.Transports.SqlServer;
@@ -38,6 +39,9 @@ internal sealed record SqlServerTransportDelivery(
 
     /// <summary>A response's correlation id, once somebody has asked for it.</summary>
     public DbCorrelationId? CorrelationId { get; set; }
+
+    /// <summary>Set for a message whose payload, or both documents, are too large to be fetched.</summary>
+    public DbOversizedMessage? TooLarge { get; init; }
 }
 
 /// <summary>Small SQL adapter for the SQL Server transport queue table.</summary>
@@ -51,6 +55,21 @@ internal sealed class SqlServerTransportStore : IDisposable
 
     // "Lock request time out period exceeded": the dequeue-index build's LOCK_TIMEOUT lapsed.
     private const int LockRequestTimeout = 1222;
+
+    // The transaction was rolled back as the victim of a deadlock.
+    private const int DeadlockVictim = 1205;
+
+    // The driver's own number for a command that ran into its timeout.
+    private const int TimeoutExpired = -2;
+
+    // No plan can do what the hints of the statement ask for. It was not run.
+    private const int NoPlanForTheHints = 8622;
+
+    /// <summary>What <c>nvarchar</c> takes for a UTF-16 code unit, which is what <c>MaxInboundMessageChars</c> counts.</summary>
+    private const int BytesPerChar = 2;
+
+    /// <summary>How often a claim that has collided with another is made at once, all in all.</summary>
+    private const int MaxClaimTries = 10;
 
     // Interpolated into DDL: literal braces cannot appear directly inside the interpolated raw string.
     private const string EmptyJsonObject = "{}";
@@ -87,7 +106,9 @@ internal sealed class SqlServerTransportStore : IDisposable
     private const string ExactQueueMatch =
         "queue = @queue AND queue + N'.' = @queue + N'.' COLLATE Latin1_General_100_BIN2";
 
-    private readonly string _connectionString;
+    private readonly SqlServerConnections _connections;
+    private readonly string _callersConnectionString;
+    private readonly CommandBehavior _documentRead;
     private readonly SqlServerFormerPrimary _formerPrimary;
     private readonly SqlServerAsyncResponseTransportOptions _options;
     private readonly ILogger<SqlServerTransportStore>? _logger;
@@ -106,8 +127,10 @@ internal sealed class SqlServerTransportStore : IDisposable
         _options = options.Value;
         _logger = logger;
         SqlServerTransportOptionsValidator.ValidateCommon(_options);
-        _connectionString = _options.ConnectionString!;
-        _formerPrimary = new SqlServerFormerPrimary(_connectionString);
+        _callersConnectionString = _options.ConnectionString!;
+        _connections = new SqlServerConnections(_callersConnectionString);
+        _documentRead = SqlServerLargeText.BehaviorFor(_callersConnectionString);
+        _formerPrimary = new SqlServerFormerPrimary([.. _connections.Pools, _callersConnectionString]);
         Schema = Quote(_options.SchemaName);
         MessageTable = $"{Schema}.{Quote(_options.MessageTable)}";
         _lifetimeToken = _lifetime.Token;
@@ -232,6 +255,14 @@ internal sealed class SqlServerTransportStore : IDisposable
 
             await VerifyRelationsAsync(connection, transaction: null, selfCreated: false, cancellationToken).ConfigureAwait(false);
             await WarnIfClaimIndexMissingAsync(connection, cancellationToken).ConfigureAwait(false);
+            _created = true;
+            return;
+        }
+
+        // The catalog first, and no DDL when it lacks nothing. Every host comes by here at its first use, and one that
+        // stands still while it has the schema's lock would keep all others from using the transport.
+        if (await IsCompleteAsync(connection, cancellationToken).ConfigureAwait(false))
+        {
             _created = true;
             return;
         }
@@ -385,6 +416,39 @@ internal sealed class SqlServerTransportStore : IDisposable
         // 2714 — which is what this catches.
         await VerifyRelationsAsync(connection, transaction: null, selfCreated: true, cancellationToken).ConfigureAwait(false);
         _created = true;
+    }
+
+    /// <summary>
+    /// Whether the table and both of its indexes are there, verified as after the DDL. While another host builds an index,
+    /// the catalog's rows about it are locked. That ends the look, and the steps behind it say what is the matter.
+    /// </summary>
+    private async Task<bool> IsCompleteAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        await SetLockTimeoutAsync(DdlLockTimeoutMilliseconds).ConfigureAwait(false);
+        try
+        {
+            if (await ObjectExistsAsync(connection, cancellationToken).ConfigureAwait(false)
+                && await IndexExistsAsync(connection, transaction: null, IndexName(_options.MessageTable, "ready"), cancellationToken).ConfigureAwait(false)
+                && await IndexExistsAsync(connection, transaction: null, IndexName(_options.MessageTable, "created"), cancellationToken).ConfigureAwait(false))
+            {
+                await VerifyRelationsAsync(connection, transaction: null, selfCreated: true, cancellationToken).ConfigureAwait(false);
+                return true;
+            }
+        }
+        catch (SqlException ex) when (ex.Number == LockRequestTimeout)
+        {
+        }
+
+        // The connection goes on to the DDL.
+        await SetLockTimeoutAsync(-1).ConfigureAwait(false);
+        return false;
+
+        async Task SetLockTimeoutAsync(int milliseconds)
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = $"SET LOCK_TIMEOUT {milliseconds};";
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>
@@ -751,7 +815,8 @@ internal sealed class SqlServerTransportStore : IDisposable
                     new("attempts", "int", Nullable: false, DefaultExpression: "((0))"),
                     new("dead_letter_reason", "nvarchar(max)", Nullable: true)
                 ],
-                PrimaryKey: ["id"]),
+                PrimaryKey: ["id"])
+                { NoTriggersFor = SqlServerTriggerActions.Update }, // The claim reads its row from an OUTPUT clause.
                 // Only on the table this build created: the DDL's index guard is name-only, so a
                 // pre-existing same-name index with the WRONG definition would silently suppress
                 // the CREATE and cost the claim its seek. An operator-owned table keeps its own
@@ -812,7 +877,7 @@ internal sealed class SqlServerTransportStore : IDisposable
     // With Enlist=false the driver keeps the store's connections out of every ambient transaction, and a
     // publish commits by itself.
     private DbAmbientTransaction IfJoined(DbAmbientTransaction ambient)
-        => ambient.Exists && new SqlConnectionStringBuilder(_connectionString).Enlist ? ambient : default;
+        => ambient.Exists && new SqlConnectionStringBuilder(_callersConnectionString).Enlist ? ambient : default;
 
     /// <summary>
     /// Whether a publish raises <see cref="MessagePublished"/>: only when its row is claimable at
@@ -833,32 +898,77 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// </summary>
     private const string ReadCommitted = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;";
 
+    /// <summary>
+    /// Whether the claims ask for a seek in an index (see <see cref="ClaimAsync"/>). A table without the claim index has none to
+    /// seek in, and the server refuses such a claim. They do without the hint from then on, and work, only slower.
+    /// </summary>
+    private volatile bool _claimsSeek = true;
+
     /// <summary>Claims the next row, or answers <c>null</c> when none is due.</summary>
     /// <param name="queue">The queue to claim from.</param>
     /// <param name="lockTimeout">The lease.</param>
     /// <param name="cancellationToken">The claim loop's stop. What a claim takes after that goes back (see <see cref="DbLateClaim"/>).</param>
-    /// <param name="exceptFor">
-    /// Names the rows to leave alone (see <see cref="DbMessageDispatcherBase.RowsInDoubt"/>). It is asked at the last
-    /// moment, once the claim has its connection: in an outage that can take so long that leases end meanwhile.
-    /// </param>
+    /// <param name="terms">What the claim loop asks of its claims. Without it a claim begins at the front and brings whatever it finds.</param>
     public async Task<SqlServerTransportDelivery?> TryClaimAsync(
         string queue,
         TimeSpan lockTimeout,
         CancellationToken cancellationToken,
-        Func<IReadOnlyCollection<Guid>?>? exceptFor = null)
+        DbClaimTerms? terms = null)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        terms ??= new DbClaimTerms();
         return await DbLateClaim.HandOutAsync(
-            () => OnPrimaryAsync(ClaimAsync(queue, lockTimeout, exceptFor)), lockTimeout, "SQL Server", Clock, cancellationToken).ConfigureAwait(false);
+            () => terms.Position.ClaimAsync(look => ClaimNextAsync(queue, lockTimeout, terms, look, cancellationToken), lockTimeout, Clock),
+            lockTimeout,
+            "SQL Server",
+            Clock,
+            cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<SqlServerTransportDelivery?> ClaimAsync(string queue, TimeSpan lockTimeout, Func<IReadOnlyCollection<Guid>?>? exceptFor)
+    private async Task<(SqlServerTransportDelivery? Delivery, TimeSpan Age)> ClaimNextAsync(
+        string queue, TimeSpan lockTimeout, DbClaimTerms terms, DbClaimLook look, CancellationToken stopping)
+    {
+        for (var tries = 1; ; tries++)
+        {
+            try
+            {
+                return await OnPrimaryAsync(ClaimWithinLimitAsync(queue, lockTimeout, terms, look)).ConfigureAwait(false);
+            }
+            catch (SqlException ex) when (ex.Number == DeadlockVictim && tries < MaxClaimTries && !stopping.IsCancellationRequested)
+            {
+                // Nothing was changed, and the statement that it collided with has gone through by now.
+            }
+            catch (SqlException ex) when (ex.Number == NoPlanForTheHints && tries < MaxClaimTries)
+            {
+                _claimsSeek = false;
+            }
+        }
+    }
+
+    private async Task<(SqlServerTransportDelivery? Delivery, TimeSpan Age)> ClaimWithinLimitAsync(
+        string queue, TimeSpan lockTimeout, DbClaimTerms terms, DbClaimLook look)
+    {
+        await using var connection = await OpenConnectionAsync(CancellationToken.None).ConfigureAwait(false);
+        var began = Clock.GetTimestamp();
+        try
+        {
+            return await ClaimAsync(connection, queue, lockTimeout, terms, look).ConfigureAwait(false);
+        }
+        catch (SqlException ex) when (ex.Number == TimeoutExpired && Clock.GetElapsedTime(began).TotalSeconds < look.LimitSeconds + 4)
+        {
+            // The driver has asked the server to end the claim, and heard that it has. On a dead connection it waits 5 s for that
+            // before it throws. The state of the connection does not tell: it changes only after the driver has thrown.
+            throw look.CutShort("SQL Server", queue, IndexName(_options.MessageTable, "ready"), ex);
+        }
+    }
+
+    private async Task<(SqlServerTransportDelivery? Delivery, TimeSpan Age)> ClaimAsync(
+        SqlConnection connection, string queue, TimeSpan lockTimeout, DbClaimTerms terms, DbClaimLook look)
     {
         var lockId = Guid.NewGuid();
-
-        await using var connection = await OpenConnectionAsync(CancellationToken.None).ConfigureAwait(false);
-        var rowsInHand = exceptFor?.Invoke();
+        var (rowsInHand, reach) = (terms.ExceptFor(), look.Reach());
         await using var command = connection.CreateCommand();
+        command.CommandTimeout = look.LimitSeconds;
         // READPAST skips rows other subscribers hold UPDLOCK on — SQL Server's equivalent of
         // PostgreSQL's FOR UPDATE SKIP LOCKED — so competing consumers never block on each other.
         // Ready order is AVAILABILITY order — (available_at, created_at), the dequeue index's own
@@ -867,20 +977,35 @@ internal sealed class SqlServerTransportStore : IDisposable
         // columns default to the same SYSUTCDATETIME()); a delayed or redelivered row queues by
         // when it became due instead of jumping ahead of everything published while it waited.
         //
+        // FORCESEEK keeps it to that index. A table with few rows can have many pages, those of all jobs that have finished
+        // since a long transaction began. The server would rather read and sort all of it then, with every claim.
+        //
         // Whoever may insert rows chooses their attempt count. The largest one stays what it is, since an overflow
         // would fail every claim of the queue on that row, and a negative one counts as none, or it would never
         // reach its cap.
         //
+        // And they choose the documents. What is not wanted, or is too large for this process, is not sent, or it would be
+        // read into memory before anybody could judge it. Where the client decrypts columns, they come as they are: the
+        // server can work with an encrypted one in no expression.
+        //
         // The rows to leave alone are one text: SQL Server takes 2,100 parameters at most, and it would compile a plan
         // for every number of them.
+        var documents = _documentRead is CommandBehavior.Default
+            ? "CAST(0 AS bigint), CAST(0 AS bigint), inserted.headers_json, inserted.payload_json"
+            : """
+              DATALENGTH(inserted.headers_json), DATALENGTH(inserted.payload_json),
+                  CASE WHEN DATALENGTH(inserted.headers_json) <= @max_bytes THEN inserted.headers_json END,
+                  CASE WHEN DATALENGTH(inserted.headers_json) <= @max_bytes AND DATALENGTH(inserted.payload_json) <= @max_bytes
+                      AND (@max_attempts = 0 OR inserted.attempts <= @max_attempts) THEN inserted.payload_json END
+              """;
         command.CommandText =
             $"""
             {ReadCommitted}
             WITH next AS (
-                SELECT TOP (1) id, payload_json, headers_json, attempts, locked_until, lock_id
-                FROM {MessageTable} WITH (UPDLOCK, ROWLOCK, READPAST)
+                SELECT TOP (1) id, payload_json, headers_json, attempts, available_at, locked_until, lock_id
+                FROM {MessageTable} WITH (UPDLOCK, ROWLOCK, READPAST{(_claimsSeek ? ", FORCESEEK" : "")})
                 WHERE {ExactQueueMatch}
-                  AND available_at <= SYSUTCDATETIME()
+                  AND available_at <= SYSUTCDATETIME(){(reach is null ? "" : $" AND available_at >= {AddMilliseconds("@negative_reach_ms")}")}
                   AND (locked_until IS NULL OR locked_until <= SYSUTCDATETIME()){(rowsInHand is null ? "" : " AND CHARINDEX(CONVERT(nvarchar(36), id), @except_for) = 0")}
                 ORDER BY available_at, created_at
             )
@@ -888,39 +1013,49 @@ internal sealed class SqlServerTransportStore : IDisposable
             SET attempts = CASE WHEN attempts < 0 THEN 1 WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END,
                 locked_until = {AddMilliseconds("@lock_timeout_ms")},
                 lock_id = @lock_id
-            OUTPUT inserted.id, inserted.payload_json, inserted.headers_json, inserted.attempts;
+            OUTPUT inserted.id, inserted.attempts, SYSUTCDATETIME(), inserted.available_at, {documents};
             IF @@ROWCOUNT = 0 {SqlServerFormerPrimary.IsReadOnlySql}
             """;
+        var maxBytes = terms.MaxBytes(BytesPerChar);
         command.Parameters.AddWithValue("@queue", queue);
+        if (reach is { } back)
+            command.Parameters.AddWithValue("@negative_reach_ms", -(long)back.TotalMilliseconds);
         command.Parameters.AddWithValue("@lock_timeout_ms", (long)lockTimeout.TotalMilliseconds);
         command.Parameters.AddWithValue("@lock_id", lockId);
         if (rowsInHand is not null)
             AddText(command, "@except_for", string.Join(',', rowsInHand).ToUpperInvariant()); // as CONVERT writes them
+        command.Parameters.AddWithValue("@max_bytes", maxBytes);
+        command.Parameters.AddWithValue("@max_attempts", terms.MaxAttempts);
 
         // The lease may count from the start of the statement, whatever the statement then has to wait for.
         var sent = Clock.GetTimestamp();
-        await using var reader = await command.ExecuteReaderAsync().ConfigureAwait(false);
+        await using var reader = await command.ExecuteReaderAsync(_documentRead).ConfigureAwait(false);
         if (!await reader.ReadAsync().ConfigureAwait(false))
         {
             // A former primary refuses a claim only when it finds a row to take. One that gets no more rows would say
             // for ever that nothing is due.
             if (await IsReadOnlyAsync(reader).ConfigureAwait(false))
                 throw _formerPrimary.Refuse($"Whether a job is due in queue '{queue}'");
-            return null;
+            return default;
         }
 
-        var id = reader.GetGuid(0);
-        var payload = reader.GetString(1);
-        var headerJson = reader.GetString(2);
-        var attempt = reader.GetInt32(3);
-        var headers = DeserializeHeaders(headerJson);
+        // In the order of the columns, for the documents' sake (see SqlServerLargeText).
+        var id = await reader.GetFieldValueAsync<Guid>(0).ConfigureAwait(false);
+        var attempt = await reader.GetFieldValueAsync<int>(1).ConfigureAwait(false);
+        var now = await reader.GetFieldValueAsync<DateTime>(2).ConfigureAwait(false);
+        var age = now - await reader.GetFieldValueAsync<DateTime>(3).ConfigureAwait(false);
+        var headerBytes = await reader.GetFieldValueAsync<long>(4).ConfigureAwait(false);
+        var payloadBytes = await reader.GetFieldValueAsync<long>(5).ConfigureAwait(false);
+        var headerJson = await ReadDocumentAsync(6).ConfigureAwait(false);
+        var payload = await ReadDocumentAsync(7).ConfigureAwait(false) ?? string.Empty;
+        var headers = headerJson is null ? EmptyHeaders : DeserializeHeaders(headerJson);
 
         // The claim predicate matches the queue exactly (see ExactQueueMatch), so the claimed row's
         // queue IS the requested one — no post-claim re-check, and therefore no row that gets
         // claimed, rejected, and released back to the head of the same ordering on every poll.
         var limits = new DbSettlementLimits(lockTimeout);
         var count = new DbAttemptCount(attempt);
-        return new SqlServerTransportDelivery(
+        var delivery = new SqlServerTransportDelivery(
             id,
             queue,
             payload,
@@ -932,14 +1067,20 @@ internal sealed class SqlServerTransportStore : IDisposable
             token => new ValueTask<bool>(OnPrimaryAsync(RenewLeaseAsync(id, lockId, lockTimeout, count.WhileHeld, count.OnlyWaits, token).AsTask())))
         {
             LeaseAge = Clock.GetElapsedTime(sent),
-            Count = count
+            Count = count,
+            TooLarge = headerBytes > maxBytes || payloadBytes > maxBytes ? new DbOversizedMessage(headerBytes, payloadBytes) : null
         };
+        return (delivery, age);
+
+        async Task<string?> ReadDocumentAsync(int ordinal)
+            => await reader.IsDBNullAsync(ordinal).ConfigureAwait(false)
+                ? null
+                : await SqlServerLargeText.ReadAsync(reader, ordinal, command, CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Every statement of this store runs in here (the burial, which contains its failures, asks by itself). One that
-    /// is refused because the database is read-only empties the pool: the next one gets a connection to wherever the
-    /// address leads by then.
+    /// Every statement of this store runs in here. One that is refused because the database is read-only empties the
+    /// pool: the next one gets a connection to wherever the address leads by then.
     /// </summary>
     private async Task<T> OnPrimaryAsync<T>(Task<T> statement)
     {
@@ -992,11 +1133,11 @@ internal sealed class SqlServerTransportStore : IDisposable
         int batchSize,
         TimeSpan lockTimeout,
         [EnumeratorCancellation] CancellationToken cancellationToken,
-        Func<IReadOnlyCollection<Guid>?>? exceptFor = null)
+        DbClaimTerms? terms = null)
     {
         for (var i = 0; i < batchSize; i++)
         {
-            var delivery = await TryClaimAsync(queue, lockTimeout, cancellationToken, exceptFor).ConfigureAwait(false);
+            var delivery = await TryClaimAsync(queue, lockTimeout, cancellationToken, terms).ConfigureAwait(false);
             if (delivery is null)
                 yield break;
             yield return delivery;
@@ -1015,8 +1156,11 @@ internal sealed class SqlServerTransportStore : IDisposable
         DbAmbientTransaction caller = default)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-        await using var connection = await caller.OpenJoinedAsync(
-            this, static (store, token) => store.OpenConnectionAsync(token), cancellationToken).ConfigureAwait(false);
+        // A transaction of the caller's lives on one connection, and SqlClient finds it by the text of the caller's own
+        // connection string. Any other one would make it a distributed transaction.
+        await using var connection = caller.Exists
+            ? await caller.OpenJoinedAsync(_callersConnectionString, SqlServerConnections.OpenAsync, cancellationToken).ConfigureAwait(false)
+            : await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         // Insert-if-absent: a publish that is repeated because its reply was lost finds its own row and adds
         // nothing. The check reads at READ COMMITTED whatever the isolation level of the caller's
@@ -1063,14 +1207,15 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// SQL Server compiles and keeps a plan for every declaration it has not seen before.
     /// </summary>
     private static void AddText(SqlCommand command, string name, object value)
-        => command.Parameters.Add(name, System.Data.SqlDbType.NVarChar, -1).Value = value;
+        => command.Parameters.Add(name, SqlDbType.NVarChar, -1).Value = value;
 
     // On a connection that has died without a word a statement takes until SqlClient's command timeout, 30 s,
     // and by then the lease is over (see DbSettlementLimits).
     private async ValueTask SettleAsync(Func<CancellationToken, Task> call, TimeSpan limit, string what)
         => await BoundedCall.RunAsync(token => OnPrimaryAsync(call(token)), limit, what, CancellationToken.None, Clock).ConfigureAwait(false);
 
-    private async Task AckAsync(Guid id, Guid lockId, CancellationToken cancellationToken)
+    // Whether the row was still this claim's.
+    private async Task<bool> AckAsync(Guid id, Guid lockId, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
@@ -1082,7 +1227,7 @@ internal sealed class SqlServerTransportStore : IDisposable
             """;
         command.Parameters.AddWithValue("@id", id);
         command.Parameters.AddWithValue("@lock_id", lockId);
-        await ChangedRowsAsync(command, id, cancellationToken).ConfigureAwait(false);
+        return await ChangedRowsAsync(command, id, cancellationToken).ConfigureAwait(false) > 0;
     }
 
     // The heartbeat waits for one attempt only for a third of the lease (see BoundedCall), so that
@@ -1148,29 +1293,25 @@ internal sealed class SqlServerTransportStore : IDisposable
         bool deleteOriginal,
         CancellationToken cancellationToken)
     {
+        var reason = DbDeadLetterReason.For(exception);
         if (!_options.DeadLetterEnabled)
         {
             if (deleteOriginal)
-                await OnPrimaryAsync(AckAsync(id, lockId, CancellationToken.None)).ConfigureAwait(false);
+                await BuryAsync(id, lockId, sourceQueue, headers, reason).ConfigureAwait(false);
             return true;
         }
-
-        var reason = DbDeadLetterReason.For(exception);
-        var deadHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase)
-        {
-            ["AR-DeadLetter-Reason"] = Sanitize(reason),
-            ["AR-DeadLetter-Source-Queue"] = sourceQueue
-        };
 
         try
         {
             if (!deleteOriginal)
             {
                 var copyId = Guid.NewGuid();
+                var copyHeaders = DeadLetterHeaders(headers, reason, sourceQueue);
+                copyHeaders["AR-DeadLetter-Source-Id"] = id.ToString();
                 var limits = new DbSettlementLimits(_options.LockTimeout);
                 await DbDeadLetterCopy.WriteAsync(
                     () => SettleAsync(
-                        token => InsertAsync(copyId, _options.DeadLetterQueue, payload, deadHeaders, reason, notify: false, token),
+                        token => InsertAsync(copyId, _options.DeadLetterQueue, payload, copyHeaders, reason, notify: false, token),
                         limits.Next(),
                         "The SQL Server transport's dead-letter write").AsTask(),
                     SqlServerTransientFaults.IsTransient,
@@ -1185,48 +1326,10 @@ internal sealed class SqlServerTransportStore : IDisposable
                 return true;
             }
 
-            // The DLQ insert and the original-row delete must commit atomically: split across two
-            // connections, a crash between them leaves the original row to be redelivered and
-            // dead-lettered again, duplicating the DLQ entry.
-            await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-            await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-            await using var command = connection.CreateCommand();
-            command.Transaction = transaction;
-            // Delete FIRST and write the DLQ row only if the fence matched. A stale claim (the lease
-            // lapsed and a peer re-claimed the row) must no-op here exactly as the fenced ack and
-            // NAK do. Written unconditionally, the row would bury a full copy of a message that is
-            // still live and may yet succeed under its new owner: the DLQ would show a poison entry
-            // for work that completed, and an operator replaying it would duplicate its side
-            // effects.
-            command.CommandText =
-                $"""
-                SET NOCOUNT ON;
-                DELETE FROM {MessageTable} WHERE id = @source_id AND lock_id = @lock_id;
-                IF @@ROWCOUNT = 1
-                BEGIN
-                    INSERT INTO {MessageTable} (id, queue, payload_json, headers_json, dead_letter_reason)
-                    VALUES (@id, @queue, @payload_json, @headers_json, @dead_letter_reason);
-                    SELECT 1;
-                END
-                ELSE
-                    SELECT 0;
-                {SqlServerFormerPrimary.IsReadOnlySql}
-                """;
-            command.Parameters.AddWithValue("@id", Guid.NewGuid());
-            command.Parameters.AddWithValue("@queue", _options.DeadLetterQueue);
-            AddText(command, "@payload_json", payload);
-            AddText(command, "@headers_json", AsyncResponseJson.Serialize(deadHeaders));
-            AddText(command, "@dead_letter_reason", reason);
-            command.Parameters.AddWithValue("@source_id", id);
-            command.Parameters.AddWithValue("@lock_id", lockId);
-            var buried = await ChangedRowsAsync(command, id, cancellationToken).ConfigureAwait(false) == 1;
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-
-            // Zero means the fence was lost, not that the write failed. Report it as a
-            // non-dead-letter so the caller does not log a burial that did not happen; its NAK
-            // fallback is fenced too, so the new owner keeps the row untouched.
-            if (!buried)
+            // A claim whose lease has lapsed and whose row a peer has taken buries nothing, exactly as its ACK and its
+            // release do nothing: that message is live and may yet succeed. Reported as no burial, so that the caller
+            // does not log one; its release does nothing either.
+            if (!await BuryAsync(id, lockId, sourceQueue, headers, reason).ConfigureAwait(false))
             {
                 _logger?.LogWarning(
                     "SQL Server dead-letter for message {MessageId} from queue {SourceQueue} no-opped: the claim's lease had lapsed and the row was re-claimed.",
@@ -1239,8 +1342,6 @@ internal sealed class SqlServerTransportStore : IDisposable
         }
         catch (Exception ex)
         {
-            _formerPrimary.LeaveOn(ex);
-
             // Callers decide the redelivery consequence from the false return; log the cause here so
             // a failing dead-letter write is never silent.
             _logger?.LogError(
@@ -1251,6 +1352,58 @@ internal sealed class SqlServerTransportStore : IDisposable
             return false;
         }
     }
+
+    /// <summary>Makes a claimed row a dead letter, or removes it without <c>DeadLetterEnabled</c>.</summary>
+    /// <returns>Whether the row was still this claim's.</returns>
+    private Task<bool> BuryAsync(Guid id, Guid lockId, string sourceQueue, IReadOnlyDictionary<string, string> headers, string reason)
+        => BoundedCall.RunAsync(
+            token => OnPrimaryAsync(_options.DeadLetterEnabled
+                ? MakeDeadLetterAsync(id, lockId, sourceQueue, headers, reason, token)
+                : AckAsync(id, lockId, token)),
+            new DbSettlementLimits(_options.LockTimeout).Next(),
+            "The SQL Server transport's burial",
+            CancellationToken.None,
+            Clock);
+
+    /// <summary>
+    /// The row becomes the dead letter where it lies. So that has the message's own id, and the payload does not travel for it,
+    /// however large it is.
+    /// </summary>
+    private async Task<bool> MakeDeadLetterAsync(
+        Guid id, Guid lockId, string sourceQueue, IReadOnlyDictionary<string, string> headers, string reason, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        // created_at is the time of the burial, which is what DeadLetterRetention counts from.
+        command.CommandText =
+            $"""
+            UPDATE {MessageTable}
+            SET queue = @queue,
+                headers_json = @headers_json,
+                dead_letter_reason = @dead_letter_reason,
+                created_at = SYSUTCDATETIME(),
+                available_at = SYSUTCDATETIME(),
+                locked_until = NULL,
+                lock_id = NULL,
+                attempts = 0
+            WHERE id = @id AND lock_id = @lock_id;
+            SELECT @@ROWCOUNT;
+            {SqlServerFormerPrimary.IsReadOnlySql}
+            """;
+        command.Parameters.AddWithValue("@queue", _options.DeadLetterQueue);
+        AddText(command, "@headers_json", AsyncResponseJson.Serialize(DeadLetterHeaders(headers, reason, sourceQueue)));
+        AddText(command, "@dead_letter_reason", reason);
+        command.Parameters.AddWithValue("@id", id);
+        command.Parameters.AddWithValue("@lock_id", lockId);
+        return await ChangedRowsAsync(command, id, cancellationToken).ConfigureAwait(false) > 0;
+    }
+
+    private static Dictionary<string, string> DeadLetterHeaders(IReadOnlyDictionary<string, string> headers, string reason, string sourceQueue)
+        => new(headers, StringComparer.OrdinalIgnoreCase)
+        {
+            ["AR-DeadLetter-Reason"] = Sanitize(reason),
+            ["AR-DeadLetter-Source-Queue"] = sourceQueue
+        };
 
     /// <summary>
     /// One bounded batch of the dead-letter retention prune (<see cref="DbDeadLetterPrune"/> throttles,
@@ -1271,36 +1424,38 @@ internal sealed class SqlServerTransportStore : IDisposable
     /// waiting for its prune is not held up by somebody else's open transaction. They do not cover
     /// every wait: READPAST applies to finding the rows, not to the index keys a delete then takes with
     /// them, and an open transaction may hold one of those (a SERIALIZABLE read locks the next key as
-    /// well). That is why a publish inside a transaction does not wait for the prune at all.
+    /// well). Nor does it pass over a lock on a page or on the whole table. So the wait is cut short, and
+    /// a batch that runs into it is refused as a whole. And a publish inside a transaction does not wait
+    /// for the prune at all.
     /// </para>
     /// </summary>
+    /// <returns>How many rows it has deleted, or -2 if it was refused (see <see cref="OpportunisticPrune.DrainQuietlyAsync"/>).</returns>
     private async Task<int> PruneDeadLetterBatchAsync(TimeSpan retention, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        command.CommandText = $"{ReadCommitted} SET NOCOUNT OFF; DELETE TOP ({OpportunisticPrune.BatchSize}) FROM {MessageTable} WITH (UPDLOCK, ROWLOCK, READPAST) WHERE {ExactQueueMatch} AND created_at < {AddMilliseconds("@negative_retention_ms")};";
+        command.CommandText =
+            $"{ReadCommitted} SET NOCOUNT OFF; SET LOCK_TIMEOUT 500; DELETE TOP ({OpportunisticPrune.BatchSize}) FROM {MessageTable} WITH (UPDLOCK, ROWLOCK, READPAST) " +
+            $"WHERE {ExactQueueMatch} AND created_at < {AddMilliseconds("@negative_retention_ms")}; SET LOCK_TIMEOUT -1;";
         command.Parameters.AddWithValue("@queue", _options.DeadLetterQueue);
         command.Parameters.AddWithValue("@negative_retention_ms", -(long)retention.TotalMilliseconds);
-        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlException ex) when (ex.Number == LockRequestTimeout && !cancellationToken.IsCancellationRequested)
+        {
+            return -2;
+        }
     }
 
     private Task<int> PruneOnPrimaryAsync(TimeSpan retention, CancellationToken cancellationToken)
         => OnPrimaryAsync(PruneDeadLetterBatchAsync(retention, cancellationToken));
 
-    private async Task<SqlConnection> OpenConnectionAsync(CancellationToken cancellationToken)
-    {
-        var connection = new SqlConnection(_connectionString);
-        try
-        {
-            await SqlServerTransientFaults.OpenAsync(connection, cancellationToken).ConfigureAwait(false);
-            return connection;
-        }
-        catch
-        {
-            await connection.DisposeAsync().ConfigureAwait(false);
-            throw;
-        }
-    }
+    private Task<SqlConnection> OpenConnectionAsync(CancellationToken cancellationToken) => _connections.OpenAsync(cancellationToken);
+
+    /// <summary>The pools that a store on <paramref name="connectionString"/> opens its connections from, by their connection strings (for tests that empty them).</summary>
+    internal static string[] PoolsOf(string connectionString) => new SqlServerConnections(connectionString).Pools;
 
     // Lenient by contract (see DbTransportHeaders): this runs after the claim already committed
     // attempts+1/lock_id, so rejecting any content the nvarchar column legally holds would create

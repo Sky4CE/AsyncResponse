@@ -408,6 +408,7 @@ public class RabbitMqDispatcherTests
             // overrides it — the manual copy must route the same way.
             Assert.Equal("worker.route", publish.RoutingKey);
             Assert.Equal("poison-payload", Encoding.UTF8.GetString(publish.Body.ToArray()));
+            Assert.True(publish.Properties.Persistent);
             Assert.Equal("background boom", Assert.IsType<string>(publish.Properties.Headers!["AR-DeadLetter-Reason"]));
         }
         finally
@@ -785,6 +786,7 @@ public class RabbitMqDispatcherTests
         Assert.Equal(string.Empty, parked.Exchange); // the default exchange routes by queue name: never back through the DLX
         Assert.Equal("parked", parked.RoutingKey);
         Assert.Equal("poison-payload", Encoding.UTF8.GetString(parked.Body.ToArray()));
+        Assert.True(parked.Properties.Persistent);
         Assert.Equal("cid-park", parked.Properties.CorrelationId);
         Assert.Equal("handler boom", Assert.IsType<string>(parked.Properties.Headers!["AR-DeadLetter-Reason"]));
         Assert.Equal("worker.q", Assert.IsType<string>(parked.Properties.Headers!["AR-DeadLetter-Source-Queue"]));
@@ -880,8 +882,11 @@ public class RabbitMqDispatcherTests
                 && entry.Message.Contains(nameof(RabbitMqAsyncResponseOptions.DeadLetterExchange), StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// The message is kept, but its last attempt has ended without a line and the ones before were Warnings: nothing else is an Error.
+    /// </summary>
     [Fact]
-    public async Task Awaiting_RedeliveredPastTheCap_WithADeadLetterExchange_LogsTheRejectAsAWarning()
+    public async Task Awaiting_RedeliveredPastTheCap_WithADeadLetterExchange_LogsTheRejectAsAnError_WithTheExchange()
     {
         var channel = new FakeDispatcherChannel();
         var logger = new ListLogger();
@@ -897,12 +902,9 @@ public class RabbitMqDispatcherTests
         await dispatcher.HandleAsync(Delivery("payload", deliveryTag: 84, redelivered: true), channel, CancellationToken.None);
 
         Assert.False(Assert.Single(channel.Nacks).Requeue);
-        Assert.Contains(
-            logger.Entries,
-            entry => entry.Level == LogLevel.Warning
-                && entry.Message.Contains("84", StringComparison.Ordinal)
-                && entry.Message.Contains("dlx", StringComparison.Ordinal));
-        Assert.DoesNotContain(logger.Entries, entry => entry.Level >= LogLevel.Error);
+        var error = Assert.Single(logger.Entries, entry => entry.Level >= LogLevel.Error);
+        Assert.Contains("84", error.Message, StringComparison.Ordinal);
+        Assert.Contains("dlx", error.Message, StringComparison.Ordinal);
     }
 
     /// <summary>

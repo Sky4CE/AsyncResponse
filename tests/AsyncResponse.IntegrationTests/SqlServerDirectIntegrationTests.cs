@@ -2388,7 +2388,7 @@ public sealed class SqlServerDirectIntegrationTests(DataBatchFixture fixture) : 
             await sql.InsertMessageAsync(messageId2, "corr", "{}", TimeSpan.FromMinutes(1), CancellationToken.None);
 
             subscription2.Instance.GetType().GetMethod("MarkSeen", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
-                .Invoke(subscription2.Instance, [messageId2]);
+                .Invoke(subscription2.Instance, [messageId2, TimeSpan.FromMinutes(1)]);
 
             var message2 = new SqlServerChannelMessage(messageId2, "corr", "{}", DateTimeOffset.UtcNow);
             var dispatchMethod = typeof(SqlServerAsyncResponseChannel).GetMethod("DispatchMessageToSubscribersAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;

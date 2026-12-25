@@ -786,6 +786,7 @@ public sealed partial class DbChannelSharedCoverageTests
             .ThrowsAsync(new InvalidOperationException("recovery store offline"));
 
         var subscription = harness.Subscription("corr", cleanupStarted: false).Instance;
+        subscription.GetType().GetProperty("RegistrationLastsFor")!.SetValue(subscription, TimeSpan.FromDays(7)); // It was sent, so there is one to delete.
         harness.AddSubscription("corr", subscription);
 
         await (ValueTask)subscription.GetType()
@@ -2088,8 +2089,11 @@ public sealed partial class DbChannelSharedCoverageTests
                 It.IsAny<FilterDefinition<MongoChannelMessageDocument>>(),
                 It.IsAny<FindOptions<MongoChannelMessageDocument, MongoChannelMessageDocument>>(),
                 It.IsAny<CancellationToken>()))
-            .Returns((FilterDefinition<MongoChannelMessageDocument> _, FindOptions<MongoChannelMessageDocument, MongoChannelMessageDocument> _, CancellationToken token) =>
-                HoldAtTheBarrierAsync(token));
+            .Returns((FilterDefinition<MongoChannelMessageDocument> filter, FindOptions<MongoChannelMessageDocument, MongoChannelMessageDocument> _, CancellationToken token) =>
+                CorrelationIdOf(filter) is null
+                    // The query for all waits: each has a new response, whose envelope takes a query of its own.
+                    ? Task.FromResult(Cursor(Enumerable.Range(0, 2 * firstWave).Select(i => Stored(Guid.NewGuid(), $"corr-{i}", DateTimeOffset.UtcNow)).ToList()))
+                    : HoldAtTheBarrierAsync(token));
 
         using var abandon = new CancellationTokenSource();
         var sweep = harness.InvokeAsync("DispatchPendingMessagesAsync", null, abandon.Token);
@@ -2110,7 +2114,7 @@ public sealed partial class DbChannelSharedCoverageTests
     /// cost one failing store call per subscribed correlation id per pass, and the loop's Warning
     /// carried one exception per id — at 1,000 waiters, megabytes of stack traces every poll tick.
     /// Once the first wave of ids to settle has failed transiently the breaker skips the rest of
-    /// the pass, and the exception carries the first three failures and counts the others.
+    /// the pass, and the exception carries the first failure, which speaks for all, and counts the others.
     /// Settle order and the trip are decided under one lock, so at most one id per other worker
     /// (seven) can still be in flight when it trips. Red on the round's code: all 40 ids were
     /// loaded and the exception carried 40 inner exceptions.
@@ -2128,7 +2132,8 @@ public sealed partial class DbChannelSharedCoverageTests
                 It.IsAny<CancellationToken>()))
             .Returns((FilterDefinition<MongoChannelMessageDocument> filter, FindOptions<MongoChannelMessageDocument, MongoChannelMessageDocument> _, CancellationToken _) =>
             {
-                loaded.TryAdd(CorrelationIdOf(filter)!, 0);
+                if (CorrelationIdOf(filter) is { } id) // None in the query for all waits, which comes first.
+                    loaded.TryAdd(id, 0);
                 return Task.FromException<IAsyncCursor<MongoChannelMessageDocument>>(new TimeoutException("server selection timed out"));
             });
 
@@ -2136,9 +2141,8 @@ public sealed partial class DbChannelSharedCoverageTests
             () => harness.InvokeAsync("DispatchPendingMessagesAsync", null, CancellationToken.None));
 
         Assert.InRange(loaded.Count, 8, 15);
-        Assert.Equal(3, failure.InnerExceptions.Count);
-        Assert.All(failure.InnerExceptions, inner => Assert.IsType<TimeoutException>(inner));
-        Assert.Contains($"failed for {loaded.Count} correlation ids (the first 3 attached, and {loaded.Count - 3} more)", failure.Message, StringComparison.Ordinal);
+        Assert.IsType<TimeoutException>(Assert.Single(failure.InnerExceptions));
+        Assert.Contains($"failed for {loaded.Count} correlation ids (the first attached, and {loaded.Count - 1} more)", failure.Message, StringComparison.Ordinal);
         Assert.Contains($"the remaining {40 - loaded.Count} were left to a later pass", failure.Message, StringComparison.Ordinal);
     }
 
@@ -2603,7 +2607,8 @@ public sealed partial class DbChannelSharedCoverageTests
                 It.IsAny<CancellationToken>()))
             .Returns((FilterDefinition<MongoChannelMessageDocument> filter, FindOptions<MongoChannelMessageDocument, MongoChannelMessageDocument> _, CancellationToken _) =>
             {
-                loaded.TryAdd(CorrelationIdOf(filter)!, 0);
+                if (CorrelationIdOf(filter) is { } id) // None in the query for all waits, which comes first.
+                    loaded.TryAdd(id, 0);
                 return Task.FromException<IAsyncCursor<MongoChannelMessageDocument>>(new TimeoutException("server selection timed out"));
             });
 
@@ -2899,7 +2904,7 @@ public sealed partial class DbChannelSharedCoverageTests
     /// transaction-mode pooler (PgBouncer pool_mode=transaction) the LISTEN runs on a server
     /// connection that goes straight back to the pool, and nothing reaches the channel's — while
     /// <c>SELECT 1</c> pings kept succeeding, so the channel kept its full-sweep throttle for good.
-    /// A delivery probe (a NOTIFY the listen connection sends itself) must now come back before
+    /// A delivery probe (a NOTIFY sent over another connection) must now arrive before
     /// the LISTEN counts as established. Here the server completes the NOTIFY but never delivers
     /// it. Red on the old code: the listener reported itself established straight after LISTEN.
     /// </summary>
@@ -3000,7 +3005,7 @@ public sealed partial class DbChannelSharedCoverageTests
         await using var dataSource = NpgsqlDataSource.Create(server.ConnectionString());
         var sql = ListenOnlyStore(dataSource);
         sql.ListenLivenessInterval = TimeSpan.FromMilliseconds(100);
-        sql.ListenProbeTimeout = TimeSpan.FromMilliseconds(200);
+        sql.ListenProbeTimeout = TimeSpan.FromSeconds(3); // The first probe opens a connection, and has to be in time.
         var established = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var stop = new CancellationTokenSource();
 
@@ -3009,7 +3014,7 @@ public sealed partial class DbChannelSharedCoverageTests
         {
             await established.Task.WaitAsync(TimeSpan.FromSeconds(30));
             // The message tells the probe's timeout apart from the hang guard's.
-            var failure = await Assert.ThrowsAsync<TimeoutException>(() => listen.WaitAsync(TimeSpan.FromSeconds(30)));
+            var failure = await Assert.ThrowsAsync<TimeoutException>(() => listen.EndsAsync());
             Assert.Contains("delivery-probe notification", failure.Message, StringComparison.Ordinal);
             Assert.True(Volatile.Read(ref notifies) >= 2);
         }
@@ -3089,7 +3094,10 @@ public sealed partial class DbChannelSharedCoverageTests
                     : Task.FromResult(stored));
     }
 
-    /// <summary>Loads for ids starting with <paramref name="poisonedPrefix"/> throw; every other id reads <paramref name="pending"/>.</summary>
+    /// <summary>
+    /// Loads for ids starting with <paramref name="poisonedPrefix"/> throw, and so does the query for all waits, which has
+    /// them among its own; every other id reads <paramref name="pending"/>.
+    /// </summary>
     private static void ServePoisonedLoads(Harness harness, string poisonedPrefix, MongoChannelMessageDocument pending)
     {
         harness.MongoMessages!
@@ -3098,7 +3106,7 @@ public sealed partial class DbChannelSharedCoverageTests
                 It.IsAny<FindOptions<MongoChannelMessageDocument, MongoChannelMessageDocument>>(),
                 It.IsAny<CancellationToken>()))
             .Returns((FilterDefinition<MongoChannelMessageDocument> filter, FindOptions<MongoChannelMessageDocument, MongoChannelMessageDocument> _, CancellationToken _) =>
-                CorrelationIdOf(filter) is { } id && id.StartsWith(poisonedPrefix, StringComparison.Ordinal)
+                CorrelationIdOf(filter) is var id && id?.StartsWith(poisonedPrefix, StringComparison.Ordinal) != false
                     ? Task.FromException<IAsyncCursor<MongoChannelMessageDocument>>(new InvalidOperationException($"poisoned row for {id}"))
                     : Task.FromResult(Cursor(new List<MongoChannelMessageDocument> { pending })));
         harness.MongoMessages
@@ -3382,7 +3390,8 @@ public sealed partial class DbChannelSharedCoverageTests
             DateTimeOffset? startedAtUtc = null,
             bool cleanupStarted = true,
             long startedSeq = 0,
-            System.Diagnostics.Activity? activity = null)
+            System.Diagnostics.Activity? activity = null,
+            Func<OperationResult, ValueTask<bool>>? until = null)
         {
             var completion = new TaskCompletionSource<OperationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             var type = _channelType.BaseType!.GetNestedType("DbSubscription`1", BindingFlags.NonPublic)!
@@ -3397,7 +3406,7 @@ public sealed partial class DbChannelSharedCoverageTests
                     Guid.NewGuid(),
                     startedAtUtc ?? DateTimeOffset.UtcNow,
                     startedSeq,
-                    (Func<OperationResult, ValueTask<bool>>)(_ => new ValueTask<bool>(true)),
+                    until ?? (_ => new ValueTask<bool>(true)),
                     completion,
                     activity
                 ],

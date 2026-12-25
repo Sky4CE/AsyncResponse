@@ -1,6 +1,7 @@
 using System.Net;
 using System.Reflection;
 using MongoDB.Bson;
+using MongoDB.Bson.Serialization;
 using MongoDB.Driver;
 using MongoDB.Driver.Core.Clusters;
 using MongoDB.Driver.Core.Connections;
@@ -74,13 +75,34 @@ internal static class MongoTestCounters
         this Mock<IMongoCollection<BsonDocument>> raw,
         params BsonDocument?[] documents)
     {
-        var sequence = raw.SetupSequence(c => c.FindOneAndUpdateAsync(
-            It.IsAny<FilterDefinition<BsonDocument>>(),
-            It.IsAny<UpdateDefinition<BsonDocument>>(),
-            It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
-            It.IsAny<CancellationToken>()));
-        foreach (var document in documents)
-            sequence = sequence.ReturnsAsync(document!);
+        var left = new Queue<BsonDocument?>(documents);
+        return raw.AnswersClaims((_, _) => Task.FromResult(left.TryDequeue(out var document) ? document?.ToBson() : null));
+    }
+
+    /// <summary>
+    /// Answers the transport's claims as the driver does. The server sends a document as bytes, and it is decoded as far as
+    /// the caller asks: whole, where text that is not valid UTF-8 fails the call, or not at all.
+    /// </summary>
+    public static Mock<IMongoCollection<BsonDocument>> AnswersClaims(
+        this Mock<IMongoCollection<BsonDocument>> raw,
+        Func<FilterDefinition<BsonDocument>, UpdateDefinition<BsonDocument>, Task<byte[]?>> claim)
+    {
+        raw
+            .Setup(c => c.FindOneAndUpdateAsync(
+                It.IsAny<FilterDefinition<BsonDocument>>(),
+                It.IsAny<UpdateDefinition<BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, BsonDocument>>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(async (FilterDefinition<BsonDocument> filter, UpdateDefinition<BsonDocument> update, FindOneAndUpdateOptions<BsonDocument, BsonDocument> _, CancellationToken _)
+                => await claim(filter, update) is { } bytes ? BsonSerializer.Deserialize<BsonDocument>(bytes) : null!);
+        raw
+            .Setup(c => c.FindOneAndUpdateAsync(
+                It.IsAny<FilterDefinition<BsonDocument>>(),
+                It.IsAny<UpdateDefinition<BsonDocument>>(),
+                It.IsAny<FindOneAndUpdateOptions<BsonDocument, RawBsonDocument>>(),
+                It.IsAny<CancellationToken>()))
+            .Returns(async (FilterDefinition<BsonDocument> filter, UpdateDefinition<BsonDocument> update, FindOneAndUpdateOptions<BsonDocument, RawBsonDocument> _, CancellationToken _)
+                => await claim(filter, update) is { } bytes ? new RawBsonDocument(bytes) : null!);
         return raw;
     }
 

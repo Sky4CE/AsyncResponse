@@ -195,7 +195,8 @@ public sealed class Round68CloudTransportTests
             Mock.Of<IAsyncResponseIngress>(),
             NullLogger<AzureServiceBusWorkerSubscriber>.Instance)
         {
-            Clock = clock
+            Clock = clock,
+            LastReceiveLimit = TimeSpan.Zero
         };
 
         // The first receive fails; its receiver is closed, for at most ShutdownTimeout, and replaced.
@@ -294,7 +295,8 @@ public sealed class Round68CloudTransportTests
             ingress.Object,
             logger.For<AzureServiceBusWorkerSubscriber>())
         {
-            Clock = clock
+            Clock = clock,
+            LastReceiveLimit = TimeSpan.Zero
         };
 
         await subscriber.StartAsync(CancellationToken.None);
@@ -538,7 +540,8 @@ public sealed class Round68CloudTransportTests
         options.WorkerSubscriber.VisibilityRenewalInterval = RenewalInterval;
         return new SqsWorkerSubscriber(Options.Create(options), client, ingress.Object, logger.For<SqsWorkerSubscriber>())
         {
-            Clock = clock
+            Clock = clock,
+            LastReceiveLimit = TimeSpan.Zero
         };
     }
 

@@ -1,27 +1,47 @@
 #!/usr/bin/env bash
 # Checks rules that the files in .github/workflows have to keep and that a review misses easily: which jobs may
-# hold a token that can write, or the key to nuget.org, and what a release waits for. Reads the files as text,
-# job by job, comments left out. Runs in the build-and-test CI job; no .NET, no network.
+# hold a token that can write, or the key to nuget.org, what a release waits for, and what has to happen after one.
+# Reads the files as text, job by job, comments left out: what somebody has commented out does not count as there.
+# Runs in the build-and-test CI job; no .NET, no network.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # Overridable so a new rule can be shown to FAIL against older copies of the files.
 workflows="${CI_WORKFLOWS_DIR:-$root/.github/workflows}"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+sample="$(mktemp -d)"
+trap 'rm -rf "$work" "$sample"' EXIT
 
-# $work/<workflow>/<job> holds the text of each job, $work/<workflow>/on-top what stands above the jobs.
-for file in "$workflows"/*.yml; do
-  target="$work/$(basename "$file" .yml)"
-  mkdir -p "$target"
-  : > "$target/on-top"
-  awk -v target="$target" '
-    BEGIN { part = "on-top" }
-    /^[[:space:]]*#/ { next }
-    /^jobs:/ { jobs = 1; next }
-    jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { part = $1; sub(/:$/, "", part) }
-    { print > (target "/" part) }' "$file"
-done
+# take_apart <workflow file> <folder>: <folder>/<job> gets the text of each job, <folder>/on-top what stands above them
+take_apart() {
+  mkdir -p "$2"
+  : > "$2/on-top"
+  awk -v target="$2" '
+    BEGIN { part = "on-top"; apostrophe = sprintf("%c", 39) }
+    # A line without its comment. A # in quotes begins none, nor does one without a blank in front of it.
+    function code(line,   i, sign, quote) {
+      for (i = 1; i <= length(line); i++) {
+        sign = substr(line, i, 1)
+        if (sign == "\\" && quote != apostrophe) i++
+        else if (quote != "") { if (sign == quote) quote = "" }
+        else if (sign == "\"" || sign == apostrophe) quote = sign
+        else if (sign == "#" && (i == 1 || substr(line, i - 1, 1) ~ /[[:space:]]/)) line = substr(line, 1, i - 1)
+      }
+      sub(/[[:space:]]+$/, "", line)
+      return line
+    }
+    { line = code($0) }
+    line == "" { next }
+    line ~ /^jobs:/ { jobs = 1; next }
+    jobs && line ~ /^  [A-Za-z0-9_-]+:$/ { part = substr(line, 3, length(line) - 3) }
+    { print line > (target "/" part) }' "$1"
+}
+# $work/<workflow>/<job>
+for file in "$workflows"/*.yml; do take_apart "$file" "$work/$(basename "$file" .yml)"; done
+
+# xml <file>: a project or props file without its comments, which can span lines: all lines become one, which is cut
+# behind each comment.
+xml() { tr '\n' ' ' < "$1" | sed 's/-->/&\'$'\n''/g' | sed 's/<!--.*-->$//'; }
 
 failures=0
 # rule <name> <what breaks it, one per line; nothing = the rule holds>
@@ -41,6 +61,33 @@ can_write() {
   grep -Eq "^ *${2:-[a-z-]+}: write" "$from"
 }
 runs_dotnet() { grep -Eq '(^|[[:space:]])dotnet [a-z]' "$1"; }
+# minutes_of <job>: its time limit; nothing when it has none, or one that is no plain number
+minutes_of() { sed -n 's/^    timeout-minutes: \([0-9][0-9]*\)$/\1/p' "$1"; }
+
+# Most rules ask whether a text is there, so they depend on this one.
+rule "what-is-commented-out-does-not-count" "$(
+  cat > "$sample/workflow.yml" <<'YAML'
+on: push # not on a schedule
+jobs:
+  build: # the first job
+    steps:
+      # - run: bash scripts/one.sh
+      - run: true # bash scripts/two.sh
+      - run: echo "it's # no comment" 'nor is " # this' \" # but this
+      - run: echo "${#list[@]}" docs/page.md#anchor
+YAML
+  cat > "$sample/expected" <<'YAML'
+  build:
+    steps:
+      - run: true
+      - run: echo "it's # no comment" 'nor is " # this' \"
+      - run: echo "${#list[@]}" docs/page.md#anchor
+YAML
+  take_apart "$sample/workflow.yml" "$sample/parts"
+  diff "$sample/expected" "$sample/parts/build" || echo "that is how it reads a workflow"
+  printf '%s\n' '<a /><!-- <b /> --><c />' '<!-- once more:' '  <b />' '-->' '<d' '  e="f" />' > "$sample/project"
+  read_as=$(xml "$sample/project" | tr -d ' \n')
+  [ "$read_as" = '<a/><c/><de="f"/>' ] || echo "of a project file it reads $read_as")"
 
 # Without the block the token has whatever the repository's settings give it.
 rule "every-workflow-limits-its-token" "$(
@@ -88,6 +135,23 @@ rule "a-release-waits-for-ci-and-for-codeql" "$(
   [ "$gates" -eq 2 ] || echo "publish.yml calls scripts/require-ci-success.sh $gates time(s)"
   grep -q 'CI_WORKFLOW_FILE: codeql\.yml' "$work"/publish/* || echo "publish.yml does not ask for the CodeQL run")"
 
+# A gate that gets lost in an edit stops nothing, and nobody misses it. And publish.yml runs only for a release, so a
+# permission that a gate lacks would show first on that day.
+rule "a-release-asks-every-gate" "$(
+  build="$work/publish/build"
+  for gate in require-protected-environment require-no-serious-alerts require-no-serious-advisories; do
+    grep -q "scripts/$gate\.sh" "$build" || echo "publish.yml, job build does not run scripts/$gate.sh"
+  done
+  for permission in actions security-events; do
+    grep -q "^      $permission: read$" "$build" || echo "publish.yml, job build lacks the permission $permission: read"
+  done
+  first=$(grep -Eo -m 1 'scripts/[a-z-]+\.sh' "$build" || true)
+  [ "$first" = scripts/require-protected-environment.sh ] || echo "publish.yml, job build runs ${first:-nothing} first: settings that are missing should not take an hour to show"
+  grep -Eq '^ +(- )?(if|continue-on-error):' "$build" && echo "publish.yml, job build has a step that can be skipped, or can fail without stopping the release (if, continue-on-error)"
+  awk '/CI_WORKFLOW_FILE: codeql\.yml/ { scanned = 1 } /require-no-serious-alerts\.sh/ && !scanned { early = 1 } END { exit !early }' "$build" \
+    && echo "publish.yml, job build asks for alerts before the commit's CodeQL run has ended"
+  grep -q '^    needs: build$' "$work/publish/publish" || echo "publish.yml, job publish does not wait for the job build")"
+
 runs_on_every_push() { ! grep -E '^    if:' "$1" | grep -qv "^    if: github.event_name != 'schedule'$"; }
 
 rule "ci-runs-the-stress-harness-on-every-push" "$(
@@ -122,20 +186,125 @@ rule "the-weekly-legs-find-every-test-of-their-server" "$(
 
 # The legs on .NET 8 build the integration project without the tests that host the sample, which has no .NET 8 build.
 rule "the-net8-legs-leave-out-every-test-that-hosts-the-sample" "$(
-  left_out=$(grep -o '<Compile Remove="[^"]*"' "$root/tests/AsyncResponse.IntegrationTests/AsyncResponse.IntegrationTests.csproj")
+  left_out=$(xml "$root/tests/AsyncResponse.IntegrationTests/AsyncResponse.IntegrationTests.csproj" | grep -o '<Compile Remove="[^"]*"')
   grep -l 'WebApplicationFactory' "$root"/tests/AsyncResponse.IntegrationTests/*.cs | while IFS= read -r file; do
     [[ "$left_out" == *"$(basename "$file")"* ]] || echo "$(basename "$file") uses WebApplicationFactory and is not in the project's list of files that other frameworks leave out"
   done)"
 
-# A variable nobody reads leaves the leg on the default versions, and green.
+# A variable nobody reads leaves the leg on the default versions, and green. The comments that explain it do not read it.
 rule "every-variable-the-weekly-legs-set-is-read" "$(
+  grep -rl 'ASYNCRESPONSE_ITEST_' "$root/tests" --include='*.cs' --include='*.csproj' | while IFS= read -r file; do
+    if [[ "$file" == *.csproj ]]; then xml "$file"; else grep -v '^ *//' "$file"; fi
+  done > "$sample/readers"
   grep -oE 'ASYNCRESPONSE_ITEST_[A-Z0-9_]+' "$work/ci/other-versions" | sort -u | while IFS= read -r variable; do
-    grep -rqE "$variable|\"${variable%_*}\"" "$root/tests" --include='*.cs' --include='*.csproj' || echo "nothing under tests reads $variable"
+    grep -qE "$variable|\"${variable%_*}\"" "$sample/readers" || echo "nothing under tests reads $variable"
   done)"
+
+# A job that its time limit ends counts as cancelled, and auto-retry.yml re-runs no such job. So the test step does not
+# begin a second attempt that cannot end in time (integration-retry.test.sh tries that), for which it has to know the limit.
+rule "a-job-that-repeats-its-tests-knows-its-time-limit" "$(
+  jobs | while IFS= read -r job; do
+    grep -q 'run_integration_tests 2' "$job" || continue
+    minutes=$(minutes_of "$job")
+    if [ -z "$minutes" ]; then echo "$(named "$job") has no plain timeout-minutes"
+    elif ! grep -q "^          JOB_MINUTES: \"$minutes\"$" "$job"; then echo "$(named "$job") has $minutes minutes and does not tell its test step (JOB_MINUTES)"; fi
+  done)"
+
+# no_less <job> <job>: the first one must not have less time than the second
+no_less() {
+  local own other
+  own=$(minutes_of "$work/ci/$1") other=$(minutes_of "$work/ci/$2")
+  [ "${own:-0}" -ge "${other:-1000}" ] || echo "the job $1 of ci.yml has ${own:-no} minutes, and $2 has ${other:-no plain number of them}"
+}
+# The same suite, on runners that are slower than the Linux ones.
+rule "the-unit-suite-has-no-less-time-on-other-systems" "$(no_less unit-tests-cross-platform build-and-test)"
+# This job runs, one after the other, the batches that have a leg of their own in integration-tests.
+rule "the-native-aot-job-has-no-less-time-than-one-of-its-batches" "$(no_less integration-tests-aot integration-tests)"
 
 # On UTC, where all hosted runners are, a local time taken for UTC goes unnoticed.
 rule "one-unit-leg-runs-outside-utc" "$(
   grep -Eq '^ +TZ: (America|Europe)/' "$work/ci/build-and-test" || echo "no step of build-and-test sets TZ")"
+
+# The chart action reads nothing but the mean time from BenchmarkDotNet's own report.
+rule "the-dashboard-shows-what-the-micro-benchmarks-allocate" "$(
+  grep -q 'scripts/merge-benchmark-reports\.sh' "$work/benchmarks/benchmark" || echo "benchmarks.yml, job benchmark does not run scripts/merge-benchmark-reports.sh"
+  grep -q 'output-file-path: results/benchmark-allocations\.json$' "$work/benchmarks/publish" || echo "benchmarks.yml, job publish draws no chart from benchmark-allocations.json")"
+
+# Only a push to main runs a publishing job, so a file that nobody hands over shows first there.
+rule "every-chart-gets-its-file" "$(
+  jobs | while IFS= read -r job; do
+    { grep -o 'output-file-path: results/.*' "$job" || true; } | cut -d/ -f2 | while IFS= read -r file; do
+      grep -hEq "^ +$file$" "$(dirname "$job")"/* || echo "$(named "$job") draws a chart from $file, which no job of that workflow uploads"
+    done
+  done)"
+
+# missing_baseline <src/Directory.Build.props> <commit under test> <tags, as `git show-ref --tags -d` prints them>
+# Names the last stable release when packing compares the public API with none, or with an older one. Two kinds of tag do
+# not count. The one on the commit under test: that release is on its way, and not on nuget.org yet. And one whose
+# release was given up, for which the props file says so: there is nothing to compare with.
+missing_baseline() {
+  local commit tag here=" " released="" given_up newest baseline
+  while read -r commit tag; do
+    # "v1.2.3^{}" is the commit that the annotated tag v1.2.3 names.
+    tag="${tag#refs/tags/}" tag="${tag%^*}"
+    if [ "$commit" = "$2" ]; then here+="$tag "; fi
+  done <<< "$3"
+  given_up=" $(sed -n 's/.*Not released: \(v[0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' "$1" | tr '\n' ' ')"
+  while read -r commit tag; do
+    tag="${tag#refs/tags/}"
+    [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)([+][0-9A-Za-z.-]+)?$ ]] || continue
+    if [[ "$here" != *" $tag "* && "$given_up" != *" v${BASH_REMATCH[1]} "* ]]; then released+="${BASH_REMATCH[1]}"$'\n'; fi
+  done <<< "$3"
+  newest=$(newest_of <<< "$released")
+  [ -n "$newest" ] || return 0
+  baseline=$(xml "$1" | sed -n 's/.*<PackageValidationBaselineVersion>\([0-9.]*\)<.*/\1/p' | tail -1)
+  if [ -z "$baseline" ] || [ "$(printf '%s\n' "$baseline" "$newest" | newest_of)" != "$baseline" ]; then
+    echo "v$newest is released, and PackageValidationBaselineVersion in src/Directory.Build.props is ${baseline:-not set}: see docs/operations.md#after-a-release"
+  fi
+}
+newest_of() { sort -t. -k1,1n -k2,2n -k3,3n | tail -1; }
+
+rule "packing-compares-the-public-api-with-the-last-release" "$(
+  # A checkout of depth 1 brings no tags by itself, and without them this rule would always hold.
+  grep -q '^          fetch-tags: true$' "$work/ci/build-and-test" || echo "ci.yml, job build-and-test checks out without fetch-tags: true, so this test sees no release"
+  if commit=$(git -C "$root" rev-parse HEAD 2>&1); then missing_baseline "$root/src/Directory.Build.props" "$commit" "$(git -C "$root" show-ref --tags -d || true)"
+  else echo "cannot read the tags of $root: $commit"; fi)"
+
+# That rule does nothing before the first release, so it is tried here with releases that do not exist.
+rule "that-comparison-notices-a-release" "$(
+  # tried <version it has to ask for, or "nothing"> <what the props file says> [<commit>=<tag>...]
+  tried() {
+    local expected="$1" said tag tags=""
+    printf '<Project>\n  <PropertyGroup>\n    <Version>0.1.0</Version>\n    %s\n  </PropertyGroup>\n</Project>\n' "$2" > "$work/props"
+    for tag in "${@:3}"; do tags+="${tag%%=*} refs/tags/${tag#*=}"$'\n'; done
+    said=$(missing_baseline "$work/props" head "$tags")
+    if [ "${said:-nothing}" != nothing ]; then said="${said%% is released*}"; fi
+    [ "${said:-nothing}" = "$expected" ] || echo "expected it to ask for $expected, and it asked for ${said:-nothing}, with '$2' and the tags ${*:3}"
+  }
+  baseline() { echo "<PackageValidationBaselineVersion>$1</PackageValidationBaselineVersion>"; }
+  tried nothing ""
+  tried v0.1.0 "" old=v0.1.0
+  tried v0.1.0 "" object=v0.1.0 "old=v0.1.0^{}"
+  tried v0.1.0 "" old=v0.1.0+build.7
+  tried nothing "$(baseline 0.1.0)" old=v0.1.0
+  tried v0.2.0 "$(baseline 0.1.0)" old=v0.1.0 newer=v0.2.0
+  # Of two values the last one counts, as for MSBuild.
+  tried nothing "$(baseline 0.1.0) <!-- and then --> $(baseline 0.2.0)" old=v0.1.0 newer=v0.2.0
+  tried v0.10.0 "$(baseline 0.9.0)" newer=v0.10.0 old=v0.9.0
+  tried v0.1.0 "<!-- $(baseline 0.1.0) -->" old=v0.1.0
+  tried v0.1.0 "$(printf '<!-- not yet:\n    %s\n    -->' "$(baseline 0.1.0)")" old=v0.1.0
+  # A clone that has not fetched the newest tag yet.
+  tried nothing "$(baseline 0.2.0)" old=v0.1.0
+  # A preview promises no compatibility.
+  tried nothing "" old=v0.1.0-preview.1 other=nightly another=v1
+  # The commit under test is the release: tagged while its CI run was still going on, or run again later.
+  tried nothing "" head=v0.1.0
+  tried nothing "" object=v0.1.0 "head=v0.1.0^{}"
+  tried v0.1.0 "" old=v0.1.0 head=v0.2.0
+  # The release of v0.2.0 failed for good; v0.2.1 is to follow, and its commit needs a green CI run.
+  tried nothing "$(baseline 0.1.0) <!-- Not released: v0.2.0 -->" old=v0.1.0 newer=v0.2.0
+  tried v0.2.1 "$(baseline 0.1.0) <!-- Not released: v0.2.0 -->" old=v0.1.0 newer=v0.2.0 newest=v0.2.1
+  tried v0.2.1 "$(baseline 0.1.0) <!-- Not released: v0.2.10 -->" old=v0.2.1)"
 
 rule "ci-runs-every-script-test" "$(
   for test in "$root"/scripts/tests/*.test.sh; do

@@ -15,7 +15,10 @@ public sealed class AsyncResponseWatchdogOptions
     /// </summary>
     public bool Enabled { get; set; } = true;
 
-    /// <summary>How often the watchdog scans the persisted recovery state. Default: 6 hours.</summary>
+    /// <summary>
+    /// How often the watchdog scans the persisted recovery state. A scan that fails is repeated after a minute, then after
+    /// 2, 4, 8 … minutes, up to this. Default: 6 hours.
+    /// </summary>
     public TimeSpan Interval { get; set; } = TimeSpan.FromHours(6);
 
     /// <summary>
@@ -228,7 +231,7 @@ public sealed class AsyncResponseWatchdogState
 /// <summary>Result of evaluating a snapshot of the persisted recovery state.</summary>
 /// <param name="TotalEntries">Recovery registrations observed, deduplicated per correlation id.</param>
 /// <param name="EntriesWithActiveWaiter">Observed entries with at least one live subscriber.</param>
-/// <param name="StaleEntries">Entries with no live waiter registered longer ago than the staleness threshold.</param>
+/// <param name="StaleEntries">Entries with no live waiter registered longer ago than the staleness threshold, the oldest first.</param>
 /// <param name="UnknownAgeEntries">Entries with no live waiter and no registration timestamp — reported separately, never flagged stale.</param>
 /// <param name="UnprobeableEntries">
 /// Entries whose waiter liveness could not be probed (negative
@@ -310,6 +313,9 @@ public sealed record AsyncResponseWatchdogReport(
                 Classify(entry, utcNow, staleAfter, ref totalEntries, ref entriesWithActiveWaiter, ref unknownAgeEntries, ref unprobeableEntries, ref staleEntries);
         }
 
+        // The log and the health check name only the first of them.
+        staleEntries?.Sort(static (one, other) => Nullable.Compare(one.RegisteredAtUtc, other.RegisteredAtUtc));
+
         return new AsyncResponseWatchdogReport(
             totalEntries,
             entriesWithActiveWaiter,
@@ -370,7 +376,7 @@ public sealed record AsyncResponseWatchdogReport(
 /// live subscriber (the waiter is awaiting in some process) or is young — armed recovery state for
 /// a response that has not arrived yet. An entry that is <em>old</em> and has <em>no subscriber</em>
 /// means the waiter died and nothing (response, resume, retry) has touched the flow since: the
-/// precursor of an operation stuck "in progress". The watchdog logs a warning per such entry and
+/// precursor of an operation stuck "in progress". The watchdog names the oldest of them in the log and
 /// publishes a summary snapshot for the health check. It deliberately performs no remediation —
 /// recovery belongs to the lost-subscriber dispatcher and the flows' own retry paths.
 /// </para>
@@ -397,6 +403,12 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
             => throw new NotSupportedException(
                 $"The registered {nameof(IRecoveryStateStore)} does not implement {nameof(IRecoveryStateScanner)}; its recovery registrations cannot be enumerated.");
     }
+
+    /// <summary>The pause after the first scan that fails.</summary>
+    private static readonly TimeSpan FirstRetry = TimeSpan.FromMinutes(1);
+
+    /// <summary>How many stale registrations are named in the log after one scan.</summary>
+    private const int MaxLoggedStaleEntries = 20;
 
     private readonly IRecoveryStateScanner? _scanner;
     private readonly IActiveSubscriberProbe? _subscriberProbe;
@@ -448,6 +460,18 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
             : baseDelay + TimeSpan.FromTicks(Random.Shared.NextInt64(jitter.Ticks + 1));
     }
 
+    /// <summary>
+    /// The pause before the next scan when the last <paramref name="failures"/> have failed. What gets in the way of one is
+    /// mostly a failover, so it is repeated soon: until one succeeds nobody looks for stuck flows, and the health check stays
+    /// degraded. A store that cannot be scanned at all is asked less and less often, down to the ordinary interval.
+    /// </summary>
+    private TimeSpan PauseAfter(int failures)
+    {
+        // Twenty doublings are two years, longer than any interval.
+        var retry = failures == 0 ? TimeSpan.MaxValue : FirstRetry * (1 << Math.Min(failures - 1, 20));
+        return retry < _options.Interval ? retry : NextWait(_options.Interval);
+    }
+
     /// <inheritdoc />
     public override Task StartAsync(CancellationToken cancellationToken)
     {
@@ -494,12 +518,16 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
             if (untilFirstScan > TimeSpan.Zero)
                 await Task.Delay(untilFirstScan, _timeProvider, stoppingToken).ConfigureAwait(false);
 
+            var failures = 0;
             while (!stoppingToken.IsCancellationRequested)
             {
+                TimeSpan pause;
                 try
                 {
                     var report = await ScanOnceAsync(stoppingToken).ConfigureAwait(false);
                     _state.Publish(new AsyncResponseWatchdogSnapshot(_timeProvider.GetUtcNow().UtcDateTime, _options.Interval, report, Error: null));
+                    failures = 0;
+                    pause = PauseAfter(failures);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -516,11 +544,13 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
                     // an error where it has no report.
                     _state.Publish(new AsyncResponseWatchdogSnapshot(
                         _timeProvider.GetUtcNow().UtcDateTime, _options.Interval, Report: null, Error: AsyncResponseDiagnostics.SafeDescription(ex, ex.GetType().Name)));
-                    SafeLog.Try((Logger: _logger, Error: ex, _options.Interval), static state => state.Logger.LogError(
-                        state.Error, "Recovery watchdog scan failed; next attempt in {Interval}.", state.Interval));
+                    // The first two are no alarm: a failover is over before the third.
+                    pause = PauseAfter(++failures);
+                    SafeLog.Try((Logger: _logger, Level: failures < 3 ? LogLevel.Warning : LogLevel.Error, Error: ex, Pause: pause), static state => state.Logger.Log(
+                        state.Level, state.Error, "Recovery watchdog scan failed; next attempt in {Pause}.", state.Pause));
                 }
 
-                await Task.Delay(NextWait(_options.Interval), _timeProvider, stoppingToken).ConfigureAwait(false);
+                await Task.Delay(pause, _timeProvider, stoppingToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -661,7 +691,7 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
                 // "scan failed" (health Degraded with the logger's message) instead of the report
                 // this scan has just computed, stale entries and counts included.
                 SafeLog.Try((Logger: _logger, Unreadable: unreadable), static state => state.Logger.LogWarning(
-                    "Recovery watchdog scan found {Unreadable} stored recovery registration(s) this build cannot read (malformed, incomplete identity, or an unsupported schema version); their recovery callbacks cannot run until a build that can read them, or an operator, resolves them. The store logs a warning for each.",
+                    "Recovery watchdog scan found {Unreadable} stored recovery registration(s) this build cannot read (malformed, incomplete identity, or an unsupported schema version); their recovery callbacks cannot run until a build that can read them, or an operator, resolves them. The store names the first few in a warning of its own.",
                     state.Unreadable));
             }
 
@@ -698,13 +728,20 @@ internal sealed class AsyncResponseWatchdog : BackgroundService
             // bounded and escaped like every other persisted name, so a CR/LF inside one cannot
             // forge a log line and megabytes of it cannot flood the sink. An ordinary value is
             // unchanged.
-            foreach (var stale in report.StaleEntries)
+            foreach (var stale in report.StaleEntries.Take(MaxLoggedStaleEntries))
             {
                 SafeLog.Try((Logger: _logger, Stale: stale), static state => state.Logger.LogWarning(
                     "Stale async-response recovery state — correlationId {CorrelationId}, payload type {PayloadType}, registered {RegisteredAtUtc}, no live subscriber. The owning flow is likely stuck; investigate and resume or fail it.",
                     state.Stale.CorrelationId is null ? null : DiagnosticText.EscapedExcerpt(state.Stale.CorrelationId, AsyncResponseChannelOptions.MaxCorrelationIdLength),
                     state.Stale.PayloadTypeFullName is null ? null : AsyncResponseTypeResolution.DescribeForDiagnostics(state.Stale.PayloadTypeFullName),
                     state.Stale.RegisteredAtUtc));
+            }
+
+            // One partner that has stopped answering leaves a registration per request, and every replica that scans finds all.
+            if (report.StaleEntries.Count > MaxLoggedStaleEntries)
+            {
+                SafeLog.Try((Logger: _logger, More: report.StaleEntries.Count - MaxLoggedStaleEntries), static state => state.Logger.LogWarning(
+                    "{More} more async-response recovery registration(s) are stale; only the {Named} oldest have been named.", state.More, MaxLoggedStaleEntries));
             }
 
             return report;

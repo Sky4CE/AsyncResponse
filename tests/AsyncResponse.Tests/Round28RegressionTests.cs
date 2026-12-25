@@ -27,7 +27,7 @@ public sealed class Round28RegressionTests
     // latency was handed back to the client as lease time it did not own.
     // -----------------------------------------------------------------------------------------
 
-    /// <summary>A store whose lease calls take a controllable amount of (virtual) time to answer.</summary>
+    /// <summary>A store that takes a controllable amount of (virtual) time to answer an acquire, and never answers a renewal.</summary>
     private sealed class SlowLeaseStore(VirtualTimeProvider _clock, TimeSpan _latency) : IFlowStateStore
     {
         private readonly InMemoryFlowStateStore _inner = new();
@@ -39,11 +39,9 @@ public sealed class Round28RegressionTests
             return Task.FromResult(true);
         }
 
+        // Sent before the lease ends, since the time that the acquire took counts for the first renewal as well.
         public Task<bool> TryRenewLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
-        {
-            _clock.Advance(_latency);
-            return Task.FromResult(true);
-        }
+            => new TaskCompletionSource<bool>().Task;
 
         public Task<FlowState?> LoadAsync(string flowId, CancellationToken cancellationToken = default)
             => _inner.LoadAsync(flowId, cancellationToken);

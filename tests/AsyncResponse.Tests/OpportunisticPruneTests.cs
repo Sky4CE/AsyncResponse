@@ -49,6 +49,27 @@ public sealed class OpportunisticPruneTests
     }
 
     /// <summary>
+    /// The answer -2 - n says that a batch has deleted n rows and had to leave others behind a lock on a page or on the table.
+    /// The lock may be SQL Server's own and gone in a moment; one that outlasts the budget is a warning.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AnchorTypes))]
+    public async Task Drain_GoesOnBehindALock_WithinItsBudget(Type anchor)
+    {
+        var results = new Queue<int>([-2 - 400, -2, 7, 1000]);
+        var logger = new CollectingLogger();
+
+        await DrainAsync(anchor, _ => Task.FromResult(results.Dequeue()), logger, CancellationToken.None, GenerousBudget);
+        Assert.Single(results);
+        Assert.Empty(logger.Messages);
+
+        await DrainAsync(anchor, _ => Task.FromResult(-2 - 400), logger, CancellationToken.None, TimeSpan.Zero);
+        var warning = Assert.Single(logger.Messages);
+        Assert.Contains("deleted 400 expired rows", warning, StringComparison.Ordinal);
+        Assert.Contains("lock", warning, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// The first batch always runs; after it the budget bounds the drain, and a lapsed budget with
     /// rows remaining is a warning (the backlog is outgrowing the prune), never an error.
     /// </summary>

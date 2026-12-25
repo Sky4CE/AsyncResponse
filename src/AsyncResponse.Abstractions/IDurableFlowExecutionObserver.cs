@@ -53,9 +53,10 @@ public readonly record struct DurableFlowRunEvent(
 /// <para>
 /// Intended for test instrumentation (AsyncResponse.Testing's harness is built on it) and
 /// lightweight production telemetry. Because observers run <em>on</em> the execution path, an
-/// observer that throws fails the current execution attempt exactly like a step failure — the
-/// delivery retries from the last checkpoint. AsyncResponse.Testing uses precisely that contract
-/// to inject deterministic crashes at step boundaries; telemetry observers must not throw.
+/// observer that throws fails the current execution attempt — the
+/// delivery retries from the last checkpoint. Flow code cannot keep it from that: a <c>catch</c> around the
+/// step gets the exception, and every later context call throws it again. AsyncResponse.Testing uses precisely that
+/// contract to inject deterministic crashes at step boundaries; telemetry observers must not throw.
 /// </para>
 /// <para>
 /// All methods have no-op default implementations, so an observer overrides only what it needs.

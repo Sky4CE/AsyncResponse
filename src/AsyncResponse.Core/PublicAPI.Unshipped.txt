@@ -13,6 +13,8 @@ AsyncResponse.AsyncResponseOptions
 AsyncResponse.AsyncResponseOptions.AsyncResponseOptions() -> void
 AsyncResponse.AsyncResponseOptions.MaxInboundMessageChars.get -> int?
 AsyncResponse.AsyncResponseOptions.MaxInboundMessageChars.set -> void
+AsyncResponse.AsyncResponseOptions.TakeJobsBeforeHostStarted.get -> bool
+AsyncResponse.AsyncResponseOptions.TakeJobsBeforeHostStarted.set -> void
 AsyncResponse.AsyncResponseOptions.Watchdog.get -> AsyncResponse.AsyncResponseWatchdogOptions!
 AsyncResponse.AsyncResponseOptions.Watchdog.set -> void
 AsyncResponse.AsyncResponseRecoveryHealthCheck
@@ -156,6 +158,8 @@ AsyncResponse.InMemoryWorkerTransportOptions.InJobOverflowCapacity.get -> int
 AsyncResponse.InMemoryWorkerTransportOptions.InJobOverflowCapacity.set -> void
 AsyncResponse.InMemoryWorkerTransportOptions.DelayedJobCapacity.get -> int
 AsyncResponse.InMemoryWorkerTransportOptions.DelayedJobCapacity.set -> void
+AsyncResponse.InMemoryWorkerTransportOptions.HostShutdownTimeout.get -> System.TimeSpan?
+AsyncResponse.InMemoryWorkerTransportOptions.HostShutdownTimeout.set -> void
 AsyncResponse.InMemoryWorkerTransportOptions.MaxDeliveryAttempts.get -> int
 AsyncResponse.InMemoryWorkerTransportOptions.MaxDeliveryAttempts.set -> void
 AsyncResponse.InMemoryWorkerTransportOptions.MaxWaitingJobs.get -> int
@@ -255,3 +259,4 @@ static Microsoft.Extensions.DependencyInjection.AsyncResponseCoreServiceCollecti
 static Microsoft.Extensions.DependencyInjection.AsyncResponseCoreServiceCollectionExtensions.WithInMemoryTransport(this Microsoft.Extensions.DependencyInjection.AsyncResponseRegistrationBuilder! builder, System.Action<AsyncResponse.InMemoryWorkerTransportOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.AsyncResponseRegistrationBuilder!
 static Microsoft.Extensions.DependencyInjection.AsyncResponseCoreServiceCollectionExtensions.WithScheduledFlow<TFlow, TInput>(this Microsoft.Extensions.DependencyInjection.AsyncResponseRegistrationBuilder! builder, string! name, string! cron, System.Func<System.DateTimeOffset, TInput>! input, System.Action<AsyncResponse.ScheduledFlowOptions!>? configure = null) -> Microsoft.Extensions.DependencyInjection.AsyncResponseRegistrationBuilder!
 static Microsoft.Extensions.DependencyInjection.AsyncResponseHealthCheckExtensions.AddAsyncResponseRecoveryCheck(this Microsoft.Extensions.DependencyInjection.IHealthChecksBuilder! builder, string! name = "async-response-recovery", System.Collections.Generic.IEnumerable<string!>? tags = null) -> Microsoft.Extensions.DependencyInjection.IHealthChecksBuilder!
+static Microsoft.Extensions.DependencyInjection.AsyncResponseHealthCheckExtensions.AddAsyncResponseSubscriberCheck(this Microsoft.Extensions.DependencyInjection.IHealthChecksBuilder! builder, string! name = "async-response-subscribers", Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus failureStatus = Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Degraded, System.TimeSpan? maxSilence = null, System.Collections.Generic.IEnumerable<string!>? tags = null) -> Microsoft.Extensions.DependencyInjection.IHealthChecksBuilder!

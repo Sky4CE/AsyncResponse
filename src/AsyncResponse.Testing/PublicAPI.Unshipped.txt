@@ -1,6 +1,7 @@
 #nullable enable
 AsyncResponse.Testing.AsyncResponseTestHarness
 AsyncResponse.Testing.AsyncResponseTestHarness.AdvanceAsync(System.TimeSpan delta) -> System.Threading.Tasks.Task!
+AsyncResponse.Testing.AsyncResponseTestHarness.AdvanceAsync(System.TimeSpan delta, System.Func<bool>! busy) -> System.Threading.Tasks.Task!
 AsyncResponse.Testing.AsyncResponseTestHarness.Builder.get -> AsyncResponse.IRecoverableAsyncResponseBuilder!
 AsyncResponse.Testing.AsyncResponseTestHarness.Clock.get -> AsyncResponse.Testing.VirtualTimeProvider!
 AsyncResponse.Testing.AsyncResponseTestHarness.DisposeAsync() -> System.Threading.Tasks.ValueTask
@@ -59,6 +60,7 @@ AsyncResponse.Testing.FlowRunHandle.WaitForStepCompletedAsync(string! stepName) 
 AsyncResponse.Testing.FlowRunHandle.WaitForTimerStepAsync(string! stepName) -> System.Threading.Tasks.Task<System.DateTime>!
 AsyncResponse.Testing.FlowTestHarness
 AsyncResponse.Testing.FlowTestHarness.AdvanceAsync(System.TimeSpan delta) -> System.Threading.Tasks.Task!
+AsyncResponse.Testing.FlowTestHarness.AdvanceAsync(System.TimeSpan delta, System.Func<bool>! busy) -> System.Threading.Tasks.Task!
 AsyncResponse.Testing.FlowTestHarness.Attach(string! flowId) -> AsyncResponse.Testing.FlowRunHandle!
 AsyncResponse.Testing.FlowTestHarness.Clock.get -> AsyncResponse.Testing.VirtualTimeProvider!
 AsyncResponse.Testing.FlowTestHarness.CrashAfterStep(string! stepName, string? flowId = null) -> void

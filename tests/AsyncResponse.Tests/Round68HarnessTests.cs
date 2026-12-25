@@ -432,6 +432,7 @@ public sealed class Round68HarnessTests
                 ["waits"] = (flow, services) => flow.AwaitStepAsync<OperationResult>("remote", _ => Task.CompletedTask)
             },
             options => options.Transport = transport => transport.MaxWaitingJobs = 0);
+        harness.Engine.SettleGrace = TimeSpan.FromSeconds(10); // no stall of this machine is to be taken for a job that runs
         var parked = await RunAsync(harness, "waits");
         await parked.WaitForAwaitingStepAsync("remote");
         var queued = await RunAsync(harness, "waits");
@@ -616,6 +617,7 @@ public sealed class Round68HarnessTests
                 return false;
             })
         });
+        harness.Engine.SettleGrace = TimeSpan.FromSeconds(10); // no stall of this machine is to be taken for a job that runs
         var run = await RunAsync(harness, "imports");
         var correlationId = await run.WaitForAwaitingStepAsync("import");
 

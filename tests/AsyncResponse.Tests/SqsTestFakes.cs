@@ -103,6 +103,12 @@ internal sealed class FakeSqsClient : ISqsClient
         return Task.FromResult(ArnFor(SqsQueueAddress.QueueName(queueUrl)));
     }
 
+    /// <summary>The redrive policy of every queue; one that nobody need be warned about unless a test says otherwise.</summary>
+    public string? RedrivePolicy { get; set; } = """{"deadLetterTargetArn":"arn:aws:sqs:us-east-1:000000000000:dead","maxReceiveCount":"5"}""";
+
+    public Task<string?> GetRedrivePolicyAsync(string queueUrl, CancellationToken cancellationToken = default)
+        => Task.FromResult(RedrivePolicy);
+
     public Task SetQueueAttributesAsync(
         string queueUrl,
         IReadOnlyDictionary<string, string> attributes,

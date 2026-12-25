@@ -97,7 +97,7 @@ public sealed partial class DbChannelSharedCoverageTests
                 throw new IOException("the connection broke before the reply"); // The scripted servers drop it.
             });
             // This one has had the response already, so the claim is not made for it.
-            Assert.True((bool)sibling.GetType().GetMethod("MarkSeen")!.Invoke(sibling, [response])!);
+            Assert.True((bool)sibling.GetType().GetMethod("MarkSeen")!.Invoke(sibling, [response, TimeSpan.FromHours(1)])!);
 
             harness.Invoke("EnsureListenerStarted");
             harness.Invoke("SignalDispatcher", "corr");
@@ -354,7 +354,7 @@ public sealed partial class DbChannelSharedCoverageTests
 
             try
             {
-                var failure = await Assert.ThrowsAsync<TimeoutException>(() => PassOverAsync(harness, "corr").WaitAsync(HangGuard));
+                var failure = await Assert.ThrowsAsync<TimeoutException>(() => PassOverAsync(harness, "corr").EndsAsync());
                 // The guard lapses with a TimeoutException too.
                 Assert.Contains("dispatch read for correlationId corr did not answer", failure.Message, StringComparison.Ordinal);
                 Assert.Equal(1, LapsedReads(harness, "corr"));
@@ -389,10 +389,10 @@ public sealed partial class DbChannelSharedCoverageTests
         public void DispatchReadLimit_IsHalfTheConfirmationBudget_DoubledPerLapsedRead(double confirmationSeconds, int lapsedReads, double expectedSeconds)
             => Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), ReadLimit(TimeSpan.FromSeconds(confirmationSeconds), lapsedReads));
 
-        /// <summary>The confirmation budget is bounded only as a stored lifetime, far past what a timer accepts.</summary>
+        /// <summary>The confirmation budget may be years, far past what a timer accepts. The limit is that of the default budget then.</summary>
         [Fact]
-        public void DispatchReadLimit_StaysWithinWhatATimerAccepts()
-            => Assert.Equal(AsyncResponseChannelOptions.MaxTimerBackedTimeout, ReadLimit(TimeSpan.FromDays(3650), 4));
+        public void DispatchReadLimit_IsNoLongerThanTheDefaultBudgetGives()
+            => Assert.Equal(TimeSpan.FromSeconds(40), ReadLimit(TimeSpan.FromDays(3650), 4));
 
         // ---------------------------------------------------------------- a burst of wakes
 
@@ -470,9 +470,8 @@ public sealed partial class DbChannelSharedCoverageTests
         }
 
         /// <summary>
-        /// Before: a delivery whose claim failed sent the scan back to the start of the retained
-        /// history, and it forgot which rows were already waiting in the executor and queued them
-        /// again.
+        /// A delivery whose claim failed sends the scan back to its own row, and not to the start of the retained
+        /// history. The rows behind it step aside until then, and each one is delivered once, in order.
         /// </summary>
         [Fact]
         public async Task DispatchSweep_AFailedClaim_RewindsToItsOwnRow_AndQueuesNothingTwice()
@@ -483,23 +482,15 @@ public sealed partial class DbChannelSharedCoverageTests
             var started = clock.GetUtcNow();
             var rows = Enumerable.Range(1, 5).Select(i => HistoryRow(started, i)).ToList();
             var delivered = 0;
-            var held = NewSignal();
-            var release = NewSignal();
             var waiter = harness.Subscription("corr", started).Instance;
-            harness.SetProcessHook(waiter, () =>
-            {
-                if (Interlocked.Increment(ref delivered) != 6)
-                    return Task.CompletedTask;
-                held.TrySetResult();
-                return release.Task;
-            });
+            harness.SetProcessHook(waiter, () => { Interlocked.Increment(ref delivered); return Task.CompletedTask; });
             harness.AddSubscription("corr", waiter);
             var reads = new List<int>();
             ServeHistory(harness, rows, reads);
             await SweepAndDrainAsync(harness);
             Assert.Equal(5, delivered);
 
-            // Row 6's claim fails, row 7 is held inside its waiter, and row 8 waits behind it.
+            // Row 6's claim fails, and rows 7 and 8 stand in line behind it.
             var claims = 0;
             harness.MongoMessages!
                 .Setup(collection => collection.FindOneAndUpdateAsync(
@@ -511,24 +502,16 @@ public sealed partial class DbChannelSharedCoverageTests
                     ? Task.FromException<MongoChannelMessageDocument>(new IOException("claim unavailable"))
                     : Task.FromResult(rows[0]));
             rows.AddRange(Enumerable.Range(6, 3).Select(i => HistoryRow(started, i)));
-            try
-            {
-                await PassOverAsync(harness, "corr");
-                await held.Task.WaitAsync(HangGuard);
-
-                reads.Clear();
-                await PassOverAsync(harness, "corr");
-
-                Assert.Equal(3, reads.Sum()); // Rows 6 to 8, not all eight.
-                Assert.Equal(2, harness.PendingDispatches("corr")); // Row 8 once, and row 6 again.
-            }
-            finally
-            {
-                release.TrySetResult();
-            }
-
+            await PassOverAsync(harness, "corr");
             await DrainAsync(harness, "corr");
-            Assert.Equal(8, delivered);
+            Assert.Equal((5, 1), (delivered, claims));
+
+            reads.Clear();
+            await PassOverAsync(harness, "corr");
+            await DrainAsync(harness, "corr");
+
+            Assert.Equal(3, reads.Sum()); // Rows 6 to 8, not all eight.
+            Assert.Equal((8, 4), (delivered, claims));
         }
 
         // ---------------------------------------------------------------- SQL Server reconciliation

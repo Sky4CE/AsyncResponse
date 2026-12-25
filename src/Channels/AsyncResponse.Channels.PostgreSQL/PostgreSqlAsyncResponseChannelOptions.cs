@@ -81,7 +81,8 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
     /// before it hands the response to the wait's recovery callback instead. A response that no
     /// callback of the wait takes is stored for the waiter until <see cref="MessageRetention"/> ends.
     /// If the database goes away meanwhile, the waiter gets this time again once it is back, so the
-    /// publisher then waits up to three times as long. Default: 5 seconds.
+    /// publisher then waits up to three times as long. A waiter in the publisher's own process that has
+    /// older responses to get first has this time from when they have been read. Default: 5 seconds.
     /// </summary>
     public TimeSpan DeliveryConfirmationTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -97,9 +98,9 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
     public TimeSpan ListenerPollInterval { get; set; } = TimeSpan.FromMilliseconds(250);
 
     /// <summary>
-    /// Minimum interval between full safety-net sweeps. A full sweep queries the store once per
-    /// subscribed correlation id, so its idle cost is W queries per <see cref="ListenerPollInterval"/>
-    /// tick with W in-flight waiters. On this provider the sweep only covers wake notifications
+    /// Minimum interval between full safety-net sweeps. A full sweep asks the store for every in-flight
+    /// waiter: with one query per waiter up to eight of them, and one per 1,000 from there on, plus one for
+    /// each waiter that has something new. On this provider the sweep only covers wake notifications
     /// lost in failure windows (NOTIFY carries normal delivery), so this bounds idle
     /// database load without touching normal delivery latency — it stretches only the worst-case
     /// recovery of a LOST wake. It applies only while a <c>LISTEN</c> is established: before the
@@ -107,7 +108,7 @@ public sealed class PostgreSqlAsyncResponseChannelOptions : DurableAsyncResponse
     /// sweep is the only cross-process wake and runs every
     /// <c>min(FullSweepInterval, DeliveryConfirmationTimeout / 4)</c> (1.25 s on defaults), and
     /// each (re)established <c>LISTEN</c> triggers one immediate full sweep. Default: 5 seconds. Set
-    /// null to sweep on every poll tick, which costs W queries per tick even when nothing happens.
+    /// null to sweep on every poll tick, which costs those queries per tick even when nothing happens.
     /// </summary>
     public TimeSpan? FullSweepInterval { get; set; } = TimeSpan.FromSeconds(5);
 

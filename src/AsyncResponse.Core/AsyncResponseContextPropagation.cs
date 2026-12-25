@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using System.Collections;
+using System.Text.Json;
 
 namespace AsyncResponse;
 
@@ -18,11 +19,19 @@ internal sealed class AsyncResponseContextPropagation
     /// <summary>Runs the AsyncResponseContextPropagation operation.</summary>
     public AsyncResponseContextPropagation(
         IEnumerable<IAsyncResponseContextPropagator> propagators,
-        ILogger<AsyncResponseContextPropagation>? logger = null)
+        ILogger<AsyncResponseContextPropagation>? logger = null,
+        ILogger<AsyncResponseBuilder>? builderLogger = null)
     {
         _propagators = propagators as IReadOnlyList<IAsyncResponseContextPropagator> ?? propagators.ToArray();
         _logger = logger;
+        BuilderLogger = builderLogger;
     }
+
+    /// <summary>
+    /// The fluent builder's logger. It comes along with this object because every channel package constructs the builder itself,
+    /// from this and other services of the engine.
+    /// </summary>
+    public ILogger? BuilderLogger { get; }
 
     /// <summary>
     /// Captures the current ambient context from every propagator into a serializable carrier.
@@ -77,6 +86,26 @@ internal sealed class AsyncResponseContextPropagation
         => IsFlowJob(job.Call)
             && job.Call.Params is [{ Value: { } id }, ..]
             && string.Equals(id.ToString(), flowId, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The run that <paramref name="job"/> is for, as a log line may name it, or <c>null</c> for a job of the application. Only
+    /// a string counts: whatever else a message holds in its place is content, and that is never logged.
+    /// </summary>
+    internal static string? FlowIdOf(WorkerJobEnvelope job)
+    {
+        if (!IsFlowJob(job.Call) || job.Call.Params is not [{ Value: { } first }, ..])
+            return null;
+
+        try
+        {
+            var id = first as string ?? (first is JsonElement { ValueKind: JsonValueKind.String } text ? text.GetString() : null);
+            return id is null ? null : DiagnosticText.EscapedExcerpt(id, DurableFlowOptions.MaxFlowIdLength);
+        }
+        catch (InvalidOperationException)
+        {
+            return null; // half a surrogate pair, which is only found out when the text is read
+        }
+    }
 
     private static bool IsFlowJob(ReflectionCallDto call)
         => string.Equals(call.ServiceInterfaceFullName, FlowExecutorName, StringComparison.Ordinal);

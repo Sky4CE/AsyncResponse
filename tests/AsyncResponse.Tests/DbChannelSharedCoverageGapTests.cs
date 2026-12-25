@@ -40,7 +40,7 @@ public sealed partial class DbChannelSharedCoverageTests
             server.Respond = statement => Task.FromResult(statement switch
             {
                 _ when statement.Contains("SELECT now(), nextval") => PgServer.Reply.Rows([("now", PgServer.TimestampTz), ("nextval", PgServer.Int8)], [now, 42L]),
-                _ when statement.Contains("SELECT id, correlation_id") => PgServer.Reply.Rows(PgMessageColumns, [id, statement.Text(0), "{}", now, null, null]),
+                _ when statement.Contains("SELECT id, correlation_id") => PgServer.Reply.Rows(PgMessageColumns, [id, statement.Text(0), "{}", now, null, null, now.AddHours(1)]),
                 _ when statement.Contains("RETURNING id") => PgServer.Reply.Rows([("id", PgServer.Uuid)], [id]),
                 _ when statement.Contains("count(*)") => PgServer.Reply.Rows([("count", PgServer.Int8)], [3L]),
                 _ => PgServer.Reply.Command(statement.Sql)
@@ -71,7 +71,7 @@ public sealed partial class DbChannelSharedCoverageTests
             server.Respond = statement => Task.FromResult(statement switch
             {
                 _ when statement.Contains("SELECT SYSUTCDATETIME(), NEXT VALUE") => SqlServer.Reply.Rows([("now", SqlServer.Type.DateTime2), ("seq", SqlServer.Type.BigInt)], [now, 42L]),
-                _ when statement.Contains("SELECT id, correlation_id") => SqlServer.Reply.Rows(SqlMessageColumns, [id, statement["correlation_id"], "{}", now, null, null]),
+                _ when statement.Contains("SELECT id, correlation_id") => SqlServer.Reply.Rows(SqlMessageColumns, [id, statement["correlation_id"], "{}", now, null, null, now.AddHours(1)]),
                 _ when statement.Contains("OUTPUT inserted.id") => SqlServer.Reply.Rows([("id", SqlServer.Type.Guid)], [id]),
                 _ when statement.Contains("COUNT_BIG") => SqlServer.Reply.Rows([("count", SqlServer.Type.BigInt)], [3L]),
                 _ => SqlServer.Reply.Affected(1)
@@ -239,8 +239,8 @@ public sealed partial class DbChannelSharedCoverageTests
 
         /// <summary>
         /// A full sweep whose first wave of ids all failed transiently trips the breaker: the rest
-        /// of the pass is skipped and the exception carries the first three failures and counts
-        /// the others.
+        /// of the pass is skipped and the exception carries the first failure, which speaks for all,
+        /// and counts the others.
         /// </summary>
         [Theory]
         [InlineData(Provider.PostgreSql)]
@@ -251,7 +251,8 @@ public sealed partial class DbChannelSharedCoverageTests
             var harness = fixture.Harness;
             harness.AddWaiters(Enumerable.Range(0, 40).Select(i => $"corr-{i}").ToArray());
             var loaded = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>();
-            fixture.Store!.Load = request =>
+            fixture.Store!.LoadTogether = _ => throw new ScriptedRelationalStore.Fault(transient: true);
+            fixture.Store.Load = request =>
             {
                 loaded.TryAdd(request.CorrelationId, 0);
                 throw new ScriptedRelationalStore.Fault(transient: true);
@@ -261,8 +262,8 @@ public sealed partial class DbChannelSharedCoverageTests
                 () => harness.InvokeAsync("DispatchPendingMessagesAsync", null, CancellationToken.None));
 
             Assert.InRange(loaded.Count, 8, 15);
-            Assert.Equal(3, failure.InnerExceptions.Count);
-            Assert.Contains($"failed for {loaded.Count} correlation ids (the first 3 attached, and {loaded.Count - 3} more)", failure.Message, StringComparison.Ordinal);
+            Assert.Single(failure.InnerExceptions);
+            Assert.Contains($"failed for {loaded.Count} correlation ids (the first attached, and {loaded.Count - 1} more)", failure.Message, StringComparison.Ordinal);
             Assert.Contains($"the store looks unavailable and the remaining {40 - loaded.Count} were left to a later pass", failure.Message, StringComparison.Ordinal);
             // A timer sweep that trips leaves its unvisited ids to the next scheduled sweep.
             Assert.False(harness.RequestedSweepRetryArmed);
@@ -1142,13 +1143,13 @@ public sealed partial class DbChannelSharedCoverageTests
         private static readonly (string, int)[] PgMessageColumns =
         [
             ("id", PgServer.Uuid), ("correlation_id", PgServer.Text), ("envelope_json", PgServer.Text),
-            ("created_at", PgServer.TimestampTz), ("acked_at", PgServer.TimestampTz), ("acked_seq", PgServer.Int8)
+            ("created_at", PgServer.TimestampTz), ("acked_at", PgServer.TimestampTz), ("acked_seq", PgServer.Int8), ("expires_at", PgServer.TimestampTz)
         ];
 
         private static readonly (string, SqlServer.Type)[] SqlMessageColumns =
         [
             ("id", SqlServer.Type.Guid), ("correlation_id", SqlServer.Type.NVarChar), ("envelope_json", SqlServer.Type.NVarCharMax),
-            ("created_at", SqlServer.Type.DateTime2), ("acked_at", SqlServer.Type.DateTime2), ("acked_seq", SqlServer.Type.BigInt)
+            ("created_at", SqlServer.Type.DateTime2), ("acked_at", SqlServer.Type.DateTime2), ("acked_seq", SqlServer.Type.BigInt), ("expires_at", SqlServer.Type.DateTime2)
         ];
     }
 

@@ -48,7 +48,9 @@ if [ -z "$projects" ]; then
     exit 2
 fi
 
-frameworks=$(sed -n 's/.*<TargetFrameworks>\(.*\)<\/TargetFrameworks>.*/\1/p' "$source_directory/Directory.Build.props" | tr ';' ' ')
+# Without the comments, which can span lines: all lines become one, which is cut behind each comment.
+frameworks=$(tr '\n' ' ' < "$source_directory/Directory.Build.props" | sed 's/-->/&\'$'\n''/g' | sed 's/<!--.*-->$//' \
+    | sed -n 's/.*<TargetFrameworks>\(.*\)<\/TargetFrameworks>.*/\1/p' | tr ';' ' ')
 if [ -z "$frameworks" ]; then
     echo "verify-package-dependencies: '$source_directory/Directory.Build.props' names no TargetFrameworks" >&2
     exit 2

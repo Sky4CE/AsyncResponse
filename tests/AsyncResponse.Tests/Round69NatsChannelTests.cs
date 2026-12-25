@@ -164,15 +164,15 @@ public sealed class Round69NatsChannelTests
     }
 
     [Fact]
-    public async Task ASubscriberThatNeverAnswers_CannotBeToldFromABusyWaiter()
+    public async Task ASubscriberThatNeverAnswers_IsToldFromABusyWaiter_ByWhatItHearsBeside()
     {
-        // The documented limit: `nats sub "orders.>"` keeps every response "delivered". Pinned so that
-        // a change of this outcome is noticed.
+        // `nats sub "orders.>"` hears the subject that no waiter uses as well, so its silence proves no delivery.
         var connection = new StubConnection { Answers = [] };
         var channel = CreateChannel(connection.CreateClient());
 
-        await PublishAsync(channel, PublishKind.Response);
+        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, PublishKind.Response));
 
+        VerifyDeletes(Times.Never());
         Assert.Equal(-1, await channel.CountActiveSubscribersAsync("corr"));
     }
 
@@ -943,6 +943,7 @@ public sealed class Round69NatsChannelTests
 
         public StubConnection()
         {
+            _connection.SetupGet(c => c.ConnectionState).Returns(NatsConnectionState.Open);
             _connection
                 .Setup(c => c.RequestAsync<string?, string>(
                     It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<NatsHeaders?>(), It.IsAny<INatsSerialize<string?>?>(), It.IsAny<INatsDeserialize<string>?>(),

@@ -11,7 +11,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\Shared\SqlServerPrune.cs" Link="SqlServerPrune.cs" />
     <Compile Include="..\Shared\DurableFlowStoreShared.cs" Link="DurableFlowStoreShared.cs" />
+    <Compile Include="..\Shared\MySqlPacket.cs" Link="MySqlPacket.cs" />
+    <Compile Include="..\Shared\ServerOutages.cs" Link="ServerOutages.cs" />
   </ItemGroup>
 
   <ItemGroup>

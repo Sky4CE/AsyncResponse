@@ -44,7 +44,8 @@ public static class KafkaAsyncResponseTransportServiceCollectionExtensions
             provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value,
             provider.GetService<ILogger<KafkaConsumerClientFactory>>()));
         services.TryAddSingleton<IKafkaAdminClient>(provider => new KafkaAdminClientAdapter(
-            provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value));
+            provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>().Value,
+            provider.GetService<ILogger<KafkaAdminClientAdapter>>()));
 
         services.TryAddSingleton(provider => new KafkaWorkerTransport(
             provider.GetRequiredService<IOptions<KafkaAsyncResponseTransportOptions>>(),
@@ -67,7 +68,11 @@ public static class KafkaAsyncResponseTransportServiceCollectionExtensions
                 WorkerSubscriberUsesEarlyAck = options.WorkerSubscriber.AckMode == KafkaAckMode.AckAfterEnqueue,
                 WorkerAckModePath = $"{nameof(KafkaAsyncResponseTransportOptions)}.{nameof(options.WorkerSubscriber)}.{nameof(options.WorkerSubscriber.AckMode)}",
                 ResponseSubscriberUsesEarlyAck = options.ResponseSubscriber.AckMode == KafkaAckMode.AckAfterEnqueue,
-                ResponseAckModePath = $"{nameof(KafkaAsyncResponseTransportOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}"
+                ResponseAckModePath = $"{nameof(KafkaAsyncResponseTransportOptions)}.{nameof(options.ResponseSubscriber)}.{nameof(options.ResponseSubscriber.AckMode)}",
+                UnreadReplyTargets = AsyncResponseTransportMarker.NotRead(
+                    options.ReplyTargets,
+                    static target => target.ResponseTopic,
+                    target => target.ResponseTopic == new KafkaTransportTopicSchema(options).ResponseTopic)
             };
         });
 

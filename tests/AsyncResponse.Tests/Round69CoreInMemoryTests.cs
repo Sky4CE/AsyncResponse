@@ -393,7 +393,8 @@ public sealed class Round69CoreInMemoryTests
         clock.Advance(TimeSpan.FromHours(1));
 
         await progress.WaitAsync(HangGuard);
-        Assert.Equal(1, transport.DelayedJobsHeld);
+        await signals.FollowUpRan.Task.WaitAsync(HangGuard); // its own hour was over as well by then
+        Assert.Equal(0, transport.DelayedJobsHeld);
         Assert.False(waiter.ResponseTask.IsCompleted);
     }
 

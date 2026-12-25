@@ -179,20 +179,21 @@ public sealed class Round70RedisTests : IAsyncDisposable
     public async Task APublishByThisProcessThatFindsNobody_WaitsForTheHandOver()
     {
         // Redis has let go of the subscription, and the wait may still have received an answer. Too early for its
-        // registration.
+        // registration: the publish asks again until the hand-over is through.
         var subscriber = new HandOverSubscriber();
         var channel = ChannelOver(NobodySubscribed(), subscriber: subscriber);
         var waiter = await CreateWaiterAsync(channel);
         var handOver = HandOverAsync(waiter);
         await subscriber.AskedToLeave.Task.WaitAsync(HangGuard);
 
-        await Assert.ThrowsAsync<RecoveryStateUnconfirmedException>(() => PublishAsync(channel, PublishKind.Response));
+        var publish = PublishAsync(channel, PublishKind.Response);
+        Assert.False(publish.IsCompleted);
         Assert.Empty(_spy.ResumedPayloads);
 
         subscriber.Left.SetResult();
         subscriber.AllPassedOn.SetResult();
         await handOver.WaitAsync(HangGuard);
-        await PublishAsync(channel, PublishKind.Response);
+        await publish.WaitAsync(HangGuard);
         Assert.Single(_spy.ResumedPayloads);
     }
 
@@ -297,22 +298,25 @@ public sealed class Round70RedisTests : IAsyncDisposable
             ["another-key"] = $$"""{"Registrations":[{"State":{{state(ours, endless, 1)}},"ExpiresAtUtc":{{later}}}]}""",
             [endless] = "no json"
         };
-        var logs = new CollectingLogger();
 
-        await Assert.ThrowsAsync<RecoveryStateScanUnreadableException>(async () =>
+        // Each on its own, since a scan makes one line of all that it refuses, and then all at once.
+        foreach (var stored in rows.Select(static row => new Dictionary<string, string> { [row.Key] = row.Value }).Append(rows))
         {
-            await foreach (var _ in StoreOver(rows, logs).ScanAsync())
+            var logs = new CollectingLogger();
+
+            await Assert.ThrowsAsync<RecoveryStateScanUnreadableException>(async () =>
             {
-            }
-        });
+                await foreach (var _ in StoreOver(stored, logs).ScanAsync())
+                {
+                }
+            });
 
-        Assert.Equal(rows.Count, logs.Messages.Count(static message => message.Contains("ecovery state at", StringComparison.Ordinal)));
-        Assert.All(logs.Messages, static message =>
-        {
+            var message = Assert.Single(logs.Messages);
+            Assert.Contains("ecovery state at", message, StringComparison.Ordinal);
             Assert.DoesNotContain('\n', message);
             Assert.DoesNotContain('\r', message);
             Assert.InRange(message.Length, 1, 10_000);
-        });
+        }
     }
 
     // ---------------------------------------------------------------- helpers

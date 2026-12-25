@@ -1162,7 +1162,7 @@ public sealed class Round69DbChannelSqlTests
 
         var prune = Assert.Single(server.Statements, statement => statement.Contains("DELETE FROM")).Sql;
         Assert.Equal(
-            $"DELETE FROM {sql.SubscriberTable} WHERE ctid IN (SELECT ctid FROM {sql.SubscriberTable} WHERE expires_at <= now() LIMIT 1000 FOR UPDATE SKIP LOCKED)",
+            $"DELETE FROM {sql.SubscriberTable} WHERE ctid IN (SELECT ctid FROM {sql.SubscriberTable} WHERE expires_at <= now() LIMIT $1 FOR UPDATE SKIP LOCKED)",
             prune);
     }
 
@@ -1214,8 +1214,8 @@ public sealed class Round69DbChannelSqlTests
         // One prune for two operations: throttled like the others.
         var prune = Assert.Single(server.Statements, statement => statement.Contains("DELETE FROM"));
         Assert.Contains(sql.RecoveryTable, prune.Sql, StringComparison.Ordinal);
-        Assert.Contains("LIMIT 1000", prune.Sql, StringComparison.Ordinal);
-        Assert.Empty(prune.Parameters);
+        Assert.Contains("LIMIT $1", prune.Sql, StringComparison.Ordinal);
+        Assert.Equal(1000L, BinaryPrimitives.ReadInt64BigEndian(Assert.Single(prune.Parameters)));
     }
 
     /// <inheritdoc cref="PostgreSql_ALookupAndARegistration_PruneTheExpiredRegistrationsOfEveryId"/>
@@ -1692,13 +1692,14 @@ public sealed class Round69DbChannelSqlTests
     }
 
     /// <summary>
-    /// A poll for the acknowledgement of a response has half of its publisher's budget at most: the next
-    /// one asks again, over another connection, and at the end of the budget the recovery claim decides.
+    /// A poll for the acknowledgement of a response has half of its publisher's budget at most, and no more than half of
+    /// the default one: the next one asks again, over another connection, and at the end of the budget the recovery
+    /// claim decides.
     /// </summary>
     [Theory]
     [InlineData(5000, 2500)]
     [InlineData(200, 1000)]
-    [InlineData(300_000, 30_000)]
+    [InlineData(300_000, 2500)]
     public async Task MongoDb_AnAcknowledgementPoll_DoesNotOutlastThePublishersBudget(int budgetMilliseconds, int limitMilliseconds)
     {
         var silent = new SilentMongo(options => options.DeliveryConfirmationTimeout = TimeSpan.FromMilliseconds(budgetMilliseconds));
@@ -1709,7 +1710,7 @@ public sealed class Round69DbChannelSqlTests
 
         Assert.Equal(TimeSpan.FromMilliseconds(limitMilliseconds), silent.Clock.NextTimerDueAt - silent.Clock.GetUtcNow());
         silent.Clock.Advance(TimeSpan.FromMilliseconds(limitMilliseconds));
-        var failure = await Assert.ThrowsAsync<TimeoutException>(() => poll.WaitAsync(HangGuard));
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() => poll.EndsAsync());
         Assert.True(MongoDbChannelStore.IsTransient(failure));
     }
 
@@ -1786,7 +1787,7 @@ public sealed class Round69DbChannelSqlTests
         if (landed)
             Assert.Equal((id, WaitStart, "{}"), await insert.WaitAsync(HangGuard) is { } stored ? (stored.Id, stored.CreatedAtUtc, stored.EnvelopeJson) : default);
         else
-            Assert.True(MongoDbChannelStore.IsTransient(await Assert.ThrowsAsync<TimeoutException>(() => insert.WaitAsync(HangGuard))));
+            Assert.True(MongoDbChannelStore.IsTransient(await Assert.ThrowsAsync<TimeoutException>(() => insert.EndsAsync())));
         Assert.Equal([id], lookedFor);
     }
 

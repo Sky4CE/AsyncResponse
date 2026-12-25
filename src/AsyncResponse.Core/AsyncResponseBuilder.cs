@@ -1,7 +1,9 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
+using System.Runtime.ExceptionServices;
 
 namespace AsyncResponse;
 
@@ -13,6 +15,8 @@ internal abstract class AsyncResponseBuilderBase(
     IOptions<AsyncResponseOptions>? _options = null)
 {
     protected IAsyncResponseReplyTargetProvider? ReplyTargetProvider => _replyTargetProvider;
+
+    protected ILogger? Logger => _propagation?.BuilderLogger;
 
     // ---------------------------------------------------------------------------------------
     // Producer-side size budget — the ingress's MaxInboundMessageChars, enforced before publish.
@@ -99,6 +103,7 @@ internal abstract class AsyncResponseBuilderBase(
     {
         long total = EnvelopeFixedOverhead;
         total += Escaped(envelope.CorrelationId) + Escaped(envelope.JobId);
+        total += Escaped(envelope.TraceParent) + Escaped(envelope.TraceState);
         total += Escaped(envelope.Call.ServiceInterfaceFullName) + Escaped(envelope.Call.MethodName);
 
         if (envelope.ReplyTarget is { } target)
@@ -217,6 +222,7 @@ internal abstract class AsyncResponseBuilderBase(
                 // independently enqueued job. Two enqueues never share one.
                 JobId = Guid.NewGuid().ToString("N")
             };
+            AsyncResponseDiagnostics.StampPublisher(envelope);
 
             if (delay <= TimeSpan.Zero)
             {
@@ -323,7 +329,7 @@ internal sealed class AsyncResponseBuilder(
 {
     /// <inheritdoc />
     public IAsyncResponseAttachedBuilder<T> For<T>(string correlationId) where T : IAsyncResponsePayload
-        => new AsyncResponseBuilder<T>(_subscriber, ReplyTargetProvider, ValidateCorrelationId(correlationId));
+        => new AsyncResponseBuilder<T>(_subscriber, ReplyTargetProvider, ValidateCorrelationId(correlationId), Logger);
 
     /// <inheritdoc />
     /// <remarks>
@@ -335,7 +341,7 @@ internal sealed class AsyncResponseBuilder(
     /// the outgoing request is built.
     /// </remarks>
     public IAsyncResponseTriggeredBuilder<T> For<T>() where T : IAsyncResponsePayload
-        => new AsyncResponseBuilder<T>(_subscriber, ReplyTargetProvider, AsyncResponseContext.GenerateCorrelationId());
+        => new AsyncResponseBuilder<T>(_subscriber, ReplyTargetProvider, AsyncResponseContext.GenerateCorrelationId(), Logger);
 }
 
 /// <inheritdoc cref="IRecoverableAsyncResponseBuilder"/>
@@ -351,12 +357,12 @@ internal sealed class RecoverableAsyncResponseBuilder(
 {
     /// <inheritdoc />
     public IRecoverableAsyncResponseAttachedBuilder<T> For<T>(string correlationId) where T : IAsyncResponsePayload
-        => new RecoverableAsyncResponseBuilder<T>(_subscriber, ReplyTargetProvider, ValidateCorrelationId(correlationId));
+        => new RecoverableAsyncResponseBuilder<T>(_subscriber, ReplyTargetProvider, ValidateCorrelationId(correlationId), Logger);
 
     /// <inheritdoc />
     /// <remarks>Generated, not stored ambiently — see <see cref="AsyncResponseBuilder.For{T}()"/>.</remarks>
     public IRecoverableAsyncResponseTriggeredBuilder<T> For<T>() where T : IAsyncResponsePayload
-        => new RecoverableAsyncResponseBuilder<T>(_subscriber, ReplyTargetProvider, AsyncResponseContext.GenerateCorrelationId());
+        => new RecoverableAsyncResponseBuilder<T>(_subscriber, ReplyTargetProvider, AsyncResponseContext.GenerateCorrelationId(), Logger);
 
     IAsyncResponseAttachedBuilder<T> IAsyncResponseBuilder.For<T>(string correlationId)
         => For<T>(correlationId);
@@ -371,6 +377,7 @@ internal class AsyncResponseBuilder<T> : IAsyncResponseAttachedBuilder<T>, IAsyn
 {
     private readonly IAsyncResponseSubscriber _subscriber;
     private readonly IAsyncResponseReplyTargetProvider? _replyTargetProvider;
+    private readonly ILogger? _logger;
     protected readonly string _correlationId;
     protected Func<T, ValueTask<bool>>? _completionPredicate;
     protected TimeSpan? _timeout;
@@ -382,11 +389,13 @@ internal class AsyncResponseBuilder<T> : IAsyncResponseAttachedBuilder<T>, IAsyn
     internal AsyncResponseBuilder(
         IAsyncResponseSubscriber subscriber,
         IAsyncResponseReplyTargetProvider? replyTargetProvider,
-        string correlationId)
+        string correlationId,
+        ILogger? logger = null)
     {
         _subscriber = subscriber;
         _replyTargetProvider = replyTargetProvider;
         _correlationId = correlationId;
+        _logger = logger;
     }
 
     /// <inheritdoc />
@@ -479,20 +488,84 @@ internal class AsyncResponseBuilder<T> : IAsyncResponseAttachedBuilder<T>, IAsyn
         // provider or a bad target name would subscribe and persist a recovery row only to throw and
         // tear both down again — durable writes on every failed call.
         var replyTarget = ResolveReplyTarget();
-        await using var waiter = await CreateWaiterAsync().ConfigureAwait(false);
-        var requestContext = new AsyncResponseRequestContext(_correlationId, replyTarget);
 
-        // Subscribe-before-send by construction: the trigger runs only once the subscription and
-        // the recovery state exist, so the first response can never race the registration. A
-        // failing trigger means the operation never started — the waiter (and with it the
-        // recovery state) is torn down by the await-using disposal as the exception propagates.
-        if (trigger != null)
+        // A recovery callback that waits here lets the delivery it runs in go on with the next response meanwhile.
+        var callback = RecoveryCallbackScope.Current;
+        var waits = false;
+        try
         {
-            using var contextScope = AsyncResponseContext.PushContext(_correlationId, replyTarget);
-            await trigger(requestContext).ConfigureAwait(false);
+            Task<T> response;
+            ExceptionDispatchInfo? triggerFailure = null;
+            await using (var waiter = await CreateWaiterAsync().ConfigureAwait(false))
+            {
+                response = waiter.ResponseTask;
+
+                // Subscribe-before-send by construction: the trigger runs only once the subscription and
+                // the recovery state exist, so the first response can never race the registration.
+                if (trigger != null)
+                {
+                    try
+                    {
+                        using var contextScope = AsyncResponseContext.PushContext(_correlationId, replyTarget);
+                        await trigger(new AsyncResponseRequestContext(_correlationId, replyTarget)).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        triggerFailure = ExceptionDispatchInfo.Capture(ex);
+                    }
+                }
+
+                if (triggerFailure is null)
+                {
+                    // With the response here already there is no wait, and no place to lose over it.
+                    if (callback is not null && !response.IsCompleted)
+                    {
+                        callback.BeginWait(_correlationId);
+                        waits = true;
+                    }
+
+                    return await response.ConfigureAwait(false);
+                }
+            }
+
+            return ResponseInSpiteOf(triggerFailure, response);
+        }
+        finally
+        {
+            if (waits)
+                await callback!.EndWaitAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// What a wait whose trigger has failed ends with. Its disposal has torn down the subscription and the recovery state and has
+    /// settled <paramref name="response"/>. As a rule nothing has come, because the operation never started, and the caller gets
+    /// the trigger's exception. But the remote system may have done its work within the call, and only the reply to that call was lost. Its
+    /// response is returned then: it exists nowhere else, and without it the caller would do the operation once more.
+    /// </summary>
+    private T ResponseInSpiteOf(ExceptionDispatchInfo triggerFailure, Task<T> response)
+    {
+        if (response.IsCompletedSuccessfully)
+        {
+            SafeLog.Try((Logger: _logger, Error: triggerFailure.SourceException, CorrelationId: _correlationId), static state => state.Logger?.LogWarning(
+                state.Error,
+                "The trigger of the wait for correlationId {CorrelationId} failed, but the response had come by then: the remote system has done the work. The response is returned, and the trigger's exception ends here.",
+                state.CorrelationId));
+            return response.Result;
         }
 
-        return await waiter.ResponseTask.ConfigureAwait(false);
+        // The remote system has refused, or the wait has timed out while the trigger ran. Read here, or nobody would ever learn of it
+        // but the application's handler for unobserved exceptions.
+        if (response.Exception is { } failure)
+        {
+            SafeLog.Try((Logger: _logger, Error: new AggregateException(failure.InnerException ?? failure, triggerFailure.SourceException), CorrelationId: _correlationId), static state => state.Logger?.LogWarning(
+                state.Error,
+                "The wait for correlationId {CorrelationId} had failed before its trigger did. The caller gets the trigger's exception; the first one here is what ended the wait.",
+                state.CorrelationId));
+        }
+
+        triggerFailure.Throw();
+        throw triggerFailure.SourceException; // never reached
     }
 
     private AsyncResponseReplyTarget? ResolveReplyTarget()
@@ -575,8 +648,9 @@ internal sealed class RecoverableAsyncResponseBuilder<T> :
     internal RecoverableAsyncResponseBuilder(
         IRecoverableAsyncResponseSubscriber subscriber,
         IAsyncResponseReplyTargetProvider? replyTargetProvider,
-        string correlationId)
-        : base(subscriber, replyTargetProvider, correlationId)
+        string correlationId,
+        ILogger? logger = null)
+        : base(subscriber, replyTargetProvider, correlationId, logger)
     {
         _subscriber = subscriber;
     }

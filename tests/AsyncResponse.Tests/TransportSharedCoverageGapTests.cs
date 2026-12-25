@@ -10,6 +10,7 @@ using AsyncResponse.Transports.Redis;
 using AsyncResponse.Transports.SqlServer;
 using AsyncResponse.Transports.SQS;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using System.Reflection;
 using System.Text;
 using Xunit;
@@ -83,9 +84,10 @@ public sealed class TransportSharedCoverageGapTests
                     asked.Add(failures);
                     return TimeSpan.Zero;
                 }),
-                (Action<Exception, TimeSpan>)((error, delay) => logged.Add((error.Message, delay))),
+                (Action<LogLevel, Exception, TimeSpan>)((_, error, delay) => logged.Add((error.Message, delay))),
                 threshold,
-                clock
+                clock,
+                null
             ])!;
 
         Assert.Equal(4, attempt);
@@ -138,7 +140,7 @@ public sealed class TransportSharedCoverageGapTests
         var hostStopping = type.GetProperty("HostStopping")!;
         using var host = new DurableFlowContextTestSupport.StoppingHost();
 
-        var gate = Activator.CreateInstance(type, [(IHostApplicationLifetime)host])!;
+        var gate = Activator.CreateInstance(type, [(IHostApplicationLifetime)host, null])!;
         Assert.Equal(host.ApplicationStopping, (CancellationToken)hostStopping.GetValue(gate)!);
         Assert.False((bool)isClosed.GetValue(gate)!);
 
@@ -146,7 +148,7 @@ public sealed class TransportSharedCoverageGapTests
         Assert.True((bool)isClosed.GetValue(gate)!);
         Assert.True(((CancellationToken)hostStopping.GetValue(gate)!).IsCancellationRequested);
 
-        var unhosted = Activator.CreateInstance(type, new object?[] { null })!;
+        var unhosted = Activator.CreateInstance(type, new object?[] { null, null })!;
         Assert.Equal(CancellationToken.None, (CancellationToken)hostStopping.GetValue(unhosted)!);
         Assert.False((bool)isClosed.GetValue(unhosted)!);
     }

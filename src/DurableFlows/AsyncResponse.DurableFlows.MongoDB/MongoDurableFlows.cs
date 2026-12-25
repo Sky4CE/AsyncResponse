@@ -34,25 +34,40 @@ namespace Microsoft.Extensions.DependencyInjection
             builder.Services.TryAddSingleton(provider =>
             {
                 var options = provider.GetRequiredService<IOptions<MongoDbDurableFlowOptions>>();
+                var logger = provider.GetService<ILogger<MongoDbFlowStateStore>>();
 
                 var database = provider.GetService<IMongoDatabase>();
                 if (database is not null)
-                    return new MongoDbFlowStateStore(database, options, ownedClient: null, provider.GetRequiredService<IMongoNamespaceRegistry>(), provider.GetService<ILogger<MongoDbFlowStateStore>>());
+                {
+                    WarnOfUnusedOptions(logger, options.Value, nameof(IMongoDatabase), database.DatabaseNamespace.DatabaseName);
+                    return new MongoDbFlowStateStore(database, options, ownedClient: null, provider.GetRequiredService<IMongoNamespaceRegistry>(), logger);
+                }
 
                 if (string.IsNullOrWhiteSpace(options.Value.DatabaseName))
                     throw new InvalidOperationException($"{nameof(MongoDbDurableFlowOptions)}.{nameof(MongoDbDurableFlowOptions.DatabaseName)} must be configured when no IMongoDatabase is registered.");
 
                 var sharedClient = provider.GetService<IMongoClient>();
                 if (sharedClient is not null)
-                    return new MongoDbFlowStateStore(sharedClient.GetDatabase(options.Value.DatabaseName), options, ownedClient: null, provider.GetRequiredService<IMongoNamespaceRegistry>(), provider.GetService<ILogger<MongoDbFlowStateStore>>());
+                {
+                    WarnOfUnusedOptions(logger, options.Value, nameof(IMongoClient), options.Value.DatabaseName);
+                    return new MongoDbFlowStateStore(sharedClient.GetDatabase(options.Value.DatabaseName), options, ownedClient: null, provider.GetRequiredService<IMongoNamespaceRegistry>(), logger);
+                }
 
                 if (string.IsNullOrWhiteSpace(options.Value.ConnectionString))
                     throw new InvalidOperationException($"{nameof(MongoDbDurableFlowOptions)}.{nameof(MongoDbDurableFlowOptions.ConnectionString)} must be configured when no IMongoDatabase or IMongoClient is registered.");
 
                 var ownedClient = new MongoClient(options.Value.ConnectionString);
-                return new MongoDbFlowStateStore(ownedClient.GetDatabase(options.Value.DatabaseName), options, ownedClient, provider.GetRequiredService<IMongoNamespaceRegistry>(), provider.GetService<ILogger<MongoDbFlowStateStore>>());
+                return new MongoDbFlowStateStore(ownedClient.GetDatabase(options.Value.DatabaseName), options, ownedClient, provider.GetRequiredService<IMongoNamespaceRegistry>(), logger);
             });
             return builder.WithDurableFlows<MongoDbFlowStateStore, MongoDbDurableFlowOptions>(configure);
+        }
+
+        private static void WarnOfUnusedOptions(ILogger? logger, MongoDbDurableFlowOptions options, string service, string? databaseName)
+        {
+            if (!string.IsNullOrWhiteSpace(options.ConnectionString))
+                DurableFlowStoreShared.WarnOptionIgnored(logger, $"{nameof(MongoDbDurableFlowOptions)}.{nameof(options.ConnectionString)}", service);
+            if (!string.IsNullOrWhiteSpace(options.DatabaseName) && !string.Equals(options.DatabaseName, databaseName, StringComparison.Ordinal))
+                DurableFlowStoreShared.WarnOptionIgnored(logger, $"{nameof(MongoDbDurableFlowOptions)}.{nameof(options.DatabaseName)}", service);
         }
     }
 }
@@ -88,9 +103,10 @@ public sealed class MongoDbDurableFlowOptions : DurableFlowOptions, IFlowStateSi
 
     /// <summary>
     /// Maximum serialized flow-state size in bytes accepted by writes; oversized ledgers fail fast
-    /// with an actionable error instead of the raw 16 MB BSON-document error the executor would
-    /// retry into the dead-letter queue. Default: 15 MB (headroom under MongoDB's 16 MB document
-    /// cap for the sibling fields); <c>null</c> disables the guard.
+    /// with an actionable error, before they are sent. Default: 15 MB (headroom under MongoDB's 16 MB
+    /// document cap for the sibling fields); <c>null</c> leaves the limit to the driver and the server,
+    /// whose refusal is reported as the same <see cref="FlowStateTooLargeException"/>. At most 16 MB
+    /// (16,777,216).
     /// </summary>
     public long? MaxStateBytes { get; set; } = 15_000_000;
 
@@ -106,13 +122,13 @@ public sealed class MongoDbDurableFlowOptions : DurableFlowOptions, IFlowStateSi
         if (string.Equals(CollectionName, MongoOwnershipLedger.CollectionName, StringComparison.Ordinal))
             throw new InvalidOperationException(
                 $"{nameof(MongoDbDurableFlowOptions)}.{nameof(CollectionName)} '{CollectionName}' is reserved for the cross-component ownership ledger.");
-        DurableFlowStoreShared.ValidateMaxStateBytes(MaxStateBytes, nameof(MongoDbDurableFlowOptions));
+        DurableFlowStoreShared.ValidateMaxStateBytes(MaxStateBytes, nameof(MongoDbDurableFlowOptions), MongoDbFlowStateStore.MaxDocumentBytes, "MongoDB takes in a document");
         DurableFlowStoreShared.ValidateLedgerWarningBelowCap(this, MaxStateBytes, nameof(MongoDbDurableFlowOptions));
     }
 }
 
 /// <summary>MongoDB implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IDisposable
+public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IFlowStoreFaults, IDisposable
 {
     private readonly IMongoDatabase _database;
     private readonly IMongoCollection<MongoFlowStateDocument> _collection;
@@ -131,6 +147,9 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
     private volatile bool _linearizableUnsupported;
     private int _linearizableFallbackReported;
     private readonly ILogger<MongoDbFlowStateStore>? _logger;
+
+    /// <summary>The server's limit for a document.</summary>
+    internal const long MaxDocumentBytes = 16 * 1024 * 1024;
 
     /// <summary>The clock of the time limits on the driver's calls (test seam). Expiry and leases run on the server's.</summary>
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
@@ -437,14 +456,25 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         DurableFlowStoreShared.ValidateCreate(flowId, state, ttl);
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "MongoDB");
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await CreateLedgerAsync(flowId, stateJson, state.Revision, ttl, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsDocumentTooLarge(ex))
+        {
+            throw OverTheServersLimit(flowId, stateJson);
+        }
+    }
 
+    private async Task<bool> CreateLedgerAsync(string flowId, string stateJson, long revision, TimeSpan ttl, CancellationToken cancellationToken)
+    {
         // Two server-side steps instead of one upsert because MongoDB rejects upserts whose query
         // uses $expr, and $expr is what lets the expired-check run on the server clock.
         //
         // Step 1: atomically replace an expired ledger in place. Filter and assignments both
         // evaluate on $$NOW, so exactly one competing creator wins and every loser then sees the
         // fresh future expiry.
-        if (await ReplaceExpiredAsync(flowId, stateJson, state.Revision, ttl, cancellationToken).ConfigureAwait(false))
+        if (await ReplaceExpiredAsync(flowId, stateJson, revision, ttl, cancellationToken).ConfigureAwait(false))
             return true;
 
         // Step 2: the id was absent (or the expired document was TTL-purged after step 1 looked):
@@ -462,7 +492,7 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
                 StateJson = stateJson,
                 ExpiresAtUtc = DurableFlowStoreShared.AddSaturating(serverNow, ttl),
                 UpdatedAtUtc = serverNow,
-                Revision = state.Revision
+                Revision = revision
             };
             return await CallAsync(
                 async token =>
@@ -480,9 +510,35 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
             // between step 1 and this insert. Answering "exists" for it sends the executor to load
             // a ledger that reads as absent, and the start job is acknowledged with no run
             // created — so replace it once more before conceding the id to a live owner.
-            return await ReplaceExpiredAsync(flowId, stateJson, state.Revision, ttl, cancellationToken).ConfigureAwait(false);
+            return await ReplaceExpiredAsync(flowId, stateJson, revision, ttl, cancellationToken).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// Whether a write has failed for the size of its document. The driver refuses to send one, with an exception that has
+    /// no type of its own, and the server to store one: BSONObjectTooLarge (10334), 17419 and 17420 for a document that an
+    /// update makes too large, or 16493 when the text of the ledger alone is over the limit in one (seen on MongoDB 7).
+    /// </summary>
+    private static bool IsDocumentTooLarge(Exception exception) => exception switch
+    {
+        FormatException format => format.Message.Contains("MaxDocumentSize", StringComparison.Ordinal),
+        MongoCommandException command => IsSizeCode(command.Code),
+        MongoWriteException { WriteError: { } error } => IsSizeCode(error.Code),
+        _ => false
+    };
+
+    private static bool IsSizeCode(int code) => code is 10334 or 16493 or 17419 or 17420;
+
+    /// <summary>A ledger that the budget lets through, or that no budget holds. The engine knows by the type that no retry helps.</summary>
+    private static FlowStateTooLargeException OverTheServersLimit(string flowId, string stateJson)
+        => new(
+            flowId,
+            System.Text.Encoding.UTF8.GetByteCount(stateJson) + System.Text.Encoding.UTF8.GetByteCount(flowId) + OtherFieldsBytes,
+            MaxDocumentBytes,
+            "MongoDB server's own limit for a document, which works like a");
+
+    /// <summary>What a document weighs beside the ledger and its id, at most: the names of all fields, the numbers, and a lease id.</summary>
+    private const int OtherFieldsBytes = 512;
 
     private const string CreateCall = "The MongoDB durable-flow store's creation of a ledger";
 
@@ -513,18 +569,25 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         var stateJson = DurableFlowStoreShared.SerializeBounded(flowId, state, _options.MaxStateBytes, "MongoDB");
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
 
-        var result = await CallAsync(
-            token => _collection.UpdateOneAsync(
-                BuildCheckpointFilter(flowId, expectedRevision, leaseId),
-                BuildStateUpdate(stateJson, state.Revision, ttl, resetLease: false),
-                options: null,
-                token),
-            WriteTimeLimit,
-            "The MongoDB durable-flow store's checkpoint",
-            cancellationToken).ConfigureAwait(false);
-        // ModifiedCount is safe here (unlike lease renewal): a checkpoint always bumps the
-        // revision, so a matched document is always modified.
-        return result.ModifiedCount > 0;
+        try
+        {
+            var result = await CallAsync(
+                token => _collection.UpdateOneAsync(
+                    BuildCheckpointFilter(flowId, expectedRevision, leaseId),
+                    BuildStateUpdate(stateJson, state.Revision, ttl, resetLease: false),
+                    options: null,
+                    token),
+                WriteTimeLimit,
+                "The MongoDB durable-flow store's checkpoint",
+                cancellationToken).ConfigureAwait(false);
+            // ModifiedCount is safe here (unlike lease renewal): a checkpoint always bumps the
+            // revision, so a matched document is always modified.
+            return result.ModifiedCount > 0;
+        }
+        catch (Exception ex) when (IsDocumentTooLarge(ex))
+        {
+            throw OverTheServersLimit(flowId, stateJson);
+        }
     }
 
     public Task<bool> TryAcquireLeaseAsync(string flowId, string leaseId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
@@ -573,6 +636,15 @@ public sealed class MongoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStar
         // BSON dates are UTC milliseconds and the driver materializes them as DateTimeKind.Utc.
         return DurableFlowStoreShared.LeaseObservation(document?.LeaseId, document?.LeaseExpiresAtUtc);
     }
+
+    /// <summary>
+    /// Whether the backend is away or cannot take a call now: the engine waits for it then (see <c>FlowStoreOutages</c>). A set
+    /// without a majority is one that cannot. A login that failed says so by its cause, which is asked as well: the driver
+    /// takes each for a broken connection, also one that the server has refused.
+    /// </summary>
+    bool IFlowStoreFaults.IsOutage(Exception error)
+        => error is not MongoAuthenticationException
+            && (MongoTransientFaults.IsTransient(error) || MongoWriteConcerns.IsReplicationTimeout(error));
 
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {

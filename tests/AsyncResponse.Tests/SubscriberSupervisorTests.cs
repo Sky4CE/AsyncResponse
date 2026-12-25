@@ -1,5 +1,6 @@
 using AsyncResponse.Testing;
 using AsyncResponse.Transports.NATS;
+using Microsoft.Extensions.Logging;
 using System.Reflection;
 using Xunit;
 
@@ -29,9 +30,19 @@ public sealed class SubscriberSupervisorTests
         Action<Exception, TimeSpan> logRetry,
         TimeProvider? timeProvider = null,
         TimeSpan? healthyRunThreshold = null)
+        => RunAsync(run, stoppingToken, delayPolicy, (_, error, delay) => logRetry(error, delay), timeProvider, healthyRunThreshold, state: null);
+
+    private static Task RunAsync(
+        Func<CancellationToken, Task> run,
+        CancellationToken stoppingToken,
+        Func<int, TimeSpan> delayPolicy,
+        Action<LogLevel, Exception, TimeSpan> logRetry,
+        TimeProvider? timeProvider,
+        TimeSpan? healthyRunThreshold,
+        SubscriberState? state)
         => (Task)RunAsyncMethod.Invoke(
             null,
-            [run, stoppingToken, delayPolicy, logRetry, healthyRunThreshold ?? TimeSpan.MaxValue, timeProvider])!;
+            [run, stoppingToken, delayPolicy, logRetry, healthyRunThreshold ?? TimeSpan.MaxValue, timeProvider, state])!;
 
     [Fact]
     public async Task RunAsync_ReturnsWithoutRetrying_WhenRunSucceedsImmediately()

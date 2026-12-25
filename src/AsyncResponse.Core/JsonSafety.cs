@@ -179,8 +179,56 @@ internal static class JsonSafety
     /// </para>
     /// </summary>
     private static bool SaysWhatIsMissing(Exception exception)
-        => exception is TypeLoadException or MissingMemberException or BadImageFormatException
-           && OriginOf(exception) is { InTheRuntime: false };
+        => exception switch
+        {
+            TypeLoadException or MissingMemberException or BadImageFormatException => true,
+
+            // Here the runtime puts the full name of an assembly, and everybody else the path of a file.
+            FileNotFoundException { FileName: var name } => IsAssemblyName(name),
+            FileLoadException { FileName: var name } => IsAssemblyName(name),
+            _ => false
+        } && OriginOf(exception) is { InTheRuntime: false };
+
+    private static bool IsAssemblyName(string? name) => name is not null && name.Contains(", Version=", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Whether a read has failed for want of something in this process, and not because of what was read: memory, an assembly
+    /// or its right version, a type or a member in it, or a type whose static constructor has failed, which the runtime does
+    /// not run again. Another process may read the same text. The cause behind an exception counts like the exception.
+    /// <para>
+    /// A look-up by a name from the body can fail with the same types, and fails everywhere. The place tells the two apart
+    /// (<see cref="SaysWhatIsMissing"/>), and where that says nothing, the body is what is wrong.
+    /// </para>
+    /// </summary>
+    public static bool IsFaultOfThisProcess(Exception exception)
+    {
+        for (var cause = exception; cause is not null; cause = cause.InnerException)
+        {
+            if (cause is OutOfMemoryException or TypeInitializationException
+                || IsMarked(cause, ProcessFaultKey)
+                || SaysWhatIsMissing(cause)
+                || (IsBodyFree(cause) && cause is TypeLoadException or MissingMemberException or BadImageFormatException or FileNotFoundException or FileLoadException))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Key under which an exception is marked that stands for one of this process's faults (<see cref="IsFaultOfThisProcess"/>).</summary>
+    private const string ProcessFaultKey = "AsyncResponse.FaultOfThisProcess";
+
+    /// <summary>
+    /// Keeps on <paramref name="replacement"/>, which has no inner exception, whether <paramref name="replaced"/> was a fault of this
+    /// process.
+    /// </summary>
+    private static InvalidDataException InPlaceOf(Exception replaced, InvalidDataException replacement)
+    {
+        if (IsFaultOfThisProcess(replaced))
+            Mark(replacement, ProcessFaultKey);
+        return replacement;
+    }
 
     /// <summary>Where an exception was thrown.</summary>
     /// <param name="Method">The innermost method that is not one of the runtime's own, or theirs when there is no other.</param>
@@ -270,9 +318,9 @@ internal static class JsonSafety
             : NotUnicode(json);
 
     private static InvalidDataException Refused(Exception refusal, int length, string unit, Type type)
-        => new(
+        => InPlaceOf(refusal, new InvalidDataException(
             $"Cannot deserialize JSON payload ({length} {unit}) as '{type}': {Outline(refusal)}. " +
-            "The exception's message is omitted because it can quote the payload.");
+            "The exception's message is omitted because it can quote the payload."));
 
     /// <summary>Half a surrogate pair: the text has no UTF-8 form, so it cannot be JSON either.</summary>
     private static InvalidDataException NotUnicode(string json)
@@ -286,7 +334,7 @@ internal static class JsonSafety
     // own guidance from the chain, which names the TYPE and never a byte of the body, instead of
     // replacing it with the generic message below.
     private static Exception Unsupported(NotSupportedException notSupported, int length, string unit)
-        => (Exception?)AsyncResponseJson.FindRegistrationGuidance(notSupported) ?? UnsupportedPayload(length, unit);
+        => (Exception?)AsyncResponseJson.FindRegistrationGuidance(notSupported) ?? InPlaceOf(notSupported, UnsupportedPayload(length, unit));
 
     private static InvalidDataException UnsupportedPayload(int length, string unit)
         => new($"Cannot deserialize JSON payload ({length} {unit}): an unsupported value or missing type discriminator was encountered. The reader's message and path are omitted.");
@@ -407,13 +455,13 @@ internal static class JsonSafety
         => ParseFailure(json.Length, "UTF-16 code units", jsonException);
 
     private static InvalidDataException ParseFailure(int length, string unit, JsonException jsonException)
-        => new(
+        => InPlaceOf(jsonException, new InvalidDataException(
             $"Failed to parse JSON payload ({length} {unit}) at line {Describe(jsonException.LineNumber)}, " +
             $"byte position {Describe(jsonException.BytePositionInLine)}.",
             new JsonException(
                 $"The JSON payload is malformed at line {Describe(jsonException.LineNumber)}, " +
                 $"byte position {Describe(jsonException.BytePositionInLine)}. " +
-                "The reader's own message and path are omitted because they quote the inbound body."));
+                "The reader's own message and path are omitted because they quote the inbound body.")));
 
     /// <summary>
     /// Copies a JSON value from an inbound body into <paramref name="writer"/>, with the same body-free

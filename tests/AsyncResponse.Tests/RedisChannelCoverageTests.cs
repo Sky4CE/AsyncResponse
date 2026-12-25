@@ -359,32 +359,6 @@ public sealed class RedisChannelCoverageTests
         await PublishAsync(CreateChannel(logger: new DebugIsEnabledThrowsLogger()), kind, "corr-isenabled-throws");
     }
 
-    [Theory]
-    [InlineData(PublishKind.Response)]
-    [InlineData(PublishKind.RawJson)]
-    [InlineData(PublishKind.Exception)]
-    public async Task RecoveryPublish_ARetirementTimeoutWarningThatThrows_DoesNotFailThePublish(PublishKind kind)
-    {
-        // r4/R4-10: the retirement-timeout warning was unguarded, so a throwing provider turned a
-        // recovery publish that had already routed the response into a thrown "Failed to publish".
-        _liveSubscribers = 0;
-        _subscriber
-            .Setup(instance => instance.PublishAsync(It.IsAny<RedisChannel>(), It.IsAny<RedisValue>(), It.IsAny<CommandFlags>()))
-            .ReturnsAsync(0L);
-        var logger = new RecordingThrowingLogger<RedisAsyncResponseChannel> { ThrowOnMessageContaining = "Retiring the serial executor" };
-        var channel = CreateChannel(disposalDrainTimeout: TimeSpan.FromMilliseconds(50), logger: logger);
-
-        // Wedge the correlation id's executor so its retirement outlives the drain timeout.
-        var executors = (SerialExecutorRegistry)typeof(RedisAsyncResponseChannel)
-            .GetField("_executors", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .GetValue(channel)!;
-        var channelName = new RedisKeySchema(new RedisAsyncResponseOptions().KeyPrefix).Channel("corr-retire-log").ToString()!;
-        Assert.True(await executors.EnqueueAsync(channelName, () => new TaskCompletionSource().Task));
-
-        await PublishAsync(channel, kind, "corr-retire-log").WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.False(logger.HasEntry(LogLevel.Error, "Failed to publish"));
-    }
-
     /// <summary>A provider whose Debug <see cref="ILogger.IsEnabled"/> check throws; everything else is a no-op.</summary>
     private sealed class DebugIsEnabledThrowsLogger : ILogger<RedisAsyncResponseChannel>
     {
@@ -396,33 +370,6 @@ public sealed class RedisChannelCoverageTests
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
         }
-    }
-
-    [Theory]
-    [InlineData(PublishKind.Response)]
-    [InlineData(PublishKind.RawJson)]
-    [InlineData(PublishKind.Exception)]
-    public async Task RecoveryPublish_BoundsTheExecutorRetirementByDisposalDrainTimeout(PublishKind kind)
-    {
-        // Regression: after routing a response with no live subscriber through recovery, the
-        // publish awaited the correlation id's serial-executor retirement — bounded only by the
-        // registry's own 30 s + 30 s defaults. A retirement still draining a work item wedged in a
-        // user Until predicate therefore stalled the ingress consumer thread per late/duplicate
-        // response for up to a minute, with no configured budget applying.
-        _liveSubscribers = 0;
-        _subscriber
-            .Setup(instance => instance.PublishAsync(It.IsAny<RedisChannel>(), It.IsAny<RedisValue>(), It.IsAny<CommandFlags>()))
-            .ReturnsAsync(0L);
-        var channel = CreateChannel(disposalDrainTimeout: TimeSpan.FromMilliseconds(200));
-
-        // Wedge the correlation id's executor with a work item that never completes.
-        var executors = (SerialExecutorRegistry)typeof(RedisAsyncResponseChannel)
-            .GetField("_executors", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .GetValue(channel)!;
-        var channelName = new RedisKeySchema(new RedisAsyncResponseOptions().KeyPrefix).Channel("corr-wedged").ToString()!;
-        Assert.True(await executors.EnqueueAsync(channelName, () => new TaskCompletionSource().Task));
-
-        await PublishAsync(channel, kind, "corr-wedged").WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Theory]

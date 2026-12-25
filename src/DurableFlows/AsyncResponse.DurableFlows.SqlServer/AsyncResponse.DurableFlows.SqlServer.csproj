@@ -14,7 +14,11 @@
     <Compile Include="..\Shared\DurableFlowStoreShared.cs" Link="DurableFlowStoreShared.cs" />
     <Compile Include="..\Shared\ExpiryIndexUpkeep.cs" Link="ExpiryIndexUpkeep.cs" />
     <Compile Include="..\..\Shared\SqlServerFormerPrimary.cs" Link="SqlServerFormerPrimary.cs" />
+    <Compile Include="..\..\Shared\SqlServerTransientFaults.cs" Link="SqlServerTransientFaults.cs" />
+    <Compile Include="..\..\Shared\SqlServerConnections.cs" Link="SqlServerConnections.cs" />
+    <Compile Include="..\..\Shared\SqlServerPrune.cs" Link="SqlServerPrune.cs" />
     <Compile Include="..\..\Shared\SqlServerRelationVerifier.cs" Link="SqlServerRelationVerifier.cs" />
+    <Compile Include="..\..\Shared\SqlServerLargeText.cs" Link="SqlServerLargeText.cs" />
   </ItemGroup>
 
   <ItemGroup>

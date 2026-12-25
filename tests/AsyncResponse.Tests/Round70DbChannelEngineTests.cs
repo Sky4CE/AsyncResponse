@@ -601,7 +601,8 @@ public sealed partial class DbChannelSharedCoverageTests
             var all = Task.WhenAll(publishes);
             await UntilAsync(() =>
             {
-                store.Passes(1);
+                if (!store.IsAsked)
+                    store.Passes(1);
                 return all.IsCompleted;
             });
             await all;
@@ -1698,7 +1699,6 @@ public sealed partial class DbChannelSharedCoverageTests
         private static async Task<HistoryWaiter> WaiterWithHistoryAsync(GapFixture fixture)
         {
             var harness = fixture.Harness;
-            harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromSeconds(4), pollInterval: TimeSpan.FromMilliseconds(50));
             harness.SetOption("HistoryReconciliationInterval", TimeSpan.FromMilliseconds(1));
             var waiter = new HistoryWaiter(ScriptedRelationalStore.Now());
             var subscription = harness.Subscription("streaming", waiter.StartedAt).Instance;
@@ -1709,6 +1709,9 @@ public sealed partial class DbChannelSharedCoverageTests
             await PassOverAsync(harness, "streaming");
             await DrainAsync(harness, "streaming");
             Assert.Equal(1, waiter.Delivered);
+
+            // From here on a read has two seconds. The first one takes longer on a busy machine.
+            harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromSeconds(4), pollInterval: TimeSpan.FromMilliseconds(50));
             SetLapsedReads(harness, "streaming", 4);
             return waiter;
         }

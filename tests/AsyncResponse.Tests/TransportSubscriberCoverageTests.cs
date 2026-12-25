@@ -440,6 +440,8 @@ internal sealed class SimpleSqsClient : ISqsClient
         return Task.FromResult("arn:aws:sqs:us-east-1:000000000000:queue");
     }
 
+    public Task<string?> GetRedrivePolicyAsync(string queueUrl, CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
+
     public Task SetQueueAttributesAsync(string queueUrl, IReadOnlyDictionary<string, string> attributes, CancellationToken cancellationToken = default)
     {
         SetQueueAttributesCalls++;

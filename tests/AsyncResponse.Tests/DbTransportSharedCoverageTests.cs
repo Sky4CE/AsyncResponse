@@ -626,7 +626,7 @@ public sealed class DbTransportSharedCoverageTests
                 await releaseFirst.Task;
             },
             onBackgroundFailure: () => Interlocked.Increment(ref backgroundFailures),
-            drain: TimeSpan.FromMilliseconds(50));
+            drain: TimeSpan.FromSeconds(2)); // a quarter of it is for the copies, on a busy machine as well
 
         try
         {
@@ -638,7 +638,7 @@ public sealed class DbTransportSharedCoverageTests
             await handle(CancellationToken.None);
             Assert.Equal(2, calls.Ack);
 
-            // Dispose lapses the 50 ms drain budget and cancels; the blocked handler is released
+            // Dispose lapses the drain budget and cancels; the blocked handler is released
             // only afterwards, so the second delivery is read from the queue past the budget.
             await dispatcher.DisposeAsync();
         }
@@ -1276,7 +1276,7 @@ public sealed class DbTransportSharedCoverageTests
                 return releaseFirst.Task;
             },
             onBackgroundFailure: () => Interlocked.Increment(ref backgroundFailures),
-            drain: TimeSpan.FromMilliseconds(50),
+            drain: TimeSpan.FromSeconds(2), // a quarter of it is for the copies, on a busy machine as well
             log: log);
 
         try

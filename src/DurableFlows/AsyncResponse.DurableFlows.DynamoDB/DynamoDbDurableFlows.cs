@@ -1,5 +1,6 @@
 using Amazon.DynamoDBv2;
 using Amazon.DynamoDBv2.Model;
+using Amazon.Runtime;
 using AsyncResponse;
 using AsyncResponse.DurableFlows.DynamoDB;
 using AsyncResponse.DurableFlows.Internal;
@@ -7,6 +8,8 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Globalization;
+using System.Net;
+using System.Text;
 
 namespace Microsoft.Extensions.DependencyInjection
 {
@@ -73,9 +76,9 @@ public sealed class DynamoDbDurableFlowOptions : DurableFlowOptions, IFlowStateS
 
     /// <summary>
     /// Maximum serialized flow-state size in bytes accepted by writes; oversized ledgers fail fast
-    /// with an actionable error instead of the raw 400 KB item-cap ValidationException the
-    /// executor would retry into the dead-letter queue. Default: 350 KB (headroom under DynamoDB's
-    /// 400 KB item cap for the sibling attributes); <c>null</c> disables the guard.
+    /// with an actionable error, before they are sent. Default: 350 KB (headroom under DynamoDB's
+    /// 400 KB item cap for the sibling attributes); <c>null</c> leaves the limit to the service, whose
+    /// refusal is reported as the same <see cref="FlowStateTooLargeException"/>. At most 400 KB (409,600).
     /// </summary>
     public long? MaxStateBytes { get; set; } = 350_000;
 
@@ -102,13 +105,13 @@ public sealed class DynamoDbDurableFlowOptions : DurableFlowOptions, IFlowStateS
                 $"'{DynamoDbFlowStateStore.UpdatedAtAttribute}', '{DynamoDbFlowStateStore.RevisionAttribute}', " +
                 $"'{DynamoDbFlowStateStore.LeaseIdAttribute}', '{DynamoDbFlowStateStore.LeaseExpiresAtAttribute}').");
         }
-        DurableFlowStoreShared.ValidateMaxStateBytes(MaxStateBytes, nameof(DynamoDbDurableFlowOptions));
+        DurableFlowStoreShared.ValidateMaxStateBytes(MaxStateBytes, nameof(DynamoDbDurableFlowOptions), DynamoDbFlowStateStore.MaxItemBytes, "DynamoDB takes in an item");
         DurableFlowStoreShared.ValidateLedgerWarningBelowCap(this, MaxStateBytes, nameof(DynamoDbDurableFlowOptions));
     }
 }
 
 /// <summary>DynamoDB implementation of <see cref="IFlowStateStore"/>.</summary>
-public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IDisposable
+public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreStartupProbe, IFlowStoreFaults, IDisposable
 {
     internal const string FlowIdAttribute = "flow_id";
     internal const string StateJsonAttribute = "state_json";
@@ -116,6 +119,9 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
     internal const string RevisionAttribute = "revision";
     internal const string LeaseIdAttribute = "lease_id";
     internal const string LeaseExpiresAtAttribute = "lease_expires_at_ms";
+
+    /// <summary>The service's limit for an item, attribute names included.</summary>
+    internal const long MaxItemBytes = 400 * 1024;
 
     // Time authority: this store keeps the app clock (DateTimeOffset.UtcNow) for expiry and lease
     // comparisons. DynamoDB condition expressions evaluate client-supplied values only — there is
@@ -263,7 +269,31 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
             // start in it, and goes on as if it had just created it.
             return false;
         }
+        catch (AmazonDynamoDBException ex) when (IsItemTooLarge(ex))
+        {
+            throw OverTheServicesLimit(flowId, stateJson);
+        }
     }
+
+    /// <summary>
+    /// Whether the service has refused an item for its size. It calls many mistakes a ValidationException, and only the
+    /// text tells this one: "Item size has exceeded the maximum allowed size", or "Item size to update has …".
+    /// </summary>
+    private static bool IsItemTooLarge(AmazonDynamoDBException exception)
+        => exception.StatusCode == HttpStatusCode.RequestEntityTooLarge
+            || (string.Equals(exception.ErrorCode, "ValidationException", StringComparison.Ordinal)
+                && exception.Message.Contains("Item size", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>A ledger that the budget lets through, or that no budget holds. The engine knows by the type that no retry helps.</summary>
+    private static FlowStateTooLargeException OverTheServicesLimit(string flowId, string stateJson)
+        => new(
+            flowId,
+            Encoding.UTF8.GetByteCount(stateJson) + Encoding.UTF8.GetByteCount(flowId) + OtherAttributesBytes,
+            MaxItemBytes,
+            "DynamoDB service's own limit for an item, which works like a");
+
+    /// <summary>What an item weighs beside the ledger and its id, at most: the names of all attributes, the numbers, and a lease id.</summary>
+    private const int OtherAttributesBytes = 512;
 
     public async Task<bool> TryUpdateAsync(
         string flowId,
@@ -323,6 +353,10 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
         catch (ConditionalCheckFailedException refused)
         {
             return IsThisCheckpoint(refused.Item, stateJson, revision, leaseId);
+        }
+        catch (AmazonDynamoDBException ex) when (IsItemTooLarge(ex))
+        {
+            throw OverTheServicesLimit(flowId, stateJson);
         }
     }
 
@@ -433,6 +467,14 @@ public sealed class DynamoDbFlowStateStore : IFlowStateStore, IFlowStateStoreSta
     // it would otherwise throw ArgumentOutOfRangeException out of an observation.
     private static readonly long MinUnixMilliseconds = DateTimeOffset.MinValue.ToUnixTimeMilliseconds();
     private static readonly long MaxUnixMilliseconds = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
+
+    /// <summary>Whether the backend is away or cannot take a call now: the engine waits for it then (see <c>FlowStoreOutages</c>).</summary>
+    bool IFlowStoreFaults.IsOutage(Exception error) => error switch
+    {
+        AmazonServiceException service => service.StatusCode >= HttpStatusCode.InternalServerError
+            || service.ErrorCode is "ThrottlingException" or "Throttling" or "ProvisionedThroughputExceededException" or "RequestLimitExceeded",
+        _ => error is HttpRequestException or OperationCanceledException // a cancellation is the client's own time limit
+    };
 
     public async Task<bool> TryDeleteAsync(string flowId, CancellationToken cancellationToken = default)
     {
