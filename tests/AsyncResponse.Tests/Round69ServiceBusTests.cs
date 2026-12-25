@@ -814,6 +814,9 @@ public sealed class Round69ServiceBusTests
                 }
 
                 await queue._available.Reader.WaitToReadAsync(cancellationToken);
+
+                // One that was given up takes nothing more, also when it hears of that late: a message may have come back by then.
+                cancellationToken.ThrowIfCancellationRequested();
                 var batch = new List<AzureServiceBusTransportDelivery>();
                 while (batch.Count < maxMessages && queue._available.Reader.TryRead(out var message))
                 {

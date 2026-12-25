@@ -1294,6 +1294,9 @@ public sealed class Round70CloudDeliveryTests
             {
                 var available = Queue(queue).Reader;
                 await available.WaitToReadAsync(cancellationToken);
+
+                // One that was given up takes nothing more, also when it hears of that late: a message may have come back by then.
+                cancellationToken.ThrowIfCancellationRequested();
                 var batch = new List<Message>();
                 while (batch.Count < maxMessages && available.TryRead(out var message))
                 {
