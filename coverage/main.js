@@ -301,47 +301,48 @@ var assemblies = [
       { "name": "AsyncResponse.DurableFlowIdConflictException", "rp": "AsyncResponse.Abstractions_DurableFlowIdConflictException.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 129, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.DurableFlowInterruptedException", "rp": "AsyncResponse.Abstractions_DurableFlowInterruptedException.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 44, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.DurableFlowLeaseContendedException", "rp": "AsyncResponse.Abstractions_DurableFlowLeaseContendedException.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 59, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlowLeaseLostException", "rp": "AsyncResponse.Abstractions_DurableFlowLeaseLostException.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 55, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlowLeaseLostException", "rp": "AsyncResponse.Abstractions_DurableFlowLeaseLostException.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 56, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.DurableFlowNotDispatchedException", "rp": "AsyncResponse.Abstractions_DurableFlowNotDispatchedException.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 129, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlowRunEvent", "rp": "AsyncResponse.Abstractions_DurableFlowRunEvent.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 106, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlowStepEvent", "rp": "AsyncResponse.Abstractions_DurableFlowStepEvent.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 106, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlowRunEvent", "rp": "AsyncResponse.Abstractions_DurableFlowRunEvent.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 107, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlowStepEvent", "rp": "AsyncResponse.Abstractions_DurableFlowStepEvent.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 107, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowLeaseObservation", "rp": "AsyncResponse.Abstractions_FlowLeaseObservation.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 36, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowState", "rp": "AsyncResponse.Abstractions_FlowState.html", "cl": 19, "ucl": 0, "cal": 19, "tl": 218, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowStateSchema", "rp": "AsyncResponse.Abstractions_FlowStateSchema.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 218, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowStateTooLargeException", "rp": "AsyncResponse.Abstractions_FlowStateTooLargeException.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 26, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowStateUnreadableException", "rp": "AsyncResponse.Abstractions_FlowStateUnreadableException.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 43, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowStepState", "rp": "AsyncResponse.Abstractions_FlowStepState.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 218, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.IAsyncResponseIngress", "rp": "AsyncResponse.Abstractions_IAsyncResponseIngress.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 102, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.IAsyncResponseIngress", "rp": "AsyncResponse.Abstractions_IAsyncResponseIngress.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 115, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.IAsyncResponsePayload", "rp": "AsyncResponse.Abstractions_IAsyncResponsePayload.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 51, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.IDurableFlowExecutionObserver", "rp": "AsyncResponse.Abstractions_IDurableFlowExecutionObserver.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 106, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.IFlowStateStore", "rp": "AsyncResponse.Abstractions_IFlowStateStore.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 169, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Placeholder", "rp": "AsyncResponse.Abstractions_Placeholder.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 29, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.IDurableFlowExecutionObserver", "rp": "AsyncResponse.Abstractions_IDurableFlowExecutionObserver.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 107, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.IDurableFlows", "rp": "AsyncResponse.Abstractions_IDurableFlows.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 160, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.IFlowStateStore", "rp": "AsyncResponse.Abstractions_IFlowStateStore.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 174, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Placeholder", "rp": "AsyncResponse.Abstractions_Placeholder.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 32, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.RecoveryState", "rp": "AsyncResponse.Abstractions_RecoveryState.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 105, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.RecoveryStateScanUnreadableException", "rp": "AsyncResponse.Abstractions_RecoveryStateScanUnreadableException.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 37, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.RecoveryStateSchema", "rp": "AsyncResponse.Abstractions_RecoveryStateSchema.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 105, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.RecoveryStateUnconfirmedException", "rp": "AsyncResponse.Abstractions_RecoveryStateUnconfirmedException.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 53, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.RecoveryStateUnreadableException", "rp": "AsyncResponse.Abstractions_RecoveryStateUnreadableException.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 56, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.RecoveryStateUnconfirmedException", "rp": "AsyncResponse.Abstractions_RecoveryStateUnconfirmedException.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 54, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.RecoveryStateUnreadableException", "rp": "AsyncResponse.Abstractions_RecoveryStateUnreadableException.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 78, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.ReflectionCallDto", "rp": "AsyncResponse.Abstractions_ReflectionCallDto.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 81, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.ReflectionInvocationDto", "rp": "AsyncResponse.Abstractions_ReflectionInvocationDto.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 81, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.WorkerJobEnvelope", "rp": "AsyncResponse.Abstractions_WorkerJobEnvelope.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 131, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.WorkerJobEnvelopeSchema", "rp": "AsyncResponse.Abstractions_WorkerJobEnvelopeSchema.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 131, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.WorkerJobEnvelope", "rp": "AsyncResponse.Abstractions_WorkerJobEnvelope.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 157, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.WorkerJobEnvelopeSchema", "rp": "AsyncResponse.Abstractions_WorkerJobEnvelopeSchema.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 157, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.WorkerJobTooLargeException", "rp": "AsyncResponse.Abstractions_WorkerJobTooLargeException.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 44, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Channels.MongoDB",
     "classes": [
-      { "name": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "rp": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "cl": 1741, "ucl": 81, "cal": 1822, "tl": 5007, "cb": 844, "tb": 940, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "rp": "AsyncResponse.Channels.MongoDB_DbRecoveryStateStoreBase.html", "cl": 91, "ucl": 1, "cal": 92, "tl": 210, "cb": 39, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.MongoDB.MongoChannelMessageDocument", "rp": "AsyncResponse.Channels.MongoDB_MongoChannelMessageDocument.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 1695, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.MongoDB.MongoChannelSubscriberDocument", "rp": "AsyncResponse.Channels.MongoDB_MongoChannelSubscriberDocument.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 1695, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "rp": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "cl": 2014, "ucl": 91, "cal": 2105, "tl": 5753, "cb": 978, "tb": 1094, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "rp": "AsyncResponse.Channels.MongoDB_DbRecoveryStateStoreBase.html", "cl": 93, "ucl": 1, "cal": 94, "tl": 218, "cb": 40, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.MongoDB.MongoChannelMessageDocument", "rp": "AsyncResponse.Channels.MongoDB_MongoChannelMessageDocument.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 1780, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.MongoDB.MongoChannelSubscriberDocument", "rp": "AsyncResponse.Channels.MongoDB_MongoChannelSubscriberDocument.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 1780, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.MongoDB.MongoDbAsyncResponseChannel", "rp": "AsyncResponse.Channels.MongoDB_MongoDbAsyncResponseChannel.html", "cl": 72, "ucl": 0, "cal": 72, "tl": 172, "cb": 20, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.MongoDB.MongoDbAsyncResponseChannelOptions", "rp": "AsyncResponse.Channels.MongoDB_MongoDbAsyncResponseChannelOptions.html", "cl": 67, "ucl": 0, "cal": 67, "tl": 223, "cb": 23, "tb": 24, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.MongoDB.MongoDbAsyncResponseChannelOptions", "rp": "AsyncResponse.Channels.MongoDB_MongoDbAsyncResponseChannelOptions.html", "cl": 67, "ucl": 0, "cal": 67, "tl": 224, "cb": 23, "tb": 24, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.MongoDB.MongoDbAsyncResponseWaiter\u003CT\u003E", "rp": "AsyncResponse.Channels.MongoDB_MongoDbAsyncResponseWaiter_1.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 16, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.MongoDB.MongoDbChannelMessage", "rp": "AsyncResponse.Channels.MongoDB_MongoDbChannelMessage.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 1695, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.MongoDB.MongoDbChannelStore", "rp": "AsyncResponse.Channels.MongoDB_MongoDbChannelStore.html", "cl": 757, "ucl": 2, "cal": 759, "tl": 1695, "cb": 115, "tb": 126, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.MongoDB.MongoDbChannelMessage", "rp": "AsyncResponse.Channels.MongoDB_MongoDbChannelMessage.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 1780, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.MongoDB.MongoDbChannelStore", "rp": "AsyncResponse.Channels.MongoDB_MongoDbChannelStore.html", "cl": 794, "ucl": 2, "cal": 796, "tl": 1780, "cb": 127, "tb": 140, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.MongoDB.MongoDbRecoveryStateStore", "rp": "AsyncResponse.Channels.MongoDB_MongoDbRecoveryStateStore.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 13, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.MongoDB.MongoRecoveryStateDocument", "rp": "AsyncResponse.Channels.MongoDB_MongoRecoveryStateDocument.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 1695, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.StoreOutageWatch", "rp": "AsyncResponse.Channels.MongoDB_StoreOutageWatch.html", "cl": 81, "ucl": 0, "cal": 81, "tl": 5007, "cb": 52, "tb": 54, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.MongoDB.MongoRecoveryStateDocument", "rp": "AsyncResponse.Channels.MongoDB_MongoRecoveryStateDocument.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 1780, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.StoreOutageWatch", "rp": "AsyncResponse.Channels.MongoDB_StoreOutageWatch.html", "cl": 110, "ucl": 0, "cal": 110, "tl": 5753, "cb": 69, "tb": 72, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.MongoIndexes", "rp": "AsyncResponse.Channels.MongoDB_MongoIndexes.html", "cl": 41, "ucl": 0, "cal": 41, "tl": 114, "cb": 42, "tb": 48, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.MongoNamespaceRegistry", "rp": "AsyncResponse.Channels.MongoDB_MongoNamespaceRegistry.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 96, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.MongoOwnershipLedger", "rp": "AsyncResponse.Channels.MongoDB_MongoOwnershipLedger.html", "cl": 42, "ucl": 1, "cal": 43, "tl": 126, "cb": 28, "tb": 28, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
@@ -351,426 +352,474 @@ var assemblies = [
       { "name": "AsyncResponse.Internal.NullableUtcBsonDateSerializer", "rp": "AsyncResponse.Channels.MongoDB_NullableUtcBsonDateSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 57, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.StandardBsonGuidSerializer", "rp": "AsyncResponse.Channels.MongoDB_StandardBsonGuidSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 42, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.UtcBsonDateSerializer", "rp": "AsyncResponse.Channels.MongoDB_UtcBsonDateSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 57, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.MongoDbAsyncResponseChannelServiceCollectionExtensions", "rp": "AsyncResponse.Channels.MongoDB_MongoDbAsyncResponseChannelServiceCollectionExtensions.html", "cl": 55, "ucl": 0, "cal": 55, "tl": 99, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.MongoDbAsyncResponseChannelServiceCollectionExtensions", "rp": "AsyncResponse.Channels.MongoDB_MongoDbAsyncResponseChannelServiceCollectionExtensions.html", "cl": 56, "ucl": 0, "cal": 56, "tl": 101, "cb": 13, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Channels.NATS",
     "classes": [
-      { "name": "AsyncResponse.Channels.NATS.INatsChannelSubscription", "rp": "AsyncResponse.Channels.NATS_INatsChannelSubscription.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 1750, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.INatsKvStore", "rp": "AsyncResponse.Channels.NATS_INatsKvStore.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1750, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.INatsRawRequester", "rp": "AsyncResponse.Channels.NATS_INatsRawRequester.html", "cl": 2, "ucl": 7, "cal": 9, "tl": 1750, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.INatsResponseChannelClient", "rp": "AsyncResponse.Channels.NATS_INatsResponseChannelClient.html", "cl": 3, "ucl": 1, "cal": 4, "tl": 1750, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "rp": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "cl": 619, "ucl": 13, "cal": 632, "tl": 1688, "cb": 235, "tb": 248, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.INatsChannelSubscription", "rp": "AsyncResponse.Channels.NATS_INatsChannelSubscription.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 2011, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.INatsKvStore", "rp": "AsyncResponse.Channels.NATS_INatsKvStore.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 2011, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.INatsRawRequester", "rp": "AsyncResponse.Channels.NATS_INatsRawRequester.html", "cl": 9, "ucl": 5, "cal": 14, "tl": 2011, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.INatsResponseChannelClient", "rp": "AsyncResponse.Channels.NATS_INatsResponseChannelClient.html", "cl": 4, "ucl": 2, "cal": 6, "tl": 2011, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "rp": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "cl": 780, "ucl": 13, "cal": 793, "tl": 2042, "cb": 311, "tb": 326, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannelOptions", "rp": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannelOptions.html", "cl": 36, "ucl": 0, "cal": 36, "tl": 195, "cb": 30, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.NATS.NatsAsyncResponseWaiter\u003CT\u003E", "rp": "AsyncResponse.Channels.NATS_NatsAsyncResponseWaiter_1.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 29, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsChannelHeaders", "rp": "AsyncResponse.Channels.NATS_NatsChannelHeaders.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1750, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsChannelText", "rp": "AsyncResponse.Channels.NATS_NatsChannelText.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 1750, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsConsumeLoopException", "rp": "AsyncResponse.Channels.NATS_NatsConsumeLoopException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1688, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsForeignAnswerException", "rp": "AsyncResponse.Channels.NATS_NatsForeignAnswerException.html", "cl": 9, "ucl": 2, "cal": 11, "tl": 1750, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsChannelHeaders", "rp": "AsyncResponse.Channels.NATS_NatsChannelHeaders.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 2011, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsChannelText", "rp": "AsyncResponse.Channels.NATS_NatsChannelText.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 2011, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsConnectionNews", "rp": "AsyncResponse.Channels.NATS_NatsConnectionNews.html", "cl": 64, "ucl": 0, "cal": 64, "tl": 151, "cb": 30, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsConsumeLoopException", "rp": "AsyncResponse.Channels.NATS_NatsConsumeLoopException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 2042, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsForeignAnswerException", "rp": "AsyncResponse.Channels.NATS_NatsForeignAnswerException.html", "cl": 9, "ucl": 2, "cal": 11, "tl": 2011, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.NATS.NatsGivenUpConnection", "rp": "AsyncResponse.Channels.NATS_NatsGivenUpConnection.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 34, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsInboundResponse", "rp": "AsyncResponse.Channels.NATS_NatsInboundResponse.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 1750, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsKvEntry", "rp": "AsyncResponse.Channels.NATS_NatsKvEntry.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1750, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsKvStoreAdapter", "rp": "AsyncResponse.Channels.NATS_NatsKvStoreAdapter.html", "cl": 225, "ucl": 1, "cal": 226, "tl": 1750, "cb": 106, "tb": 108, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsInboundResponse", "rp": "AsyncResponse.Channels.NATS_NatsInboundResponse.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 2011, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsKvEntry", "rp": "AsyncResponse.Channels.NATS_NatsKvEntry.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 2011, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsKvStoreAdapter", "rp": "AsyncResponse.Channels.NATS_NatsKvStoreAdapter.html", "cl": 235, "ucl": 3, "cal": 238, "tl": 2011, "cb": 114, "tb": 118, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsOwnCancellation", "rp": "AsyncResponse.Channels.NATS_NatsOwnCancellation.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 27, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.NATS.NatsPublishForbiddenException", "rp": "AsyncResponse.Channels.NATS_NatsPublishForbiddenException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 97, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsPublishPermissions", "rp": "AsyncResponse.Channels.NATS_NatsPublishPermissions.html", "cl": 31, "ucl": 2, "cal": 33, "tl": 97, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsRawRequester", "rp": "AsyncResponse.Channels.NATS_NatsRawRequester.html", "cl": 188, "ucl": 7, "cal": 195, "tl": 1750, "cb": 84, "tb": 94, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsRecoveryStateStore", "rp": "AsyncResponse.Channels.NATS_NatsRecoveryStateStore.html", "cl": 326, "ucl": 3, "cal": 329, "tl": 756, "cb": 155, "tb": 160, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsResponseChannelClient", "rp": "AsyncResponse.Channels.NATS_NatsResponseChannelClient.html", "cl": 152, "ucl": 6, "cal": 158, "tl": 1750, "cb": 80, "tb": 84, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsSubjectCapture", "rp": "AsyncResponse.Channels.NATS_NatsSubjectCapture.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1750, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsSubjectSchema", "rp": "AsyncResponse.Channels.NATS_NatsSubjectSchema.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 100, "cb": 17, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsSubscriptionForbiddenException", "rp": "AsyncResponse.Channels.NATS_NatsSubscriptionForbiddenException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 113, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsSubscriptionLimitException", "rp": "AsyncResponse.Channels.NATS_NatsSubscriptionLimitException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 113, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.NATS.NatsSubscriptionRefusals", "rp": "AsyncResponse.Channels.NATS_NatsSubscriptionRefusals.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 113, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.NatsAsyncResponseChannelServiceCollectionExtensions", "rp": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannelServiceCollectionExtensions.html", "cl": 43, "ucl": 0, "cal": 43, "tl": 103, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsPublishPermissions", "rp": "AsyncResponse.Channels.NATS_NatsPublishPermissions.html", "cl": 23, "ucl": 10, "cal": 33, "tl": 97, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsRawRequester", "rp": "AsyncResponse.Channels.NATS_NatsRawRequester.html", "cl": 219, "ucl": 7, "cal": 226, "tl": 2011, "cb": 101, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsRecoveryStateStore", "rp": "AsyncResponse.Channels.NATS_NatsRecoveryStateStore.html", "cl": 337, "ucl": 5, "cal": 342, "tl": 805, "cb": 167, "tb": 172, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsResponseChannelClient", "rp": "AsyncResponse.Channels.NATS_NatsResponseChannelClient.html", "cl": 191, "ucl": 8, "cal": 199, "tl": 2011, "cb": 113, "tb": 118, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsSubjectCapture", "rp": "AsyncResponse.Channels.NATS_NatsSubjectCapture.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 2011, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsSubjectSchema", "rp": "AsyncResponse.Channels.NATS_NatsSubjectSchema.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 104, "cb": 17, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsSubscriptionForbiddenException", "rp": "AsyncResponse.Channels.NATS_NatsSubscriptionForbiddenException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 118, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsSubscriptionLimitException", "rp": "AsyncResponse.Channels.NATS_NatsSubscriptionLimitException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 118, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.NATS.NatsSubscriptionRefusals", "rp": "AsyncResponse.Channels.NATS_NatsSubscriptionRefusals.html", "cl": 47, "ucl": 0, "cal": 47, "tl": 118, "cb": 24, "tb": 24, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.NatsAsyncResponseChannelServiceCollectionExtensions", "rp": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannelServiceCollectionExtensions.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 105, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Channels.PostgreSQL",
     "classes": [
-      { "name": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "rp": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "cl": 1761, "ucl": 61, "cal": 1822, "tl": 5007, "cb": 844, "tb": 940, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "rp": "AsyncResponse.Channels.PostgreSQL_DbRecoveryStateStoreBase.html", "cl": 91, "ucl": 1, "cal": 92, "tl": 210, "cb": 39, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "rp": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "cl": 2042, "ucl": 63, "cal": 2105, "tl": 5753, "cb": 1001, "tb": 1094, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "rp": "AsyncResponse.Channels.PostgreSQL_DbRecoveryStateStoreBase.html", "cl": 93, "ucl": 1, "cal": 94, "tl": 218, "cb": 40, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannel", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlAsyncResponseChannel.html", "cl": 61, "ucl": 0, "cal": 61, "tl": 148, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannelOptions", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlAsyncResponseChannelOptions.html", "cl": 65, "ucl": 0, "cal": 65, "tl": 215, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannelOptions", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlAsyncResponseChannelOptions.html", "cl": 65, "ucl": 0, "cal": 65, "tl": 216, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseWaiter\u003CT\u003E", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlAsyncResponseWaiter_1.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 16, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelMessage", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelMessage.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 1503, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "cl": 851, "ucl": 7, "cal": 858, "tl": 1503, "cb": 278, "tb": 314, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelMessage", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelMessage.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 1731, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "cl": 951, "ucl": 8, "cal": 959, "tl": 1731, "cb": 324, "tb": 362, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.PostgreSQL.PostgreSqlRecoveryStateStore", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlRecoveryStateStore.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 12, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.StoreOutageWatch", "rp": "AsyncResponse.Channels.PostgreSQL_StoreOutageWatch.html", "cl": 81, "ucl": 0, "cal": 81, "tl": 5007, "cb": 52, "tb": 54, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Channels.PostgreSQL_OpportunisticPrune.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 125, "cb": 17, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.PostgreSqlDdlGuard", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlDdlGuard.html", "cl": 115, "ucl": 2, "cal": 117, "tl": 356, "cb": 39, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.StoreOutageWatch", "rp": "AsyncResponse.Channels.PostgreSQL_StoreOutageWatch.html", "cl": 110, "ucl": 0, "cal": 110, "tl": 5753, "cb": 70, "tb": 72, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Channels.PostgreSQL_OpportunisticPrune.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 135, "cb": 23, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.PostgreSqlDdlGuard", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlDdlGuard.html", "cl": 121, "ucl": 2, "cal": 123, "tl": 371, "cb": 41, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.PostgreSqlFormerPrimary", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlFormerPrimary.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 56, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.PostgreSqlListenConnection", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlListenConnection.html", "cl": 55, "ucl": 3, "cal": 58, "tl": 181, "cb": 25, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlRelationVerifier.html", "cl": 189, "ucl": 0, "cal": 189, "tl": 466, "cb": 125, "tb": 130, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.PostgreSqlListenConnection", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlListenConnection.html", "cl": 55, "ucl": 3, "cal": 58, "tl": 180, "cb": 25, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlRelationVerifier.html", "cl": 212, "ucl": 0, "cal": 212, "tl": 525, "cb": 143, "tb": 146, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.PostgreSqlTransientFaults", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlTransientFaults.html", "cl": 18, "ucl": 0, "cal": 18, "tl": 55, "cb": 32, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.RelationalNamePlan", "rp": "AsyncResponse.Channels.PostgreSQL_RelationalNamePlan.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 71, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.PostgreSqlAsyncResponseChannelServiceCollectionExtensions", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlAsyncResponseChannelServiceCollectionExtensions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 65, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.PostgreSqlAsyncResponseChannelServiceCollectionExtensions", "rp": "AsyncResponse.Channels.PostgreSQL_PostgreSqlAsyncResponseChannelServiceCollectionExtensions.html", "cl": 33, "ucl": 0, "cal": 33, "tl": 67, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Channels.Redis",
     "classes": [
       { "name": "AsyncResponse.Channels.Redis.IRedisChannelSubscriber", "rp": "AsyncResponse.Channels.Redis_IRedisChannelSubscriber.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 170, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.Redis.IRedisChannelSubscription", "rp": "AsyncResponse.Channels.Redis_IRedisChannelSubscription.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 170, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "rp": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "cl": 883, "ucl": 14, "cal": 897, "tl": 2168, "cb": 370, "tb": 378, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "rp": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "cl": 1036, "ucl": 17, "cal": 1053, "tl": 2530, "cb": 471, "tb": 484, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.Redis.RedisAsyncResponseOptions", "rp": "AsyncResponse.Channels.Redis_RedisAsyncResponseOptions.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 56, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.Redis.RedisAsyncResponseWaiter\u003CT\u003E", "rp": "AsyncResponse.Channels.Redis_RedisAsyncResponseWaiter_1.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 19, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.Redis.RedisChannelMessageQueueSubscriber", "rp": "AsyncResponse.Channels.Redis_RedisChannelMessageQueueSubscriber.html", "cl": 30, "ucl": 2, "cal": 32, "tl": 170, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.Redis.RedisClusterNodeTable", "rp": "AsyncResponse.Channels.Redis_RedisClusterNodeTable.html", "cl": 96, "ucl": 0, "cal": 96, "tl": 290, "cb": 92, "tb": 94, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.Redis.RedisEndPointOutages", "rp": "AsyncResponse.Channels.Redis_RedisEndPointOutages.html", "cl": 88, "ucl": 0, "cal": 88, "tl": 244, "cb": 71, "tb": 72, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.Redis.RedisEndPointOutages", "rp": "AsyncResponse.Channels.Redis_RedisEndPointOutages.html", "cl": 97, "ucl": 0, "cal": 97, "tl": 271, "cb": 82, "tb": 82, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.Redis.RedisKeySchema", "rp": "AsyncResponse.Channels.Redis_RedisKeySchema.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 63, "cb": 16, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "rp": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "cl": 344, "ucl": 1, "cal": 345, "tl": 858, "cb": 193, "tb": 200, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "rp": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "cl": 406, "ucl": 2, "cal": 408, "tl": 999, "cb": 221, "tb": 230, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.RedisRefusal", "rp": "AsyncResponse.Channels.Redis_RedisRefusal.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 21, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.RedisReplies", "rp": "AsyncResponse.Channels.Redis_RedisReplies.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 54, "cb": 21, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.RedisAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Channels.Redis_RedisAsyncResponseServiceCollectionExtensions.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 80, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.RedisReplies", "rp": "AsyncResponse.Channels.Redis_RedisReplies.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 64, "cb": 35, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.RedisAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Channels.Redis_RedisAsyncResponseServiceCollectionExtensions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 82, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Channels.SqlServer",
     "classes": [
-      { "name": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "rp": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "cl": 1743, "ucl": 79, "cal": 1822, "tl": 5007, "cb": 844, "tb": 940, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "rp": "AsyncResponse.Channels.SqlServer_DbRecoveryStateStoreBase.html", "cl": 91, "ucl": 1, "cal": 92, "tl": 210, "cb": 40, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "rp": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "cl": 2021, "ucl": 84, "cal": 2105, "tl": 5753, "cb": 993, "tb": 1094, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "rp": "AsyncResponse.Channels.SqlServer_DbRecoveryStateStoreBase.html", "cl": 93, "ucl": 1, "cal": 94, "tl": 218, "cb": 40, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannel", "rp": "AsyncResponse.Channels.SqlServer_SqlServerAsyncResponseChannel.html", "cl": 25, "ucl": 0, "cal": 25, "tl": 87, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannelOptions", "rp": "AsyncResponse.Channels.SqlServer_SqlServerAsyncResponseChannelOptions.html", "cl": 66, "ucl": 0, "cal": 66, "tl": 208, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannelOptions", "rp": "AsyncResponse.Channels.SqlServer_SqlServerAsyncResponseChannelOptions.html", "cl": 66, "ucl": 0, "cal": 66, "tl": 209, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseWaiter\u003CT\u003E", "rp": "AsyncResponse.Channels.SqlServer_SqlServerAsyncResponseWaiter_1.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 16, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.SqlServer.SqlServerChannelMessage", "rp": "AsyncResponse.Channels.SqlServer_SqlServerChannelMessage.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 1455, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "rp": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "cl": 860, "ucl": 4, "cal": 864, "tl": 1455, "cb": 250, "tb": 276, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.SqlServer.SqlServerChannelMessage", "rp": "AsyncResponse.Channels.SqlServer_SqlServerChannelMessage.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 1617, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "rp": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "cl": 958, "ucl": 4, "cal": 962, "tl": 1617, "cb": 297, "tb": 330, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.SqlServer.SqlServerLoginPause", "rp": "AsyncResponse.Channels.SqlServer_SqlServerLoginPause.html", "cl": 54, "ucl": 0, "cal": 54, "tl": 147, "cb": 34, "tb": 34, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Channels.SqlServer.SqlServerRecoveryStateStore", "rp": "AsyncResponse.Channels.SqlServer_SqlServerRecoveryStateStore.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 12, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Channels.StoreOutageWatch", "rp": "AsyncResponse.Channels.SqlServer_StoreOutageWatch.html", "cl": 81, "ucl": 0, "cal": 81, "tl": 5007, "cb": 51, "tb": 54, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Channels.SqlServer_OpportunisticPrune.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 125, "cb": 17, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Channels.StoreOutageWatch", "rp": "AsyncResponse.Channels.SqlServer_StoreOutageWatch.html", "cl": 110, "ucl": 0, "cal": 110, "tl": 5753, "cb": 67, "tb": 72, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Channels.SqlServer_OpportunisticPrune.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 135, "cb": 23, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.RelationalNamePlan", "rp": "AsyncResponse.Channels.SqlServer_RelationalNamePlan.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 71, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.SqlServerFormerPrimary", "rp": "AsyncResponse.Channels.SqlServer_SqlServerFormerPrimary.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 66, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.SqlServerRelationVerifier", "rp": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "cl": 337, "ucl": 2, "cal": 339, "tl": 816, "cb": 226, "tb": 232, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerLargeText", "rp": "AsyncResponse.Channels.SqlServer_SqlServerLargeText.html", "cl": 21, "ucl": 8, "cal": 29, "tl": 71, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerPrune", "rp": "AsyncResponse.Channels.SqlServer_SqlServerPrune.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 85, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerRelationVerifier", "rp": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "cl": 377, "ucl": 2, "cal": 379, "tl": 911, "cb": 243, "tb": 248, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.SqlServerTransientFaults", "rp": "AsyncResponse.Channels.SqlServer_SqlServerTransientFaults.html", "cl": 66, "ucl": 0, "cal": 66, "tl": 143, "cb": 26, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.SqlServerAsyncResponseChannelServiceCollectionExtensions", "rp": "AsyncResponse.Channels.SqlServer_SqlServerAsyncResponseChannelServiceCollectionExtensions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 67, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.SqlServerAsyncResponseChannelServiceCollectionExtensions", "rp": "AsyncResponse.Channels.SqlServer_SqlServerAsyncResponseChannelServiceCollectionExtensions.html", "cl": 33, "ucl": 0, "cal": 33, "tl": 69, "cb": 4, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Core",
     "classes": [
-      { "name": "AsyncResponse.AsyncResponseBuilder", "rp": "AsyncResponse.Core_AsyncResponseBuilder.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 758, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseBuilder\u003CT\u003E", "rp": "AsyncResponse.Core_AsyncResponseBuilder_1.html", "cl": 79, "ucl": 0, "cal": 79, "tl": 758, "cb": 18, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseBuilderBase", "rp": "AsyncResponse.Core_AsyncResponseBuilderBase.html", "cl": 111, "ucl": 0, "cal": 111, "tl": 758, "cb": 84, "tb": 84, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseChannelMarker", "rp": "AsyncResponse.Core_AsyncResponseChannelMarker.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 725, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseChannelOptions", "rp": "AsyncResponse.Core_AsyncResponseChannelOptions.html", "cl": 64, "ucl": 0, "cal": 64, "tl": 241, "cb": 46, "tb": 46, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseContextPropagation", "rp": "AsyncResponse.Core_AsyncResponseContextPropagation.html", "cl": 121, "ucl": 0, "cal": 121, "tl": 388, "cb": 89, "tb": 94, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseDiagnostics", "rp": "AsyncResponse.Core_AsyncResponseDiagnostics.html", "cl": 228, "ucl": 1, "cal": 229, "tl": 676, "cb": 112, "tb": 120, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseDurableFlowStoreMarker", "rp": "AsyncResponse.Core_AsyncResponseDurableFlowStoreMarker.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 725, "cb": 10, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseEnvelope\u003CT\u003E", "rp": "AsyncResponse.Core_AsyncResponseEnvelope_1.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 422, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseEnvelopeConverter\u003CT\u003E", "rp": "AsyncResponse.Core_AsyncResponseEnvelopeConverter_1.html", "cl": 93, "ucl": 0, "cal": 93, "tl": 422, "cb": 93, "tb": 94, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseEnvelopeJson", "rp": "AsyncResponse.Core_AsyncResponseEnvelopeJson.html", "cl": 18, "ucl": 1, "cal": 19, "tl": 422, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseEnvelopeOptions\u003CT\u003E", "rp": "AsyncResponse.Core_AsyncResponseEnvelopeOptions_1.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 422, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseEnvelopeSchema", "rp": "AsyncResponse.Core_AsyncResponseEnvelopeSchema.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 422, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseIngress", "rp": "AsyncResponse.Core_AsyncResponseIngress.html", "cl": 166, "ucl": 0, "cal": 166, "tl": 396, "cb": 66, "tb": 68, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseBuilder", "rp": "AsyncResponse.Core_AsyncResponseBuilder.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 832, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseBuilder\u003CT\u003E", "rp": "AsyncResponse.Core_AsyncResponseBuilder_1.html", "cl": 106, "ucl": 1, "cal": 107, "tl": 832, "cb": 33, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseBuilderBase", "rp": "AsyncResponse.Core_AsyncResponseBuilderBase.html", "cl": 114, "ucl": 0, "cal": 114, "tl": 832, "cb": 86, "tb": 86, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseChannelMarker", "rp": "AsyncResponse.Core_AsyncResponseChannelMarker.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 825, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseChannelOptions", "rp": "AsyncResponse.Core_AsyncResponseChannelOptions.html", "cl": 64, "ucl": 0, "cal": 64, "tl": 242, "cb": 46, "tb": 46, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseContextPropagation", "rp": "AsyncResponse.Core_AsyncResponseContextPropagation.html", "cl": 129, "ucl": 2, "cal": 131, "tl": 417, "cb": 101, "tb": 112, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseDiagnostics", "rp": "AsyncResponse.Core_AsyncResponseDiagnostics.html", "cl": 279, "ucl": 1, "cal": 280, "tl": 790, "cb": 142, "tb": 152, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseDurableFlowStoreMarker", "rp": "AsyncResponse.Core_AsyncResponseDurableFlowStoreMarker.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 825, "cb": 10, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseEnvelope\u003CT\u003E", "rp": "AsyncResponse.Core_AsyncResponseEnvelope_1.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 443, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseEnvelopeConverter\u003CT\u003E", "rp": "AsyncResponse.Core_AsyncResponseEnvelopeConverter_1.html", "cl": 104, "ucl": 1, "cal": 105, "tl": 443, "cb": 104, "tb": 106, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseEnvelopeJson", "rp": "AsyncResponse.Core_AsyncResponseEnvelopeJson.html", "cl": 18, "ucl": 1, "cal": 19, "tl": 443, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseEnvelopeOptions\u003CT\u003E", "rp": "AsyncResponse.Core_AsyncResponseEnvelopeOptions_1.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 443, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseEnvelopeSchema", "rp": "AsyncResponse.Core_AsyncResponseEnvelopeSchema.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 443, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseIngress", "rp": "AsyncResponse.Core_AsyncResponseIngress.html", "cl": 203, "ucl": 0, "cal": 203, "tl": 529, "cb": 85, "tb": 90, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.AsyncResponseJson", "rp": "AsyncResponse.Core_AsyncResponseJson.html", "cl": 98, "ucl": 5, "cal": 103, "tl": 357, "cb": 23, "tb": 28, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.AsyncResponseJsonSerialization", "rp": "AsyncResponse.Core_AsyncResponseJsonSerialization.html", "cl": 12, "ucl": 0, "cal": 12, "tl": 56, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseOptions", "rp": "AsyncResponse.Core_AsyncResponseOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 42, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponsePackageVersionGate", "rp": "AsyncResponse.Core_AsyncResponsePackageVersionGate.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 725, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponsePackageVersions", "rp": "AsyncResponse.Core_AsyncResponsePackageVersions.html", "cl": 58, "ucl": 0, "cal": 58, "tl": 725, "cb": 59, "tb": 64, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseOptions", "rp": "AsyncResponse.Core_AsyncResponseOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 59, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponsePackageVersionGate", "rp": "AsyncResponse.Core_AsyncResponsePackageVersionGate.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 825, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponsePackageVersions", "rp": "AsyncResponse.Core_AsyncResponsePackageVersions.html", "cl": 58, "ucl": 0, "cal": 58, "tl": 825, "cb": 59, "tb": 64, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.AsyncResponseRecoveryHealthCheck", "rp": "AsyncResponse.Core_AsyncResponseRecoveryHealthCheck.html", "cl": 86, "ucl": 0, "cal": 86, "tl": 226, "cb": 44, "tb": 46, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.AsyncResponseRecoveryStats", "rp": "AsyncResponse.Core_AsyncResponseRecoveryStats.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 226, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.AsyncResponseRetry", "rp": "AsyncResponse.Core_AsyncResponseRetry.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 104, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.AsyncResponseStaleRecoveryEntry", "rp": "AsyncResponse.Core_AsyncResponseStaleRecoveryEntry.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 226, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseStartupValidator", "rp": "AsyncResponse.Core_AsyncResponseStartupValidator.html", "cl": 153, "ucl": 0, "cal": 153, "tl": 725, "cb": 90, "tb": 94, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseTransportMarker", "rp": "AsyncResponse.Core_AsyncResponseTransportMarker.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 725, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseStartupValidator", "rp": "AsyncResponse.Core_AsyncResponseStartupValidator.html", "cl": 184, "ucl": 0, "cal": 184, "tl": 825, "cb": 118, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseSubscriberHealthCheck", "rp": "AsyncResponse.Core_AsyncResponseSubscriberHealthCheck.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 54, "cb": 26, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseTransportMarker", "rp": "AsyncResponse.Core_AsyncResponseTransportMarker.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 825, "cb": 14, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.AsyncResponseTypeResolution", "rp": "AsyncResponse.Core_AsyncResponseTypeResolution.html", "cl": 117, "ucl": 2, "cal": 119, "tl": 413, "cb": 65, "tb": 72, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseWatchdog", "rp": "AsyncResponse.Core_AsyncResponseWatchdog.html", "cl": 133, "ucl": 0, "cal": 133, "tl": 751, "cb": 71, "tb": 74, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseWatchdogOptions", "rp": "AsyncResponse.Core_AsyncResponseWatchdogOptions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 751, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseWatchdogReport", "rp": "AsyncResponse.Core_AsyncResponseWatchdogReport.html", "cl": 50, "ucl": 0, "cal": 50, "tl": 751, "cb": 36, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseWatchdogSnapshot", "rp": "AsyncResponse.Core_AsyncResponseWatchdogSnapshot.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 751, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.AsyncResponseWatchdogState", "rp": "AsyncResponse.Core_AsyncResponseWatchdogState.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 751, "cb": 6, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseWatchdog", "rp": "AsyncResponse.Core_AsyncResponseWatchdog.html", "cl": 141, "ucl": 0, "cal": 141, "tl": 788, "cb": 77, "tb": 80, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseWatchdogOptions", "rp": "AsyncResponse.Core_AsyncResponseWatchdogOptions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 788, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseWatchdogReport", "rp": "AsyncResponse.Core_AsyncResponseWatchdogReport.html", "cl": 51, "ucl": 0, "cal": 51, "tl": 788, "cb": 38, "tb": 38, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseWatchdogSnapshot", "rp": "AsyncResponse.Core_AsyncResponseWatchdogSnapshot.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 788, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.AsyncResponseWatchdogState", "rp": "AsyncResponse.Core_AsyncResponseWatchdogState.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 788, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.BoundedCall", "rp": "AsyncResponse.Core_BoundedCall.html", "cl": 46, "ucl": 2, "cal": 48, "tl": 136, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.CallbackExpressionConverter", "rp": "AsyncResponse.Core_CallbackExpressionConverter.html", "cl": 59, "ucl": 0, "cal": 59, "tl": 160, "cb": 45, "tb": 50, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.CallbackTargetUnresolvableException", "rp": "AsyncResponse.Core_CallbackTargetUnresolvableException.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 981, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.CallbackTargetUnresolvableException", "rp": "AsyncResponse.Core_CallbackTargetUnresolvableException.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 1011, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.CallersTransaction", "rp": "AsyncResponse.Core_CallersTransaction.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 88, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.ChannelOutage", "rp": "AsyncResponse.Core_ChannelOutage.html", "cl": 7, "ucl": 2, "cal": 9, "tl": 55, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.ChannelOutage", "rp": "AsyncResponse.Core_ChannelOutage.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 52, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.ChannelSerialExecutor", "rp": "AsyncResponse.Core_ChannelSerialExecutor.html", "cl": 73, "ucl": 1, "cal": 74, "tl": 216, "cb": 17, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.ChildFlowIds", "rp": "AsyncResponse.Core_ChildFlowIds.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 64, "cb": 8, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.CorrelationIdGuard", "rp": "AsyncResponse.Core_CorrelationIdGuard.html", "cl": 42, "ucl": 0, "cal": 42, "tl": 130, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.CronSchedule", "rp": "AsyncResponse.Core_CronSchedule.html", "cl": 155, "ucl": 2, "cal": 157, "tl": 382, "cb": 94, "tb": 96, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.CurrentReadFlowStateStore", "rp": "AsyncResponse.Core_CurrentReadFlowStateStore.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 48, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DeliverySlot", "rp": "AsyncResponse.Core_DeliverySlot.html", "cl": 47, "ucl": 0, "cal": 47, "tl": 593, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DeliverySlots", "rp": "AsyncResponse.Core_DeliverySlots.html", "cl": 173, "ucl": 0, "cal": 173, "tl": 593, "cb": 113, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DiagnosticText", "rp": "AsyncResponse.Core_DiagnosticText.html", "cl": 33, "ucl": 0, "cal": 33, "tl": 106, "cb": 49, "tb": 50, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableAsyncResponseChannelOptions", "rp": "AsyncResponse.Core_DurableAsyncResponseChannelOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 241, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlowContext", "rp": "AsyncResponse.Core_DurableFlowContext.html", "cl": 1775, "ucl": 41, "cal": 1816, "tl": 4504, "cb": 921, "tb": 982, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlowExecutor", "rp": "AsyncResponse.Core_DurableFlowExecutor.html", "cl": 843, "ucl": 15, "cal": 858, "tl": 2007, "cb": 344, "tb": 367, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlowObserverLifetimeAudit", "rp": "AsyncResponse.Core_DurableFlowObserverLifetimeAudit.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 725, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlowOptions", "rp": "AsyncResponse.Core_DurableFlowOptions.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 233, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DeliveriesWithoutStore", "rp": "AsyncResponse.Core_DeliveriesWithoutStore.html", "cl": 38, "ucl": 0, "cal": 38, "tl": 82, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DeliverySlot", "rp": "AsyncResponse.Core_DeliverySlot.html", "cl": 59, "ucl": 0, "cal": 59, "tl": 801, "cb": 24, "tb": 24, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DeliverySlots", "rp": "AsyncResponse.Core_DeliverySlots.html", "cl": 228, "ucl": 1, "cal": 229, "tl": 801, "cb": 135, "tb": 140, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DiagnosticText", "rp": "AsyncResponse.Core_DiagnosticText.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 91, "cb": 28, "tb": 28, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableAsyncResponseChannelOptions", "rp": "AsyncResponse.Core_DurableAsyncResponseChannelOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 242, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlowContext", "rp": "AsyncResponse.Core_DurableFlowContext.html", "cl": 2203, "ucl": 71, "cal": 2274, "tl": 5472, "cb": 1265, "tb": 1356, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlowExecutor", "rp": "AsyncResponse.Core_DurableFlowExecutor.html", "cl": 901, "ucl": 21, "cal": 922, "tl": 2311, "cb": 455, "tb": 489, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlowGivenUpException", "rp": "AsyncResponse.Core_DurableFlowGivenUpException.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 15, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlowObserverLifetimeAudit", "rp": "AsyncResponse.Core_DurableFlowObserverLifetimeAudit.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 825, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlowOptions", "rp": "AsyncResponse.Core_DurableFlowOptions.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 241, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.DurableFlowRegistration", "rp": "AsyncResponse.Core_DurableFlowRegistration.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 62, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlowService", "rp": "AsyncResponse.Core_DurableFlowService.html", "cl": 191, "ucl": 4, "cal": 195, "tl": 424, "cb": 42, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlowService", "rp": "AsyncResponse.Core_DurableFlowService.html", "cl": 236, "ucl": 4, "cal": 240, "tl": 506, "cb": 59, "tb": 60, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.DurableFlowSuspendedException", "rp": "AsyncResponse.Core_DurableFlowSuspendedException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 6, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.EngineGuardTimers", "rp": "AsyncResponse.Core_EngineGuardTimers.html", "cl": 25, "ucl": 0, "cal": 25, "tl": 1434, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.EngineGuardTimers", "rp": "AsyncResponse.Core_EngineGuardTimers.html", "cl": 25, "ucl": 0, "cal": 25, "tl": 1913, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FirstUseGate", "rp": "AsyncResponse.Core_FirstUseGate.html", "cl": 18, "ucl": 1, "cal": 19, "tl": 65, "cb": 4, "tb": 5, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.FlowExecutionLease", "rp": "AsyncResponse.Core_FlowExecutionLease.html", "cl": 328, "ucl": 5, "cal": 333, "tl": 1434, "cb": 99, "tb": 106, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.FlowJobContext", "rp": "AsyncResponse.Core_FlowJobContext.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 388, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.FlowExecutionLease", "rp": "AsyncResponse.Core_FlowExecutionLease.html", "cl": 502, "ucl": 14, "cal": 516, "tl": 1913, "cb": 225, "tb": 248, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.FlowJobContext", "rp": "AsyncResponse.Core_FlowJobContext.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 417, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowLeaseContention", "rp": "AsyncResponse.Core_FlowLeaseContention.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 119, "cb": 26, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.FlowLeaseReleases", "rp": "AsyncResponse.Core_FlowLeaseReleases.html", "cl": 47, "ucl": 0, "cal": 47, "tl": 111, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowLedgerText", "rp": "AsyncResponse.Core_FlowLedgerText.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 75, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowServiceScope", "rp": "AsyncResponse.Core_FlowServiceScope.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 32, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.FlowStateConcurrency", "rp": "AsyncResponse.Core_FlowStateConcurrency.html", "cl": 122, "ucl": 0, "cal": 122, "tl": 1434, "cb": 94, "tb": 96, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.FlowSignals", "rp": "AsyncResponse.Core_FlowSignals.html", "cl": 52, "ucl": 0, "cal": 52, "tl": 128, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.FlowStateConcurrency", "rp": "AsyncResponse.Core_FlowStateConcurrency.html", "cl": 134, "ucl": 0, "cal": 134, "tl": 1913, "cb": 92, "tb": 94, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowStateJson", "rp": "AsyncResponse.Core_FlowStateJson.html", "cl": 60, "ucl": 0, "cal": 60, "tl": 190, "cb": 54, "tb": 56, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowStateRetention", "rp": "AsyncResponse.Core_FlowStateRetention.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 84, "cb": 18, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.FlowStateSize", "rp": "AsyncResponse.Core_FlowStateSize.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 42, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.FlowStoreOutages", "rp": "AsyncResponse.Core_FlowStoreOutages.html", "cl": 22, "ucl": 2, "cal": 24, "tl": 103, "cb": 39, "tb": 40, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.GenericServiceRegistrations", "rp": "AsyncResponse.Core_GenericServiceRegistrations.html", "cl": 25, "ucl": 1, "cal": 26, "tl": 81, "cb": 21, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.IFlowStoreFaults", "rp": "AsyncResponse.Core_IFlowStoreFaults.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 103, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.IInProcessTimerParkObserver", "rp": "AsyncResponse.Core_IInProcessTimerParkObserver.html", "cl": 0, "ucl": 1, "cal": 1, "tl": 33, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.InMemoryAsyncResponseChannel", "rp": "AsyncResponse.Core_InMemoryAsyncResponseChannel.html", "cl": 714, "ucl": 35, "cal": 749, "tl": 1894, "cb": 332, "tb": 358, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.InMemoryAsyncResponseChannel", "rp": "AsyncResponse.Core_InMemoryAsyncResponseChannel.html", "cl": 741, "ucl": 11, "cal": 752, "tl": 1898, "cb": 341, "tb": 360, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.InMemoryAsyncResponseOptions", "rp": "AsyncResponse.Core_InMemoryAsyncResponseOptions.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 35, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.InMemoryAsyncResponseWaiter\u003CT\u003E", "rp": "AsyncResponse.Core_InMemoryAsyncResponseWaiter_1.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 1894, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.InMemoryFlowStateStore", "rp": "AsyncResponse.Core_InMemoryFlowStateStore.html", "cl": 141, "ucl": 1, "cal": 142, "tl": 342, "cb": 96, "tb": 104, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.InMemoryRecoveryStateStore", "rp": "AsyncResponse.Core_InMemoryRecoveryStateStore.html", "cl": 181, "ucl": 4, "cal": 185, "tl": 415, "cb": 125, "tb": 134, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.InMemoryWorkerHost", "rp": "AsyncResponse.Core_InMemoryWorkerHost.html", "cl": 137, "ucl": 0, "cal": 137, "tl": 1734, "cb": 52, "tb": 56, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.InMemoryWorkerTransport", "rp": "AsyncResponse.Core_InMemoryWorkerTransport.html", "cl": 419, "ucl": 3, "cal": 422, "tl": 1734, "cb": 175, "tb": 186, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.InMemoryWorkerTransportOptions", "rp": "AsyncResponse.Core_InMemoryWorkerTransportOptions.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 1734, "cb": 18, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.JsonSafety", "rp": "AsyncResponse.Core_JsonSafety.html", "cl": 129, "ucl": 8, "cal": 137, "tl": 499, "cb": 71, "tb": 82, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.LeaseTermStart", "rp": "AsyncResponse.Core_LeaseTermStart.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 1434, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.LostSubscriberCallbackDispatcher", "rp": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "cl": 395, "ucl": 20, "cal": 415, "tl": 1119, "cb": 226, "tb": 242, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.LostSubscriberDispatchResult", "rp": "AsyncResponse.Core_LostSubscriberDispatchResult.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 1119, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.InMemoryAsyncResponseWaiter\u003CT\u003E", "rp": "AsyncResponse.Core_InMemoryAsyncResponseWaiter_1.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 1898, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.InMemoryFlowStateStore", "rp": "AsyncResponse.Core_InMemoryFlowStateStore.html", "cl": 145, "ucl": 0, "cal": 145, "tl": 349, "cb": 99, "tb": 106, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.InMemoryRecoveryStateStore", "rp": "AsyncResponse.Core_InMemoryRecoveryStateStore.html", "cl": 181, "ucl": 4, "cal": 185, "tl": 415, "cb": 124, "tb": 134, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.InMemoryWorkerHost", "rp": "AsyncResponse.Core_InMemoryWorkerHost.html", "cl": 225, "ucl": 4, "cal": 229, "tl": 2200, "cb": 141, "tb": 150, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.InMemoryWorkerTransport", "rp": "AsyncResponse.Core_InMemoryWorkerTransport.html", "cl": 491, "ucl": 8, "cal": 499, "tl": 2200, "cb": 210, "tb": 224, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.InMemoryWorkerTransportOptions", "rp": "AsyncResponse.Core_InMemoryWorkerTransportOptions.html", "cl": 35, "ucl": 0, "cal": 35, "tl": 2200, "cb": 29, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.JobCopies", "rp": "AsyncResponse.Core_JobCopies.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 60, "cb": 17, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.JsonSafety", "rp": "AsyncResponse.Core_JsonSafety.html", "cl": 147, "ucl": 8, "cal": 155, "tl": 547, "cb": 93, "tb": 116, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.LeaseTermStart", "rp": "AsyncResponse.Core_LeaseTermStart.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 1913, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.LoggedFailures", "rp": "AsyncResponse.Core_LoggedFailures.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 23, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.LostSubscriberCallbackDispatcher", "rp": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "cl": 458, "ucl": 19, "cal": 477, "tl": 1269, "cb": 270, "tb": 288, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.LostSubscriberDispatchResult", "rp": "AsyncResponse.Core_LostSubscriberDispatchResult.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 1269, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.OccurrenceIds", "rp": "AsyncResponse.Core_OccurrenceIds.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 846, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.OncePerKey", "rp": "AsyncResponse.Core_OncePerKey.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 27, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.PayloadRecoveryClassifier", "rp": "AsyncResponse.Core_PayloadRecoveryClassifier.html", "cl": 53, "ucl": 1, "cal": 54, "tl": 270, "cb": 43, "tb": 46, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.PayloadWireType", "rp": "AsyncResponse.Core_PayloadWireType.html", "cl": 22, "ucl": 3, "cal": 25, "tl": 422, "cb": 23, "tb": 24, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.PortableText", "rp": "AsyncResponse.Core_PortableText.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 107, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.OversizedResponse", "rp": "AsyncResponse.Core_OversizedResponse.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 37, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.OwedDelete", "rp": "AsyncResponse.Core_OwedDelete.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 175, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.OwedDeletes", "rp": "AsyncResponse.Core_OwedDeletes.html", "cl": 62, "ucl": 1, "cal": 63, "tl": 175, "cb": 34, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.PatientFlowStateStore", "rp": "AsyncResponse.Core_PatientFlowStateStore.html", "cl": 55, "ucl": 5, "cal": 60, "tl": 149, "cb": 13, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.PayloadRecoveryClassifier", "rp": "AsyncResponse.Core_PayloadRecoveryClassifier.html", "cl": 58, "ucl": 1, "cal": 59, "tl": 283, "cb": 43, "tb": 46, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.PayloadWireType", "rp": "AsyncResponse.Core_PayloadWireType.html", "cl": 22, "ucl": 3, "cal": 25, "tl": 443, "cb": 23, "tb": 24, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.PlaceDuringDoubt", "rp": "AsyncResponse.Core_PlaceDuringDoubt.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 44, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.PortableText", "rp": "AsyncResponse.Core_PortableText.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 123, "cb": 38, "tb": 38, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.RawJsonResponse", "rp": "AsyncResponse.Core_RawJsonResponse.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 51, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.ReadOnlyServerException", "rp": "AsyncResponse.Core_ReadOnlyServerException.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 11, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.RecoverableAsyncResponseBuilder", "rp": "AsyncResponse.Core_RecoverableAsyncResponseBuilder.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 758, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.RecoverableAsyncResponseBuilder\u003CT\u003E", "rp": "AsyncResponse.Core_RecoverableAsyncResponseBuilder_1.html", "cl": 67, "ucl": 0, "cal": 67, "tl": 758, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.RecoverableAsyncResponseBuilder", "rp": "AsyncResponse.Core_RecoverableAsyncResponseBuilder.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 832, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.RecoverableAsyncResponseBuilder\u003CT\u003E", "rp": "AsyncResponse.Core_RecoverableAsyncResponseBuilder_1.html", "cl": 67, "ucl": 0, "cal": 67, "tl": 832, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.RecoveryCallbackFailedException", "rp": "AsyncResponse.Core_RecoveryCallbackFailedException.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 56, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.RecoveryClassification", "rp": "AsyncResponse.Core_RecoveryClassification.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 270, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.RecoveryCallbackScope", "rp": "AsyncResponse.Core_RecoveryCallbackScope.html", "cl": 51, "ucl": 2, "cal": 53, "tl": 158, "cb": 39, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.RecoveryClassification", "rp": "AsyncResponse.Core_RecoveryClassification.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 283, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.RecoveryRegistrationLimit", "rp": "AsyncResponse.Core_RecoveryRegistrationLimit.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 46, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.RecoveryScanLog", "rp": "AsyncResponse.Core_RecoveryScanLog.html", "cl": 20, "ucl": 1, "cal": 21, "tl": 57, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.RecoveryStateContention", "rp": "AsyncResponse.Core_RecoveryStateContention.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 67, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.RecoveryStateObservation", "rp": "AsyncResponse.Core_RecoveryStateObservation.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 751, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.RecoveryStateObservation", "rp": "AsyncResponse.Core_RecoveryStateObservation.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 788, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.ReferencedAssemblies", "rp": "AsyncResponse.Core_ReferencedAssemblies.html", "cl": 30, "ucl": 3, "cal": 33, "tl": 115, "cb": 30, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.ReflectedFlowContract", "rp": "AsyncResponse.Core_ReflectedFlowContract.html", "cl": 65, "ucl": 3, "cal": 68, "tl": 177, "cb": 67, "tb": 76, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.ReflectionCallDtoGuard", "rp": "AsyncResponse.Core_ReflectionCallDtoGuard.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 59, "cb": 14, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.ReflectionExtensions", "rp": "AsyncResponse.Core_ReflectionExtensions.html", "cl": 311, "ucl": 0, "cal": 311, "tl": 981, "cb": 217, "tb": 226, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.ReflectionExtensions", "rp": "AsyncResponse.Core_ReflectionExtensions.html", "cl": 321, "ucl": 1, "cal": 322, "tl": 1011, "cb": 226, "tb": 236, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.RemoteStackTrace", "rp": "AsyncResponse.Core_RemoteStackTrace.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 35, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.SafeLog", "rp": "AsyncResponse.Core_SafeLog.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 44, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.ScheduledFlowOptions", "rp": "AsyncResponse.Core_ScheduledFlowOptions.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 728, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.ScheduledFlowRegistration", "rp": "AsyncResponse.Core_ScheduledFlowRegistration.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 728, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.ScheduledFlowService", "rp": "AsyncResponse.Core_ScheduledFlowService.html", "cl": 279, "ucl": 0, "cal": 279, "tl": 728, "cb": 106, "tb": 110, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.SerialExecutorRegistry", "rp": "AsyncResponse.Core_SerialExecutorRegistry.html", "cl": 155, "ucl": 1, "cal": 156, "tl": 435, "cb": 74, "tb": 76, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.ScheduledFlowOptions", "rp": "AsyncResponse.Core_ScheduledFlowOptions.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 846, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.ScheduledFlowRegistration", "rp": "AsyncResponse.Core_ScheduledFlowRegistration.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 846, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.ScheduledFlowService", "rp": "AsyncResponse.Core_ScheduledFlowService.html", "cl": 282, "ucl": 0, "cal": 282, "tl": 846, "cb": 123, "tb": 126, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.SerialExecutorRegistry", "rp": "AsyncResponse.Core_SerialExecutorRegistry.html", "cl": 155, "ucl": 1, "cal": 156, "tl": 434, "cb": 74, "tb": 76, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.ShutdownBudgetValidator", "rp": "AsyncResponse.Core_ShutdownBudgetValidator.html", "cl": 19, "ucl": 0, "cal": 19, "tl": 59, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.StopTimeReports", "rp": "AsyncResponse.Core_StopTimeReports.html", "cl": 12, "ucl": 1, "cal": 13, "tl": 47, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.SubscriberState", "rp": "AsyncResponse.Core_SubscriberState.html", "cl": 37, "ucl": 0, "cal": 37, "tl": 174, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.SubscriberStates", "rp": "AsyncResponse.Core_SubscriberStates.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 174, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Throttle", "rp": "AsyncResponse.Core_Throttle.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 20, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.TypeNameIdentity", "rp": "AsyncResponse.Core_TypeNameIdentity.html", "cl": 81, "ucl": 0, "cal": 81, "tl": 242, "cb": 88, "tb": 92, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.UndeliveredResponse", "rp": "AsyncResponse.Core_UndeliveredResponse.html", "cl": 16, "ucl": 1, "cal": 17, "tl": 41, "cb": 16, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.UnknownRegistrationMembers", "rp": "AsyncResponse.Core_UnknownRegistrationMembers.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 54, "cb": 9, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.UnresolvableTypeNames", "rp": "AsyncResponse.Core_UnresolvableTypeNames.html", "cl": 19, "ucl": 1, "cal": 20, "tl": 95, "cb": 6, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.UnreadableResponse", "rp": "AsyncResponse.Core_UnreadableResponse.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 23, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.UnresolvableTypeNames", "rp": "AsyncResponse.Core_UnresolvableTypeNames.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 95, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.ValueTupleGuard", "rp": "AsyncResponse.Core_ValueTupleGuard.html", "cl": 50, "ucl": 1, "cal": 51, "tl": 148, "cb": 62, "tb": 74, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.WorkerJobExecutor", "rp": "AsyncResponse.Core_WorkerJobExecutor.html", "cl": 116, "ucl": 0, "cal": 116, "tl": 310, "cb": 58, "tb": 60, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.WorkerJobExecutor", "rp": "AsyncResponse.Core_WorkerJobExecutor.html", "cl": 144, "ucl": 0, "cal": 144, "tl": 362, "cb": 69, "tb": 72, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.WorkerJobScope", "rp": "AsyncResponse.Core_WorkerJobScope.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 68, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.WorkerJobSkewScope", "rp": "AsyncResponse.Core_WorkerJobSkewScope.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 102, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "Microsoft.Extensions.DependencyInjection.AsyncResponseCallbackAllowList", "rp": "AsyncResponse.Core_AsyncResponseCallbackAllowList.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 153, "cb": 14, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "Microsoft.Extensions.DependencyInjection.AsyncResponseCallbackAuthorizationExtensions", "rp": "AsyncResponse.Core_AsyncResponseCallbackAuthorizationExtensions.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 153, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.AsyncResponseCoreServiceCollectionExtensions", "rp": "AsyncResponse.Core_AsyncResponseCoreServiceCollectionExtensions.html", "cl": 170, "ucl": 0, "cal": 170, "tl": 436, "cb": 40, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.AsyncResponseHealthCheckExtensions", "rp": "AsyncResponse.Core_AsyncResponseHealthCheckExtensions.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 37, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.AsyncResponseCoreServiceCollectionExtensions", "rp": "AsyncResponse.Core_AsyncResponseCoreServiceCollectionExtensions.html", "cl": 175, "ucl": 0, "cal": 175, "tl": 452, "cb": 40, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.AsyncResponseHealthCheckExtensions", "rp": "AsyncResponse.Core_AsyncResponseHealthCheckExtensions.html", "cl": 18, "ucl": 0, "cal": 18, "tl": 78, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "Microsoft.Extensions.DependencyInjection.AsyncResponseRegistrationBuilder", "rp": "AsyncResponse.Core_AsyncResponseRegistrationBuilder.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 36, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "Microsoft.Extensions.Logging.AsyncResponseLoggerExtensions", "rp": "AsyncResponse.Core_AsyncResponseLoggerExtensions.html", "cl": 114, "ucl": 0, "cal": 114, "tl": 367, "cb": 14, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.DurableFlows.Cosmos",
     "classes": [
-      { "name": "AsyncResponse.DurableFlows.Cosmos.CosmosDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosDurableFlowOptions.html", "cl": 25, "ucl": 0, "cal": 25, "tl": 1510, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateDocument", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateDocument.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 1510, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "cl": 498, "ucl": 1, "cal": 499, "tl": 1510, "cb": 259, "tb": 272, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Cosmos.CosmosLeaseProjection", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosLeaseProjection.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 1510, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.Cosmos_DurableFlowStoreShared.html", "cl": 151, "ucl": 35, "cal": 186, "tl": 635, "cb": 95, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.CosmosDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosDurableFlowServiceCollectionExtensions.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 1510, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Cosmos.CosmosDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosDurableFlowOptions.html", "cl": 25, "ucl": 0, "cal": 25, "tl": 1645, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateDocument", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateDocument.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 1645, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "cl": 552, "ucl": 3, "cal": 555, "tl": 1645, "cb": 315, "tb": 338, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Cosmos.CosmosLeaseProjection", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosLeaseProjection.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 1645, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.Cosmos_DurableFlowStoreShared.html", "cl": 159, "ucl": 35, "cal": 194, "tl": 695, "cb": 101, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.CosmosDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.Cosmos_CosmosDurableFlowServiceCollectionExtensions.html", "cl": 18, "ucl": 0, "cal": 18, "tl": 1645, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.DurableFlows.DynamoDB",
     "classes": [
-      { "name": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbDurableFlowOptions.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 757, "cb": 18, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "rp": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "cl": 339, "ucl": 0, "cal": 339, "tl": 757, "cb": 124, "tb": 132, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.DynamoDB_DurableFlowStoreShared.html", "cl": 151, "ucl": 35, "cal": 186, "tl": 635, "cb": 95, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.DynamoDbDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbDurableFlowServiceCollectionExtensions.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 757, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbDurableFlowOptions.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 799, "cb": 18, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "rp": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "cl": 356, "ucl": 1, "cal": 357, "tl": 799, "cb": 134, "tb": 152, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.DynamoDB_DurableFlowStoreShared.html", "cl": 155, "ucl": 39, "cal": 194, "tl": 695, "cb": 100, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.DynamoDbDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbDurableFlowServiceCollectionExtensions.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 799, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.DurableFlows.EFCore",
     "classes": [
-      { "name": "AsyncResponse.DurableFlows.EFCore.DurableFlowStateRecord", "rp": "AsyncResponse.DurableFlows.EFCore_DurableFlowStateRecord.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 1149, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.EFCore.EFCoreDurableFlowModelBuilderExtensions", "rp": "AsyncResponse.DurableFlows.EFCore_EFCoreDurableFlowModelBuilderExtensions.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 1149, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.EFCore.EFCoreDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.EFCore_EFCoreDurableFlowOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 1149, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.EFCore.EFCoreFlowStateStore\u003CT\u003E", "rp": "AsyncResponse.DurableFlows.EFCore_EFCoreFlowStateStore_1.html", "cl": 410, "ucl": 33, "cal": 443, "tl": 1149, "cb": 114, "tb": 128, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.EFCore.FlowIdCollationRules", "rp": "AsyncResponse.DurableFlows.EFCore_FlowIdCollationRules.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 1149, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.EFCore.LedgerColumnRules", "rp": "AsyncResponse.DurableFlows.EFCore_LedgerColumnRules.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 1149, "cb": 25, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.EFCore.ServerRules", "rp": "AsyncResponse.DurableFlows.EFCore_ServerRules.html", "cl": 51, "ucl": 5, "cal": 56, "tl": 125, "cb": 33, "tb": 58, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.EFCore_DurableFlowStoreShared.html", "cl": 166, "ucl": 20, "cal": 186, "tl": 635, "cb": 104, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.EFCoreDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.EFCore_EFCoreDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 1149, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.EFCore.DatabaseMemory", "rp": "AsyncResponse.DurableFlows.EFCore_DatabaseMemory.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 62, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.EFCore.DurableFlowStateRecord", "rp": "AsyncResponse.DurableFlows.EFCore_DurableFlowStateRecord.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 1550, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.EFCore.EFCoreDurableFlowModelBuilderExtensions", "rp": "AsyncResponse.DurableFlows.EFCore_EFCoreDurableFlowModelBuilderExtensions.html", "cl": 33, "ucl": 0, "cal": 33, "tl": 1550, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.EFCore.EFCoreDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.EFCore_EFCoreDurableFlowOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 1550, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.EFCore.EFCoreFlowStateStore\u003CT\u003E", "rp": "AsyncResponse.DurableFlows.EFCore_EFCoreFlowStateStore_1.html", "cl": 634, "ucl": 10, "cal": 644, "tl": 1550, "cb": 226, "tb": 252, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.EFCore.FlowIdCollationRules", "rp": "AsyncResponse.DurableFlows.EFCore_FlowIdCollationRules.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 1550, "cb": 16, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.EFCore.LedgerColumnRules", "rp": "AsyncResponse.DurableFlows.EFCore_LedgerColumnRules.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 1550, "cb": 25, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.EFCore.ServerRules", "rp": "AsyncResponse.DurableFlows.EFCore_ServerRules.html", "cl": 105, "ucl": 10, "cal": 115, "tl": 227, "cb": 55, "tb": 78, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.EFCore_DurableFlowStoreShared.html", "cl": 166, "ucl": 28, "cal": 194, "tl": 695, "cb": 109, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.MySqlPacket", "rp": "AsyncResponse.DurableFlows.EFCore_MySqlPacket.html", "cl": 17, "ucl": 2, "cal": 19, "tl": 90, "cb": 21, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.ServerOutages", "rp": "AsyncResponse.DurableFlows.EFCore_ServerOutages.html", "cl": 21, "ucl": 16, "cal": 37, "tl": 64, "cb": 39, "tb": 186, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerPrune", "rp": "AsyncResponse.DurableFlows.EFCore_SqlServerPrune.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 85, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.EFCoreDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.EFCore_EFCoreDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 1550, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.DurableFlows.MongoDB",
     "classes": [
-      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.MongoDB_DurableFlowStoreShared.html", "cl": 151, "ucl": 35, "cal": 186, "tl": 635, "cb": 95, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.MongoDB.MongoDbDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoDbDurableFlowOptions.html", "cl": 18, "ucl": 0, "cal": 18, "tl": 1218, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "cl": 442, "ucl": 1, "cal": 443, "tl": 1218, "cb": 170, "tb": 178, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.MongoDB.MongoFlowStateDocument", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoFlowStateDocument.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 1218, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.MongoDB.RevisionBsonSerializer", "rp": "AsyncResponse.DurableFlows.MongoDB_RevisionBsonSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 1218, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.MongoDB_DurableFlowStoreShared.html", "cl": 158, "ucl": 36, "cal": 194, "tl": 695, "cb": 101, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.MongoDB.MongoDbDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoDbDurableFlowOptions.html", "cl": 18, "ucl": 0, "cal": 18, "tl": 1290, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "cl": 463, "ucl": 1, "cal": 464, "tl": 1290, "cb": 189, "tb": 196, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.MongoDB.MongoFlowStateDocument", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoFlowStateDocument.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 1290, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.MongoDB.RevisionBsonSerializer", "rp": "AsyncResponse.DurableFlows.MongoDB_RevisionBsonSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 1290, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.MongoNamespaceRegistry", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoNamespaceRegistry.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 96, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.MongoOwnershipLedger", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoOwnershipLedger.html", "cl": 42, "ucl": 1, "cal": 43, "tl": 126, "cb": 28, "tb": 28, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.MongoTransientFaults", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoTransientFaults.html", "cl": 23, "ucl": 1, "cal": 24, "tl": 61, "cb": 28, "tb": 46, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.MongoWriteConcerns", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoWriteConcerns.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 121, "cb": 44, "tb": 50, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.NullableUtcBsonDateSerializer", "rp": "AsyncResponse.DurableFlows.MongoDB_NullableUtcBsonDateSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 57, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.UtcBsonDateSerializer", "rp": "AsyncResponse.DurableFlows.MongoDB_UtcBsonDateSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 57, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.MongoDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoDurableFlowServiceCollectionExtensions.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 1218, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.MongoDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.MongoDB_MongoDurableFlowServiceCollectionExtensions.html", "cl": 35, "ucl": 0, "cal": 35, "tl": 1290, "cb": 14, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.DurableFlows.MySql",
     "classes": [
-      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.MySql_DurableFlowStoreShared.html", "cl": 183, "ucl": 3, "cal": 186, "tl": 635, "cb": 101, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.MySql.MySqlDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.MySql_MySqlDurableFlowOptions.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 1120, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "rp": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "cl": 492, "ucl": 7, "cal": 499, "tl": 1120, "cb": 182, "tb": 204, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.MySql.MySqlFormerPrimary", "rp": "AsyncResponse.DurableFlows.MySql_MySqlFormerPrimary.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 68, "cb": 11, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.MySqlDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.MySql_MySqlDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 1120, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.MySql_DurableFlowStoreShared.html", "cl": 177, "ucl": 17, "cal": 194, "tl": 695, "cb": 104, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.MySqlPacket", "rp": "AsyncResponse.DurableFlows.MySql_MySqlPacket.html", "cl": 18, "ucl": 1, "cal": 19, "tl": 90, "cb": 24, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.ServerOutages", "rp": "AsyncResponse.DurableFlows.MySql_ServerOutages.html", "cl": 11, "ucl": 26, "cal": 37, "tl": 64, "cb": 21, "tb": 186, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.MySql.MySqlDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.MySql_MySqlDurableFlowOptions.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 1237, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "rp": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "cl": 547, "ucl": 10, "cal": 557, "tl": 1237, "cb": 197, "tb": 222, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.MySql.MySqlFormerPrimary", "rp": "AsyncResponse.DurableFlows.MySql_MySqlFormerPrimary.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 64, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.MySqlDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.MySql_MySqlDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 1237, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.DurableFlows.Oracle",
     "classes": [
-      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.Oracle_DurableFlowStoreShared.html", "cl": 174, "ucl": 12, "cal": 186, "tl": 635, "cb": 99, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Internal.ExpiryIndexUpkeep", "rp": "AsyncResponse.DurableFlows.Oracle_ExpiryIndexUpkeep.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 79, "cb": 8, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Oracle.OracleDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.Oracle_OracleDurableFlowOptions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 1482, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "rp": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "cl": 614, "ucl": 19, "cal": 633, "tl": 1482, "cb": 174, "tb": 198, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.Oracle_DurableFlowStoreShared.html", "cl": 175, "ucl": 19, "cal": 194, "tl": 695, "cb": 101, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.ExpiryIndexUpkeep", "rp": "AsyncResponse.DurableFlows.Oracle_ExpiryIndexUpkeep.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 79, "cb": 9, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.ServerOutages", "rp": "AsyncResponse.DurableFlows.Oracle_ServerOutages.html", "cl": 15, "ucl": 22, "cal": 37, "tl": 64, "cb": 26, "tb": 186, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Oracle.OracleDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.Oracle_OracleDurableFlowOptions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 1517, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "rp": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "cl": 626, "ucl": 20, "cal": 646, "tl": 1517, "cb": 182, "tb": 210, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.DurableFlows.Oracle.OracleFormerPrimary", "rp": "AsyncResponse.DurableFlows.Oracle_OracleFormerPrimary.html", "cl": 6, "ucl": 11, "cal": 17, "tl": 73, "cb": 9, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.OracleDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.Oracle_OracleDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 1482, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.OracleDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.Oracle_OracleDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 1517, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.DurableFlows.PostgreSQL",
     "classes": [
-      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.PostgreSQL_DurableFlowStoreShared.html", "cl": 175, "ucl": 11, "cal": 186, "tl": 635, "cb": 98, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.PostgreSQL_DurableFlowStoreShared.html", "cl": 178, "ucl": 16, "cal": 194, "tl": 695, "cb": 104, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.DurableFlows.Internal.ExpiryIndexUpkeep", "rp": "AsyncResponse.DurableFlows.PostgreSQL_ExpiryIndexUpkeep.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 79, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlDurableFlowOptions.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 907, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlFlowStateStore", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFlowStateStore.html", "cl": 422, "ucl": 5, "cal": 427, "tl": 907, "cb": 121, "tb": 130, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.PostgreSqlDdlGuard", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlDdlGuard.html", "cl": 116, "ucl": 1, "cal": 117, "tl": 356, "cb": 41, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlDurableFlowOptions.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 1024, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlFlowStateStore", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFlowStateStore.html", "cl": 471, "ucl": 5, "cal": 476, "tl": 1024, "cb": 165, "tb": 174, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.PostgreSqlDdlGuard", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlDdlGuard.html", "cl": 122, "ucl": 1, "cal": 123, "tl": 371, "cb": 43, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.PostgreSqlFormerPrimary", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFormerPrimary.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 56, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlRelationVerifier.html", "cl": 189, "ucl": 0, "cal": 189, "tl": 466, "cb": 126, "tb": 130, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.PostgreSqlDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlDurableFlowServiceCollectionExtensions.html", "cl": 18, "ucl": 0, "cal": 18, "tl": 907, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlRelationVerifier.html", "cl": 212, "ucl": 0, "cal": 212, "tl": 525, "cb": 144, "tb": 146, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.PostgreSqlTransientFaults", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlTransientFaults.html", "cl": 12, "ucl": 6, "cal": 18, "tl": 55, "cb": 17, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.PostgreSqlDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlDurableFlowServiceCollectionExtensions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 1024, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.DurableFlows.Sqlite",
     "classes": [
-      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.Sqlite_DurableFlowStoreShared.html", "cl": 165, "ucl": 21, "cal": 186, "tl": 635, "cb": 96, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Sqlite.SqliteDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.Sqlite_SqliteDurableFlowOptions.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 704, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "rp": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "cl": 301, "ucl": 2, "cal": 303, "tl": 704, "cb": 101, "tb": 110, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.SqliteDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.Sqlite_SqliteDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 704, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.Sqlite_DurableFlowStoreShared.html", "cl": 165, "ucl": 29, "cal": 194, "tl": 695, "cb": 100, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.ServerOutages", "rp": "AsyncResponse.DurableFlows.Sqlite_ServerOutages.html", "cl": 1, "ucl": 36, "cal": 37, "tl": 64, "cb": 12, "tb": 186, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Sqlite.SqliteDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.Sqlite_SqliteDurableFlowOptions.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 780, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "rp": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "cl": 327, "ucl": 7, "cal": 334, "tl": 780, "cb": 126, "tb": 160, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.SqliteDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.Sqlite_SqliteDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 780, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.DurableFlows.SqlServer",
     "classes": [
-      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.SqlServer_DurableFlowStoreShared.html", "cl": 183, "ucl": 3, "cal": 186, "tl": 635, "cb": 102, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "rp": "AsyncResponse.DurableFlows.SqlServer_DurableFlowStoreShared.html", "cl": 182, "ucl": 12, "cal": 194, "tl": 695, "cb": 108, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.DurableFlows.Internal.ExpiryIndexUpkeep", "rp": "AsyncResponse.DurableFlows.SqlServer_ExpiryIndexUpkeep.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 79, "cb": 10, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.SqlServer.SqlServerDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerDurableFlowOptions.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 842, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.DurableFlows.SqlServer.SqlServerFlowStateStore", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerFlowStateStore.html", "cl": 394, "ucl": 17, "cal": 411, "tl": 842, "cb": 86, "tb": 94, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.SqlServer.SqlServerDurableFlowOptions", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerDurableFlowOptions.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 880, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.DurableFlows.SqlServer.SqlServerFlowStateStore", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerFlowStateStore.html", "cl": 402, "ucl": 13, "cal": 415, "tl": 880, "cb": 96, "tb": 106, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerConnections", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerConnections.html", "cl": 41, "ucl": 0, "cal": 41, "tl": 111, "cb": 18, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.SqlServerFormerPrimary", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerFormerPrimary.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 66, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.SqlServerRelationVerifier", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "cl": 284, "ucl": 55, "cal": 339, "tl": 816, "cb": 211, "tb": 232, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.SqlServerDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 842, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerLargeText", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerLargeText.html", "cl": 26, "ucl": 3, "cal": 29, "tl": 71, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerPrune", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerPrune.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 85, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerRelationVerifier", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "cl": 352, "ucl": 27, "cal": 379, "tl": 911, "cb": 234, "tb": 248, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerTransientFaults", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerTransientFaults.html", "cl": 63, "ucl": 3, "cal": 66, "tl": 143, "cb": 22, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.SqlServerDurableFlowServiceCollectionExtensions", "rp": "AsyncResponse.DurableFlows.SqlServer_SqlServerDurableFlowServiceCollectionExtensions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 880, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Testing",
     "classes": [
-      { "name": "AsyncResponse.Testing.AsyncResponseTestHarness", "rp": "AsyncResponse.Testing_AsyncResponseTestHarness.html", "cl": 480, "ucl": 13, "cal": 493, "tl": 1506, "cb": 225, "tb": 246, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Testing.AsyncResponseTestHarnessOptions", "rp": "AsyncResponse.Testing_AsyncResponseTestHarnessOptions.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 1506, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Testing.FlowProbe", "rp": "AsyncResponse.Testing_FlowProbe.html", "cl": 240, "ucl": 2, "cal": 242, "tl": 995, "cb": 159, "tb": 170, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Testing.FlowProbeEvent", "rp": "AsyncResponse.Testing_FlowProbeEvent.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 995, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Testing.FlowRunHandle", "rp": "AsyncResponse.Testing_FlowRunHandle.html", "cl": 66, "ucl": 3, "cal": 69, "tl": 995, "cb": 17, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Testing.FlowTestHarness", "rp": "AsyncResponse.Testing_FlowTestHarness.html", "cl": 47, "ucl": 2, "cal": 49, "tl": 995, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Testing.AsyncResponseTestHarness", "rp": "AsyncResponse.Testing_AsyncResponseTestHarness.html", "cl": 529, "ucl": 15, "cal": 544, "tl": 1629, "cb": 265, "tb": 290, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Testing.AsyncResponseTestHarnessOptions", "rp": "AsyncResponse.Testing_AsyncResponseTestHarnessOptions.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 1629, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Testing.FlowProbe", "rp": "AsyncResponse.Testing_FlowProbe.html", "cl": 240, "ucl": 2, "cal": 242, "tl": 1004, "cb": 161, "tb": 170, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Testing.FlowProbeEvent", "rp": "AsyncResponse.Testing_FlowProbeEvent.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1004, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Testing.FlowRunHandle", "rp": "AsyncResponse.Testing_FlowRunHandle.html", "cl": 66, "ucl": 3, "cal": 69, "tl": 1004, "cb": 18, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Testing.FlowTestHarness", "rp": "AsyncResponse.Testing_FlowTestHarness.html", "cl": 48, "ucl": 2, "cal": 50, "tl": 1004, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Testing.SimulatedCrashException", "rp": "AsyncResponse.Testing_SimulatedCrashException.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 18, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Testing.VirtualTimeProvider", "rp": "AsyncResponse.Testing_VirtualTimeProvider.html", "cl": 133, "ucl": 0, "cal": 133, "tl": 381, "cb": 48, "tb": 48, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Testing.VirtualTimeProvider", "rp": "AsyncResponse.Testing_VirtualTimeProvider.html", "cl": 146, "ucl": 0, "cal": 146, "tl": 408, "cb": 50, "tb": 50, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.AzureServiceBus",
     "classes": [
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AwaitingAzureServiceBusMessageDispatcher", "rp": "AsyncResponse.Transports.AzureServiceBus_AwaitingAzureServiceBusMessageDispatcher.html", "cl": 50, "ucl": 0, "cal": 50, "tl": 691, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusAsyncResponseOptions", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusAsyncResponseOptions.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 352, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusBackgroundFailureContext.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 352, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusClientAdapter", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusClientAdapter.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 353, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusClientResolver", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusClientResolver.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 353, "cb": 4, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AwaitingAzureServiceBusMessageDispatcher", "rp": "AsyncResponse.Transports.AzureServiceBus_AwaitingAzureServiceBusMessageDispatcher.html", "cl": 51, "ucl": 0, "cal": 51, "tl": 733, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusAsyncResponseOptions", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusAsyncResponseOptions.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 363, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusBackgroundFailureContext", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusBackgroundFailureContext.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 363, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusClientAdapter", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusClientAdapter.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 383, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusClientResolver", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusClientResolver.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 383, "cb": 4, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusCorrelationIdExtractor", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusCorrelationIdExtractor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 48, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusMessageDispatcher", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusMessageDispatcher.html", "cl": 96, "ucl": 0, "cal": 96, "tl": 691, "cb": 33, "tb": 34, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusMessageDispatcher", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusMessageDispatcher.html", "cl": 114, "ucl": 0, "cal": 114, "tl": 733, "cb": 42, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusOptionsValidator", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusOptionsValidator.html", "cl": 92, "ucl": 0, "cal": 92, "tl": 180, "cb": 46, "tb": 48, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusOutboundMessage", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusOutboundMessage.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 353, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReceiverAdapter", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusReceiverAdapter.html", "cl": 89, "ucl": 4, "cal": 93, "tl": 353, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReplyTargetOptions", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 352, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusOutboundMessage", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusOutboundMessage.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 383, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReceiverAdapter", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusReceiverAdapter.html", "cl": 97, "ucl": 4, "cal": 101, "tl": 383, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReplyTargetOptions", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 363, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReplyTargetProvider", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusReplyTargetProvider.html", "cl": 35, "ucl": 0, "cal": 35, "tl": 63, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusResponseIngressSubscriber", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusResponseIngressSubscriber.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 841, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusResponseIngressSubscriber", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusResponseIngressSubscriber.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 1055, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusRetryHold", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusRetryHold.html", "cl": 94, "ucl": 0, "cal": 94, "tl": 202, "cb": 31, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSenderAdapter", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSenderAdapter.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 353, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSubscriberOptions.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 352, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberService", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSubscriberService.html", "cl": 341, "ucl": 9, "cal": 350, "tl": 841, "cb": 122, "tb": 126, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusTransportDelivery", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusTransportDelivery.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 353, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusWorkerSubscriber", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusWorkerSubscriber.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 841, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusWorkerTransport", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusWorkerTransport.html", "cl": 92, "ucl": 0, "cal": 92, "tl": 221, "cb": 37, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.AzureServiceBus.QueuedAzureServiceBusMessageDispatcher", "rp": "AsyncResponse.Transports.AzureServiceBus_QueuedAzureServiceBusMessageDispatcher.html", "cl": 192, "ucl": 2, "cal": 194, "tl": 691, "cb": 17, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSenderAdapter", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSenderAdapter.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 383, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberOptions", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSubscriberOptions.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 363, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberService", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSubscriberService.html", "cl": 380, "ucl": 8, "cal": 388, "tl": 1055, "cb": 186, "tb": 196, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusTransportDelivery", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusTransportDelivery.html", "cl": 19, "ucl": 0, "cal": 19, "tl": 383, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusWorkerSubscriber", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusWorkerSubscriber.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 1055, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusWorkerTransport", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusWorkerTransport.html", "cl": 92, "ucl": 0, "cal": 92, "tl": 221, "cb": 41, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.AzureServiceBus.QueuedAzureServiceBusMessageDispatcher", "rp": "AsyncResponse.Transports.AzureServiceBus_QueuedAzureServiceBusMessageDispatcher.html", "cl": 192, "ucl": 2, "cal": 194, "tl": 733, "cb": 17, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.AzureServiceBus_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 58, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DeliveryIntake", "rp": "AsyncResponse.Transports.AzureServiceBus_DeliveryIntake.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 52, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DeliveryIntake", "rp": "AsyncResponse.Transports.AzureServiceBus_DeliveryIntake.html", "cl": 33, "ucl": 0, "cal": 33, "tl": 99, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.HoldRenewalPace", "rp": "AsyncResponse.Transports.AzureServiceBus_HoldRenewalPace.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 60, "cb": 16, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RenewalFailures", "rp": "AsyncResponse.Transports.AzureServiceBus_RenewalFailures.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 36, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.StopBudget", "rp": "AsyncResponse.Transports.AzureServiceBus_StopBudget.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 75, "cb": 9, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.AzureServiceBus_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.AzureServiceBus_SettlementRetry.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 111, "cb": 15, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.StopBudget", "rp": "AsyncResponse.Transports.AzureServiceBus_StopBudget.html", "cl": 20, "ucl": 1, "cal": 21, "tl": 75, "cb": 8, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.AzureServiceBus_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 17, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.UndrainedReports", "rp": "AsyncResponse.Transports.AzureServiceBus_UndrainedReports.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 45, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.AzureServiceBus_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.AzureServiceBusAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServAsyncResponseServiceCollectionExtensions.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 62, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.AzureServiceBus_WorkerIntakeGate.html", "cl": 18, "ucl": 5, "cal": 23, "tl": 85, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.AzureServiceBusAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Transports.AzureServiceBus_AzureServAsyncResponseServiceCollectionExtensions.html", "cl": 35, "ucl": 0, "cal": 35, "tl": 66, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.GooglePubSub",
     "classes": [
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.GooglePubSub_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 58, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.AwaitingGooglePubSubMessageDispatcher", "rp": "AsyncResponse.Transports.GooglePubSub_AwaitingGooglePubSubMessageDispatcher.html", "cl": 67, "ucl": 0, "cal": 67, "tl": 890, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubAsyncResponseOptions", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubAsyncResponseOptions.html", "cl": 33, "ucl": 0, "cal": 33, "tl": 142, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubBackgroundFailureContext", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubBackgroundFailureContext.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 193, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubCorrelationIdExtractor", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubCorrelationIdExtractor.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 27, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubMessageDispatcher", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubMessageDispatcher.html", "cl": 145, "ucl": 0, "cal": 145, "tl": 890, "cb": 54, "tb": 56, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubOptionsValidator", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubOptionsValidator.html", "cl": 38, "ucl": 0, "cal": 38, "tl": 105, "cb": 24, "tb": 24, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.AwaitingGooglePubSubMessageDispatcher", "rp": "AsyncResponse.Transports.GooglePubSub_AwaitingGooglePubSubMessageDispatcher.html", "cl": 100, "ucl": 0, "cal": 100, "tl": 1027, "cb": 46, "tb": 46, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.DeliveriesInHand", "rp": "AsyncResponse.Transports.GooglePubSub_DeliveriesInHand.html", "cl": 79, "ucl": 0, "cal": 79, "tl": 164, "cb": 30, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubAsyncResponseOptions", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubAsyncResponseOptions.html", "cl": 33, "ucl": 0, "cal": 33, "tl": 153, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubBackgroundFailureContext", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubBackgroundFailureContext.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 211, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubCorrelationIdExtractor", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubCorrelationIdExtractor.html", "cl": 11, "ucl": 1, "cal": 12, "tl": 44, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubMessageDispatcher", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubMessageDispatcher.html", "cl": 160, "ucl": 0, "cal": 160, "tl": 1027, "cb": 60, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubOptionsValidator", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubOptionsValidator.html", "cl": 42, "ucl": 0, "cal": 42, "tl": 110, "cb": 28, "tb": 28, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubPublisherClientAdapter", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubPublisherClientAdapter.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 44, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubReplyTargetOptions", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubReplyTargetOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 142, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubReplyTargetOptions", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubReplyTargetOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 153, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubReplyTargetProvider", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubReplyTargetProvider.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 80, "cb": 14, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubResponseIngressSubscriber", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubResponseIngressSubscriber.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 566, "cb": 1, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubResponseIngressSubscriber", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubResponseIngressSubscriber.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 667, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberClientAdapter", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubSubscriberClientAdapter.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 44, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubSubscriberOptions.html", "cl": 19, "ucl": 0, "cal": 19, "tl": 193, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberService", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubSubscriberService.html", "cl": 206, "ucl": 2, "cal": 208, "tl": 566, "cb": 50, "tb": 58, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubWorkerSubscriber", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubWorkerSubscriber.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 566, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubSubscriberOptions.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 211, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberService", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubSubscriberService.html", "cl": 240, "ucl": 2, "cal": 242, "tl": 667, "cb": 70, "tb": 80, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubWorkerSubscriber", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubWorkerSubscriber.html", "cl": 12, "ucl": 0, "cal": 12, "tl": 667, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.GooglePubSub.GooglePubSubWorkerTransport", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubWorkerTransport.html", "cl": 124, "ucl": 1, "cal": 125, "tl": 314, "cb": 33, "tb": 34, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.PullWatch", "rp": "AsyncResponse.Transports.GooglePubSub_PullWatch.html", "cl": 62, "ucl": 0, "cal": 62, "tl": 139, "cb": 25, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.QueuedGooglePubSubMessageDispatcher", "rp": "AsyncResponse.Transports.GooglePubSub_QueuedGooglePubSubMessageDispatcher.html", "cl": 220, "ucl": 3, "cal": 223, "tl": 890, "cb": 28, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.GooglePubSub.RefusedPullInterceptor", "rp": "AsyncResponse.Transports.GooglePubSub_RefusedPullInterceptor.html", "cl": 54, "ucl": 0, "cal": 54, "tl": 118, "cb": 28, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.GooglePubSub_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.PullWatch", "rp": "AsyncResponse.Transports.GooglePubSub_PullWatch.html", "cl": 89, "ucl": 0, "cal": 89, "tl": 198, "cb": 49, "tb": 50, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.QueuedGooglePubSubMessageDispatcher", "rp": "AsyncResponse.Transports.GooglePubSub_QueuedGooglePubSubMessageDispatcher.html", "cl": 228, "ucl": 3, "cal": 231, "tl": 1027, "cb": 35, "tb": 38, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.ResponseOrder", "rp": "AsyncResponse.Transports.GooglePubSub_ResponseOrder.html", "cl": 104, "ucl": 2, "cal": 106, "tl": 275, "cb": 65, "tb": 66, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.SettlementWatch", "rp": "AsyncResponse.Transports.GooglePubSub_SettlementWatch.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 88, "cb": 16, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.GooglePubSub.SubscriberCallInterceptor", "rp": "AsyncResponse.Transports.GooglePubSub_SubscriberCallInterceptor.html", "cl": 82, "ucl": 1, "cal": 83, "tl": 170, "cb": 51, "tb": 60, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RenewalFailures", "rp": "AsyncResponse.Transports.GooglePubSub_RenewalFailures.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 36, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.GooglePubSub_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 16, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.UndrainedReports", "rp": "AsyncResponse.Transports.GooglePubSub_UndrainedReports.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 45, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.GooglePubSub_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.GooglePubSubAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubAsyncResponseServiceCollectionExtensions.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 60, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.GooglePubSub_WorkerIntakeGate.html", "cl": 18, "ucl": 5, "cal": 23, "tl": 85, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.GooglePubSubAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Transports.GooglePubSub_GooglePubSubAsyncResponseServiceCollectionExtensions.html", "cl": 35, "ucl": 0, "cal": 35, "tl": 67, "cb": 9, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.Kafka",
     "classes": [
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.Kafka_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 58, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "rp": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "cl": 510, "ucl": 16, "cal": 526, "tl": 3488, "cb": 235, "tb": 247, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "rp": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "cl": 566, "ucl": 18, "cal": 584, "tl": 4108, "cb": 280, "tb": 293, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.Kafka.ChannelRefusals", "rp": "AsyncResponse.Transports.Kafka_ChannelRefusals.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 93, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.IKafkaConsumerClient", "rp": "AsyncResponse.Transports.Kafka_IKafkaConsumerClient.html", "cl": 3, "ucl": 1, "cal": 4, "tl": 1030, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaAssignmentGenerations", "rp": "AsyncResponse.Transports.Kafka_KafkaAssignmentGenerations.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 1030, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.Kafka_KafkaAsyncResponseTransportOptions.html", "cl": 42, "ucl": 0, "cal": 42, "tl": 245, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaBackgroundFailureContext", "rp": "AsyncResponse.Transports.Kafka_KafkaBackgroundFailureContext.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 274, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaConsumerClientAdapter", "rp": "AsyncResponse.Transports.Kafka_KafkaConsumerClientAdapter.html", "cl": 95, "ucl": 0, "cal": 95, "tl": 1030, "cb": 58, "tb": 60, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaConsumerClientFactory", "rp": "AsyncResponse.Transports.Kafka_KafkaConsumerClientFactory.html", "cl": 65, "ucl": 3, "cal": 68, "tl": 1030, "cb": 12, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaCorrelationIdExtractor", "rp": "AsyncResponse.Transports.Kafka_KafkaCorrelationIdExtractor.html", "cl": 12, "ucl": 0, "cal": 12, "tl": 38, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaDeadLetterPublishFailedException", "rp": "AsyncResponse.Transports.Kafka_KafkaDeadLetterPublishFailedException.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 3488, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaDeadLetterTooLargeException", "rp": "AsyncResponse.Transports.Kafka_KafkaDeadLetterTooLargeException.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 3488, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaDeadLetterUnconfirmedException", "rp": "AsyncResponse.Transports.Kafka_KafkaDeadLetterUnconfirmedException.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 3488, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaDelivery", "rp": "AsyncResponse.Transports.Kafka_KafkaDelivery.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 3488, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaIncomingMessage", "rp": "AsyncResponse.Transports.Kafka_KafkaIncomingMessage.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 1030, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "rp": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "cl": 554, "ucl": 9, "cal": 563, "tl": 3488, "cb": 192, "tb": 200, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaPartitionNotAssignedException", "rp": "AsyncResponse.Transports.Kafka_KafkaPartitionNotAssignedException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1030, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaProducerClientAdapter", "rp": "AsyncResponse.Transports.Kafka_KafkaProducerClientAdapter.html", "cl": 137, "ucl": 7, "cal": 144, "tl": 1030, "cb": 42, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaPublishResult", "rp": "AsyncResponse.Transports.Kafka_KafkaPublishResult.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1030, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.IKafkaAdminClient", "rp": "AsyncResponse.Transports.Kafka_IKafkaAdminClient.html", "cl": 1, "ucl": 1, "cal": 2, "tl": 1419, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.IKafkaConsumerClient", "rp": "AsyncResponse.Transports.Kafka_IKafkaConsumerClient.html", "cl": 3, "ucl": 3, "cal": 6, "tl": 1419, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.IKafkaProducerClient", "rp": "AsyncResponse.Transports.Kafka_IKafkaProducerClient.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1419, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaAssignmentGenerations", "rp": "AsyncResponse.Transports.Kafka_KafkaAssignmentGenerations.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 1419, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.Kafka_KafkaAsyncResponseTransportOptions.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 277, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaBackgroundFailureContext", "rp": "AsyncResponse.Transports.Kafka_KafkaBackgroundFailureContext.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 278, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaClientLog", "rp": "AsyncResponse.Transports.Kafka_KafkaClientLog.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 59, "cb": 22, "tb": 23, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaConsumerClientAdapter", "rp": "AsyncResponse.Transports.Kafka_KafkaConsumerClientAdapter.html", "cl": 151, "ucl": 3, "cal": 154, "tl": 1419, "cb": 107, "tb": 116, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaConsumerClientFactory", "rp": "AsyncResponse.Transports.Kafka_KafkaConsumerClientFactory.html", "cl": 79, "ucl": 2, "cal": 81, "tl": 1419, "cb": 25, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaCorrelationIdExtractor", "rp": "AsyncResponse.Transports.Kafka_KafkaCorrelationIdExtractor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 43, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaDeadLetterPublishFailedException", "rp": "AsyncResponse.Transports.Kafka_KafkaDeadLetterPublishFailedException.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 4108, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaDeadLetterTooLargeException", "rp": "AsyncResponse.Transports.Kafka_KafkaDeadLetterTooLargeException.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 4108, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaDeadLetterUnconfirmedException", "rp": "AsyncResponse.Transports.Kafka_KafkaDeadLetterUnconfirmedException.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 4108, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaDelivery", "rp": "AsyncResponse.Transports.Kafka_KafkaDelivery.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 4108, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaIncomingMessage", "rp": "AsyncResponse.Transports.Kafka_KafkaIncomingMessage.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 1419, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "rp": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "cl": 654, "ucl": 11, "cal": 665, "tl": 4108, "cb": 240, "tb": 254, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaMessageLimit", "rp": "AsyncResponse.Transports.Kafka_KafkaMessageLimit.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 23, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaPartitionNotAssignedException", "rp": "AsyncResponse.Transports.Kafka_KafkaPartitionNotAssignedException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1419, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaProducerClientAdapter", "rp": "AsyncResponse.Transports.Kafka_KafkaProducerClientAdapter.html", "cl": 160, "ucl": 7, "cal": 167, "tl": 1419, "cb": 51, "tb": 56, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaPublishResult", "rp": "AsyncResponse.Transports.Kafka_KafkaPublishResult.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1419, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.Kafka.KafkaPutBackHeader", "rp": "AsyncResponse.Transports.Kafka_KafkaPutBackHeader.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 93, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaRecordTooLargeException", "rp": "AsyncResponse.Transports.Kafka_KafkaRecordTooLargeException.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 250, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaReplyTargetOptions", "rp": "AsyncResponse.Transports.Kafka_KafkaReplyTargetOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 245, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaRecordTooLargeException", "rp": "AsyncResponse.Transports.Kafka_KafkaRecordTooLargeException.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 246, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaReplyTargetOptions", "rp": "AsyncResponse.Transports.Kafka_KafkaReplyTargetOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 277, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.Kafka.KafkaReplyTargetProvider", "rp": "AsyncResponse.Transports.Kafka_KafkaReplyTargetProvider.html", "cl": 47, "ucl": 0, "cal": 47, "tl": 79, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaResponseIngressSubscriber", "rp": "AsyncResponse.Transports.Kafka_KafkaResponseIngressSubscriber.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 588, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaSubscriberOptions", "rp": "AsyncResponse.Transports.Kafka_KafkaSubscriberOptions.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 274, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaSubscriberService", "rp": "AsyncResponse.Transports.Kafka_KafkaSubscriberService.html", "cl": 221, "ucl": 2, "cal": 223, "tl": 588, "cb": 91, "tb": 96, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaTransportClientDefaults", "rp": "AsyncResponse.Transports.Kafka_KafkaTransportClientDefaults.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 1030, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaTransportHeader", "rp": "AsyncResponse.Transports.Kafka_KafkaTransportHeader.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 1030, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaTransportOptionsValidator", "rp": "AsyncResponse.Transports.Kafka_KafkaTransportOptionsValidator.html", "cl": 151, "ucl": 0, "cal": 151, "tl": 303, "cb": 105, "tb": 106, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaTransportRetry", "rp": "AsyncResponse.Transports.Kafka_KafkaTransportRetry.html", "cl": 18, "ucl": 0, "cal": 18, "tl": 1030, "cb": 30, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaResponseIngressSubscriber", "rp": "AsyncResponse.Transports.Kafka_KafkaResponseIngressSubscriber.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 778, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaSubscriberOptions", "rp": "AsyncResponse.Transports.Kafka_KafkaSubscriberOptions.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 278, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaSubscriberService", "rp": "AsyncResponse.Transports.Kafka_KafkaSubscriberService.html", "cl": 263, "ucl": 2, "cal": 265, "tl": 778, "cb": 132, "tb": 138, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaTopicRetention", "rp": "AsyncResponse.Transports.Kafka_KafkaTopicRetention.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 1419, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaTransportClientDefaults", "rp": "AsyncResponse.Transports.Kafka_KafkaTransportClientDefaults.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 1419, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaTransportHeader", "rp": "AsyncResponse.Transports.Kafka_KafkaTransportHeader.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 1419, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaTransportOptionsValidator", "rp": "AsyncResponse.Transports.Kafka_KafkaTransportOptionsValidator.html", "cl": 163, "ucl": 0, "cal": 163, "tl": 329, "cb": 112, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaTransportRetry", "rp": "AsyncResponse.Transports.Kafka_KafkaTransportRetry.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 1419, "cb": 37, "tb": 46, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.Kafka.KafkaTransportTopicSchema", "rp": "AsyncResponse.Transports.Kafka_KafkaTransportTopicSchema.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 26, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaWorkerSubscriber", "rp": "AsyncResponse.Transports.Kafka_KafkaWorkerSubscriber.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 588, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.KafkaWorkerTransport", "rp": "AsyncResponse.Transports.Kafka_KafkaWorkerTransport.html", "cl": 106, "ucl": 0, "cal": 106, "tl": 250, "cb": 35, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Kafka.QueuedKafkaMessageDispatcher", "rp": "AsyncResponse.Transports.Kafka_QueuedKafkaMessageDispatcher.html", "cl": 330, "ucl": 5, "cal": 335, "tl": 3488, "cb": 84, "tb": 90, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaWorkerSubscriber", "rp": "AsyncResponse.Transports.Kafka_KafkaWorkerSubscriber.html", "cl": 50, "ucl": 1, "cal": 51, "tl": 778, "cb": 25, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.KafkaWorkerTransport", "rp": "AsyncResponse.Transports.Kafka_KafkaWorkerTransport.html", "cl": 103, "ucl": 0, "cal": 103, "tl": 246, "cb": 35, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Kafka.QueuedKafkaMessageDispatcher", "rp": "AsyncResponse.Transports.Kafka_QueuedKafkaMessageDispatcher.html", "cl": 415, "ucl": 6, "cal": 421, "tl": 4108, "cb": 144, "tb": 156, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.Kafka.ReleasedKafkaHandlers", "rp": "AsyncResponse.Transports.Kafka_ReleasedKafkaHandlers.html", "cl": 33, "ucl": 0, "cal": 33, "tl": 76, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.Kafka_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.Kafka_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.KafkaAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.Kafka_KafkaAsyncResponseTransportServiceCollectionExtensions.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 79, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.Kafka_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 17, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.Kafka_WorkerIntakeGate.html", "cl": 18, "ucl": 5, "cal": 23, "tl": 85, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.KafkaAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.Kafka_KafkaAsyncResponseTransportServiceCollectionExtensions.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 84, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.MongoDB",
@@ -782,263 +831,295 @@ var assemblies = [
       { "name": "AsyncResponse.Internal.MongoWriteConcerns", "rp": "AsyncResponse.Transports.MongoDB_MongoWriteConcerns.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 121, "cb": 44, "tb": 50, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.NullableStandardBsonGuidSerializer", "rp": "AsyncResponse.Transports.MongoDB_NullableStandardBsonGuidSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 42, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.NullableUtcBsonDateSerializer", "rp": "AsyncResponse.Transports.MongoDB_NullableUtcBsonDateSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 57, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Transports.MongoDB_OpportunisticPrune.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 125, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Transports.MongoDB_OpportunisticPrune.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 135, "cb": 22, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.StandardBsonGuidSerializer", "rp": "AsyncResponse.Transports.MongoDB_StandardBsonGuidSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 42, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.UtcBsonDateSerializer", "rp": "AsyncResponse.Transports.MongoDB_UtcBsonDateSerializer.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 57, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.MongoDB_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 58, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbAmbientTransaction", "rp": "AsyncResponse.Transports.MongoDB_DbAmbientTransaction.html", "cl": 17, "ucl": 24, "cal": 41, "tl": 2484, "cb": 4, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbAttemptCount", "rp": "AsyncResponse.Transports.MongoDB_DbAttemptCount.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 2484, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbCorrelationId", "rp": "AsyncResponse.Transports.MongoDB_DbCorrelationId.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 2484, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbCorrelationIdExtractor", "rp": "AsyncResponse.Transports.MongoDB_DbCorrelationIdExtractor.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 2484, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDeadLetterCopy", "rp": "AsyncResponse.Transports.MongoDB_DbDeadLetterCopy.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 2484, "cb": 1, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDeadLetterPrune", "rp": "AsyncResponse.Transports.MongoDB_DbDeadLetterPrune.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 2484, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDeadLetterReason", "rp": "AsyncResponse.Transports.MongoDB_DbDeadLetterReason.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 2484, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDriverToken", "rp": "AsyncResponse.Transports.MongoDB_DbDriverToken.html", "cl": 0, "ucl": 5, "cal": 5, "tl": 2484, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbLateClaim", "rp": "AsyncResponse.Transports.MongoDB_DbLateClaim.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 2484, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbMessageDispatcherBase", "rp": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "cl": 683, "ucl": 5, "cal": 688, "tl": 2484, "cb": 256, "tb": 268, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbSettlementLimits", "rp": "AsyncResponse.Transports.MongoDB_DbSettlementLimits.html", "cl": 6, "ucl": 1, "cal": 7, "tl": 2484, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbTransportHeaders", "rp": "AsyncResponse.Transports.MongoDB_DbTransportHeaders.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 2484, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.LenientTransportHeaderSerializer", "rp": "AsyncResponse.Transports.MongoDB_LenientTransportHeaderSerializer.html", "cl": 36, "ucl": 0, "cal": 36, "tl": 1407, "cb": 29, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.MongoDB_MongoDbAsyncResponseTransportOptions.html", "cl": 37, "ucl": 0, "cal": 37, "tl": 307, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext", "rp": "AsyncResponse.Transports.MongoDB_MongoDbBackgroundFailureContext.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 307, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbAmbientTransaction", "rp": "AsyncResponse.Transports.MongoDB_DbAmbientTransaction.html", "cl": 17, "ucl": 24, "cal": 41, "tl": 3039, "cb": 4, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbAttemptCount", "rp": "AsyncResponse.Transports.MongoDB_DbAttemptCount.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 3039, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimCutShortException", "rp": "AsyncResponse.Transports.MongoDB_DbClaimCutShortException.html", "cl": 0, "ucl": 1, "cal": 1, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimLimit", "rp": "AsyncResponse.Transports.MongoDB_DbClaimLimit.html", "cl": 0, "ucl": 9, "cal": 9, "tl": 3039, "cb": 0, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimLook", "rp": "AsyncResponse.Transports.MongoDB_DbClaimLook.html", "cl": 0, "ucl": 8, "cal": 8, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimPosition", "rp": "AsyncResponse.Transports.MongoDB_DbClaimPosition.html", "cl": 0, "ucl": 44, "cal": 44, "tl": 3039, "cb": 0, "tb": 38, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimTerms", "rp": "AsyncResponse.Transports.MongoDB_DbClaimTerms.html", "cl": 0, "ucl": 5, "cal": 5, "tl": 3039, "cb": 0, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbCorrelationId", "rp": "AsyncResponse.Transports.MongoDB_DbCorrelationId.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbCorrelationIdExtractor", "rp": "AsyncResponse.Transports.MongoDB_DbCorrelationIdExtractor.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 3039, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDeadLetterCopy", "rp": "AsyncResponse.Transports.MongoDB_DbDeadLetterCopy.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 3039, "cb": 1, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDeadLetterPrune", "rp": "AsyncResponse.Transports.MongoDB_DbDeadLetterPrune.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 3039, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDeadLetterReason", "rp": "AsyncResponse.Transports.MongoDB_DbDeadLetterReason.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 3039, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDriverToken", "rp": "AsyncResponse.Transports.MongoDB_DbDriverToken.html", "cl": 0, "ucl": 5, "cal": 5, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbLateClaim", "rp": "AsyncResponse.Transports.MongoDB_DbLateClaim.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 3039, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbMessageDispatcherBase", "rp": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "cl": 738, "ucl": 17, "cal": 755, "tl": 3039, "cb": 301, "tb": 322, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbOutageLog", "rp": "AsyncResponse.Transports.MongoDB_DbOutageLog.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 3039, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbOversizedMessage", "rp": "AsyncResponse.Transports.MongoDB_DbOversizedMessage.html", "cl": 0, "ucl": 15, "cal": 15, "tl": 3039, "cb": 0, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbSettlementLimits", "rp": "AsyncResponse.Transports.MongoDB_DbSettlementLimits.html", "cl": 6, "ucl": 1, "cal": 7, "tl": 3039, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbSubscriberLog", "rp": "AsyncResponse.Transports.MongoDB_DbSubscriberLog.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 3039, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbTransportHeaders", "rp": "AsyncResponse.Transports.MongoDB_DbTransportHeaders.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 3039, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.LenientTransportHeaderSerializer", "rp": "AsyncResponse.Transports.MongoDB_LenientTransportHeaderSerializer.html", "cl": 36, "ucl": 0, "cal": 36, "tl": 1657, "cb": 29, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.MongoDB_MongoDbAsyncResponseTransportOptions.html", "cl": 37, "ucl": 0, "cal": 37, "tl": 312, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbBackgroundFailureContext", "rp": "AsyncResponse.Transports.MongoDB_MongoDbBackgroundFailureContext.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 312, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.MongoDB.MongoDbCorrelationIdExtractor", "rp": "AsyncResponse.Transports.MongoDB_MongoDbCorrelationIdExtractor.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 17, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.MongoDB.MongoDbMessageDispatcher", "rp": "AsyncResponse.Transports.MongoDB_MongoDbMessageDispatcher.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 44, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbReplyTargetOptions", "rp": "AsyncResponse.Transports.MongoDB_MongoDbReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 307, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbReplyTargetOptions", "rp": "AsyncResponse.Transports.MongoDB_MongoDbReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 312, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.MongoDB.MongoDbReplyTargetProvider", "rp": "AsyncResponse.Transports.MongoDB_MongoDbReplyTargetProvider.html", "cl": 40, "ucl": 0, "cal": 40, "tl": 70, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbResponseIngressSubscriber", "rp": "AsyncResponse.Transports.MongoDB_MongoDbResponseIngressSubscriber.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 333, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions", "rp": "AsyncResponse.Transports.MongoDB_MongoDbSubscriberOptions.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 307, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbSubscriberService", "rp": "AsyncResponse.Transports.MongoDB_MongoDbSubscriberService.html", "cl": 125, "ucl": 0, "cal": 125, "tl": 333, "cb": 35, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbTransportDelivery", "rp": "AsyncResponse.Transports.MongoDB_MongoDbTransportDelivery.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 1407, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbResponseIngressSubscriber", "rp": "AsyncResponse.Transports.MongoDB_MongoDbResponseIngressSubscriber.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 347, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbSubscriberOptions", "rp": "AsyncResponse.Transports.MongoDB_MongoDbSubscriberOptions.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 312, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbSubscriberService", "rp": "AsyncResponse.Transports.MongoDB_MongoDbSubscriberService.html", "cl": 134, "ucl": 0, "cal": 134, "tl": 347, "cb": 51, "tb": 52, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbTransportDelivery", "rp": "AsyncResponse.Transports.MongoDB_MongoDbTransportDelivery.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 1657, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.MongoDB.MongoDbTransportOptionsValidator", "rp": "AsyncResponse.Transports.MongoDB_MongoDbTransportOptionsValidator.html", "cl": 79, "ucl": 0, "cal": 79, "tl": 138, "cb": 48, "tb": 50, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.MongoDB.MongoDbTransportRetry", "rp": "AsyncResponse.Transports.MongoDB_MongoDbTransportRetry.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 107, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbTransportStore", "rp": "AsyncResponse.Transports.MongoDB_MongoDbTransportStore.html", "cl": 584, "ucl": 1, "cal": 585, "tl": 1407, "cb": 131, "tb": 158, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbWorkerSubscriber", "rp": "AsyncResponse.Transports.MongoDB_MongoDbWorkerSubscriber.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 333, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoDbWorkerTransport", "rp": "AsyncResponse.Transports.MongoDB_MongoDbWorkerTransport.html", "cl": 50, "ucl": 0, "cal": 50, "tl": 107, "cb": 9, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.MongoDB.MongoTransportMessageDocument", "rp": "AsyncResponse.Transports.MongoDB_MongoTransportMessageDocument.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 1407, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.MongoDB_SettlementRetry.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 98, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.MongoDB_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.MongoDB_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.MongoDbAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.MongoDB_MongoDbAsyncResponseTransportServiceCollectionExtensions.html", "cl": 53, "ucl": 0, "cal": 53, "tl": 90, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbTransportStore", "rp": "AsyncResponse.Transports.MongoDB_MongoDbTransportStore.html", "cl": 708, "ucl": 9, "cal": 717, "tl": 1657, "cb": 186, "tb": 226, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbWorkerSubscriber", "rp": "AsyncResponse.Transports.MongoDB_MongoDbWorkerSubscriber.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 347, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoDbWorkerTransport", "rp": "AsyncResponse.Transports.MongoDB_MongoDbWorkerTransport.html", "cl": 50, "ucl": 0, "cal": 50, "tl": 107, "cb": 12, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.MongoDB.MongoTransportMessageDocument", "rp": "AsyncResponse.Transports.MongoDB_MongoTransportMessageDocument.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 1657, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.MongoDB_SettlementRetry.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 111, "cb": 16, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.MongoDB_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 17, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.MongoDB_WorkerIntakeGate.html", "cl": 18, "ucl": 5, "cal": 23, "tl": 85, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.MongoDbAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.MongoDB_MongoDbAsyncResponseTransportServiceCollectionExtensions.html", "cl": 57, "ucl": 0, "cal": 57, "tl": 94, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.NATS",
     "classes": [
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.NATS_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 58, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.INatsJetStreamTransport", "rp": "AsyncResponse.Transports.NATS_INatsJetStreamTransport.html", "cl": 5, "ucl": 2, "cal": 7, "tl": 859, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.NATS_NatsAsyncResponseTransportOptions.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 191, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsBackgroundFailureContext", "rp": "AsyncResponse.Transports.NATS_NatsBackgroundFailureContext.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 154, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.INatsJetStreamTransport", "rp": "AsyncResponse.Transports.NATS_INatsJetStreamTransport.html", "cl": 12, "ucl": 2, "cal": 14, "tl": 1280, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.NATS_NatsAsyncResponseTransportOptions.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 198, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsBackgroundFailureContext", "rp": "AsyncResponse.Transports.NATS_NatsBackgroundFailureContext.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 156, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsConnectionNews", "rp": "AsyncResponse.Transports.NATS_NatsConnectionNews.html", "cl": 64, "ucl": 0, "cal": 64, "tl": 151, "cb": 25, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.NATS.NatsCorrelationIdExtractor", "rp": "AsyncResponse.Transports.NATS_NatsCorrelationIdExtractor.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 45, "cb": 16, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsGivenUpConnection", "rp": "AsyncResponse.Transports.NATS_NatsGivenUpConnection.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 34, "cb": 4, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "rp": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "cl": 276, "ucl": 11, "cal": 287, "tl": 859, "cb": 152, "tb": 172, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsJobDelivery", "rp": "AsyncResponse.Transports.NATS_NatsJobDelivery.html", "cl": 12, "ucl": 0, "cal": 12, "tl": 859, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsMessageDispatcher", "rp": "AsyncResponse.Transports.NATS_NatsMessageDispatcher.html", "cl": 538, "ucl": 6, "cal": 544, "tl": 1123, "cb": 174, "tb": 178, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsGivenUpConnection", "rp": "AsyncResponse.Transports.NATS_NatsGivenUpConnection.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 34, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "rp": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "cl": 417, "ucl": 16, "cal": 433, "tl": 1280, "cb": 274, "tb": 306, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsJobDelivery", "rp": "AsyncResponse.Transports.NATS_NatsJobDelivery.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 1280, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsMessageDispatcher", "rp": "AsyncResponse.Transports.NATS_NatsMessageDispatcher.html", "cl": 652, "ucl": 21, "cal": 673, "tl": 1385, "cb": 231, "tb": 246, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsOwnCancellation", "rp": "AsyncResponse.Transports.NATS_NatsOwnCancellation.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 27, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.NATS.NatsPublishForbiddenException", "rp": "AsyncResponse.Transports.NATS_NatsPublishForbiddenException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 97, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsPublishPermissions", "rp": "AsyncResponse.Transports.NATS_NatsPublishPermissions.html", "cl": 23, "ucl": 10, "cal": 33, "tl": 97, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsReplyTargetOptions", "rp": "AsyncResponse.Transports.NATS_NatsReplyTargetOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 191, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsPublishPermissions", "rp": "AsyncResponse.Transports.NATS_NatsPublishPermissions.html", "cl": 31, "ucl": 2, "cal": 33, "tl": 97, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsReplyTargetOptions", "rp": "AsyncResponse.Transports.NATS_NatsReplyTargetOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 198, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.NATS.NatsReplyTargetProvider", "rp": "AsyncResponse.Transports.NATS_NatsReplyTargetProvider.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 75, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsResponseIngressSubscriber", "rp": "AsyncResponse.Transports.NATS_NatsResponseIngressSubscriber.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 753, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsSubscriberOptions", "rp": "AsyncResponse.Transports.NATS_NatsSubscriberOptions.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 154, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsSubscriberService", "rp": "AsyncResponse.Transports.NATS_NatsSubscriberService.html", "cl": 261, "ucl": 3, "cal": 264, "tl": 753, "cb": 106, "tb": 112, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsTransportOptionsValidator", "rp": "AsyncResponse.Transports.NATS_NatsTransportOptionsValidator.html", "cl": 160, "ucl": 0, "cal": 160, "tl": 333, "cb": 117, "tb": 122, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsTransportRetry", "rp": "AsyncResponse.Transports.NATS_NatsTransportRetry.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 859, "cb": 31, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsResponseIngressSubscriber", "rp": "AsyncResponse.Transports.NATS_NatsResponseIngressSubscriber.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 899, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsSubscriberOptions", "rp": "AsyncResponse.Transports.NATS_NatsSubscriberOptions.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 156, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsSubscriberService", "rp": "AsyncResponse.Transports.NATS_NatsSubscriberService.html", "cl": 333, "ucl": 2, "cal": 335, "tl": 899, "cb": 182, "tb": 190, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsTransportOptionsValidator", "rp": "AsyncResponse.Transports.NATS_NatsTransportOptionsValidator.html", "cl": 166, "ucl": 0, "cal": 166, "tl": 349, "cb": 119, "tb": 124, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsTransportRetry", "rp": "AsyncResponse.Transports.NATS_NatsTransportRetry.html", "cl": 21, "ucl": 1, "cal": 22, "tl": 1280, "cb": 49, "tb": 52, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.NATS.NatsTransportSubjectSchema", "rp": "AsyncResponse.Transports.NATS_NatsTransportSubjectSchema.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 46, "cb": 16, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsTransportText", "rp": "AsyncResponse.Transports.NATS_NatsTransportText.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 859, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsWorkerSubscriber", "rp": "AsyncResponse.Transports.NATS_NatsWorkerSubscriber.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 753, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.NATS.NatsWorkerTransport", "rp": "AsyncResponse.Transports.NATS_NatsWorkerTransport.html", "cl": 79, "ucl": 0, "cal": 79, "tl": 152, "cb": 16, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.NATS_SettlementRetry.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 98, "cb": 14, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsTransportText", "rp": "AsyncResponse.Transports.NATS_NatsTransportText.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 1280, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsWorkerSubscriber", "rp": "AsyncResponse.Transports.NATS_NatsWorkerSubscriber.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 899, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.NATS.NatsWorkerTransport", "rp": "AsyncResponse.Transports.NATS_NatsWorkerTransport.html", "cl": 79, "ucl": 0, "cal": 79, "tl": 152, "cb": 20, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.NATS_SettlementRetry.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 111, "cb": 16, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.StopBudget", "rp": "AsyncResponse.Transports.NATS_StopBudget.html", "cl": 20, "ucl": 1, "cal": 21, "tl": 75, "cb": 9, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.NATS_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.NATS_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.NatsAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.NATS_NatsAsyncResponseTransportServiceCollectionExtensions.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 72, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.NATS_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.NATS_WorkerIntakeGate.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 85, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.NatsAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.NATS_NatsAsyncResponseTransportServiceCollectionExtensions.html", "cl": 34, "ucl": 0, "cal": 34, "tl": 78, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.PostgreSQL",
     "classes": [
-      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Transports.PostgreSQL_OpportunisticPrune.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 125, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.PostgreSqlDdlGuard", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlDdlGuard.html", "cl": 116, "ucl": 1, "cal": 117, "tl": 356, "cb": 41, "tb": 42, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Transports.PostgreSQL_OpportunisticPrune.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 135, "cb": 22, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.PostgreSqlDdlGuard", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlDdlGuard.html", "cl": 122, "ucl": 1, "cal": 123, "tl": 371, "cb": 42, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.PostgreSqlFormerPrimary", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlFormerPrimary.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 56, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.PostgreSqlListenConnection", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlListenConnection.html", "cl": 55, "ucl": 3, "cal": 58, "tl": 181, "cb": 25, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlRelationVerifier.html", "cl": 189, "ucl": 0, "cal": 189, "tl": 466, "cb": 125, "tb": 130, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.PostgreSqlListenConnection", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlListenConnection.html", "cl": 55, "ucl": 3, "cal": 58, "tl": 180, "cb": 25, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlRelationVerifier.html", "cl": 212, "ucl": 0, "cal": 212, "tl": 525, "cb": 143, "tb": 146, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.PostgreSqlTransientFaults", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransientFaults.html", "cl": 17, "ucl": 1, "cal": 18, "tl": 55, "cb": 28, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.RelationalNamePlan", "rp": "AsyncResponse.Transports.PostgreSQL_RelationalNamePlan.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 71, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.PostgreSQL_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 58, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbAmbientTransaction", "rp": "AsyncResponse.Transports.PostgreSQL_DbAmbientTransaction.html", "cl": 39, "ucl": 2, "cal": 41, "tl": 2484, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbAttemptCount", "rp": "AsyncResponse.Transports.PostgreSQL_DbAttemptCount.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 2484, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbCorrelationId", "rp": "AsyncResponse.Transports.PostgreSQL_DbCorrelationId.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 2484, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbCorrelationIdExtractor", "rp": "AsyncResponse.Transports.PostgreSQL_DbCorrelationIdExtractor.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 2484, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDeadLetterCopy", "rp": "AsyncResponse.Transports.PostgreSQL_DbDeadLetterCopy.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 2484, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDeadLetterPrune", "rp": "AsyncResponse.Transports.PostgreSQL_DbDeadLetterPrune.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 2484, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDeadLetterReason", "rp": "AsyncResponse.Transports.PostgreSQL_DbDeadLetterReason.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 2484, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDriverToken", "rp": "AsyncResponse.Transports.PostgreSQL_DbDriverToken.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 2484, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbLateClaim", "rp": "AsyncResponse.Transports.PostgreSQL_DbLateClaim.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 2484, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbMessageDispatcherBase", "rp": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "cl": 683, "ucl": 5, "cal": 688, "tl": 2484, "cb": 257, "tb": 268, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbSettlementLimits", "rp": "AsyncResponse.Transports.PostgreSQL_DbSettlementLimits.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 2484, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbTransportHeaders", "rp": "AsyncResponse.Transports.PostgreSQL_DbTransportHeaders.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 2484, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlAsyncResponseTransportOptions.html", "cl": 36, "ucl": 0, "cal": 36, "tl": 297, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlBackgroundFailureContext.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 297, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbAmbientTransaction", "rp": "AsyncResponse.Transports.PostgreSQL_DbAmbientTransaction.html", "cl": 39, "ucl": 2, "cal": 41, "tl": 3039, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbAttemptCount", "rp": "AsyncResponse.Transports.PostgreSQL_DbAttemptCount.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 3039, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimCutShortException", "rp": "AsyncResponse.Transports.PostgreSQL_DbClaimCutShortException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimLimit", "rp": "AsyncResponse.Transports.PostgreSQL_DbClaimLimit.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 3039, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimLook", "rp": "AsyncResponse.Transports.PostgreSQL_DbClaimLook.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimPosition", "rp": "AsyncResponse.Transports.PostgreSQL_DbClaimPosition.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 3039, "cb": 37, "tb": 38, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimTerms", "rp": "AsyncResponse.Transports.PostgreSQL_DbClaimTerms.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 3039, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbCorrelationId", "rp": "AsyncResponse.Transports.PostgreSQL_DbCorrelationId.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbCorrelationIdExtractor", "rp": "AsyncResponse.Transports.PostgreSQL_DbCorrelationIdExtractor.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 3039, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDeadLetterCopy", "rp": "AsyncResponse.Transports.PostgreSQL_DbDeadLetterCopy.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 3039, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDeadLetterPrune", "rp": "AsyncResponse.Transports.PostgreSQL_DbDeadLetterPrune.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 3039, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDeadLetterReason", "rp": "AsyncResponse.Transports.PostgreSQL_DbDeadLetterReason.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 3039, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDriverToken", "rp": "AsyncResponse.Transports.PostgreSQL_DbDriverToken.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbLateClaim", "rp": "AsyncResponse.Transports.PostgreSQL_DbLateClaim.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 3039, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbMessageDispatcherBase", "rp": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "cl": 748, "ucl": 7, "cal": 755, "tl": 3039, "cb": 305, "tb": 322, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbOutageLog", "rp": "AsyncResponse.Transports.PostgreSQL_DbOutageLog.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 3039, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbOversizedMessage", "rp": "AsyncResponse.Transports.PostgreSQL_DbOversizedMessage.html", "cl": 13, "ucl": 2, "cal": 15, "tl": 3039, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbSettlementLimits", "rp": "AsyncResponse.Transports.PostgreSQL_DbSettlementLimits.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 3039, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbSubscriberLog", "rp": "AsyncResponse.Transports.PostgreSQL_DbSubscriberLog.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 3039, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbTransportHeaders", "rp": "AsyncResponse.Transports.PostgreSQL_DbTransportHeaders.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 3039, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlAsyncResponseTransportOptions.html", "cl": 36, "ucl": 0, "cal": 36, "tl": 303, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlBackgroundFailureContext", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlBackgroundFailureContext.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 303, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlCorrelationIdExtractor", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlCorrelationIdExtractor.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 17, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlMessageDispatcher", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlMessageDispatcher.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 43, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlReplyTargetOptions", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 297, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlReplyTargetOptions", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 303, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlReplyTargetProvider", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlReplyTargetProvider.html", "cl": 40, "ucl": 0, "cal": 40, "tl": 70, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlResponseIngressSubscriber", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlResponseIngressSubscriber.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 323, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlSubscriberOptions.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 297, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlSubscriberService.html", "cl": 112, "ucl": 2, "cal": 114, "tl": 323, "cb": 34, "tb": 34, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportDelivery", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportDelivery.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 1109, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlResponseIngressSubscriber", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlResponseIngressSubscriber.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 347, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlSubscriberOptions.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 303, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlSubscriberService.html", "cl": 126, "ucl": 2, "cal": 128, "tl": 347, "cb": 52, "tb": 52, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportDelivery", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportDelivery.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 1396, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportOptionsValidator", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportOptionsValidator.html", "cl": 96, "ucl": 0, "cal": 96, "tl": 168, "cb": 54, "tb": 56, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportRetry", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportRetry.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 111, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportStore.html", "cl": 506, "ucl": 8, "cal": 514, "tl": 1109, "cb": 132, "tb": 136, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerSubscriber", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlWorkerSubscriber.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 323, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerTransport", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlWorkerTransport.html", "cl": 50, "ucl": 0, "cal": 50, "tl": 111, "cb": 11, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.PostgreSQL_SettlementRetry.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 98, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.PostgreSQL_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.PostgreSQL_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.PostgreSqlAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlAsyncResponseTransportServiceCollectionExtensions.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 61, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportStore.html", "cl": 651, "ucl": 6, "cal": 657, "tl": 1396, "cb": 197, "tb": 210, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerSubscriber", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlWorkerSubscriber.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 347, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerTransport", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlWorkerTransport.html", "cl": 50, "ucl": 0, "cal": 50, "tl": 111, "cb": 14, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.PostgreSQL_SettlementRetry.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 111, "cb": 16, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.PostgreSQL_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 17, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.PostgreSQL_WorkerIntakeGate.html", "cl": 18, "ucl": 5, "cal": 23, "tl": 85, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.PostgreSqlAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.PostgreSQL_PostgreSqlAsyncResponseTransportServiceCollectionExtensions.html", "cl": 34, "ucl": 0, "cal": 34, "tl": 65, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.RabbitMQ",
     "classes": [
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.RabbitMQ_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 58, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "rp": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "cl": 694, "ucl": 36, "cal": 730, "tl": 3071, "cb": 392, "tb": 430, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.IRabbitMqConnection", "rp": "AsyncResponse.Transports.RabbitMQ_IRabbitMqConnection.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 580, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "rp": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "cl": 929, "ucl": 60, "cal": 989, "tl": 3984, "cb": 684, "tb": 756, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.IRabbitMqChannel", "rp": "AsyncResponse.Transports.RabbitMQ_IRabbitMqChannel.html", "cl": 0, "ucl": 1, "cal": 1, "tl": 693, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.IRabbitMqConnection", "rp": "AsyncResponse.Transports.RabbitMQ_IRabbitMqConnection.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 693, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RabbitMQ.IRabbitMqCopyPublisher", "rp": "AsyncResponse.Transports.RabbitMQ_IRabbitMqCopyPublisher.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 498, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.QueuedRabbitMqMessageDispatcher", "rp": "AsyncResponse.Transports.RabbitMQ_QueuedRabbitMqMessageDispatcher.html", "cl": 349, "ucl": 6, "cal": 355, "tl": 3071, "cb": 95, "tb": 96, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqAsyncResponseOptions.html", "cl": 51, "ucl": 0, "cal": 51, "tl": 265, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqBackgroundFailureContext.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 271, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.QueuedRabbitMqMessageDispatcher", "rp": "AsyncResponse.Transports.RabbitMQ_QueuedRabbitMqMessageDispatcher.html", "cl": 377, "ucl": 21, "cal": 398, "tl": 3984, "cb": 109, "tb": 112, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqAsyncResponseOptions.html", "cl": 55, "ucl": 0, "cal": 55, "tl": 282, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqBackgroundFailureContext", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqBackgroundFailureContext.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 284, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqBlock", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqBlock.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 91, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqBlockedException", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqBlockedException.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 91, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqBoundedClose", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqBoundedClose.html", "cl": 37, "ucl": 4, "cal": 41, "tl": 580, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqChannelAdapter", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqChannelAdapter.html", "cl": 90, "ucl": 3, "cal": 93, "tl": 580, "cb": 9, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqBoundedClose", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqBoundedClose.html", "cl": 37, "ucl": 4, "cal": 41, "tl": 693, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqChannelAdapter", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqChannelAdapter.html", "cl": 119, "ucl": 3, "cal": 122, "tl": 693, "cb": 39, "tb": 40, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqChannelRefusals", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqChannelRefusals.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 69, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqConnectionAdapter", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqConnectionAdapter.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 580, "cb": 26, "tb": 28, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqConnectionFactoryAdapter", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqConnectionFactoryAdapter.html", "cl": 25, "ucl": 0, "cal": 25, "tl": 580, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqConsumer", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqConsumer.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 580, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqCorrelationIdExtractor", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqCorrelationIdExtractor.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 47, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqDelivery", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqDelivery.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 580, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryHistory", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqDeliveryHistory.html", "cl": 49, "ucl": 0, "cal": 49, "tl": 173, "cb": 34, "tb": 34, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryPump", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqDeliveryPump.html", "cl": 86, "ucl": 1, "cal": 87, "tl": 242, "cb": 24, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqMessageDispatcher", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqMessageDispatcher.html", "cl": 343, "ucl": 2, "cal": 345, "tl": 3071, "cb": 186, "tb": 196, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqConnectionAdapter", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqConnectionAdapter.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 693, "cb": 26, "tb": 28, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqConnectionFactoryAdapter", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqConnectionFactoryAdapter.html", "cl": 25, "ucl": 0, "cal": 25, "tl": 693, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqConsumer", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqConsumer.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 693, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqCorrelationIdExtractor", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqCorrelationIdExtractor.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 61, "cb": 26, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqDelivery", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqDelivery.html", "cl": 25, "ucl": 0, "cal": 25, "tl": 693, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryHistory", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqDeliveryHistory.html", "cl": 55, "ucl": 0, "cal": 55, "tl": 225, "cb": 47, "tb": 48, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryPump", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqDeliveryPump.html", "cl": 122, "ucl": 2, "cal": 124, "tl": 357, "cb": 46, "tb": 48, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqMessageDispatcher", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqMessageDispatcher.html", "cl": 408, "ucl": 2, "cal": 410, "tl": 3984, "cb": 213, "tb": 224, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqOptionsValidator", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqOptionsValidator.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 80, "cb": 18, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqPublisher", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqPublisher.html", "cl": 200, "ucl": 4, "cal": 204, "tl": 498, "cb": 105, "tb": 112, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqReplyTargetOptions", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqReplyTargetOptions.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 265, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqPutBackHeader", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqPutBackHeader.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 27, "cb": 10, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqReplyTargetOptions", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqReplyTargetOptions.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 282, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqReplyTargetProvider", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqReplyTargetProvider.html", "cl": 61, "ucl": 0, "cal": 61, "tl": 105, "cb": 30, "tb": 34, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqResponseIngressSubscriber", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqResponseIngressSubscriber.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 572, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqSubscriberOptions.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 271, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberService", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqSubscriberService.html", "cl": 198, "ucl": 4, "cal": 202, "tl": 572, "cb": 54, "tb": 56, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqResponseIngressSubscriber", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqResponseIngressSubscriber.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 639, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqSubscriberOptions.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 284, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberService", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqSubscriberService.html", "cl": 239, "ucl": 1, "cal": 240, "tl": 639, "cb": 78, "tb": 80, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqTopology", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqTopology.html", "cl": 55, "ucl": 0, "cal": 55, "tl": 142, "cb": 20, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerSubscriber", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqWorkerSubscriber.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 572, "cb": 8, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerTransport", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqWorkerTransport.html", "cl": 69, "ucl": 0, "cal": 69, "tl": 169, "cb": 28, "tb": 28, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.RabbitMQ_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.RabbitMQ_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.RabbitMqAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqAsyncResponseServiceCollectionExtensions.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 63, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqWindow", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqWindow.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 357, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerSubscriber", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqWorkerSubscriber.html", "cl": 41, "ucl": 0, "cal": 41, "tl": 639, "cb": 9, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.RabbitMQ.RabbitMqWorkerTransport", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqWorkerTransport.html", "cl": 68, "ucl": 0, "cal": 68, "tl": 168, "cb": 30, "tb": 30, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.RabbitMQ_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 20, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.RabbitMQ_WorkerIntakeGate.html", "cl": 18, "ucl": 5, "cal": 23, "tl": 85, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.RabbitMqAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Transports.RabbitMQ_RabbitMqAsyncResponseServiceCollectionExtensions.html", "cl": 36, "ucl": 0, "cal": 36, "tl": 69, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.Redis",
     "classes": [
       { "name": "AsyncResponse.Internal.RedisRefusal", "rp": "AsyncResponse.Transports.Redis_RedisRefusal.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 21, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.RedisReplies", "rp": "AsyncResponse.Transports.Redis_RedisReplies.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 54, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.RedisReplies", "rp": "AsyncResponse.Transports.Redis_RedisReplies.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 64, "cb": 36, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.Redis_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 59, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.HoldRenewalPace", "rp": "AsyncResponse.Transports.Redis_HoldRenewalPace.html", "cl": 10, "ucl": 1, "cal": 11, "tl": 60, "cb": 12, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.AwaitingRedisMessageDispatcher", "rp": "AsyncResponse.Transports.Redis_AwaitingRedisMessageDispatcher.html", "cl": 55, "ucl": 0, "cal": 55, "tl": 1408, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.IRedisStreamDatabase", "rp": "AsyncResponse.Transports.Redis_IRedisStreamDatabase.html", "cl": 5, "ucl": 2, "cal": 7, "tl": 639, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.QueuedRedisMessageDispatcher", "rp": "AsyncResponse.Transports.Redis_QueuedRedisMessageDispatcher.html", "cl": 232, "ucl": 13, "cal": 245, "tl": 1408, "cb": 39, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.Redis_RedisAsyncResponseTransportOptions.html", "cl": 38, "ucl": 0, "cal": 38, "tl": 213, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisBackgroundFailureContext", "rp": "AsyncResponse.Transports.Redis_RedisBackgroundFailureContext.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 180, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisCorrelationIdExtractor", "rp": "AsyncResponse.Transports.Redis_RedisCorrelationIdExtractor.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 44, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisEntryInHand", "rp": "AsyncResponse.Transports.Redis_RedisEntryInHand.html", "cl": 63, "ucl": 1, "cal": 64, "tl": 170, "cb": 33, "tb": 34, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisMessageDispatcher", "rp": "AsyncResponse.Transports.Redis_RedisMessageDispatcher.html", "cl": 381, "ucl": 0, "cal": 381, "tl": 1408, "cb": 93, "tb": 96, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisReplyTargetOptions", "rp": "AsyncResponse.Transports.Redis_RedisReplyTargetOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 213, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.AwaitingRedisMessageDispatcher", "rp": "AsyncResponse.Transports.Redis_AwaitingRedisMessageDispatcher.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 1495, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.IRedisStreamDatabase", "rp": "AsyncResponse.Transports.Redis_IRedisStreamDatabase.html", "cl": 6, "ucl": 2, "cal": 8, "tl": 679, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.QueuedRedisMessageDispatcher", "rp": "AsyncResponse.Transports.Redis_QueuedRedisMessageDispatcher.html", "cl": 229, "ucl": 13, "cal": 242, "tl": 1495, "cb": 39, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.Redis_RedisAsyncResponseTransportOptions.html", "cl": 38, "ucl": 0, "cal": 38, "tl": 216, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisBackgroundFailureContext", "rp": "AsyncResponse.Transports.Redis_RedisBackgroundFailureContext.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 196, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisCorrelationIdExtractor", "rp": "AsyncResponse.Transports.Redis_RedisCorrelationIdExtractor.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 50, "cb": 13, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisEntryInHand", "rp": "AsyncResponse.Transports.Redis_RedisEntryInHand.html", "cl": 70, "ucl": 0, "cal": 70, "tl": 189, "cb": 38, "tb": 38, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisMessageDispatcher", "rp": "AsyncResponse.Transports.Redis_RedisMessageDispatcher.html", "cl": 383, "ucl": 0, "cal": 383, "tl": 1495, "cb": 112, "tb": 116, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisReplyTargetOptions", "rp": "AsyncResponse.Transports.Redis_RedisReplyTargetOptions.html", "cl": 3, "ucl": 0, "cal": 3, "tl": 216, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.Redis.RedisReplyTargetProvider", "rp": "AsyncResponse.Transports.Redis_RedisReplyTargetProvider.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 76, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisResponseIngressSubscriber", "rp": "AsyncResponse.Transports.Redis_RedisResponseIngressSubscriber.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 993, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisStreamDatabaseAdapter", "rp": "AsyncResponse.Transports.Redis_RedisStreamDatabaseAdapter.html", "cl": 139, "ucl": 2, "cal": 141, "tl": 639, "cb": 30, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisStreamDelivery", "rp": "AsyncResponse.Transports.Redis_RedisStreamDelivery.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 1408, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisSubscriberOptions", "rp": "AsyncResponse.Transports.Redis_RedisSubscriberOptions.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 180, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisSubscriberService", "rp": "AsyncResponse.Transports.Redis_RedisSubscriberService.html", "cl": 385, "ucl": 4, "cal": 389, "tl": 993, "cb": 149, "tb": 158, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisResponseIngressSubscriber", "rp": "AsyncResponse.Transports.Redis_RedisResponseIngressSubscriber.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 1231, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisStreamDatabaseAdapter", "rp": "AsyncResponse.Transports.Redis_RedisStreamDatabaseAdapter.html", "cl": 145, "ucl": 2, "cal": 147, "tl": 679, "cb": 33, "tb": 36, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisStreamDelivery", "rp": "AsyncResponse.Transports.Redis_RedisStreamDelivery.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 1495, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisSubscriberOptions", "rp": "AsyncResponse.Transports.Redis_RedisSubscriberOptions.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 196, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisSubscriberService", "rp": "AsyncResponse.Transports.Redis_RedisSubscriberService.html", "cl": 478, "ucl": 4, "cal": 482, "tl": 1231, "cb": 224, "tb": 238, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.Redis.RedisTransportKeySchema", "rp": "AsyncResponse.Transports.Redis_RedisTransportKeySchema.html", "cl": 18, "ucl": 0, "cal": 18, "tl": 60, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.Redis.RedisTransportOptionsValidator", "rp": "AsyncResponse.Transports.Redis_RedisTransportOptionsValidator.html", "cl": 52, "ucl": 0, "cal": 52, "tl": 102, "cb": 26, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisTransportRetry", "rp": "AsyncResponse.Transports.Redis_RedisTransportRetry.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 639, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.Redis.RedisWorkerSubscriber", "rp": "AsyncResponse.Transports.Redis_RedisWorkerSubscriber.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 993, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisTransportRetry", "rp": "AsyncResponse.Transports.Redis_RedisTransportRetry.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 679, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.Redis.RedisWorkerSubscriber", "rp": "AsyncResponse.Transports.Redis_RedisWorkerSubscriber.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 1231, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.Redis.RedisWorkerTransport", "rp": "AsyncResponse.Transports.Redis_RedisWorkerTransport.html", "cl": 74, "ucl": 0, "cal": 74, "tl": 148, "cb": 17, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.Redis_SettlementRetry.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 98, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.Redis_SettlementRetry.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 111, "cb": 16, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.StopBudget", "rp": "AsyncResponse.Transports.Redis_StopBudget.html", "cl": 9, "ucl": 12, "cal": 21, "tl": 75, "cb": 4, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.Redis_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.Redis_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.RedisAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.Redis_RedisAsyncResponseTransportServiceCollectionExtensions.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 64, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.Redis_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 17, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.Redis_WorkerIntakeGate.html", "cl": 18, "ucl": 5, "cal": 23, "tl": 85, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.RedisAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.Redis_RedisAsyncResponseTransportServiceCollectionExtensions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 68, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.SqlServer",
     "classes": [
-      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Transports.SqlServer_OpportunisticPrune.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 125, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.OpportunisticPrune", "rp": "AsyncResponse.Transports.SqlServer_OpportunisticPrune.html", "cl": 45, "ucl": 0, "cal": 45, "tl": 135, "cb": 22, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.RelationalNamePlan", "rp": "AsyncResponse.Transports.SqlServer_RelationalNamePlan.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 71, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerConnections", "rp": "AsyncResponse.Transports.SqlServer_SqlServerConnections.html", "cl": 41, "ucl": 0, "cal": 41, "tl": 111, "cb": 18, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.SqlServerFormerPrimary", "rp": "AsyncResponse.Transports.SqlServer_SqlServerFormerPrimary.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 66, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Internal.SqlServerRelationVerifier", "rp": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "cl": 311, "ucl": 28, "cal": 339, "tl": 816, "cb": 216, "tb": 232, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerLargeText", "rp": "AsyncResponse.Transports.SqlServer_SqlServerLargeText.html", "cl": 21, "ucl": 8, "cal": 29, "tl": 71, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Internal.SqlServerRelationVerifier", "rp": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "cl": 351, "ucl": 28, "cal": 379, "tl": 911, "cb": 234, "tb": 248, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Internal.SqlServerTransientFaults", "rp": "AsyncResponse.Transports.SqlServer_SqlServerTransientFaults.html", "cl": 65, "ucl": 1, "cal": 66, "tl": 143, "cb": 26, "tb": 26, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.SqlServer_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 58, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbAmbientTransaction", "rp": "AsyncResponse.Transports.SqlServer_DbAmbientTransaction.html", "cl": 39, "ucl": 2, "cal": 41, "tl": 2484, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbAttemptCount", "rp": "AsyncResponse.Transports.SqlServer_DbAttemptCount.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 2484, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbCorrelationId", "rp": "AsyncResponse.Transports.SqlServer_DbCorrelationId.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 2484, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbCorrelationIdExtractor", "rp": "AsyncResponse.Transports.SqlServer_DbCorrelationIdExtractor.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 2484, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDeadLetterCopy", "rp": "AsyncResponse.Transports.SqlServer_DbDeadLetterCopy.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 2484, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDeadLetterPrune", "rp": "AsyncResponse.Transports.SqlServer_DbDeadLetterPrune.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 2484, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDeadLetterReason", "rp": "AsyncResponse.Transports.SqlServer_DbDeadLetterReason.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 2484, "cb": 1, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbDriverToken", "rp": "AsyncResponse.Transports.SqlServer_DbDriverToken.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 2484, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbLateClaim", "rp": "AsyncResponse.Transports.SqlServer_DbLateClaim.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 2484, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbMessageDispatcherBase", "rp": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "cl": 682, "ucl": 6, "cal": 688, "tl": 2484, "cb": 254, "tb": 268, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbSettlementLimits", "rp": "AsyncResponse.Transports.SqlServer_DbSettlementLimits.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 2484, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DbTransportHeaders", "rp": "AsyncResponse.Transports.SqlServer_DbTransportHeaders.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 2484, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.SqlServer_SettlementRetry.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 98, "cb": 15, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.SqlServer_SqlServerAsyncResponseTransportOptions.html", "cl": 37, "ucl": 0, "cal": 37, "tl": 293, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext", "rp": "AsyncResponse.Transports.SqlServer_SqlServerBackgroundFailureContext.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 293, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbAmbientTransaction", "rp": "AsyncResponse.Transports.SqlServer_DbAmbientTransaction.html", "cl": 38, "ucl": 3, "cal": 41, "tl": 3039, "cb": 14, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbAttemptCount", "rp": "AsyncResponse.Transports.SqlServer_DbAttemptCount.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 3039, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimCutShortException", "rp": "AsyncResponse.Transports.SqlServer_DbClaimCutShortException.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimLimit", "rp": "AsyncResponse.Transports.SqlServer_DbClaimLimit.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 3039, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimLook", "rp": "AsyncResponse.Transports.SqlServer_DbClaimLook.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimPosition", "rp": "AsyncResponse.Transports.SqlServer_DbClaimPosition.html", "cl": 44, "ucl": 0, "cal": 44, "tl": 3039, "cb": 37, "tb": 38, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbClaimTerms", "rp": "AsyncResponse.Transports.SqlServer_DbClaimTerms.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 3039, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbCorrelationId", "rp": "AsyncResponse.Transports.SqlServer_DbCorrelationId.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbCorrelationIdExtractor", "rp": "AsyncResponse.Transports.SqlServer_DbCorrelationIdExtractor.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 3039, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDeadLetterCopy", "rp": "AsyncResponse.Transports.SqlServer_DbDeadLetterCopy.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 3039, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDeadLetterPrune", "rp": "AsyncResponse.Transports.SqlServer_DbDeadLetterPrune.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 3039, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDeadLetterReason", "rp": "AsyncResponse.Transports.SqlServer_DbDeadLetterReason.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 3039, "cb": 1, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbDriverToken", "rp": "AsyncResponse.Transports.SqlServer_DbDriverToken.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 3039, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbLateClaim", "rp": "AsyncResponse.Transports.SqlServer_DbLateClaim.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 3039, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbMessageDispatcherBase", "rp": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "cl": 748, "ucl": 7, "cal": 755, "tl": 3039, "cb": 305, "tb": 322, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbOutageLog", "rp": "AsyncResponse.Transports.SqlServer_DbOutageLog.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 3039, "cb": 10, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbOversizedMessage", "rp": "AsyncResponse.Transports.SqlServer_DbOversizedMessage.html", "cl": 13, "ucl": 2, "cal": 15, "tl": 3039, "cb": 2, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbSettlementLimits", "rp": "AsyncResponse.Transports.SqlServer_DbSettlementLimits.html", "cl": 7, "ucl": 0, "cal": 7, "tl": 3039, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbSubscriberLog", "rp": "AsyncResponse.Transports.SqlServer_DbSubscriberLog.html", "cl": 31, "ucl": 0, "cal": 31, "tl": 3039, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DbTransportHeaders", "rp": "AsyncResponse.Transports.SqlServer_DbTransportHeaders.html", "cl": 24, "ucl": 0, "cal": 24, "tl": 3039, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.SqlServer_SettlementRetry.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 111, "cb": 16, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerAsyncResponseTransportOptions", "rp": "AsyncResponse.Transports.SqlServer_SqlServerAsyncResponseTransportOptions.html", "cl": 37, "ucl": 0, "cal": 37, "tl": 301, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerBackgroundFailureContext", "rp": "AsyncResponse.Transports.SqlServer_SqlServerBackgroundFailureContext.html", "cl": 23, "ucl": 0, "cal": 23, "tl": 301, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.SqlServer.SqlServerCorrelationIdExtractor", "rp": "AsyncResponse.Transports.SqlServer_SqlServerCorrelationIdExtractor.html", "cl": 1, "ucl": 0, "cal": 1, "tl": 17, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.SqlServer.SqlServerMessageDispatcher", "rp": "AsyncResponse.Transports.SqlServer_SqlServerMessageDispatcher.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 43, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerReplyTargetOptions", "rp": "AsyncResponse.Transports.SqlServer_SqlServerReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 293, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerReplyTargetOptions", "rp": "AsyncResponse.Transports.SqlServer_SqlServerReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 301, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.SqlServer.SqlServerReplyTargetProvider", "rp": "AsyncResponse.Transports.SqlServer_SqlServerReplyTargetProvider.html", "cl": 42, "ucl": 0, "cal": 42, "tl": 79, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerResponseIngressSubscriber", "rp": "AsyncResponse.Transports.SqlServer_SqlServerResponseIngressSubscriber.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 253, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions", "rp": "AsyncResponse.Transports.SqlServer_SqlServerSubscriberOptions.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 293, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerSubscriberService", "rp": "AsyncResponse.Transports.SqlServer_SqlServerSubscriberService.html", "cl": 79, "ucl": 0, "cal": 79, "tl": 253, "cb": 27, "tb": 28, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerTransportDelivery", "rp": "AsyncResponse.Transports.SqlServer_SqlServerTransportDelivery.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 1355, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerResponseIngressSubscriber", "rp": "AsyncResponse.Transports.SqlServer_SqlServerResponseIngressSubscriber.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 273, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions", "rp": "AsyncResponse.Transports.SqlServer_SqlServerSubscriberOptions.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 301, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerSubscriberService", "rp": "AsyncResponse.Transports.SqlServer_SqlServerSubscriberService.html", "cl": 90, "ucl": 0, "cal": 90, "tl": 273, "cb": 45, "tb": 46, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerTransportDelivery", "rp": "AsyncResponse.Transports.SqlServer_SqlServerTransportDelivery.html", "cl": 14, "ucl": 0, "cal": 14, "tl": 1510, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.SqlServer.SqlServerTransportOptionsValidator", "rp": "AsyncResponse.Transports.SqlServer_SqlServerTransportOptionsValidator.html", "cl": 100, "ucl": 0, "cal": 100, "tl": 188, "cb": 60, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.SqlServer.SqlServerTransportRetry", "rp": "AsyncResponse.Transports.SqlServer_SqlServerTransportRetry.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 109, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerTransportStore", "rp": "AsyncResponse.Transports.SqlServer_SqlServerTransportStore.html", "cl": 569, "ucl": 14, "cal": 583, "tl": 1355, "cb": 127, "tb": 130, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerWorkerSubscriber", "rp": "AsyncResponse.Transports.SqlServer_SqlServerWorkerSubscriber.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 253, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SqlServer.SqlServerWorkerTransport", "rp": "AsyncResponse.Transports.SqlServer_SqlServerWorkerTransport.html", "cl": 50, "ucl": 0, "cal": 50, "tl": 109, "cb": 11, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.SqlServer_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 7, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.SqlServer_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.SqlServerAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.SqlServer_SqlServerAsyncResponseTransportServiceCollectionExtensions.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 62, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerTransportStore", "rp": "AsyncResponse.Transports.SqlServer_SqlServerTransportStore.html", "cl": 637, "ucl": 14, "cal": 651, "tl": 1510, "cb": 164, "tb": 168, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerWorkerSubscriber", "rp": "AsyncResponse.Transports.SqlServer_SqlServerWorkerSubscriber.html", "cl": 6, "ucl": 0, "cal": 6, "tl": 273, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SqlServer.SqlServerWorkerTransport", "rp": "AsyncResponse.Transports.SqlServer_SqlServerWorkerTransport.html", "cl": 50, "ucl": 0, "cal": 50, "tl": 109, "cb": 14, "tb": 16, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.SqlServer_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 17, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.SqlServer_WorkerIntakeGate.html", "cl": 18, "ucl": 5, "cal": 23, "tl": 85, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.SqlServerAsyncResponseTransportServiceCollectionExtensions", "rp": "AsyncResponse.Transports.SqlServer_SqlServerAsyncResponseTransportServiceCollectionExtensions.html", "cl": 34, "ucl": 0, "cal": 34, "tl": 66, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
   {
     "name": "AsyncResponse.Transports.SQS",
     "classes": [
       { "name": "AsyncResponse.Transports.CorrelationIdJsonPaths", "rp": "AsyncResponse.Transports.SQS_CorrelationIdJsonPaths.html", "cl": 111, "ucl": 1, "cal": 112, "tl": 266, "cb": 58, "tb": 62, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.DeliveryIntake", "rp": "AsyncResponse.Transports.SQS_DeliveryIntake.html", "cl": 13, "ucl": 0, "cal": 13, "tl": 52, "cb": 12, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.DeliveryIntake", "rp": "AsyncResponse.Transports.SQS_DeliveryIntake.html", "cl": 33, "ucl": 0, "cal": 33, "tl": 99, "cb": 22, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.HoldRenewalPace", "rp": "AsyncResponse.Transports.SQS_HoldRenewalPace.html", "cl": 11, "ucl": 0, "cal": 11, "tl": 60, "cb": 16, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.RenewalFailures", "rp": "AsyncResponse.Transports.SQS_RenewalFailures.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 36, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.AwaitingSqsMessageDispatcher", "rp": "AsyncResponse.Transports.SQS_AwaitingSqsMessageDispatcher.html", "cl": 41, "ucl": 0, "cal": 41, "tl": 698, "cb": 14, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.QueuedSqsMessageDispatcher", "rp": "AsyncResponse.Transports.SQS_QueuedSqsMessageDispatcher.html", "cl": 183, "ucl": 2, "cal": 185, "tl": 698, "cb": 19, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsAsyncResponseOptions", "rp": "AsyncResponse.Transports.SQS_SqsAsyncResponseOptions.html", "cl": 37, "ucl": 0, "cal": 37, "tl": 209, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsBackgroundFailureContext", "rp": "AsyncResponse.Transports.SQS_SqsBackgroundFailureContext.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 190, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsClientAdapter", "rp": "AsyncResponse.Transports.SQS_SqsClientAdapter.html", "cl": 95, "ucl": 0, "cal": 95, "tl": 281, "cb": 39, "tb": 40, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsClientFactory", "rp": "AsyncResponse.Transports.SQS_SqsClientFactory.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 281, "cb": 9, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsClientResolver", "rp": "AsyncResponse.Transports.SQS_SqsClientResolver.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 281, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SettlementRetry", "rp": "AsyncResponse.Transports.SQS_SettlementRetry.html", "cl": 29, "ucl": 0, "cal": 29, "tl": 111, "cb": 16, "tb": 18, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.AwaitingSqsMessageDispatcher", "rp": "AsyncResponse.Transports.SQS_AwaitingSqsMessageDispatcher.html", "cl": 42, "ucl": 0, "cal": 42, "tl": 751, "cb": 14, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.QueuedSqsMessageDispatcher", "rp": "AsyncResponse.Transports.SQS_QueuedSqsMessageDispatcher.html", "cl": 183, "ucl": 2, "cal": 185, "tl": 751, "cb": 19, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsAsyncResponseOptions", "rp": "AsyncResponse.Transports.SQS_SqsAsyncResponseOptions.html", "cl": 37, "ucl": 0, "cal": 37, "tl": 222, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsBackgroundFailureContext", "rp": "AsyncResponse.Transports.SQS_SqsBackgroundFailureContext.html", "cl": 26, "ucl": 0, "cal": 26, "tl": 199, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsClientAdapter", "rp": "AsyncResponse.Transports.SQS_SqsClientAdapter.html", "cl": 106, "ucl": 0, "cal": 106, "tl": 299, "cb": 43, "tb": 44, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsClientFactory", "rp": "AsyncResponse.Transports.SQS_SqsClientFactory.html", "cl": 16, "ucl": 0, "cal": 16, "tl": 299, "cb": 9, "tb": 14, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsClientResolver", "rp": "AsyncResponse.Transports.SQS_SqsClientResolver.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 299, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.SQS.SqsCorrelationIdExtractor", "rp": "AsyncResponse.Transports.SQS_SqsCorrelationIdExtractor.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 25, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsMessageDispatcher", "rp": "AsyncResponse.Transports.SQS_SqsMessageDispatcher.html", "cl": 111, "ucl": 0, "cal": 111, "tl": 698, "cb": 38, "tb": 40, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsMessageDispatcher", "rp": "AsyncResponse.Transports.SQS_SqsMessageDispatcher.html", "cl": 130, "ucl": 0, "cal": 130, "tl": 751, "cb": 47, "tb": 50, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.SQS.SqsOptionsValidator", "rp": "AsyncResponse.Transports.SQS_SqsOptionsValidator.html", "cl": 162, "ucl": 0, "cal": 162, "tl": 326, "cb": 109, "tb": 114, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsOutboundMessage", "rp": "AsyncResponse.Transports.SQS_SqsOutboundMessage.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 281, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsOutboundMessage", "rp": "AsyncResponse.Transports.SQS_SqsOutboundMessage.html", "cl": 8, "ucl": 0, "cal": 8, "tl": 299, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.SQS.SqsQueueAddress", "rp": "AsyncResponse.Transports.SQS_SqsQueueAddress.html", "cl": 30, "ucl": 0, "cal": 30, "tl": 99, "cb": 28, "tb": 32, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsQueueProvisioningService", "rp": "AsyncResponse.Transports.SQS_SqsQueueProvisioningService.html", "cl": 67, "ucl": 1, "cal": 68, "tl": 168, "cb": 35, "tb": 40, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsReceiveRequest", "rp": "AsyncResponse.Transports.SQS_SqsReceiveRequest.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 281, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsReplyTargetOptions", "rp": "AsyncResponse.Transports.SQS_SqsReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 209, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsQueueProvisioningService", "rp": "AsyncResponse.Transports.SQS_SqsQueueProvisioningService.html", "cl": 72, "ucl": 1, "cal": 73, "tl": 181, "cb": 35, "tb": 40, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsReceiveRequest", "rp": "AsyncResponse.Transports.SQS_SqsReceiveRequest.html", "cl": 5, "ucl": 0, "cal": 5, "tl": 299, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsReplyTargetOptions", "rp": "AsyncResponse.Transports.SQS_SqsReplyTargetOptions.html", "cl": 2, "ucl": 0, "cal": 2, "tl": 222, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.SQS.SqsReplyTargetProvider", "rp": "AsyncResponse.Transports.SQS_SqsReplyTargetProvider.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 68, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsResponseIngressSubscriber", "rp": "AsyncResponse.Transports.SQS_SqsResponseIngressSubscriber.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 897, "cb": 3, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsSubscriberOptions", "rp": "AsyncResponse.Transports.SQS_SqsSubscriberOptions.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 190, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsSubscriberService", "rp": "AsyncResponse.Transports.SQS_SqsSubscriberService.html", "cl": 294, "ucl": 6, "cal": 300, "tl": 897, "cb": 122, "tb": 126, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsTransportDelivery", "rp": "AsyncResponse.Transports.SQS_SqsTransportDelivery.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 281, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsWorkerSubscriber", "rp": "AsyncResponse.Transports.SQS_SqsWorkerSubscriber.html", "cl": 27, "ucl": 0, "cal": 27, "tl": 897, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SQS.SqsWorkerTransport", "rp": "AsyncResponse.Transports.SQS_SqsWorkerTransport.html", "cl": 131, "ucl": 0, "cal": 131, "tl": 350, "cb": 117, "tb": 132, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsResponseIngressSubscriber", "rp": "AsyncResponse.Transports.SQS_SqsResponseIngressSubscriber.html", "cl": 9, "ucl": 0, "cal": 9, "tl": 1196, "cb": 4, "tb": 4, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsSubscriberOptions", "rp": "AsyncResponse.Transports.SQS_SqsSubscriberOptions.html", "cl": 20, "ucl": 0, "cal": 20, "tl": 199, "cb": 6, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsSubscriberService", "rp": "AsyncResponse.Transports.SQS_SqsSubscriberService.html", "cl": 476, "ucl": 6, "cal": 482, "tl": 1196, "cb": 211, "tb": 220, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsTransportDelivery", "rp": "AsyncResponse.Transports.SQS_SqsTransportDelivery.html", "cl": 10, "ucl": 0, "cal": 10, "tl": 299, "cb": 0, "tb": 0, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsWorkerSubscriber", "rp": "AsyncResponse.Transports.SQS_SqsWorkerSubscriber.html", "cl": 28, "ucl": 0, "cal": 28, "tl": 1196, "cb": 11, "tb": 12, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SQS.SqsWorkerTransport", "rp": "AsyncResponse.Transports.SQS_SqsWorkerTransport.html", "cl": 133, "ucl": 0, "cal": 133, "tl": 359, "cb": 128, "tb": 140, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.StopBudget", "rp": "AsyncResponse.Transports.SQS_StopBudget.html", "cl": 21, "ucl": 0, "cal": 21, "tl": 75, "cb": 9, "tb": 10, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.SQS_SubscriberSupervisor.html", "cl": 15, "ucl": 0, "cal": 15, "tl": 89, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.SubscriberSupervisor", "rp": "AsyncResponse.Transports.SQS_SubscriberSupervisor.html", "cl": 22, "ucl": 0, "cal": 22, "tl": 108, "cb": 18, "tb": 22, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
       { "name": "AsyncResponse.Transports.UndrainedReports", "rp": "AsyncResponse.Transports.SQS_UndrainedReports.html", "cl": 17, "ucl": 0, "cal": 17, "tl": 45, "cb": 8, "tb": 8, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.SQS_WorkerIntakeGate.html", "cl": 4, "ucl": 0, "cal": 4, "tl": 40, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
-      { "name": "Microsoft.Extensions.DependencyInjection.SqsAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Transports.SQS_SqsAsyncResponseServiceCollectionExtensions.html", "cl": 32, "ucl": 0, "cal": 32, "tl": 70, "cb": 2, "tb": 2, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "AsyncResponse.Transports.WorkerIntakeGate", "rp": "AsyncResponse.Transports.SQS_WorkerIntakeGate.html", "cl": 18, "ucl": 5, "cal": 23, "tl": 85, "cb": 16, "tb": 20, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
+      { "name": "Microsoft.Extensions.DependencyInjection.SqsAsyncResponseServiceCollectionExtensions", "rp": "AsyncResponse.Transports.SQS_SqsAsyncResponseServiceCollectionExtensions.html", "cl": 39, "ucl": 0, "cal": 39, "tl": 77, "cb": 5, "tb": 6, "cm": 0, "fcm": 0, "tm": 0, "lch": [], "bch": [], "mch": [], "mfch": [], "hc": [], "metrics": { } },
     ]},
 ];
 
@@ -1053,73 +1134,217 @@ var riskHotspotMetrics = [
 
 var riskHotspots = [
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "AwaitStepCoreAsync()", "methodShortName": "AwaitStepCoreAsync()", "fileIndex": 0, "line": 1981,
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.MySql_ServerOutages.html", "methodName": "OfSqlServer(System.Int32,System.Int32)", "methodShortName": "OfSqlServer(...)", "fileIndex": 0, "line": 54,
     "metrics": [
-      { "value": 150, "exceeded": true },
-      { "value": 148, "exceeded": true },
+      { "value": 4692, "exceeded": true },
+      { "value": 68, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "AcquireExecutionLeaseWithRetryAsync()", "methodShortName": "AcquireExecutionLeaseWithRetryAsync()", "fileIndex": 0, "line": 530,
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.Oracle_ServerOutages.html", "methodName": "OfSqlServer(System.Int32,System.Int32)", "methodShortName": "OfSqlServer(...)", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 4692, "exceeded": true },
+      { "value": 68, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.Sqlite_ServerOutages.html", "methodName": "OfSqlServer(System.Int32,System.Int32)", "methodShortName": "OfSqlServer(...)", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 4692, "exceeded": true },
+      { "value": 68, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.EFCore_ServerOutages.html", "methodName": "OfOracle(System.Int32)", "methodShortName": "OfOracle(...)", "fileIndex": 0, "line": 29,
+    "metrics": [
+      { "value": 3422, "exceeded": true },
+      { "value": 58, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.MySql_ServerOutages.html", "methodName": "OfOracle(System.Int32)", "methodShortName": "OfOracle(...)", "fileIndex": 0, "line": 29,
+    "metrics": [
+      { "value": 3422, "exceeded": true },
+      { "value": 58, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.Sqlite_ServerOutages.html", "methodName": "OfOracle(System.Int32)", "methodShortName": "OfOracle(...)", "fileIndex": 0, "line": 29,
+    "metrics": [
+      { "value": 3422, "exceeded": true },
+      { "value": 58, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.Oracle_ServerOutages.html", "methodName": "OfMySql(System.Int32)", "methodShortName": "OfMySql(...)", "fileIndex": 0, "line": 11,
+    "metrics": [
+      { "value": 1056, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.Sqlite_ServerOutages.html", "methodName": "OfMySql(System.Int32)", "methodShortName": "OfMySql(...)", "fileIndex": 0, "line": 11,
+    "metrics": [
+      { "value": 1056, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbClaimPosition", "reportPath": "AsyncResponse.Transports.MongoDB_DbClaimPosition.html", "methodName": "LookAsync()", "methodShortName": "LookAsync()", "fileIndex": 0, "line": 2400,
+    "metrics": [
+      { "value": 342, "exceeded": true },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "AwaitStepCoreAsync()", "methodShortName": "AwaitStepCoreAsync()", "fileIndex": 0, "line": 2165,
+    "metrics": [
+      { "value": 165, "exceeded": true },
+      { "value": 164, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.EFCore_ServerOutages.html", "methodName": "OfSqlite(System.Int32)", "methodShortName": "OfSqlite(...)", "fileIndex": 0, "line": 48,
+    "metrics": [
+      { "value": 156, "exceeded": true },
+      { "value": 12, "exceeded": false },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.MySql_ServerOutages.html", "methodName": "OfSqlite(System.Int32)", "methodShortName": "OfSqlite(...)", "fileIndex": 0, "line": 48,
+    "metrics": [
+      { "value": 156, "exceeded": true },
+      { "value": 12, "exceeded": false },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.Oracle_ServerOutages.html", "methodName": "IsReadOnlyMySql(System.Int32)", "methodShortName": "IsReadOnlyMySql(...)", "fileIndex": 0, "line": 27,
+    "metrics": [
+      { "value": 156, "exceeded": true },
+      { "value": 12, "exceeded": false },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.Oracle_ServerOutages.html", "methodName": "OfSqlite(System.Int32)", "methodShortName": "OfSqlite(...)", "fileIndex": 0, "line": 48,
+    "metrics": [
+      { "value": 156, "exceeded": true },
+      { "value": 12, "exceeded": false },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.Sqlite_ServerOutages.html", "methodName": "IsReadOnlyMySql(System.Int32)", "methodShortName": "IsReadOnlyMySql(...)", "fileIndex": 0, "line": 27,
+    "metrics": [
+      { "value": 156, "exceeded": true },
+      { "value": 12, "exceeded": false },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "AcquireExecutionLeaseWithRetryAsync()", "methodShortName": "AcquireExecutionLeaseWithRetryAsync()", "fileIndex": 0, "line": 710,
     "metrics": [
       { "value": 116, "exceeded": true },
       { "value": 116, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbAmbientTransaction", "reportPath": "AsyncResponse.Transports.MongoDB_DbAmbientTransaction.html", "methodName": "OpenJoinedAsync(TSource,System.Func\u00603\u003CTSource,System.Threading.CancellationToken,System.Threading.Tasks.Task\u00601\u003CTConnection\u003E\u003E,System.Threading.CancellationToken)", "methodShortName": "OpenJoinedAsync(...)", "fileIndex": 0, "line": 2301,
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbAmbientTransaction", "reportPath": "AsyncResponse.Transports.MongoDB_DbAmbientTransaction.html", "methodName": "OpenJoinedAsync(TSource,System.Func\u00603\u003CTSource,System.Threading.CancellationToken,System.Threading.Tasks.Task\u00601\u003CTConnection\u003E\u003E,System.Threading.CancellationToken)", "methodShortName": "OpenJoinedAsync(...)", "fileIndex": 0, "line": 2856,
     "metrics": [
       { "value": 110, "exceeded": true },
       { "value": 10, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "DispatchPendingCorrelationAsync()", "methodShortName": "DispatchPendingCorrelationAsync()", "fileIndex": 0, "line": 2500,
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbClaimPosition", "reportPath": "AsyncResponse.Transports.MongoDB_DbClaimPosition.html", "methodName": "ClaimAsync()", "methodShortName": "ClaimAsync()", "fileIndex": 0, "line": 2387,
     "metrics": [
-      { "value": 105, "exceeded": true },
-      { "value": 86, "exceeded": true },
+      { "value": 110, "exceeded": true },
+      { "value": 10, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "DispatchPendingCorrelationAsync()", "methodShortName": "DispatchPendingCorrelationAsync()", "fileIndex": 0, "line": 2500,
-    "metrics": [
-      { "value": 90, "exceeded": true },
-      { "value": 86, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "DispatchPendingCorrelationAsync()", "methodShortName": "DispatchPendingCorrelationAsync()", "fileIndex": 0, "line": 2500,
-    "metrics": [
-      { "value": 86, "exceeded": true },
-      { "value": 86, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqMessageDispatcher.html", "methodName": "ValidateOptions(AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions,AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions,AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberRole)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 431,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqMessageDispatcher.html", "methodName": "ValidateOptions(AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions,AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions,AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberRole)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 531,
     "metrics": [
       { "value": 76, "exceeded": true },
       { "value": 76, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "Evaluate(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "Evaluate(...)", "fileIndex": 0, "line": 239,
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "ReportFilterDrift(System.String,System.String,System.Collections.Generic.IReadOnlyCollection\u00601\u003CSystem.String\u003E,System.String,NATS.Client.JetStream.Models.ConsumerConfig)", "methodShortName": "ReportFilterDrift(...)", "fileIndex": 0, "line": 665,
     "metrics": [
-      { "value": 60, "exceeded": true },
-      { "value": 60, "exceeded": true },
+      { "value": 75, "exceeded": true },
+      { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "Evaluate(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "Evaluate(...)", "fileIndex": 0, "line": 239,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "Evaluate(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "Evaluate(...)", "fileIndex": 0, "line": 280,
     "metrics": [
-      { "value": 60, "exceeded": true },
-      { "value": 60, "exceeded": true },
+      { "value": 74, "exceeded": true },
+      { "value": 74, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "Evaluate(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "Evaluate(...)", "fileIndex": 0, "line": 239,
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "Evaluate(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "Evaluate(...)", "fileIndex": 0, "line": 280,
     "metrics": [
-      { "value": 60, "exceeded": true },
-      { "value": 60, "exceeded": true },
+      { "value": 74, "exceeded": true },
+      { "value": 74, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifyIndexesAsync()", "methodShortName": "VerifyIndexesAsync()", "fileIndex": 0, "line": 581,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "Evaluate(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "Evaluate(...)", "fileIndex": 0, "line": 280,
     "metrics": [
-      { "value": 55, "exceeded": true },
+      { "value": 74, "exceeded": true },
+      { "value": 74, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlTransientFaults", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlTransientFaults.html", "methodName": "NoHostIsUsable(Npgsql.NpgsqlException)", "methodShortName": "NoHostIsUsable(...)", "fileIndex": 0, "line": 52,
+    "metrics": [
+      { "value": 72, "exceeded": true },
       { "value": 8, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "ProbeSubscribersAsync()", "methodShortName": "ProbeSubscribersAsync()", "fileIndex": 0, "line": 1898,
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "methodName": "get_DatabaseFile()", "methodShortName": "get_DatabaseFile()", "fileIndex": 0, "line": 741,
+    "metrics": [
+      { "value": 70, "exceeded": true },
+      { "value": 42, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.EFCore_ServerOutages.html", "methodName": "OfSqlServer(System.Int32,System.Int32)", "methodShortName": "OfSqlServer(...)", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 68, "exceeded": true },
+      { "value": 68, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "AwaitChildFlowAsync()", "methodShortName": "AwaitChildFlowAsync()", "fileIndex": 0, "line": 1967,
+    "metrics": [
+      { "value": 66, "exceeded": true },
+      { "value": 66, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "HandleCoreAsync()", "methodShortName": "HandleCoreAsync()", "fileIndex": 0, "line": 1395,
+    "metrics": [
+      { "value": 66, "exceeded": true },
+      { "value": 66, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "WaitForChannelAsync()", "methodShortName": "WaitForChannelAsync()", "fileIndex": 0, "line": 2741,
+    "metrics": [
+      { "value": 60, "exceeded": true },
+      { "value": 60, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "Apply()", "methodShortName": "Apply()", "fileIndex": 0, "line": 4679,
+    "metrics": [
+      { "value": 58, "exceeded": true },
+      { "value": 58, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.Oracle_ServerOutages.html", "methodName": "OfOracle(System.Int32)", "methodShortName": "OfOracle(...)", "fileIndex": 0, "line": 29,
+    "metrics": [
+      { "value": 58, "exceeded": true },
+      { "value": 58, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "BeginPass(System.String,System.Collections.Concurrent.ConcurrentDictionary\u00602\u003CSystem.Guid,AsyncResponse.Channels.DbAsyncResponseChannelBase/IDbSubscription\u003E,System.Threading.CancellationToken)", "methodShortName": "BeginPass(...)", "fileIndex": 0, "line": 3005,
+    "metrics": [
+      { "value": 57, "exceeded": true },
+      { "value": 50, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "BeginPass(System.String,System.Collections.Concurrent.ConcurrentDictionary\u00602\u003CSystem.Guid,AsyncResponse.Channels.DbAsyncResponseChannelBase/IDbSubscription\u003E,System.Threading.CancellationToken)", "methodShortName": "BeginPass(...)", "fileIndex": 0, "line": 3005,
+    "metrics": [
+      { "value": 57, "exceeded": true },
+      { "value": 50, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "ProbeSubscribersAsync()", "methodShortName": "ProbeSubscribersAsync()", "fileIndex": 0, "line": 2190,
+    "metrics": [
+      { "value": 56, "exceeded": true },
+      { "value": 56, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseEnvelopeConverter\u003CT\u003E", "reportPath": "AsyncResponse.Core_AsyncResponseEnvelopeConverter_1.html", "methodName": "Read(System.Text.Json.Utf8JsonReader\u0026,System.Type,System.Text.Json.JsonSerializerOptions)", "methodShortName": "Read(...)", "fileIndex": 0, "line": 261,
+    "metrics": [
+      { "value": 54, "exceeded": true },
+      { "value": 54, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsSubscriberService", "reportPath": "AsyncResponse.Transports.NATS_NatsSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 319,
     "metrics": [
       { "value": 54, "exceeded": true },
       { "value": 54, "exceeded": true },
@@ -1131,133 +1356,205 @@ var riskHotspots = [
       { "value": 54, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseEnvelopeConverter\u003CT\u003E", "reportPath": "AsyncResponse.Core_AsyncResponseEnvelopeConverter_1.html", "methodName": "Read(System.Text.Json.Utf8JsonReader\u0026,System.Type,System.Text.Json.JsonSerializerOptions)", "methodShortName": "Read(...)", "fileIndex": 0, "line": 254,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchLostResponse()", "methodShortName": "DispatchLostResponse()", "fileIndex": 0, "line": 493,
     "metrics": [
       { "value": 52, "exceeded": true },
       { "value": 52, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifySequencesAsync()", "methodShortName": "VerifySequencesAsync()", "fileIndex": 0, "line": 277,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.WorkerJobExecutor", "reportPath": "AsyncResponse.Core_WorkerJobExecutor.html", "methodName": "ExecuteAsync()", "methodShortName": "ExecuteAsync()", "fileIndex": 0, "line": 60,
+    "metrics": [
+      { "value": 52, "exceeded": true },
+      { "value": 52, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifySequencesAsync()", "methodShortName": "VerifySequencesAsync()", "fileIndex": 0, "line": 286,
     "metrics": [
       { "value": 51, "exceeded": true },
       { "value": 8, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifySequencesAsync()", "methodShortName": "VerifySequencesAsync()", "fileIndex": 0, "line": 277,
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifySequencesAsync()", "methodShortName": "VerifySequencesAsync()", "fileIndex": 0, "line": 286,
     "metrics": [
       { "value": 51, "exceeded": true },
       { "value": 8, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseBuilderBase", "reportPath": "AsyncResponse.Core_AsyncResponseBuilderBase.html", "methodName": "TryEstimateUpperBound(AsyncResponse.WorkerJobEnvelope,System.Int64\u0026)", "methodShortName": "TryEstimateUpperBound(...)", "fileIndex": 0, "line": 100,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "BeginPass(System.String,System.Collections.Concurrent.ConcurrentDictionary\u00602\u003CSystem.Guid,AsyncResponse.Channels.DbAsyncResponseChannelBase/IDbSubscription\u003E,System.Threading.CancellationToken)", "methodShortName": "BeginPass(...)", "fileIndex": 0, "line": 3005,
     "metrics": [
       { "value": 50, "exceeded": true },
       { "value": 50, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "methodName": "VerifyFlowTableAsync()", "methodShortName": "VerifyFlowTableAsync()", "fileIndex": 0, "line": 786,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 656,
+    "metrics": [
+      { "value": 50, "exceeded": true },
+      { "value": 38, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseBuilderBase", "reportPath": "AsyncResponse.Core_AsyncResponseBuilderBase.html", "methodName": "TryEstimateUpperBound(AsyncResponse.WorkerJobEnvelope,System.Int64\u0026)", "methodShortName": "TryEstimateUpperBound(...)", "fileIndex": 0, "line": 104,
     "metrics": [
       { "value": 50, "exceeded": true },
       { "value": 50, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 613,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseEnvelopeConverter\u003CT\u003E", "reportPath": "AsyncResponse.Core_AsyncResponseEnvelopeConverter_1.html", "methodName": "GetProperty(System.Text.Json.Utf8JsonReader\u0026)", "methodShortName": "GetProperty(...)", "fileIndex": 0, "line": 397,
     "metrics": [
-      { "value": 48, "exceeded": true },
-      { "value": 36, "exceeded": true },
+      { "value": 50, "exceeded": true },
+      { "value": 50, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseWatchdog", "reportPath": "AsyncResponse.Core_AsyncResponseWatchdog.html", "methodName": "ScanOnceAsync()", "methodShortName": "ScanOnceAsync()", "fileIndex": 0, "line": 556,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseWatchdog", "reportPath": "AsyncResponse.Core_AsyncResponseWatchdog.html", "methodName": "ScanOnceAsync()", "methodShortName": "ScanOnceAsync()", "fileIndex": 0, "line": 586,
+    "metrics": [
+      { "value": 50, "exceeded": true },
+      { "value": 50, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "methodName": "VerifyFlowTableAsync()", "methodShortName": "VerifyFlowTableAsync()", "fileIndex": 0, "line": 898,
+    "metrics": [
+      { "value": 50, "exceeded": true },
+      { "value": 50, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "ExecuteCoreAsync()", "methodShortName": "ExecuteCoreAsync()", "fileIndex": 0, "line": 241,
     "metrics": [
       { "value": 48, "exceeded": true },
       { "value": 48, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "FindAccountDefectAsync()", "methodShortName": "FindAccountDefectAsync()", "fileIndex": 0, "line": 405,
+    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "FindAccountDefectAsync()", "methodShortName": "FindAccountDefectAsync()", "fileIndex": 0, "line": 417,
     "metrics": [
       { "value": 48, "exceeded": true },
       { "value": 48, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "DispatchMessageToSubscribersAsync()", "methodShortName": "DispatchMessageToSubscribersAsync()", "fileIndex": 0, "line": 3211,
+    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsSubscriberService", "reportPath": "AsyncResponse.Transports.SQS_SqsSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 279,
+    "metrics": [
+      { "value": 48, "exceeded": true },
+      { "value": 48, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "SettleResidualFailures(System.Collections.Generic.List\u00601\u003CSystem.Runtime.ExceptionServices.ExceptionDispatchInfo\u003E,System.String,System.String,System.String,AsyncResponse.LostSubscriberCallbackDispatcher/FanOutRoute)", "methodShortName": "SettleResidualFailures(...)", "fileIndex": 0, "line": 419,
+    "metrics": [
+      { "value": 47, "exceeded": true },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 284,
+    "metrics": [
+      { "value": 46, "exceeded": true },
+      { "value": 46, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.AzureServiceBus", "class": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberService", "reportPath": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 254,
+    "metrics": [
+      { "value": 46, "exceeded": true },
+      { "value": 46, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "WaitForAnotherLookAsync()", "methodShortName": "WaitForAnotherLookAsync()", "fileIndex": 0, "line": 1933,
+    "metrics": [
+      { "value": 46, "exceeded": true },
+      { "value": 46, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 395,
+    "metrics": [
+      { "value": 44, "exceeded": true },
+      { "value": 44, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "DeserializeEntriesCore(StackExchange.Redis.RedisValue,System.String,System.String,System.Boolean,System.DateTimeOffset,System.Boolean,System.Boolean,System.Int32\u0026,AsyncResponse.RecoveryScanLog)", "methodShortName": "DeserializeEntriesCore(...)", "fileIndex": 0, "line": 780,
+    "metrics": [
+      { "value": 44, "exceeded": true },
+      { "value": 44, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "DelayCoreAsync()", "methodShortName": "DelayCoreAsync()", "fileIndex": 0, "line": 580,
+    "metrics": [
+      { "value": 44, "exceeded": true },
+      { "value": 44, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 395,
+    "metrics": [
+      { "value": 44, "exceeded": true },
+      { "value": 44, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 395,
+    "metrics": [
+      { "value": 44, "exceeded": true },
+      { "value": 44, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "DispatchMessageToSubscribersAsync()", "methodShortName": "DispatchMessageToSubscribersAsync()", "fileIndex": 0, "line": 3792,
     "metrics": [
       { "value": 42, "exceeded": true },
       { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 342,
-    "metrics": [
-      { "value": 42, "exceeded": true },
-      { "value": 42, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "DeserializeEntriesCore(StackExchange.Redis.RedisValue,System.String,System.String,System.Boolean,System.DateTimeOffset,System.Boolean,System.Boolean,System.Int32\u0026)", "methodShortName": "DeserializeEntriesCore(...)", "fileIndex": 0, "line": 656,
-    "metrics": [
-      { "value": 42, "exceeded": true },
-      { "value": 42, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseEnvelopeConverter\u003CT\u003E", "reportPath": "AsyncResponse.Core_AsyncResponseEnvelopeConverter_1.html", "methodName": "GetProperty(System.Text.Json.Utf8JsonReader\u0026)", "methodShortName": "GetProperty(...)", "fileIndex": 0, "line": 381,
-    "metrics": [
-      { "value": 42, "exceeded": true },
-      { "value": 42, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.WorkerJobExecutor", "reportPath": "AsyncResponse.Core_WorkerJobExecutor.html", "methodName": "ExecuteAsync()", "methodShortName": "ExecuteAsync()", "fileIndex": 0, "line": 54,
-    "metrics": [
-      { "value": 42, "exceeded": true },
-      { "value": 42, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Cosmos_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 486,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "AskAsync()", "methodShortName": "AskAsync()", "fileIndex": 0, "line": 1238,
     "metrics": [
       { "value": 42, "exceeded": true },
       { "value": 6, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 486,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 421,
+    "metrics": [
+      { "value": 42, "exceeded": true },
+      { "value": 42, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "LookAtLedgerAsync()", "methodShortName": "LookAtLedgerAsync()", "fileIndex": 0, "line": 5335,
+    "metrics": [
+      { "value": 42, "exceeded": true },
+      { "value": 42, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Cosmos_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 522,
     "metrics": [
       { "value": 42, "exceeded": true },
       { "value": 6, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.MongoDB_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 486,
+    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 522,
     "metrics": [
       { "value": 42, "exceeded": true },
       { "value": 6, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.MySql_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 486,
+    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.MongoDB_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 522,
     "metrics": [
       { "value": 42, "exceeded": true },
       { "value": 6, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 486,
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.MySql_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 522,
     "metrics": [
       { "value": 42, "exceeded": true },
       { "value": 6, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 342,
-    "metrics": [
-      { "value": 42, "exceeded": true },
-      { "value": 42, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Sqlite_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 486,
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 522,
     "metrics": [
       { "value": 42, "exceeded": true },
       { "value": 6, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.SqlServer_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 486,
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Sqlite_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 522,
     "metrics": [
       { "value": 42, "exceeded": true },
       { "value": 6, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlRelationVerifier", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.PostgreSqlRelationVerifier/ExpectedRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.String,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualRelation\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.PostgreSqlRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 342,
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.SqlServer_DurableFlowStoreShared.html", "methodName": "IsThisCheckpoint(System.String,System.Int64,System.String,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 522,
+    "metrics": [
+      { "value": 42, "exceeded": true },
+      { "value": 6, "exceeded": false },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 421,
     "metrics": [
       { "value": 42, "exceeded": true },
       { "value": 42, "exceeded": true },
@@ -1275,43 +1572,19 @@ var riskHotspots = [
       { "value": 6, "exceeded": false },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 238,
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 421,
     "metrics": [
-      { "value": 40, "exceeded": true },
-      { "value": 40, "exceeded": true },
+      { "value": 42, "exceeded": true },
+      { "value": 42, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 411,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 656,
     "metrics": [
       { "value": 40, "exceeded": true },
-      { "value": 40, "exceeded": true },
+      { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "Apply()", "methodShortName": "Apply()", "fileIndex": 0, "line": 3780,
-    "metrics": [
-      { "value": 40, "exceeded": true },
-      { "value": 40, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "AwaitChildFlowAsync()", "methodShortName": "AwaitChildFlowAsync()", "fileIndex": 0, "line": 1796,
-    "metrics": [
-      { "value": 40, "exceeded": true },
-      { "value": 40, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 411,
-    "metrics": [
-      { "value": 40, "exceeded": true },
-      { "value": 40, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "HandleCoreAsync()", "methodShortName": "HandleCoreAsync()", "fileIndex": 0, "line": 1192,
-    "metrics": [
-      { "value": 40, "exceeded": true },
-      { "value": 40, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateTableColumns(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualColumn\u003E)", "methodShortName": "EvaluateTableColumns(...)", "fileIndex": 0, "line": 411,
+    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisSubscriberService", "reportPath": "AsyncResponse.Transports.Redis_RedisSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 278,
     "metrics": [
       { "value": 40, "exceeded": true },
       { "value": 40, "exceeded": true },
@@ -1323,85 +1596,115 @@ var riskHotspots = [
       { "value": 40, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "ClaimForDeliveryAsync()", "methodShortName": "ClaimForDeliveryAsync()", "fileIndex": 0, "line": 3365,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "ClaimForDeliveryAsync()", "methodShortName": "ClaimForDeliveryAsync()", "fileIndex": 0, "line": 3946,
     "metrics": [
       { "value": 39, "exceeded": true },
       { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "DispatchMessageToSubscribersAsync()", "methodShortName": "DispatchMessageToSubscribersAsync()", "fileIndex": 0, "line": 3211,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "DispatchMessageToSubscribersAsync()", "methodShortName": "DispatchMessageToSubscribersAsync()", "fileIndex": 0, "line": 3792,
     "metrics": [
       { "value": 39, "exceeded": true },
       { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "ClaimForDeliveryAsync()", "methodShortName": "ClaimForDeliveryAsync()", "fileIndex": 0, "line": 3365,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 656,
     "metrics": [
       { "value": 39, "exceeded": true },
       { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "DispatchMessageToSubscribersAsync()", "methodShortName": "DispatchMessageToSubscribersAsync()", "fileIndex": 0, "line": 3211,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "ClaimForDeliveryAsync()", "methodShortName": "ClaimForDeliveryAsync()", "fileIndex": 0, "line": 3946,
     "metrics": [
       { "value": 39, "exceeded": true },
       { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "ClaimForDeliveryAsync()", "methodShortName": "ClaimForDeliveryAsync()", "fileIndex": 0, "line": 3365,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "DispatchMessageToSubscribersAsync()", "methodShortName": "DispatchMessageToSubscribersAsync()", "fileIndex": 0, "line": 3792,
+    "metrics": [
+      { "value": 39, "exceeded": true },
+      { "value": 38, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "ClaimForDeliveryAsync()", "methodShortName": "ClaimForDeliveryAsync()", "fileIndex": 0, "line": 3946,
     "metrics": [
       { "value": 38, "exceeded": true },
       { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 613,
-    "metrics": [
-      { "value": 38, "exceeded": true },
-      { "value": 36, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "DelayCoreAsync()", "methodShortName": "DelayCoreAsync()", "fileIndex": 0, "line": 523,
+    "assembly": "AsyncResponse.Testing", "class": "AsyncResponse.Testing.FlowProbe", "reportPath": "AsyncResponse.Testing_FlowProbe.html", "methodName": "LatestAwaited(System.String,System.Collections.Generic.List\u00601\u003CAsyncResponse.Testing.FlowProbe/Recorded\u003E,System.String)", "methodShortName": "LatestAwaited(...)", "fileIndex": 0, "line": 740,
     "metrics": [
       { "value": 38, "exceeded": true },
       { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchLostResponse()", "methodShortName": "DispatchLostResponse()", "fileIndex": 0, "line": 421,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "methodName": "SettleCompleted()", "methodShortName": "SettleCompleted()", "fileIndex": 0, "line": 2202,
     "metrics": [
       { "value": 38, "exceeded": true },
       { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Testing", "class": "AsyncResponse.Testing.FlowProbe", "reportPath": "AsyncResponse.Testing_FlowProbe.html", "methodName": "LatestAwaited(System.String,System.Collections.Generic.List\u00601\u003CAsyncResponse.Testing.FlowProbe/Recorded\u003E,System.String)", "methodShortName": "LatestAwaited(...)", "fileIndex": 0, "line": 731,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaSubscriberService", "reportPath": "AsyncResponse.Transports.Kafka_KafkaSubscriberService.html", "methodName": "RunPollLoop(AsyncResponse.Transports.Kafka.IKafkaConsumerClient,AsyncResponse.Transports.Kafka.KafkaMessageDispatcher,AsyncResponse.SubscriberState,System.Threading.CancellationToken)", "methodShortName": "RunPollLoop(...)", "fileIndex": 0, "line": 387,
     "metrics": [
       { "value": 38, "exceeded": true },
       { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 613,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaTransportOptionsValidator", "reportPath": "AsyncResponse.Transports.Kafka_KafkaTransportOptionsValidator.html", "methodName": "ValidateCommon(AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions)", "methodShortName": "ValidateCommon(...)", "fileIndex": 0, "line": 245,
     "metrics": [
-      { "value": 37, "exceeded": true },
-      { "value": 36, "exceeded": true },
+      { "value": 38, "exceeded": true },
+      { "value": 38, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "CollectDispatchScopeAsync()", "methodShortName": "CollectDispatchScopeAsync()", "fileIndex": 0, "line": 1897,
-    "metrics": [
-      { "value": 36, "exceeded": true },
-      { "value": 36, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "CollectDispatchScopeAsync()", "methodShortName": "CollectDispatchScopeAsync()", "fileIndex": 0, "line": 1897,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "CollectDispatchScopeAsync()", "methodShortName": "CollectDispatchScopeAsync()", "fileIndex": 0, "line": 2109,
     "metrics": [
       { "value": 36, "exceeded": true },
       { "value": 36, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "CollectDispatchScopeAsync()", "methodShortName": "CollectDispatchScopeAsync()", "fileIndex": 0, "line": 1897,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "PublishResponseWithRecoveryAsync()", "methodShortName": "PublishResponseWithRecoveryAsync()", "fileIndex": 0, "line": 570,
     "metrics": [
       { "value": 36, "exceeded": true },
       { "value": 36, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ScheduledFlowService", "reportPath": "AsyncResponse.Core_ScheduledFlowService.html", "methodName": "RunScheduleAsync()", "methodShortName": "RunScheduleAsync()", "fileIndex": 0, "line": 258,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRecoveryStateStore", "reportPath": "AsyncResponse.Channels.NATS_NatsRecoveryStateStore.html", "methodName": "SaveAsync()", "methodShortName": "SaveAsync()", "fileIndex": 0, "line": 59,
+    "metrics": [
+      { "value": 36, "exceeded": true },
+      { "value": 36, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "CollectDispatchScopeAsync()", "methodShortName": "CollectDispatchScopeAsync()", "fileIndex": 0, "line": 2109,
+    "metrics": [
+      { "value": 36, "exceeded": true },
+      { "value": 36, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "PublishResponseWithRecoveryAsync()", "methodShortName": "PublishResponseWithRecoveryAsync()", "fileIndex": 0, "line": 570,
+    "metrics": [
+      { "value": 36, "exceeded": true },
+      { "value": 36, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "CollectDispatchScopeAsync()", "methodShortName": "CollectDispatchScopeAsync()", "fileIndex": 0, "line": 2109,
+    "metrics": [
+      { "value": 36, "exceeded": true },
+      { "value": 36, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "PublishResponseWithRecoveryAsync()", "methodShortName": "PublishResponseWithRecoveryAsync()", "fileIndex": 0, "line": 570,
+    "metrics": [
+      { "value": 36, "exceeded": true },
+      { "value": 36, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowExecutionLease", "reportPath": "AsyncResponse.Core_FlowExecutionLease.html", "methodName": "RenewLoopAsync()", "methodShortName": "RenewLoopAsync()", "fileIndex": 0, "line": 1259,
+    "metrics": [
+      { "value": 36, "exceeded": true },
+      { "value": 36, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ScheduledFlowService", "reportPath": "AsyncResponse.Core_ScheduledFlowService.html", "methodName": "RunScheduleAsync()", "methodShortName": "RunScheduleAsync()", "fileIndex": 0, "line": 305,
     "metrics": [
       { "value": 36, "exceeded": true },
       { "value": 36, "exceeded": true },
@@ -1419,97 +1722,73 @@ var riskHotspots = [
       { "value": 36, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaSubscriberService", "reportPath": "AsyncResponse.Transports.Kafka_KafkaSubscriberService.html", "methodName": "RunPollLoop(AsyncResponse.Transports.Kafka.IKafkaConsumerClient,AsyncResponse.Transports.Kafka.KafkaMessageDispatcher,System.Threading.CancellationToken)", "methodShortName": "RunPollLoop(...)", "fileIndex": 0, "line": 310,
-    "metrics": [
-      { "value": 36, "exceeded": true },
-      { "value": 36, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "WaitForAnotherLookAsync()", "methodShortName": "WaitForAnotherLookAsync()", "fileIndex": 0, "line": 1450,
-    "metrics": [
-      { "value": 36, "exceeded": true },
-      { "value": 36, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryAsyncResponseChannel", "reportPath": "AsyncResponse.Core_InMemoryAsyncResponseChannel.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 481,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "ReadFirstPagesAsync()", "methodShortName": "ReadFirstPagesAsync()", "fileIndex": 0, "line": 2458,
     "metrics": [
       { "value": 35, "exceeded": true },
-      { "value": 32, "exceeded": true },
+      { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "PublishResponseWithRecoveryAsync()", "methodShortName": "PublishResponseWithRecoveryAsync()", "fileIndex": 0, "line": 528,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "RepeatBesideAsync()", "methodShortName": "RepeatBesideAsync()", "fileIndex": 0, "line": 3627,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "RepeatBesideAsync()", "methodShortName": "RepeatBesideAsync()", "fileIndex": 0, "line": 3064,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "WaitForAcknowledgementAsync()", "methodShortName": "WaitForAcknowledgementAsync()", "fileIndex": 0, "line": 4427,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRecoveryStateStore", "reportPath": "AsyncResponse.Channels.NATS_NatsRecoveryStateStore.html", "methodName": "SaveAsync()", "methodShortName": "SaveAsync()", "fileIndex": 0, "line": 56,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "ReadFirstPagesAsync()", "methodShortName": "ReadFirstPagesAsync()", "fileIndex": 0, "line": 2458,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "PublishResponseWithRecoveryAsync()", "methodShortName": "PublishResponseWithRecoveryAsync()", "fileIndex": 0, "line": 528,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "RepeatBesideAsync()", "methodShortName": "RepeatBesideAsync()", "fileIndex": 0, "line": 3627,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "RepeatBesideAsync()", "methodShortName": "RepeatBesideAsync()", "fileIndex": 0, "line": 3064,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "WaitForAcknowledgementAsync()", "methodShortName": "WaitForAcknowledgementAsync()", "fileIndex": 0, "line": 4427,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "PublishResponseWithRecoveryAsync()", "methodShortName": "PublishResponseWithRecoveryAsync()", "fileIndex": 0, "line": 528,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "ReadFirstPagesAsync()", "methodShortName": "ReadFirstPagesAsync()", "fileIndex": 0, "line": 2458,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "RepeatBesideAsync()", "methodShortName": "RepeatBesideAsync()", "fileIndex": 0, "line": 3064,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "RepeatBesideAsync()", "methodShortName": "RepeatBesideAsync()", "fileIndex": 0, "line": 3627,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "methodName": "RejectsLinearizableReads(MongoDB.Driver.MongoCommandException)", "methodShortName": "RejectsLinearizableReads(...)", "fileIndex": 0, "line": 391,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "WaitForAcknowledgementAsync()", "methodShortName": "WaitForAcknowledgementAsync()", "fileIndex": 0, "line": 4427,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.AzureServiceBus", "class": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberService", "reportPath": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 181,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DeliverySlots", "reportPath": "AsyncResponse.Core_DeliverySlots.html", "methodName": "Settle(System.Boolean)", "methodShortName": "Settle(...)", "fileIndex": 0, "line": 441,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "methodName": "SettleCompleted()", "methodShortName": "SettleCompleted()", "fileIndex": 0, "line": 1943,
+    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "methodName": "RejectsLinearizableReads(MongoDB.Driver.MongoCommandException)", "methodShortName": "RejectsLinearizableReads(...)", "fileIndex": 0, "line": 410,
     "metrics": [
       { "value": 34, "exceeded": true },
       { "value": 34, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsSubscriberService", "reportPath": "AsyncResponse.Transports.NATS_NatsSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 214,
-    "metrics": [
-      { "value": 34, "exceeded": true },
-      { "value": 34, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "ProcessResponseAsync()", "methodShortName": "ProcessResponseAsync()", "fileIndex": 0, "line": 709,
-    "metrics": [
-      { "value": 32, "exceeded": true },
-      { "value": 32, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "methodName": "\u003CInsertMessageOnceAsync()", "methodShortName": "\u003CInsertMessageOnceAsync()", "fileIndex": 0, "line": 640,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisEndPointOutages", "reportPath": "AsyncResponse.Channels.Redis_RedisEndPointOutages.html", "methodName": "Observe(System.Net.EndPoint,StackExchange.Redis.IServer,System.Int64,System.Boolean,System.Boolean)", "methodShortName": "Observe(...)", "fileIndex": 0, "line": 60,
     "metrics": [
       { "value": 32, "exceeded": true },
       { "value": 32, "exceeded": true },
@@ -1521,19 +1800,85 @@ var riskHotspots = [
       { "value": 32, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "EndWhatIsLeftAsync()", "methodShortName": "EndWhatIsLeftAsync()", "fileIndex": 0, "line": 4033,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "EndWhatIsLeftAsync()", "methodShortName": "EndWhatIsLeftAsync()", "fileIndex": 0, "line": 4946,
     "metrics": [
       { "value": 32, "exceeded": true },
       { "value": 32, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryAsyncResponseChannel", "reportPath": "AsyncResponse.Core_InMemoryAsyncResponseChannel.html", "methodName": "SetResponseCore()", "methodShortName": "SetResponseCore()", "fileIndex": 0, "line": 274,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "ReturnToSlotAsync()", "methodShortName": "ReturnToSlotAsync()", "fileIndex": 0, "line": 938,
     "metrics": [
-      { "value": 31, "exceeded": true },
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryAsyncResponseChannel", "reportPath": "AsyncResponse.Core_InMemoryAsyncResponseChannel.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 481,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchLostResponses()", "methodShortName": "DispatchLostResponses()", "fileIndex": 0, "line": 103,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "LoadCoreAsync()", "methodShortName": "LoadCoreAsync()", "fileIndex": 0, "line": 200,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.EFCore.EFCoreFlowStateStore\u003CT\u003E", "reportPath": "AsyncResponse.DurableFlows.EFCore_EFCoreFlowStateStore_1.html", "methodName": "FindMappingRefusal(TContext)", "methodShortName": "FindMappingRefusal(...)", "fileIndex": 0, "line": 1420,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.EFCore_ServerOutages.html", "methodName": "OfMySql(System.Int32)", "methodShortName": "OfMySql(...)", "fileIndex": 0, "line": 11,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.Internal.ServerOutages", "reportPath": "AsyncResponse.DurableFlows.MySql_ServerOutages.html", "methodName": "OfMySql(System.Int32)", "methodShortName": "OfMySql(...)", "fileIndex": 0, "line": 11,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Testing", "class": "AsyncResponse.Testing.AsyncResponseTestHarness", "reportPath": "AsyncResponse.Testing_AsyncResponseTestHarness.html", "methodName": "SettleAsync()", "methodShortName": "SettleAsync()", "fileIndex": 0, "line": 1345,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "ToDelivery(NATS.Client.JetStream.INatsJSMsg\u00601\u003CSystem.String\u003E,System.String)", "methodShortName": "ToDelivery(...)", "fileIndex": 0, "line": 1104,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportStore.html", "methodName": "EnsureCreatedCoreAsync()", "methodShortName": "EnsureCreatedCoreAsync()", "fileIndex": 0, "line": 192,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberService", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 251,
+    "metrics": [
+      { "value": 32, "exceeded": true },
+      { "value": 32, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "DispatchPageAsync()", "methodShortName": "DispatchPageAsync()", "fileIndex": 0, "line": 3233,
+    "metrics": [
+      { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "WaitForAcknowledgementAsync()", "methodShortName": "WaitForAcknowledgementAsync()", "fileIndex": 0, "line": 3833,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "RunPassAsync()", "methodShortName": "RunPassAsync()", "fileIndex": 0, "line": 3143,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
@@ -1545,37 +1890,43 @@ var riskHotspots = [
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsKvStoreAdapter", "reportPath": "AsyncResponse.Channels.NATS_NatsKvStoreAdapter.html", "methodName": "IsDeleteMarker(System.String)", "methodShortName": "IsDeleteMarker(...)", "fileIndex": 0, "line": 1416,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "ProcessResponseAsync()", "methodShortName": "ProcessResponseAsync()", "fileIndex": 0, "line": 763,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "WaitForAcknowledgementAsync()", "methodShortName": "WaitForAcknowledgementAsync()", "fileIndex": 0, "line": 3833,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsKvStoreAdapter", "reportPath": "AsyncResponse.Channels.NATS_NatsKvStoreAdapter.html", "methodName": "IsDeleteMarker(System.String)", "methodShortName": "IsDeleteMarker(...)", "fileIndex": 0, "line": 1657,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "WaitForAcknowledgementAsync()", "methodShortName": "WaitForAcknowledgementAsync()", "fileIndex": 0, "line": 3833,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "DispatchPageAsync()", "methodShortName": "DispatchPageAsync()", "fileIndex": 0, "line": 3233,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DeliverySlots", "reportPath": "AsyncResponse.Core_DeliverySlots.html", "methodName": "Settle(System.Boolean)", "methodShortName": "Settle(...)", "fileIndex": 0, "line": 347,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "RunPassAsync()", "methodShortName": "RunPassAsync()", "fileIndex": 0, "line": 3143,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "ReturnToSlotAsync()", "methodShortName": "ReturnToSlotAsync()", "fileIndex": 0, "line": 837,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "DispatchPageAsync()", "methodShortName": "DispatchPageAsync()", "fileIndex": 0, "line": 3233,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowStateConcurrency", "reportPath": "AsyncResponse.Core_FlowStateConcurrency.html", "methodName": "FlowIdNotPortable(System.String)", "methodShortName": "FlowIdNotPortable(...)", "fileIndex": 0, "line": 92,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "RunPassAsync()", "methodShortName": "RunPassAsync()", "fileIndex": 0, "line": 3143,
+    "metrics": [
+      { "value": 30, "exceeded": false },
+      { "value": 30, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "CheckpointReceivedWithoutLeaseAsync()", "methodShortName": "CheckpointReceivedWithoutLeaseAsync()", "fileIndex": 0, "line": 4524,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
@@ -1587,13 +1938,19 @@ var riskHotspots = [
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchLostResponses()", "methodShortName": "DispatchLostResponses()", "fileIndex": 0, "line": 87,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryAsyncResponseChannel", "reportPath": "AsyncResponse.Core_InMemoryAsyncResponseChannel.html", "methodName": "SetResponseCore()", "methodShortName": "SetResponseCore()", "fileIndex": 0, "line": 274,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "UpdateLeaseAsync()", "methodShortName": "UpdateLeaseAsync()", "fileIndex": 0, "line": 1200,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchLostExceptions()", "methodShortName": "DispatchLostExceptions()", "fileIndex": 0, "line": 185,
+    "metrics": [
+      { "value": 30, "exceeded": false },
+      { "value": 30, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "UpdateLeaseAsync()", "methodShortName": "UpdateLeaseAsync()", "fileIndex": 0, "line": 1280,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
@@ -1605,34 +1962,34 @@ var riskHotspots = [
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.GooglePubSubMessageDispatcher", "reportPath": "AsyncResponse.Transports.GooglePubSub_GooglePubSubMessageDispatcher.html", "methodName": "ValidateOptions(AsyncResponse.Transports.GooglePubSub.GooglePubSubAsyncResponseOptions,AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions,AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberRole)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 85,
-    "metrics": [
-      { "value": 30, "exceeded": false },
-      { "value": 30, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaTransportOptionsValidator", "reportPath": "AsyncResponse.Transports.Kafka_KafkaTransportOptionsValidator.html", "methodName": "ValidateCommon(AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions)", "methodShortName": "ValidateCommon(...)", "fileIndex": 0, "line": 232,
-    "metrics": [
-      { "value": 30, "exceeded": false },
-      { "value": 30, "exceeded": true },
-    ]},
-  {
     "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Internal.MongoWriteConcerns", "reportPath": "AsyncResponse.Transports.MongoDB_MongoWriteConcerns.html", "methodName": "IsReplicationTimeout(System.Exception)", "methodShortName": "IsReplicationTimeout(...)", "fileIndex": 0, "line": 96,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsSubscriberService", "reportPath": "AsyncResponse.Transports.SQS_SqsSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 153,
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "methodName": "HandleHeldAsync()", "methodShortName": "HandleHeldAsync()", "fileIndex": 0, "line": 285,
     "metrics": [
       { "value": 30, "exceeded": false },
       { "value": 30, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "DispatchPageAsync()", "methodShortName": "DispatchPageAsync()", "fileIndex": 0, "line": 2713,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "methodName": "HandleHeldAsync()", "methodShortName": "HandleHeldAsync()", "fileIndex": 0, "line": 285,
     "metrics": [
-      { "value": 28, "exceeded": false },
-      { "value": 28, "exceeded": true },
+      { "value": 30, "exceeded": false },
+      { "value": 30, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisSubscriberService", "reportPath": "AsyncResponse.Transports.Redis_RedisSubscriberService.html", "methodName": "ExecuteAsync()", "methodShortName": "ExecuteAsync()", "fileIndex": 0, "line": 145,
+    "metrics": [
+      { "value": 30, "exceeded": false },
+      { "value": 30, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "methodName": "HandleHeldAsync()", "methodShortName": "HandleHeldAsync()", "fileIndex": 0, "line": 285,
+    "metrics": [
+      { "value": 30, "exceeded": false },
+      { "value": 30, "exceeded": true },
     ]},
   {
     "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannelOptions", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannelOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 127,
@@ -1641,67 +1998,55 @@ var riskHotspots = [
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "DispatchPageAsync()", "methodShortName": "DispatchPageAsync()", "fileIndex": 0, "line": 2713,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "SaveAsync()", "methodShortName": "SaveAsync()", "fileIndex": 0, "line": 81,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "ProcessMessageAsync()", "methodShortName": "ProcessMessageAsync()", "fileIndex": 0, "line": 819,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "\u003CInsertMessageOnceAsync()", "methodShortName": "\u003CInsertMessageOnceAsync()", "fileIndex": 0, "line": 574,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 342,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "\u003CLoadFirstPagesAsync()", "methodShortName": "\u003CLoadFirstPagesAsync()", "fileIndex": 0, "line": 816,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "SaveAsync()", "methodShortName": "SaveAsync()", "fileIndex": 0, "line": 78,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateIndexes(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualIndex\u003E,System.Boolean)", "methodShortName": "EvaluateIndexes(...)", "fileIndex": 0, "line": 716,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "DispatchPageAsync()", "methodShortName": "DispatchPageAsync()", "fileIndex": 0, "line": 2713,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseStartupValidator", "reportPath": "AsyncResponse.Core_AsyncResponseStartupValidator.html", "methodName": "StartAsync()", "methodShortName": "StartAsync()", "fileIndex": 0, "line": 434,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "\u003CInsertMessageOnceAsync()", "methodShortName": "\u003CInsertMessageOnceAsync()", "fileIndex": 0, "line": 535,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "WaitForResponseAsync()", "methodShortName": "WaitForResponseAsync()", "fileIndex": 0, "line": 5259,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateIndexes(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualIndex\u003E,System.Boolean)", "methodShortName": "EvaluateIndexes(...)", "fileIndex": 0, "line": 637,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "CreateAndExecuteCoreAsync()", "methodShortName": "CreateAndExecuteCoreAsync()", "fileIndex": 0, "line": 1346,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseStartupValidator", "reportPath": "AsyncResponse.Core_AsyncResponseStartupValidator.html", "methodName": "StartAsync()", "methodShortName": "StartAsync()", "fileIndex": 0, "line": 395,
-    "metrics": [
-      { "value": 28, "exceeded": false },
-      { "value": 28, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "CheckpointReceivedWithoutLeaseAsync()", "methodShortName": "CheckpointReceivedWithoutLeaseAsync()", "fileIndex": 0, "line": 3636,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowExecutionLease", "reportPath": "AsyncResponse.Core_FlowExecutionLease.html", "methodName": "SaveCoreAsync()", "methodShortName": "SaveCoreAsync()", "fileIndex": 0, "line": 981,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
     "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryAsyncResponseChannel", "reportPath": "AsyncResponse.Core_InMemoryAsyncResponseChannel.html", "methodName": "SetRawResponseJsonCore()", "methodShortName": "SetRawResponseJsonCore()", "fileIndex": 0, "line": 387,
-    "metrics": [
-      { "value": 30, "exceeded": false },
-      { "value": 28, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchLostExceptions()", "methodShortName": "DispatchLostExceptions()", "fileIndex": 0, "line": 166,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
@@ -1713,49 +2058,97 @@ var riskHotspots = [
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "LoadCoreAsync()", "methodShortName": "LoadCoreAsync()", "fileIndex": 0, "line": 193,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ReflectionExtensions", "reportPath": "AsyncResponse.Core_ReflectionExtensions.html", "methodName": "CreateInvocationPlan(AsyncResponse.ReflectionExtensions/InvocationPlanKey)", "methodShortName": "CreateInvocationPlan(...)", "fileIndex": 0, "line": 492,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.EFCore.LedgerColumnRules", "reportPath": "AsyncResponse.DurableFlows.EFCore_LedgerColumnRules.html", "methodName": "LedgerColumnLimit(System.String,System.String)", "methodShortName": "LedgerColumnLimit(...)", "fileIndex": 0, "line": 138,
+    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "AsyncResponse.IFlowStoreFaults.IsOutage(System.Exception)", "methodShortName": "AsyncResponse.IFlowStoreFaults.IsOutage(...)", "fileIndex": 0, "line": 1070,
+    "metrics": [
+      { "value": 30, "exceeded": false },
+      { "value": 28, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.EFCore.LedgerColumnRules", "reportPath": "AsyncResponse.DurableFlows.EFCore_LedgerColumnRules.html", "methodName": "LedgerColumnLimit(System.String,System.String)", "methodShortName": "LedgerColumnLimit(...)", "fileIndex": 0, "line": 139,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "VerifyFlowTableAsync()", "methodShortName": "VerifyFlowTableAsync()", "fileIndex": 0, "line": 731,
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "VerifyFlowTableAsync()", "methodShortName": "VerifyFlowTableAsync()", "fileIndex": 0, "line": 739,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateIndexes(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualIndex\u003E,System.Boolean)", "methodShortName": "EvaluateIndexes(...)", "fileIndex": 0, "line": 637,
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateIndexes(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualIndex\u003E,System.Boolean)", "methodShortName": "EvaluateIndexes(...)", "fileIndex": 0, "line": 716,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Testing", "class": "AsyncResponse.Testing.AsyncResponseTestHarness", "reportPath": "AsyncResponse.Testing_AsyncResponseTestHarness.html", "methodName": "SimulateRestartAsync()", "methodShortName": "SimulateRestartAsync()", "fileIndex": 0, "line": 457,
+    "assembly": "AsyncResponse.Testing", "class": "AsyncResponse.Testing.AsyncResponseTestHarness", "reportPath": "AsyncResponse.Testing_AsyncResponseTestHarness.html", "methodName": "SimulateRestartAsync()", "methodShortName": "SimulateRestartAsync()", "fileIndex": 0, "line": 541,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 672,
+    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.GooglePubSubMessageDispatcher", "reportPath": "AsyncResponse.Transports.GooglePubSub_GooglePubSubMessageDispatcher.html", "methodName": "ValidateOptions(AsyncResponse.Transports.GooglePubSub.GooglePubSubAsyncResponseOptions,AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions,AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberRole)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 94,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisSubscriberService", "reportPath": "AsyncResponse.Transports.Redis_RedisSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 231,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "IsTooEarly(System.Exception,AsyncResponse.Transports.Kafka.KafkaDelivery,System.Nullable\u00601\u003CAsyncResponse.Transports.Kafka.KafkaPutBackHeader\u003E,System.Int64,AsyncResponse.Transports.Kafka.KafkaMessageDispatcher/EarlyLooks\u0026)", "methodShortName": "IsTooEarly(...)", "fileIndex": 0, "line": 680,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateIndexes(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualIndex\u003E,System.Boolean)", "methodShortName": "EvaluateIndexes(...)", "fileIndex": 0, "line": 637,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 544,
+    "metrics": [
+      { "value": 28, "exceeded": false },
+      { "value": 28, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaSubscriberService", "reportPath": "AsyncResponse.Transports.Kafka_KafkaSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 229,
+    "metrics": [
+      { "value": 28, "exceeded": false },
+      { "value": 28, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.MongoDB.MongoDbSubscriberService", "reportPath": "AsyncResponse.Transports.MongoDB_MongoDbSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 118,
+    "metrics": [
+      { "value": 28, "exceeded": false },
+      { "value": 28, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "EnsureConsumerAsync()", "methodShortName": "EnsureConsumerAsync()", "fileIndex": 0, "line": 528,
+    "metrics": [
+      { "value": 28, "exceeded": false },
+      { "value": 28, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 777,
+    "metrics": [
+      { "value": 28, "exceeded": false },
+      { "value": 28, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisSubscriberService", "reportPath": "AsyncResponse.Transports.Redis_RedisSubscriberService.html", "methodName": "ClaimPendingAsync()", "methodShortName": "ClaimPendingAsync()", "fileIndex": 0, "line": 663,
+    "metrics": [
+      { "value": 28, "exceeded": false },
+      { "value": 28, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "EvaluateIndexes(System.String,System.String,System.Collections.Generic.IReadOnlyList\u00601\u003CAsyncResponse.Internal.SqlServerRelationVerifier/ExpectedObject\u003E,System.Collections.Generic.Dictionary\u00602\u003CSystem.ValueTuple\u00602\u003CSystem.String,System.String\u003E,AsyncResponse.Internal.SqlServerRelationVerifier/ActualIndex\u003E,System.Boolean)", "methodShortName": "EvaluateIndexes(...)", "fileIndex": 0, "line": 716,
+    "metrics": [
+      { "value": 28, "exceeded": false },
+      { "value": 28, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.SqlServer.SqlServerTransportStore", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerTransportStore.html", "methodName": "ClaimAsync()", "methodShortName": "ClaimAsync()", "fileIndex": 0, "line": 968,
     "metrics": [
       { "value": 28, "exceeded": false },
       { "value": 28, "exceeded": true },
@@ -1767,85 +2160,127 @@ var riskHotspots = [
       { "value": 26, "exceeded": true },
     ]},
   {
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsResponseChannelClient", "reportPath": "AsyncResponse.Channels.NATS_NatsResponseChannelClient.html", "methodName": "ReadAsync()", "methodShortName": "ReadAsync()", "fileIndex": 0, "line": 1316,
+    "metrics": [
+      { "value": 26, "exceeded": false },
+      { "value": 26, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "methodName": "\u003CInsertMessageOnceAsync()", "methodShortName": "\u003CInsertMessageOnceAsync()", "fileIndex": 0, "line": 638,
+    "metrics": [
+      { "value": 26, "exceeded": false },
+      { "value": 26, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "ProcessMessageAsync()", "methodShortName": "ProcessMessageAsync()", "fileIndex": 0, "line": 1075,
+    "metrics": [
+      { "value": 26, "exceeded": false },
+      { "value": 26, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 566,
+    "metrics": [
+      { "value": 26, "exceeded": false },
+      { "value": 26, "exceeded": true },
+    ]},
+  {
     "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisClusterNodeTable", "reportPath": "AsyncResponse.Channels.Redis_RedisClusterNodeTable.html", "methodName": "Parse(System.String,System.Net.EndPoint)", "methodShortName": "Parse(...)", "fileIndex": 0, "line": 51,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "ResolveScanTargetsAsync()", "methodShortName": "ResolveScanTargetsAsync()", "fileIndex": 0, "line": 443,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "ResolveScanTargetsAsync()", "methodShortName": "ResolveScanTargetsAsync()", "fileIndex": 0, "line": 565,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "RenderType(System.String,System.Int16,System.Byte)", "methodShortName": "RenderType(...)", "fileIndex": 0, "line": 692,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "RenderType(System.String,System.Int16,System.Byte)", "methodShortName": "RenderType(...)", "fileIndex": 0, "line": 771,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponsePackageVersions", "reportPath": "AsyncResponse.Core_AsyncResponsePackageVersions.html", "methodName": "Loaded(System.Reflection.Assembly,System.Collections.Generic.IReadOnlyList\u00601\u003CSystem.Reflection.Assembly\u003E)", "methodShortName": "Loaded(...)", "fileIndex": 0, "line": 228,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponsePackageVersions", "reportPath": "AsyncResponse.Core_AsyncResponsePackageVersions.html", "methodName": "Loaded(System.Reflection.Assembly,System.Collections.Generic.IReadOnlyList\u00601\u003CSystem.Reflection.Assembly\u003E)", "methodShortName": "Loaded(...)", "fileIndex": 0, "line": 267,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "GetStep(System.String,AsyncResponse.DurableFlowContext/StepToken)", "methodShortName": "GetStep(...)", "fileIndex": 0, "line": 3492,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseSubscriberHealthCheck", "reportPath": "AsyncResponse.Core_AsyncResponseSubscriberHealthCheck.html", "methodName": "CheckHealthAsync(Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckContext,System.Threading.CancellationToken)", "methodShortName": "CheckHealthAsync(...)", "fileIndex": 0, "line": 18,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ReflectionExtensions", "reportPath": "AsyncResponse.Core_ReflectionExtensions.html", "methodName": "CreateInvocationPlan(AsyncResponse.ReflectionExtensions/InvocationPlanKey)", "methodShortName": "CreateInvocationPlan(...)", "fileIndex": 0, "line": 481,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "HandOverAfter(System.String,System.Boolean,System.Nullable\u00601\u003CSystem.TimeSpan\u003E)", "methodShortName": "HandOverAfter(...)", "fileIndex": 0, "line": 3261,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "methodName": "\u003CLoadRunAsync()", "methodShortName": "\u003CLoadRunAsync()", "fileIndex": 0, "line": 295,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "GetStep(System.String,AsyncResponse.DurableFlowContext/StepToken)", "methodShortName": "GetStep(...)", "fileIndex": 0, "line": 4375,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "methodName": "VerifyFlowTableAsync()", "methodShortName": "VerifyFlowTableAsync()", "fileIndex": 0, "line": 445,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.JsonSafety", "reportPath": "AsyncResponse.Core_JsonSafety.html", "methodName": "IsFaultOfThisProcess(System.Exception)", "methodShortName": "IsFaultOfThisProcess(...)", "fileIndex": 0, "line": 205,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "RenderType(System.String,System.Int16,System.Byte)", "methodShortName": "RenderType(...)", "fileIndex": 0, "line": 692,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ScheduledFlowService", "reportPath": "AsyncResponse.Core_ScheduledFlowService.html", "methodName": "ProbeUndispatchedAtStartupAsync()", "methodShortName": "ProbeUndispatchedAtStartupAsync()", "fileIndex": 0, "line": 731,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Testing", "class": "AsyncResponse.Testing.AsyncResponseTestHarness", "reportPath": "AsyncResponse.Testing_AsyncResponseTestHarness.html", "methodName": "BuildProvider()", "methodShortName": "BuildProvider()", "fileIndex": 0, "line": 705,
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "methodName": "\u003CLoadRunAsync()", "methodShortName": "\u003CLoadRunAsync()", "fileIndex": 0, "line": 296,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.AzureServiceBus", "class": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberService", "reportPath": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSubscriberService.html", "methodName": "HandleDeliveryAsync()", "methodShortName": "HandleDeliveryAsync()", "fileIndex": 0, "line": 396,
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "methodName": "VerifyFlowTableAsync()", "methodShortName": "VerifyFlowTableAsync()", "fileIndex": 0, "line": 454,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "ValidateOptions(AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions,AsyncResponse.Transports.Kafka.KafkaSubscriberOptions,AsyncResponse.Transports.Kafka.KafkaSubscriberRole)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 302,
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "RenderType(System.String,System.Int16,System.Byte)", "methodShortName": "RenderType(...)", "fileIndex": 0, "line": 771,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 522,
+    "assembly": "AsyncResponse.Testing", "class": "AsyncResponse.Testing.AsyncResponseTestHarness", "reportPath": "AsyncResponse.Testing_AsyncResponseTestHarness.html", "methodName": "BuildProvider()", "methodShortName": "BuildProvider()", "fileIndex": 0, "line": 789,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaTransportOptionsValidator", "reportPath": "AsyncResponse.Transports.Kafka_KafkaTransportOptionsValidator.html", "methodName": "EnsureEveryMessageIsReceived(Confluent.Kafka.ConsumerConfig,AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions,AsyncResponse.Transports.Kafka.KafkaSubscriberRole)", "methodShortName": "EnsureEveryMessageIsReceived(...)", "fileIndex": 0, "line": 105,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "methodName": "SettleAsync()", "methodShortName": "SettleAsync()", "fileIndex": 0, "line": 2709,
+    "metrics": [
+      { "value": 26, "exceeded": false },
+      { "value": 26, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaConsumerClientAdapter", "reportPath": "AsyncResponse.Transports.Kafka_KafkaConsumerClientAdapter.html", "methodName": "FirstDeletedBefore(System.ValueTuple\u00602\u003CSystem.String,System.Int32\u003E,System.Int64)", "methodShortName": "FirstDeletedBefore(...)", "fileIndex": 0, "line": 734,
+    "metrics": [
+      { "value": 26, "exceeded": false },
+      { "value": 26, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "ValidateOptions(AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions,AsyncResponse.Transports.Kafka.KafkaSubscriberOptions,AsyncResponse.Transports.Kafka.KafkaSubscriberRole)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 321,
+    "metrics": [
+      { "value": 26, "exceeded": false },
+      { "value": 26, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaTransportOptionsValidator", "reportPath": "AsyncResponse.Transports.Kafka_KafkaTransportOptionsValidator.html", "methodName": "EnsureEveryMessageIsReceived(Confluent.Kafka.ConsumerConfig,AsyncResponse.Transports.Kafka.KafkaAsyncResponseTransportOptions,AsyncResponse.Transports.Kafka.KafkaSubscriberRole)", "methodShortName": "EnsureEveryMessageIsReceived(...)", "fileIndex": 0, "line": 108,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
@@ -1857,13 +2292,25 @@ var riskHotspots = [
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportStore.html", "methodName": "EnsureCreatedCoreAsync()", "methodShortName": "EnsureCreatedCoreAsync()", "fileIndex": 0, "line": 174,
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "VerifyExistingConsumer(System.String,System.String,System.String,NATS.Client.JetStream.Models.ConsumerConfig,System.Int32)", "methodShortName": "VerifyExistingConsumer(...)", "fileIndex": 0, "line": 756,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "ResolveInFlightDrainTimeout(AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions,AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions,AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberRole)", "methodShortName": "ResolveInFlightDrainTimeout(...)", "fileIndex": 0, "line": 940,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 126,
+    "metrics": [
+      { "value": 26, "exceeded": false },
+      { "value": 26, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "ResolveInFlightDrainTimeout(AsyncResponse.Transports.RabbitMQ.RabbitMqAsyncResponseOptions,AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberOptions,AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberRole)", "methodShortName": "ResolveInFlightDrainTimeout(...)", "fileIndex": 0, "line": 1138,
+    "metrics": [
+      { "value": 26, "exceeded": false },
+      { "value": 26, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "WhatFollows(AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher/Handling,System.Exception,System.Int64)", "methodShortName": "WhatFollows(...)", "fileIndex": 0, "line": 1607,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
@@ -1875,25 +2322,25 @@ var riskHotspots = [
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisMessageDispatcher", "reportPath": "AsyncResponse.Transports.Redis_RedisMessageDispatcher.html", "methodName": "ValidateOptions(AsyncResponse.Transports.Redis.RedisAsyncResponseTransportOptions,AsyncResponse.Transports.Redis.RedisSubscriberOptions,AsyncResponse.Transports.Redis.RedisSubscriberRole)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 163,
+    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisMessageDispatcher", "reportPath": "AsyncResponse.Transports.Redis_RedisMessageDispatcher.html", "methodName": "ValidateOptions(AsyncResponse.Transports.Redis.RedisAsyncResponseTransportOptions,AsyncResponse.Transports.Redis.RedisSubscriberOptions,AsyncResponse.Transports.Redis.RedisSubscriberRole)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 167,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "RenderType(System.String,System.Int16,System.Byte)", "methodShortName": "RenderType(...)", "fileIndex": 0, "line": 692,
+    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisSubscriberService", "reportPath": "AsyncResponse.Transports.Redis_RedisSubscriberService.html", "methodName": "HoldAndHandleAsync()", "methodShortName": "HoldAndHandleAsync()", "fileIndex": 0, "line": 435,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsQueueProvisioningService", "reportPath": "AsyncResponse.Transports.SQS_SqsQueueProvisioningService.html", "methodName": "IsTransientProvisioningFailure(System.Exception)", "methodShortName": "IsTransientProvisioningFailure(...)", "fileIndex": 0, "line": 154,
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "RenderType(System.String,System.Int16,System.Byte)", "methodShortName": "RenderType(...)", "fileIndex": 0, "line": 771,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsSubscriberService", "reportPath": "AsyncResponse.Transports.SQS_SqsSubscriberService.html", "methodName": "HandleDeliveryAsync()", "methodShortName": "HandleDeliveryAsync()", "fileIndex": 0, "line": 320,
+    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsQueueProvisioningService", "reportPath": "AsyncResponse.Transports.SQS_SqsQueueProvisioningService.html", "methodName": "IsTransientProvisioningFailure(System.Exception)", "methodShortName": "IsTransientProvisioningFailure(...)", "fileIndex": 0, "line": 167,
     "metrics": [
       { "value": 26, "exceeded": false },
       { "value": 26, "exceeded": true },
@@ -1911,13 +2358,19 @@ var riskHotspots = [
       { "value": 26, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 198,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 203,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.MongoDB.MongoDbAsyncResponseChannelOptions", "reportPath": "AsyncResponse.Channels.MongoDB_MongoDbAsyncResponseChannelOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 158,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "ReadPageAsync()", "methodShortName": "ReadPageAsync()", "fileIndex": 0, "line": 3403,
+    "metrics": [
+      { "value": 24, "exceeded": false },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.MongoDB.MongoDbAsyncResponseChannelOptions", "reportPath": "AsyncResponse.Channels.MongoDB_MongoDbAsyncResponseChannelOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 159,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
@@ -1929,55 +2382,61 @@ var riskHotspots = [
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "DrainThenCleanupAsync()", "methodShortName": "DrainThenCleanupAsync()", "fileIndex": 0, "line": 403,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "DrainThenCleanupAsync()", "methodShortName": "DrainThenCleanupAsync()", "fileIndex": 0, "line": 451,
     "metrics": [
       { "value": 25, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 198,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 203,
     "metrics": [
       { "value": 25, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 1664,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "ReadPageAsync()", "methodShortName": "ReadPageAsync()", "fileIndex": 0, "line": 3403,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisEndPointOutages", "reportPath": "AsyncResponse.Channels.Redis_RedisEndPointOutages.html", "methodName": "Observe(System.Net.EndPoint,StackExchange.Redis.IServer,System.Int64,System.Boolean)", "methodShortName": "Observe(...)", "fileIndex": 0, "line": 54,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 1884,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "RemoveRegistrationsAsync()", "methodShortName": "RemoveRegistrationsAsync()", "fileIndex": 0, "line": 235,
-    "metrics": [
-      { "value": 24, "exceeded": false },
-      { "value": 24, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 198,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "CreateResponseWaiterCore()", "methodShortName": "CreateResponseWaiterCore()", "fileIndex": 0, "line": 203,
     "metrics": [
       { "value": 25, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "Describe(System.String)", "methodShortName": "Describe(...)", "fileIndex": 0, "line": 762,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "ReadPageAsync()", "methodShortName": "ReadPageAsync()", "fileIndex": 0, "line": 3403,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseContextPropagation", "reportPath": "AsyncResponse.Core_AsyncResponseContextPropagation.html", "methodName": "Restore(System.Collections.Generic.IReadOnlyDictionary\u00602\u003CSystem.String,System.String\u003E)", "methodShortName": "Restore(...)", "fileIndex": 0, "line": 90,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "Describe(System.String)", "methodShortName": "Describe(...)", "fileIndex": 0, "line": 841,
+    "metrics": [
+      { "value": 24, "exceeded": false },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseContextPropagation", "reportPath": "AsyncResponse.Core_AsyncResponseContextPropagation.html", "methodName": "Restore(System.Collections.Generic.IReadOnlyDictionary\u00602\u003CSystem.String,System.String\u003E)", "methodShortName": "Restore(...)", "fileIndex": 0, "line": 119,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
     "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseTypeResolution", "reportPath": "AsyncResponse.Core_AsyncResponseTypeResolution.html", "methodName": "TryGetGenericDefinitionName(System.String,System.String\u0026)", "methodShortName": "TryGetGenericDefinitionName(...)", "fileIndex": 0, "line": 223,
+    "metrics": [
+      { "value": 24, "exceeded": false },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseWatchdogReport", "reportPath": "AsyncResponse.Core_AsyncResponseWatchdogReport.html", "methodName": "Evaluate(System.Collections.Generic.IReadOnlyCollection\u00601\u003CAsyncResponse.RecoveryStateObservation\u003E,System.DateTime,System.TimeSpan)", "methodShortName": "Evaluate(...)", "fileIndex": 0, "line": 282,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
@@ -1995,7 +2454,19 @@ var riskHotspots = [
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.PayloadRecoveryClassifier", "reportPath": "AsyncResponse.Core_PayloadRecoveryClassifier.html", "methodName": "ResolvePayloadType(System.String,System.Boolean)", "methodShortName": "ResolvePayloadType(...)", "fileIndex": 0, "line": 159,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryFlowStateStore", "reportPath": "AsyncResponse.Core_InMemoryFlowStateStore.html", "methodName": "TryChangeLeaseAsync(System.String,System.String,System.TimeSpan,System.Boolean,System.Threading.CancellationToken)", "methodShortName": "TryChangeLeaseAsync(...)", "fileIndex": 0, "line": 277,
+    "metrics": [
+      { "value": 24, "exceeded": false },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryWorkerTransportOptions", "reportPath": "AsyncResponse.Core_InMemoryWorkerTransportOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 1566,
+    "metrics": [
+      { "value": 24, "exceeded": false },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.PayloadRecoveryClassifier", "reportPath": "AsyncResponse.Core_PayloadRecoveryClassifier.html", "methodName": "ResolvePayloadType(System.String,System.Boolean)", "methodShortName": "ResolvePayloadType(...)", "fileIndex": 0, "line": 172,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
@@ -2013,31 +2484,49 @@ var riskHotspots = [
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "Mismatch(AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore/ActualColumn)", "methodShortName": "Mismatch(...)", "fileIndex": 0, "line": 1105,
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.EFCore.EFCoreFlowStateStore\u003CT\u003E", "reportPath": "AsyncResponse.DurableFlows.EFCore_EFCoreFlowStateStore_1.html", "methodName": "BindLedger(TContext,AsyncResponse.DurableFlows.EFCore.DurableFlowStateRecord)", "methodShortName": "BindLedger(...)", "fileIndex": 0, "line": 614,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "Describe(System.String)", "methodShortName": "Describe(...)", "fileIndex": 0, "line": 762,
+    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.Internal.MongoTransientFaults", "reportPath": "AsyncResponse.DurableFlows.MongoDB_MongoTransientFaults.html", "methodName": "IsTransient(System.Exception)", "methodShortName": "IsTransient(...)", "fileIndex": 0, "line": 34,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberService", "reportPath": "AsyncResponse.Transports.GooglePubSub_GooglePubSubSubscriberService.html", "methodName": "ResolveInFlightDrainBudget(AsyncResponse.Transports.GooglePubSub.GooglePubSubAsyncResponseOptions,AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions,AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberRole,System.TimeSpan)", "methodShortName": "ResolveInFlightDrainBudget(...)", "fileIndex": 0, "line": 82,
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "Mismatch(AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore/ActualColumn)", "methodShortName": "Mismatch(...)", "fileIndex": 0, "line": 1123,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "methodName": "ContinueHeld(AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher/DetachedPartition)", "methodShortName": "ContinueHeld(...)", "fileIndex": 0, "line": 2045,
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFlowStateStore.html", "methodName": "VerifyRelationsAsync()", "methodShortName": "VerifyRelationsAsync()", "fileIndex": 0, "line": 842,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "IsTooEarly(System.Exception,AsyncResponse.Transports.Kafka.KafkaDelivery,System.Nullable\u00601\u003CAsyncResponse.Transports.Kafka.KafkaPutBackHeader\u003E,AsyncResponse.Transports.Kafka.KafkaMessageDispatcher/EarlyLooks\u0026)", "methodShortName": "IsTooEarly(...)", "fileIndex": 0, "line": 638,
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "Describe(System.String)", "methodShortName": "Describe(...)", "fileIndex": 0, "line": 841,
+    "metrics": [
+      { "value": 24, "exceeded": false },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.AzureServiceBus", "class": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberService", "reportPath": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSubscriberService.html", "methodName": "ExecuteAsync()", "methodShortName": "ExecuteAsync()", "fileIndex": 0, "line": 139,
+    "metrics": [
+      { "value": 24, "exceeded": false },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberService", "reportPath": "AsyncResponse.Transports.GooglePubSub_GooglePubSubSubscriberService.html", "methodName": "ResolveInFlightDrainBudget(AsyncResponse.Transports.GooglePubSub.GooglePubSubAsyncResponseOptions,AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberOptions,AsyncResponse.Transports.GooglePubSub.GooglePubSubSubscriberRole,System.TimeSpan)", "methodShortName": "ResolveInFlightDrainBudget(...)", "fileIndex": 0, "line": 90,
+    "metrics": [
+      { "value": 24, "exceeded": false },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "methodName": "ContinueHeld(AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher/DetachedPartition)", "methodShortName": "ContinueHeld(...)", "fileIndex": 0, "line": 2363,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
@@ -2049,139 +2538,181 @@ var riskHotspots = [
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "methodName": "HandleHeldAsync()", "methodShortName": "HandleHeldAsync()", "fileIndex": 0, "line": 264,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "NextWindow(AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryPump)", "methodShortName": "NextWindow(...)", "fileIndex": 0, "line": 2464,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "methodName": "HandleHeldAsync()", "methodShortName": "HandleHeldAsync()", "fileIndex": 0, "line": 264,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "HoldWhileEveryWaitHoldsUpTheQueueAsync()", "methodShortName": "HoldWhileEveryWaitHoldsUpTheQueueAsync()", "fileIndex": 0, "line": 2301,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "ParkAtCapAsync()", "methodShortName": "ParkAtCapAsync()", "fileIndex": 0, "line": 2152,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "ParkAtCapAsync()", "methodShortName": "ParkAtCapAsync()", "fileIndex": 0, "line": 2990,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberService", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 197,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "PutToTheEndAsync()", "methodShortName": "PutToTheEndAsync()", "fileIndex": 0, "line": 1759,
+    "metrics": [
+      { "value": 27, "exceeded": false },
+      { "value": 24, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "Describe(System.String)", "methodShortName": "Describe(...)", "fileIndex": 0, "line": 841,
     "metrics": [
       { "value": 24, "exceeded": false },
       { "value": 24, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisSubscriberService", "reportPath": "AsyncResponse.Transports.Redis_RedisSubscriberService.html", "methodName": "ClaimPendingAsync()", "methodShortName": "ClaimPendingAsync()", "fileIndex": 0, "line": 519,
-    "metrics": [
-      { "value": 24, "exceeded": false },
-      { "value": 24, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "Describe(System.String)", "methodShortName": "Describe(...)", "fileIndex": 0, "line": 762,
-    "metrics": [
-      { "value": 24, "exceeded": false },
-      { "value": 24, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "methodName": "HandleHeldAsync()", "methodShortName": "HandleHeldAsync()", "fileIndex": 0, "line": 264,
-    "metrics": [
-      { "value": 24, "exceeded": false },
-      { "value": 24, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRawRequester", "reportPath": "AsyncResponse.Channels.NATS_NatsRawRequester.html", "methodName": "NoteConnection(System.Boolean)", "methodShortName": "NoteConnection(...)", "fileIndex": 0, "line": 656,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRawRequester", "reportPath": "AsyncResponse.Channels.NATS_NatsRawRequester.html", "methodName": "NoteConnection(System.Boolean)", "methodShortName": "NoteConnection(...)", "fileIndex": 0, "line": 784,
     "metrics": [
       { "value": 23, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "ReleasePubSubAsync(StackExchange.Redis.RedisChannel,System.String,AsyncResponse.Channels.Redis.RedisAsyncResponseChannel/IPubSubHolder,System.Boolean)", "methodShortName": "ReleasePubSubAsync(...)", "fileIndex": 0, "line": 233,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "ReleasePubSubAsync(StackExchange.Redis.RedisChannel,System.String,AsyncResponse.Channels.Redis.RedisAsyncResponseChannel/IPubSubHolder,System.Boolean)", "methodShortName": "ReleasePubSubAsync(...)", "fileIndex": 0, "line": 247,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "PublishAsync()", "methodShortName": "PublishAsync()", "fileIndex": 0, "line": 1267,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "PublishAsync()", "methodShortName": "PublishAsync()", "fileIndex": 0, "line": 1490,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseIngress", "reportPath": "AsyncResponse.Core_AsyncResponseIngress.html", "methodName": "HandleWorkerMessageAsync()", "methodShortName": "HandleWorkerMessageAsync()", "fileIndex": 0, "line": 188,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "RemoveRegistrationsAsync()", "methodShortName": "RemoveRegistrationsAsync()", "fileIndex": 0, "line": 331,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseWatchdogReport", "reportPath": "AsyncResponse.Core_AsyncResponseWatchdogReport.html", "methodName": "Evaluate(System.Collections.Generic.IReadOnlyCollection\u00601\u003CAsyncResponse.RecoveryStateObservation\u003E,System.DateTime,System.TimeSpan)", "methodShortName": "Evaluate(...)", "fileIndex": 0, "line": 279,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseIngress", "reportPath": "AsyncResponse.Core_AsyncResponseIngress.html", "methodName": "HandleWorkerMessageAsync()", "methodShortName": "HandleWorkerMessageAsync()", "fileIndex": 0, "line": 291,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "RecoversThisRun(AsyncResponse.ReflectionCallDto)", "methodShortName": "RecoversThisRun(...)", "fileIndex": 0, "line": 2995,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "RecoversThisRun(AsyncResponse.ReflectionCallDto)", "methodShortName": "RecoversThisRun(...)", "fileIndex": 0, "line": 3739,
     "metrics": [
       { "value": 23, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "ExtendOneAncestorAsync()", "methodShortName": "ExtendOneAncestorAsync()", "fileIndex": 0, "line": 1585,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "ExtendOneAncestorAsync()", "methodShortName": "ExtendOneAncestorAsync()", "fileIndex": 0, "line": 1756,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "CreateAndExecuteAsync()", "methodShortName": "CreateAndExecuteAsync()", "fileIndex": 0, "line": 1099,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "WaitOrHandOverAsync()", "methodShortName": "WaitOrHandOverAsync()", "fileIndex": 0, "line": 3332,
+    "metrics": [
+      { "value": 23, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowExecutionLease", "reportPath": "AsyncResponse.Core_FlowExecutionLease.html", "methodName": "SaveAsync()", "methodShortName": "SaveAsync()", "fileIndex": 0, "line": 795,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryAsyncResponseChannel", "reportPath": "AsyncResponse.Core_InMemoryAsyncResponseChannel.html", "methodName": "DispatchManyAsync(AsyncResponse.InMemoryAsyncResponseChannel/SubscriptionBase[],System.Func\u00603\u003CAsyncResponse.InMemoryAsyncResponseChannel/SubscriptionBase,TState,System.Threading.Tasks.Task\u00601\u003CSystem.Boolean\u003E\u003E,TState)", "methodShortName": "DispatchManyAsync(...)", "fileIndex": 0, "line": 676,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryAsyncResponseChannel", "reportPath": "AsyncResponse.Core_InMemoryAsyncResponseChannel.html", "methodName": "DispatchManyAsync(AsyncResponse.InMemoryAsyncResponseChannel/SubscriptionBase[],System.Func\u00603\u003CAsyncResponse.InMemoryAsyncResponseChannel/SubscriptionBase,TState,System.Threading.Tasks.Task\u00601\u003CSystem.Boolean\u003E\u003E,TState)", "methodShortName": "DispatchManyAsync(...)", "fileIndex": 0, "line": 678,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryFlowStateStore", "reportPath": "AsyncResponse.Core_InMemoryFlowStateStore.html", "methodName": "TryChangeLeaseAsync(System.String,System.String,System.TimeSpan,System.Boolean,System.Threading.CancellationToken)", "methodShortName": "TryChangeLeaseAsync(...)", "fileIndex": 0, "line": 272,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryWorkerHost", "reportPath": "AsyncResponse.Core_InMemoryWorkerHost.html", "methodName": "ExecuteWithRedeliveryAsync()", "methodShortName": "ExecuteWithRedeliveryAsync()", "fileIndex": 0, "line": 1969,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "LeavesOutcomeOpen(System.Int32)", "methodShortName": "LeavesOutcomeOpen(...)", "fileIndex": 0, "line": 407,
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.EFCore.EFCoreFlowStateStore\u003CT\u003E", "reportPath": "AsyncResponse.DurableFlows.EFCore_EFCoreFlowStateStore_1.html", "methodName": "TryCreateCoreAsync()", "methodShortName": "TryCreateCoreAsync()", "fileIndex": 0, "line": 463,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "methodName": "VerifyFlowIdCollationAsync()", "methodShortName": "VerifyFlowIdCollationAsync()", "fileIndex": 0, "line": 548,
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.EFCore.ServerRules", "reportPath": "AsyncResponse.DurableFlows.EFCore_ServerRules.html", "methodName": "IsOutage(System.Exception)", "methodShortName": "IsOutage(...)", "fileIndex": 0, "line": 146,
+    "metrics": [
+      { "value": 28, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "LeavesOutcomeOpen(System.Int32)", "methodShortName": "LeavesOutcomeOpen(...)", "fileIndex": 0, "line": 409,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "PutBackIfDueAsync()", "methodShortName": "PutBackIfDueAsync()", "fileIndex": 0, "line": 726,
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "methodName": "VerifyFlowIdCollationAsync()", "methodShortName": "VerifyFlowIdCollationAsync()", "fileIndex": 0, "line": 557,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.MongoDB.MongoDbSubscriberService", "reportPath": "AsyncResponse.Transports.MongoDB_MongoDbSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 107,
+    "assembly": "AsyncResponse.Transports.AzureServiceBus", "class": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusSubscriberService", "reportPath": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusSubscriberService.html", "methodName": "HandleDeliveryAsync()", "methodShortName": "HandleDeliveryAsync()", "fileIndex": 0, "line": 500,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "EnsureConsumerAsync()", "methodShortName": "EnsureConsumerAsync()", "fileIndex": 0, "line": 365,
+    "assembly": "AsyncResponse.Transports.AzureServiceBus", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.AzureServiceBus_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsMessageDispatcher", "reportPath": "AsyncResponse.Transports.NATS_NatsMessageDispatcher.html", "methodName": "HandleAsync()", "methodShortName": "HandleAsync()", "fileIndex": 0, "line": 126,
+    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.GooglePubSub_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "methodName": "WarnWhenMessagesWaitBehindFlows()", "methodShortName": "WarnWhenMessagesWaitBehindFlows()", "fileIndex": 0, "line": 2281,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "PutBackIfDueAsync()", "methodShortName": "PutBackIfDueAsync()", "fileIndex": 0, "line": 830,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.Kafka_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.MongoDB_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsMessageDispatcher", "reportPath": "AsyncResponse.Transports.NATS_NatsMessageDispatcher.html", "methodName": "DeadLetterAsync()", "methodShortName": "DeadLetterAsync()", "fileIndex": 0, "line": 1006,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsMessageDispatcher", "reportPath": "AsyncResponse.Transports.NATS_NatsMessageDispatcher.html", "methodName": "TakeAsync()", "methodShortName": "TakeAsync()", "fileIndex": 0, "line": 161,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsSubscriberService", "reportPath": "AsyncResponse.Transports.NATS_NatsSubscriberService.html", "methodName": "ExecuteAsync()", "methodShortName": "ExecuteAsync()", "fileIndex": 0, "line": 117,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
@@ -2193,73 +2724,211 @@ var riskHotspots = [
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.QueuedRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_QueuedRabbitMqMessageDispatcher.html", "methodName": "HandleAsync()", "methodShortName": "HandleAsync()", "fileIndex": 0, "line": 2386,
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsTransportRetry", "reportPath": "AsyncResponse.Transports.NATS_NatsTransportRetry.html", "methodName": "IsTransient(System.Exception)", "methodShortName": "IsTransient(...)", "fileIndex": 0, "line": 1238,
+    "metrics": [
+      { "value": 23, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.NATS_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
     "metrics": [
       { "value": 22, "exceeded": false },
       { "value": 22, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "DispatchPendingMessagesAsync()", "methodShortName": "DispatchPendingMessagesAsync()", "fileIndex": 0, "line": 2036,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportStore.html", "methodName": "ClaimInPartsAsync()", "methodShortName": "ClaimInPartsAsync()", "fileIndex": 0, "line": 842,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.PostgreSQL_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "ReportStandstill(AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryPump)", "methodShortName": "ReportStandstill(...)", "fileIndex": 0, "line": 2522,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.QueuedRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_QueuedRabbitMqMessageDispatcher.html", "methodName": "HandleAsync()", "methodShortName": "HandleAsync()", "fileIndex": 0, "line": 3231,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.RabbitMQ_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.Redis_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.SqlServer.SqlServerSubscriberService", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 115,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.SqlServer.SqlServerTransportStore", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerTransportStore.html", "methodName": "EnsureCreatedCoreAsync()", "methodShortName": "EnsureCreatedCoreAsync()", "fileIndex": 0, "line": 237,
+    "metrics": [
+      { "value": 23, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.SqlServer_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsSubscriberService", "reportPath": "AsyncResponse.Transports.SQS_SqsSubscriberService.html", "methodName": "ExecuteAsync()", "methodShortName": "ExecuteAsync()", "fileIndex": 0, "line": 171,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SubscriberSupervisor", "reportPath": "AsyncResponse.Transports.SQS_SubscriberSupervisor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 54,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 22, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "Record(System.String,System.Exception)", "methodShortName": "Record(...)", "fileIndex": 0, "line": 2598,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 1402,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "DispatchPendingMessagesAsync()", "methodShortName": "DispatchPendingMessagesAsync()", "fileIndex": 0, "line": 2249,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRecoveryStateStore", "reportPath": "AsyncResponse.Channels.NATS_NatsRecoveryStateStore.html", "methodName": "RemoveRegistrationsAsync()", "methodShortName": "RemoveRegistrationsAsync()", "fileIndex": 0, "line": 303,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "LookUpRegistrationsAsync()", "methodShortName": "LookUpRegistrationsAsync()", "fileIndex": 0, "line": 867,
+    "metrics": [
+      { "value": 21, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "IsOutage(System.Exception)", "methodShortName": "IsOutage(...)", "fileIndex": 0, "line": 1233,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "DispatchPendingMessagesAsync()", "methodShortName": "DispatchPendingMessagesAsync()", "fileIndex": 0, "line": 2036,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "PublishAsync()", "methodShortName": "PublishAsync()", "fileIndex": 0, "line": 1614,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "SetRawResponseJsonCore()", "methodShortName": "SetRawResponseJsonCore()", "fileIndex": 0, "line": 1557,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "SetException()", "methodShortName": "SetException()", "fileIndex": 0, "line": 1491,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "SetResponseCore()", "methodShortName": "SetResponseCore()", "fileIndex": 0, "line": 1440,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsConnectionNews", "reportPath": "AsyncResponse.Channels.NATS_NatsConnectionNews.html", "methodName": "NoteAway(System.String)", "methodShortName": "NoteAway(...)", "fileIndex": 0, "line": 77,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisEndPointOutages", "reportPath": "AsyncResponse.Channels.Redis_RedisEndPointOutages.html", "methodName": "SettleUnlisted(System.Net.EndPoint[],System.Func\u00602\u003CSystem.Net.EndPoint,StackExchange.Redis.IServer\u003E,System.Int64)", "methodShortName": "SettleUnlisted(...)", "fileIndex": 0, "line": 108,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRecoveryStateStore", "reportPath": "AsyncResponse.Channels.NATS_NatsRecoveryStateStore.html", "methodName": "RemoveRegistrationsAsync()", "methodShortName": "RemoveRegistrationsAsync()", "fileIndex": 0, "line": 326,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "DispatchPendingMessagesAsync()", "methodShortName": "DispatchPendingMessagesAsync()", "fileIndex": 0, "line": 2036,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsResponseChannelClient", "reportPath": "AsyncResponse.Channels.NATS_NatsResponseChannelClient.html", "methodName": "JudgeUnacknowledgedAsync()", "methodShortName": "JudgeUnacknowledgedAsync()", "fileIndex": 0, "line": 1119,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannelOptions", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerAsyncResponseChannelOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 151,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "Record(System.String,System.Exception)", "methodShortName": "Record(...)", "fileIndex": 0, "line": 2598,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "ValidateManagedSchemaAsync()", "methodShortName": "ValidateManagedSchemaAsync()", "fileIndex": 0, "line": 328,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "DispatchPendingMessagesAsync()", "methodShortName": "DispatchPendingMessagesAsync()", "fileIndex": 0, "line": 2249,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseBuilderBase", "reportPath": "AsyncResponse.Core_AsyncResponseBuilderBase.html", "methodName": "EnqueueWorkerCoreAsync()", "methodShortName": "EnqueueWorkerCoreAsync()", "fileIndex": 0, "line": 179,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "LookUpRegistrationsAsync()", "methodShortName": "LookUpRegistrationsAsync()", "fileIndex": 0, "line": 867,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "SetRawResponseJsonCore()", "methodShortName": "SetRawResponseJsonCore()", "fileIndex": 0, "line": 1779,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "SetResponseCore()", "methodShortName": "SetResponseCore()", "fileIndex": 0, "line": 1664,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisEndPointOutages", "reportPath": "AsyncResponse.Channels.Redis_RedisEndPointOutages.html", "methodName": "SettleUnlisted(System.Net.EndPoint[],System.Func\u00602\u003CSystem.Net.EndPoint,StackExchange.Redis.IServer\u003E,System.Int64)", "methodShortName": "SettleUnlisted(...)", "fileIndex": 0, "line": 122,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Internal.RedisReplies", "reportPath": "AsyncResponse.Channels.Redis_RedisReplies.html", "methodName": "IsTransient(System.Exception)", "methodShortName": "IsTransient(...)", "fileIndex": 0, "line": 20,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "Record(System.String,System.Exception)", "methodShortName": "Record(...)", "fileIndex": 0, "line": 2598,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "DispatchPendingMessagesAsync()", "methodShortName": "DispatchPendingMessagesAsync()", "fileIndex": 0, "line": 2249,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "LookUpRegistrationsAsync()", "methodShortName": "LookUpRegistrationsAsync()", "fileIndex": 0, "line": 867,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannelOptions", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerAsyncResponseChannelOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 152,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseBuilderBase", "reportPath": "AsyncResponse.Core_AsyncResponseBuilderBase.html", "methodName": "EnqueueWorkerCoreAsync()", "methodShortName": "EnqueueWorkerCoreAsync()", "fileIndex": 0, "line": 184,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseIngress", "reportPath": "AsyncResponse.Core_AsyncResponseIngress.html", "methodName": "IsWorthAnotherTry(System.Exception)", "methodShortName": "IsWorthAnotherTry(...)", "fileIndex": 0, "line": 156,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
@@ -2277,19 +2946,31 @@ var riskHotspots = [
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "LookAtLedgerAsync()", "methodShortName": "LookAtLedgerAsync()", "fileIndex": 0, "line": 4396,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "ProgressClaimedBy(AsyncResponse.FlowState)", "methodShortName": "ProgressClaimedBy(...)", "fileIndex": 0, "line": 1495,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "FailCoreAsync()", "methodShortName": "FailCoreAsync()", "fileIndex": 0, "line": 1538,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": ".ctor(Microsoft.Extensions.DependencyInjection.IServiceScopeFactory,AsyncResponse.IAsyncResponseBuilder,AsyncResponse.IAsyncResponseSubscriber,AsyncResponse.IRecoverableAsyncResponseSubscriber,AsyncResponse.AsyncResponseContextPropagation,AsyncResponse.DurableFlowOptions,Microsoft.Extensions.Logging.ILogger\u00601\u003CAsyncResponse.DurableFlowExecutor\u003E,System.Collections.Generic.IEnumerable\u00601\u003CAsyncResponse.DurableFlowRegistration\u003E,Microsoft.Extensions.Hosting.IHostApplicationLifetime,System.TimeProvider,System.Collections.Generic.IEnumerable\u00601\u003CAsyncResponse.IDurableFlowExecutionObserver\u003E,System.Nullable\u00601\u003CSystem.TimeSpan\u003E,System.Nullable\u00601\u003CSystem.TimeSpan\u003E,AsyncResponse.IWorkerTransport,System.Nullable\u00601\u003CSystem.TimeSpan\u003E,System.Boolean,AsyncResponse.FlowLedgerWrites)", "methodShortName": ".ctor(...)", "fileIndex": 0, "line": 94,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryFlowStateStore", "reportPath": "AsyncResponse.Core_InMemoryFlowStateStore.html", "methodName": "TryUpdateAsync(System.String,AsyncResponse.FlowState,System.Int64,System.TimeSpan,System.String,System.Threading.CancellationToken)", "methodShortName": "TryUpdateAsync(...)", "fileIndex": 0, "line": 132,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "FailCoreAsync()", "methodShortName": "FailCoreAsync()", "fileIndex": 0, "line": 1836,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowExecutionLease", "reportPath": "AsyncResponse.Core_FlowExecutionLease.html", "methodName": "IsWhereWeLeftIt(AsyncResponse.FlowState,AsyncResponse.FlowState)", "methodShortName": "IsWhereWeLeftIt(...)", "fileIndex": 0, "line": 1188,
+    "metrics": [
+      { "value": 20, "exceeded": false },
+      { "value": 20, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryFlowStateStore", "reportPath": "AsyncResponse.Core_InMemoryFlowStateStore.html", "methodName": "TryUpdateAsync(System.String,AsyncResponse.FlowState,System.Int64,System.TimeSpan,System.String,System.Threading.CancellationToken)", "methodShortName": "TryUpdateAsync(...)", "fileIndex": 0, "line": 135,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
@@ -2301,103 +2982,97 @@ var riskHotspots = [
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryWorkerHost", "reportPath": "AsyncResponse.Core_InMemoryWorkerHost.html", "methodName": "ExecuteWithRedeliveryAsync()", "methodShortName": "ExecuteWithRedeliveryAsync()", "fileIndex": 0, "line": 1555,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryWorkerHost", "reportPath": "AsyncResponse.Core_InMemoryWorkerHost.html", "methodName": "GiveUpWhatIsLeft(AsyncResponse.InMemoryWorkerHost/StopEnds)", "methodShortName": "GiveUpWhatIsLeft(...)", "fileIndex": 0, "line": 1752,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "ReplaceLedgerAsync()", "methodShortName": "ReplaceLedgerAsync()", "fileIndex": 0, "line": 658,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ReflectionExtensions", "reportPath": "AsyncResponse.Core_ReflectionExtensions.html", "methodName": "Convert(System.Object)", "methodShortName": "Convert(...)", "fileIndex": 0, "line": 963,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "methodName": "ProvisionAsync()", "methodShortName": "ProvisionAsync()", "fileIndex": 0, "line": 456,
+    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "ReplaceLedgerAsync()", "methodShortName": "ReplaceLedgerAsync()", "fileIndex": 0, "line": 690,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.EFCore.EFCoreFlowStateStore\u003CT\u003E", "reportPath": "AsyncResponse.DurableFlows.EFCore_EFCoreFlowStateStore_1.html", "methodName": "FindMappingRefusal(TContext)", "methodShortName": "FindMappingRefusal(...)", "fileIndex": 0, "line": 1037,
+    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "methodName": "ProvisionAsync()", "methodShortName": "ProvisionAsync()", "fileIndex": 0, "line": 498,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFlowStateStore.html", "methodName": "\u003CObserveLeaseAsync()", "methodShortName": "\u003CObserveLeaseAsync()", "fileIndex": 0, "line": 325,
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFlowStateStore.html", "methodName": "\u003CObserveLeaseAsync()", "methodShortName": "\u003CObserveLeaseAsync()", "fileIndex": 0, "line": 360,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteDurableFlowOptions", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteDurableFlowOptions.html", "methodName": "RejectPrivateDatabase(Microsoft.Data.Sqlite.SqliteConnectionStringBuilder)", "methodShortName": "RejectPrivateDatabase(...)", "fileIndex": 0, "line": 97,
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteDurableFlowOptions", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteDurableFlowOptions.html", "methodName": "RejectPrivateDatabase(Microsoft.Data.Sqlite.SqliteConnectionStringBuilder)", "methodShortName": "RejectPrivateDatabase(...)", "fileIndex": 0, "line": 103,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.DurableFlows.SqlServer.SqlServerFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerFlowStateStore.html", "methodName": "\u003CLoadRunAsync()", "methodShortName": "\u003CLoadRunAsync()", "fileIndex": 0, "line": 152,
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.DurableFlows.SqlServer.SqlServerFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerFlowStateStore.html", "methodName": "\u003CLoadRunAsync()", "methodShortName": "\u003CLoadRunAsync()", "fileIndex": 0, "line": 157,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.DurableFlows.SqlServer.SqlServerFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerFlowStateStore.html", "methodName": "\u003CObserveLeaseAsync()", "methodShortName": "\u003CObserveLeaseAsync()", "fileIndex": 0, "line": 315,
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.DurableFlows.SqlServer.SqlServerFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerFlowStateStore.html", "methodName": "\u003CObserveLeaseAsync()", "methodShortName": "\u003CObserveLeaseAsync()", "fileIndex": 0, "line": 277,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Testing", "class": "AsyncResponse.Testing.FlowProbe", "reportPath": "AsyncResponse.Testing_FlowProbe.html", "methodName": "WaitForNextAwaitedAsync()", "methodShortName": "WaitForNextAwaitedAsync()", "fileIndex": 0, "line": 784,
+    "assembly": "AsyncResponse.Testing", "class": "AsyncResponse.Testing.FlowProbe", "reportPath": "AsyncResponse.Testing_FlowProbe.html", "methodName": "WaitForNextAwaitedAsync()", "methodShortName": "WaitForNextAwaitedAsync()", "fileIndex": 0, "line": 793,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaSubscriberService", "reportPath": "AsyncResponse.Transports.Kafka_KafkaSubscriberService.html", "methodName": "StopAsync()", "methodShortName": "StopAsync()", "fileIndex": 0, "line": 101,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaConsumerClientAdapter", "reportPath": "AsyncResponse.Transports.Kafka_KafkaConsumerClientAdapter.html", "methodName": "Consume(System.TimeSpan)", "methodShortName": "Consume(...)", "fileIndex": 0, "line": 698,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "VerifyExistingStream(System.String,System.String,NATS.Client.JetStream.Models.StreamConfig,NATS.Client.JetStream.Models.StreamConfig,System.Boolean)", "methodShortName": "VerifyExistingStream(...)", "fileIndex": 0, "line": 285,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaSubscriberService", "reportPath": "AsyncResponse.Transports.Kafka_KafkaSubscriberService.html", "methodName": "StopAsync()", "methodShortName": "StopAsync()", "fileIndex": 0, "line": 132,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "ReportFilterDriftAsync()", "methodShortName": "ReportFilterDriftAsync()", "fileIndex": 0, "line": 467,
-    "metrics": [
-      { "value": 24, "exceeded": false },
-      { "value": 20, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsMessageDispatcher", "reportPath": "AsyncResponse.Transports.NATS_NatsMessageDispatcher.html", "methodName": "DeadLetterAsync()", "methodShortName": "DeadLetterAsync()", "fileIndex": 0, "line": 820,
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsConnectionNews", "reportPath": "AsyncResponse.Transports.NATS_NatsConnectionNews.html", "methodName": "NoteAway(System.String)", "methodShortName": "NoteAway(...)", "fileIndex": 0, "line": 77,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 108,
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "VerifyExistingStream(System.String,System.String,NATS.Client.JetStream.Models.StreamConfig,NATS.Client.JetStream.Models.StreamConfig,System.Boolean)", "methodShortName": "VerifyExistingStream(...)", "fileIndex": 0, "line": 448,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "ReportStandstill(AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryPump)", "methodShortName": "ReportStandstill(...)", "fileIndex": 0, "line": 1755,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "GiveBackAsACopyAsync()", "methodShortName": "GiveBackAsACopyAsync()", "fileIndex": 0, "line": 2209,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "HoldWhileTooManyWaitAsync()", "methodShortName": "HoldWhileTooManyWaitAsync()", "fileIndex": 0, "line": 1704,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "HandleAsync()", "methodShortName": "HandleAsync()", "fileIndex": 0, "line": 1184,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "SettleFailedAsync()", "methodShortName": "SettleFailedAsync()", "fileIndex": 0, "line": 1372,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqChannelAdapter", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqChannelAdapter.html", "methodName": "RenewWindowAsync()", "methodShortName": "RenewWindowAsync()", "fileIndex": 0, "line": 514,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
@@ -2409,15 +3084,15 @@ var riskHotspots = [
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisTransportOptionsValidator", "reportPath": "AsyncResponse.Transports.Redis_RedisTransportOptionsValidator.html", "methodName": "ValidateCommon(AsyncResponse.Transports.Redis.RedisAsyncResponseTransportOptions)", "methodShortName": "ValidateCommon(...)", "fileIndex": 0, "line": 21,
+    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Internal.RedisReplies", "reportPath": "AsyncResponse.Transports.Redis_RedisReplies.html", "methodName": "IsTransient(System.Exception)", "methodShortName": "IsTransient(...)", "fileIndex": 0, "line": 20,
     "metrics": [
       { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.SqlServer.SqlServerTransportStore", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerTransportStore.html", "methodName": "EnsureCreatedCoreAsync()", "methodShortName": "EnsureCreatedCoreAsync()", "fileIndex": 0, "line": 214,
+    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisTransportOptionsValidator", "reportPath": "AsyncResponse.Transports.Redis_RedisTransportOptionsValidator.html", "methodName": "ValidateCommon(AsyncResponse.Transports.Redis.RedisAsyncResponseTransportOptions)", "methodShortName": "ValidateCommon(...)", "fileIndex": 0, "line": 21,
     "metrics": [
-      { "value": 21, "exceeded": false },
+      { "value": 20, "exceeded": false },
       { "value": 20, "exceeded": true },
     ]},
   {
@@ -2427,37 +3102,25 @@ var riskHotspots = [
       { "value": 20, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "ProcessAsync()", "methodShortName": "ProcessAsync()", "fileIndex": 0, "line": 4309,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "HasLiveSubscriberAsync()", "methodShortName": "HasLiveSubscriberAsync()", "fileIndex": 0, "line": 1794,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "LoadPageAsync()", "methodShortName": "LoadPageAsync()", "fileIndex": 0, "line": 2930,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "CleanupCoreAsync()", "methodShortName": "CleanupCoreAsync()", "fileIndex": 0, "line": 666,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "CleanupCoreAsync()", "methodShortName": "CleanupCoreAsync()", "fileIndex": 0, "line": 612,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "methodName": "\u003CLoadFirstPagesAsync()", "methodShortName": "\u003CLoadFirstPagesAsync()", "fileIndex": 0, "line": 893,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "PublishAsync()", "methodShortName": "PublishAsync()", "fileIndex": 0, "line": 1521,
-    "metrics": [
-      { "value": 18, "exceeded": false },
-      { "value": 18, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "ProcessAsync()", "methodShortName": "ProcessAsync()", "fileIndex": 0, "line": 4309,
-    "metrics": [
-      { "value": 18, "exceeded": false },
-      { "value": 18, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "LoadPageAsync()", "methodShortName": "LoadPageAsync()", "fileIndex": 0, "line": 2930,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "RepeatAsync()", "methodShortName": "RepeatAsync()", "fileIndex": 0, "line": 461,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
@@ -2469,31 +3132,25 @@ var riskHotspots = [
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "ProcessAsync()", "methodShortName": "ProcessAsync()", "fileIndex": 0, "line": 4309,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifyCoreAsync()", "methodShortName": "VerifyCoreAsync()", "fileIndex": 0, "line": 120,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "LoadPageAsync()", "methodShortName": "LoadPageAsync()", "fileIndex": 0, "line": 2930,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseChannelOptions", "reportPath": "AsyncResponse.Core_AsyncResponseChannelOptions.html", "methodName": "ValidateShared(System.String)", "methodShortName": "ValidateShared(...)", "fileIndex": 0, "line": 198,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifyCoreAsync()", "methodShortName": "VerifyCoreAsync()", "fileIndex": 0, "line": 112,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseContextPropagation", "reportPath": "AsyncResponse.Core_AsyncResponseContextPropagation.html", "methodName": "FlowIdOf(AsyncResponse.WorkerJobEnvelope)", "methodShortName": "FlowIdOf(...)", "fileIndex": 0, "line": 96,
     "metrics": [
-      { "value": 18, "exceeded": false },
+      { "value": 26, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseChannelOptions", "reportPath": "AsyncResponse.Core_AsyncResponseChannelOptions.html", "methodName": "ValidateShared(System.String)", "methodShortName": "ValidateShared(...)", "fileIndex": 0, "line": 197,
-    "metrics": [
-      { "value": 18, "exceeded": false },
-      { "value": 18, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseDiagnostics", "reportPath": "AsyncResponse.Core_AsyncResponseDiagnostics.html", "methodName": "StartActivity(System.String,System.Diagnostics.ActivityKind,System.String,System.Boolean)", "methodShortName": "StartActivity(...)", "fileIndex": 0, "line": 246,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseDiagnostics", "reportPath": "AsyncResponse.Core_AsyncResponseDiagnostics.html", "methodName": "StartActivity(System.String,System.Diagnostics.ActivityKind,System.String,System.Boolean,System.Diagnostics.ActivityLink[])", "methodShortName": "StartActivity(...)", "fileIndex": 0, "line": 323,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
@@ -2505,49 +3162,31 @@ var riskHotspots = [
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DeliverySlots", "reportPath": "AsyncResponse.Core_DeliverySlots.html", "methodName": "EnterAsync(AsyncResponse.DeliverySlot,System.Threading.CancellationToken)", "methodShortName": "EnterAsync(...)", "fileIndex": 0, "line": 211,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DeliverySlots", "reportPath": "AsyncResponse.Core_DeliverySlots.html", "methodName": "EnterAsync(AsyncResponse.DeliverySlot,System.Threading.CancellationToken)", "methodShortName": "EnterAsync(...)", "fileIndex": 0, "line": 297,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "InProcessParkBudget()", "methodShortName": "InProcessParkBudget()", "fileIndex": 0, "line": 719,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "ChildParkEndsUtc(AsyncResponse.FlowState)", "methodShortName": "ChildParkEndsUtc(...)", "fileIndex": 0, "line": 3848,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "ChildParkEndsUtc(AsyncResponse.FlowState)", "methodShortName": "ChildParkEndsUtc(...)", "fileIndex": 0, "line": 3104,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "GoOnInTurnAsync()", "methodShortName": "GoOnInTurnAsync()", "fileIndex": 0, "line": 1048,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "ThrowIfChildMismatched(AsyncResponse.FlowState,System.String,System.String,System.String,System.Boolean)", "methodShortName": "ThrowIfChildMismatched(...)", "fileIndex": 0, "line": 3406,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "IsRunOverAsync()", "methodShortName": "IsRunOverAsync()", "fileIndex": 0, "line": 3049,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "IsRunOverAsync()", "methodShortName": "IsRunOverAsync()", "fileIndex": 0, "line": 2524,
-    "metrics": [
-      { "value": 18, "exceeded": false },
-      { "value": 18, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "ProgressClaimedBy(AsyncResponse.FlowState)", "methodShortName": "ProgressClaimedBy(...)", "fileIndex": 0, "line": 1245,
-    "metrics": [
-      { "value": 18, "exceeded": false },
-      { "value": 18, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": ".ctor(Microsoft.Extensions.DependencyInjection.IServiceScopeFactory,AsyncResponse.IAsyncResponseBuilder,AsyncResponse.IAsyncResponseSubscriber,AsyncResponse.IRecoverableAsyncResponseSubscriber,AsyncResponse.AsyncResponseContextPropagation,AsyncResponse.DurableFlowOptions,Microsoft.Extensions.Logging.ILogger\u00601\u003CAsyncResponse.DurableFlowExecutor\u003E,System.Collections.Generic.IEnumerable\u00601\u003CAsyncResponse.DurableFlowRegistration\u003E,Microsoft.Extensions.Hosting.IHostApplicationLifetime,System.TimeProvider,System.Collections.Generic.IEnumerable\u00601\u003CAsyncResponse.IDurableFlowExecutionObserver\u003E,System.Nullable\u00601\u003CSystem.TimeSpan\u003E,System.Nullable\u00601\u003CSystem.TimeSpan\u003E,AsyncResponse.IWorkerTransport,System.Nullable\u00601\u003CSystem.TimeSpan\u003E,System.Boolean)", "methodShortName": ".ctor(...)", "fileIndex": 0, "line": 94,
-    "metrics": [
-      { "value": 18, "exceeded": false },
-      { "value": 18, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowExecutionLease", "reportPath": "AsyncResponse.Core_FlowExecutionLease.html", "methodName": "ResolveUncertainSaveCoreAsync()", "methodShortName": "ResolveUncertainSaveCoreAsync()", "fileIndex": 0, "line": 863,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "RecoverAsync()", "methodShortName": "RecoverAsync()", "fileIndex": 0, "line": 1576,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
@@ -2571,37 +3210,31 @@ var riskHotspots = [
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryWorkerTransport", "reportPath": "AsyncResponse.Core_InMemoryWorkerTransport.html", "methodName": "TakeUnstartedJobs(System.Boolean)", "methodShortName": "TakeUnstartedJobs(...)", "fileIndex": 0, "line": 659,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryWorkerTransport", "reportPath": "AsyncResponse.Core_InMemoryWorkerTransport.html", "methodName": "TakeUnstartedJobs(System.Boolean)", "methodShortName": "TakeUnstartedJobs(...)", "fileIndex": 0, "line": 726,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryWorkerTransportOptions", "reportPath": "AsyncResponse.Core_InMemoryWorkerTransportOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 1342,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchLostException()", "methodShortName": "DispatchLostException()", "fileIndex": 0, "line": 689,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchLostException()", "methodShortName": "DispatchLostException()", "fileIndex": 0, "line": 558,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchToFailureCallback()", "methodShortName": "DispatchToFailureCallback()", "fileIndex": 0, "line": 741,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "DispatchToFailureCallback()", "methodShortName": "DispatchToFailureCallback()", "fileIndex": 0, "line": 610,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.SerialExecutorRegistry", "reportPath": "AsyncResponse.Core_SerialExecutorRegistry.html", "methodName": "EnqueueAsync()", "methodShortName": "EnqueueAsync()", "fileIndex": 0, "line": 139,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.SerialExecutorRegistry", "reportPath": "AsyncResponse.Core_SerialExecutorRegistry.html", "methodName": "EnqueueAsync()", "methodShortName": "EnqueueAsync()", "fileIndex": 0, "line": 137,
-    "metrics": [
-      { "value": 18, "exceeded": false },
-      { "value": 18, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.SerialExecutorRegistry", "reportPath": "AsyncResponse.Core_SerialExecutorRegistry.html", "methodName": "RetireAsync()", "methodShortName": "RetireAsync()", "fileIndex": 0, "line": 299,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.SerialExecutorRegistry", "reportPath": "AsyncResponse.Core_SerialExecutorRegistry.html", "methodName": "RetireAsync()", "methodShortName": "RetireAsync()", "fileIndex": 0, "line": 298,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
@@ -2619,55 +3252,61 @@ var riskHotspots = [
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbDurableFlowOptions", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbDurableFlowOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 85,
+    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbDurableFlowOptions", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbDurableFlowOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 88,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "methodName": "LoadAsync()", "methodShortName": "LoadAsync()", "fileIndex": 0, "line": 189,
+    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "methodName": "LoadAsync()", "methodShortName": "LoadAsync()", "fileIndex": 0, "line": 195,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.EFCore.ServerRules", "reportPath": "AsyncResponse.DurableFlows.EFCore_ServerRules.html", "methodName": ".cctor()", "methodShortName": ".cctor()", "fileIndex": 0, "line": 50,
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "methodName": "Mismatch(AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore/ActualColumn)", "methodShortName": "Mismatch(...)", "fileIndex": 0, "line": 1102,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "methodName": "Mismatch(AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore/ActualColumn)", "methodShortName": "Mismatch(...)", "fileIndex": 0, "line": 990,
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "methodName": "\u003CObserveLeaseAsync()", "methodShortName": "\u003CObserveLeaseAsync()", "fileIndex": 0, "line": 612,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.MySql.MySqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MySql_MySqlFlowStateStore.html", "methodName": "\u003CObserveLeaseAsync()", "methodShortName": "\u003CObserveLeaseAsync()", "fileIndex": 0, "line": 548,
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "ResolveBaseTableAsync()", "methodShortName": "ResolveBaseTableAsync()", "fileIndex": 0, "line": 917,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFlowStateStore.html", "methodName": "\u003CLoadRunAsync()", "methodShortName": "\u003CLoadRunAsync()", "fileIndex": 0, "line": 187,
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFlowStateStore.html", "methodName": "\u003CLoadRunAsync()", "methodShortName": "\u003CLoadRunAsync()", "fileIndex": 0, "line": 220,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "methodName": "Affinity(System.String)", "methodShortName": "Affinity(...)", "fileIndex": 0, "line": 610,
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFlowStateStore.html", "methodName": "EnsureCreatedCoreAsync()", "methodShortName": "EnsureCreatedCoreAsync()", "fileIndex": 0, "line": 547,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifyCoreAsync()", "methodShortName": "VerifyCoreAsync()", "fileIndex": 0, "line": 112,
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "methodName": "Affinity(System.String)", "methodShortName": "Affinity(...)", "fileIndex": 0, "line": 619,
+    "metrics": [
+      { "value": 18, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.DurableFlows.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifyCoreAsync()", "methodShortName": "VerifyCoreAsync()", "fileIndex": 0, "line": 120,
     "metrics": [
       { "value": 19, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.AzureServiceBus", "class": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusMessageDispatcher", "reportPath": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 139,
+    "assembly": "AsyncResponse.Transports.AzureServiceBus", "class": "AsyncResponse.Transports.AzureServiceBus.AzureServiceBusMessageDispatcher", "reportPath": "AsyncResponse.Transports.AzureServiceBus_AzureServiceBusMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 182,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
@@ -2679,43 +3318,43 @@ var riskHotspots = [
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaSubscriberService", "reportPath": "AsyncResponse.Transports.Kafka_KafkaSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 191,
+    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.AwaitingGooglePubSubMessageDispatcher", "reportPath": "AsyncResponse.Transports.GooglePubSub_AwaitingGooglePubSubMessageDispatcher.html", "methodName": "HandleInHandAsync()", "methodShortName": "HandleInHandAsync()", "fileIndex": 0, "line": 483,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaTransportRetry", "reportPath": "AsyncResponse.Transports.Kafka_KafkaTransportRetry.html", "methodName": "IsTransient(System.Exception)", "methodShortName": "IsTransient(...)", "fileIndex": 0, "line": 1021,
+    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.GooglePubSubMessageDispatcher", "reportPath": "AsyncResponse.Transports.GooglePubSub_GooglePubSubMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 275,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "methodName": "RenewLeaseLoopAsync()", "methodShortName": "RenewLeaseLoopAsync()", "fileIndex": 0, "line": 505,
+    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.SubscriberCallInterceptor", "reportPath": "AsyncResponse.Transports.GooglePubSub_SubscriberCallInterceptor.html", "methodName": "MoveNext()", "methodShortName": "MoveNext()", "fileIndex": 0, "line": 151,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "VerifyExistingConsumer(System.String,System.String,System.String,NATS.Client.JetStream.Models.ConsumerConfig,System.Int32)", "methodShortName": "VerifyExistingConsumer(...)", "fileIndex": 0, "line": 568,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaTransportRetry", "reportPath": "AsyncResponse.Transports.Kafka_KafkaTransportRetry.html", "methodName": "IsTransient(System.Exception)", "methodShortName": "IsTransient(...)", "fileIndex": 0, "line": 1410,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsJetStreamTransportAdapter", "reportPath": "AsyncResponse.Transports.NATS_NatsJetStreamTransportAdapter.html", "methodName": "ToDelivery(NATS.Client.JetStream.INatsJSMsg\u00601\u003CSystem.String\u003E,System.String)", "methodShortName": "ToDelivery(...)", "fileIndex": 0, "line": 723,
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "methodName": "HandleFailureAsync()", "methodShortName": "HandleFailureAsync()", "fileIndex": 0, "line": 1567,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsSubscriberService", "reportPath": "AsyncResponse.Transports.NATS_NatsSubscriberService.html", "methodName": "ComparePendingLimit()", "methodShortName": "ComparePendingLimit()", "fileIndex": 0, "line": 193,
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "methodName": "RenewLeaseLoopAsync()", "methodShortName": "RenewLeaseLoopAsync()", "fileIndex": 0, "line": 536,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsTransportRetry", "reportPath": "AsyncResponse.Transports.NATS_NatsTransportRetry.html", "methodName": "IsTransient(System.Exception)", "methodShortName": "IsTransient(...)", "fileIndex": 0, "line": 836,
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsSubscriberService", "reportPath": "AsyncResponse.Transports.NATS_NatsSubscriberService.html", "methodName": "ComparePendingLimit()", "methodShortName": "ComparePendingLimit()", "fileIndex": 0, "line": 235,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
@@ -2727,37 +3366,85 @@ var riskHotspots = [
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "methodName": "RenewLeaseLoopAsync()", "methodShortName": "RenewLeaseLoopAsync()", "fileIndex": 0, "line": 505,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbClaimPosition", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbClaimPosition.html", "methodName": "LookAsync()", "methodShortName": "LookAsync()", "fileIndex": 0, "line": 2400,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryHistory", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqDeliveryHistory.html", "methodName": "ReadDeaths(System.Collections.Generic.IDictionary\u00602\u003CSystem.String,System.Object\u003E,System.String)", "methodShortName": "ReadDeaths(...)", "fileIndex": 0, "line": 123,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "methodName": "HandleFailureAsync()", "methodShortName": "HandleFailureAsync()", "fileIndex": 0, "line": 1567,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifyCoreAsync()", "methodShortName": "VerifyCoreAsync()", "fileIndex": 0, "line": 112,
-    "metrics": [
-      { "value": 25, "exceeded": false },
-      { "value": 18, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "methodName": "RenewLeaseLoopAsync()", "methodShortName": "RenewLeaseLoopAsync()", "fileIndex": 0, "line": 505,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "methodName": "RenewLeaseLoopAsync()", "methodShortName": "RenewLeaseLoopAsync()", "fileIndex": 0, "line": 536,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsClientAdapter", "reportPath": "AsyncResponse.Transports.SQS_SqsClientAdapter.html", "methodName": "CreateDelivery(System.String,Amazon.SQS.Model.Message)", "methodShortName": "CreateDelivery(...)", "fileIndex": 0, "line": 128,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "WaitsForTheRestOfItsPause(AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher/Handling)", "methodShortName": "WaitsForTheRestOfItsPause(...)", "fileIndex": 0, "line": 1862,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsMessageDispatcher", "reportPath": "AsyncResponse.Transports.SQS_SqsMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 141,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "CountDeliveries(AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryPump)", "methodShortName": "CountDeliveries(...)", "fileIndex": 0, "line": 2488,
+    "metrics": [
+      { "value": 18, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "WatchWindowAsync()", "methodShortName": "WatchWindowAsync()", "fileIndex": 0, "line": 2385,
+    "metrics": [
+      { "value": 18, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqDeliveryHistory", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqDeliveryHistory.html", "methodName": "ReadDeaths(System.Collections.Generic.IDictionary\u00602\u003CSystem.String,System.Object\u003E,System.String)", "methodShortName": "ReadDeaths(...)", "fileIndex": 0, "line": 172,
+    "metrics": [
+      { "value": 18, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Internal.SqlServerRelationVerifier", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerRelationVerifier.html", "methodName": "VerifyCoreAsync()", "methodShortName": "VerifyCoreAsync()", "fileIndex": 0, "line": 120,
+    "metrics": [
+      { "value": 24, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbClaimPosition", "reportPath": "AsyncResponse.Transports.SqlServer_DbClaimPosition.html", "methodName": "LookAsync()", "methodShortName": "LookAsync()", "fileIndex": 0, "line": 2400,
+    "metrics": [
+      { "value": 18, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "methodName": "HandleFailureAsync()", "methodShortName": "HandleFailureAsync()", "fileIndex": 0, "line": 1567,
+    "metrics": [
+      { "value": 18, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "methodName": "RenewLeaseLoopAsync()", "methodShortName": "RenewLeaseLoopAsync()", "fileIndex": 0, "line": 536,
+    "metrics": [
+      { "value": 18, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsClientAdapter", "reportPath": "AsyncResponse.Transports.SQS_SqsClientAdapter.html", "methodName": "CreateDelivery(System.String,Amazon.SQS.Model.Message)", "methodShortName": "CreateDelivery(...)", "fileIndex": 0, "line": 146,
+    "metrics": [
+      { "value": 18, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsMessageDispatcher", "reportPath": "AsyncResponse.Transports.SQS_SqsMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 195,
+    "metrics": [
+      { "value": 18, "exceeded": false },
+      { "value": 18, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.SQS", "class": "AsyncResponse.Transports.SQS.SqsSubscriberService", "reportPath": "AsyncResponse.Transports.SQS_SqsSubscriberService.html", "methodName": "HandleDeliveryAsync()", "methodShortName": "HandleDeliveryAsync()", "fileIndex": 0, "line": 530,
     "metrics": [
       { "value": 18, "exceeded": false },
       { "value": 18, "exceeded": true },
@@ -2775,37 +3462,25 @@ var riskHotspots = [
       { "value": 18, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 248,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "RunAsync()", "methodShortName": "RunAsync()", "fileIndex": 0, "line": 393,
     "metrics": [
       { "value": 17, "exceeded": false },
       { "value": 17, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "Record(System.String,System.Exception)", "methodShortName": "Record(...)", "fileIndex": 0, "line": 2263,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "CleanupCoreAsync()", "methodShortName": "CleanupCoreAsync()", "fileIndex": 0, "line": 5237,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "CleanupCoreAsync()", "methodShortName": "CleanupCoreAsync()", "fileIndex": 0, "line": 4576,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "ProcessAsync()", "methodShortName": "ProcessAsync()", "fileIndex": 0, "line": 4970,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "LookUpRegistrationsAsync()", "methodShortName": "LookUpRegistrationsAsync()", "fileIndex": 0, "line": 817,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbAsyncResponseChannelBase.html", "methodName": "ReadPageAsync()", "methodShortName": "ReadPageAsync()", "fileIndex": 0, "line": 2881,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbRecoveryStateStoreBase.html", "methodName": "DeserializeState(System.String,System.String,System.Int32\u0026)", "methodShortName": "DeserializeState(...)", "fileIndex": 0, "line": 152,
+    "assembly": "AsyncResponse.Channels.MongoDB", "class": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "reportPath": "AsyncResponse.Channels.MongoDB_DbRecoveryStateStoreBase.html", "methodName": "ReadState(System.String,System.String,Microsoft.Extensions.Logging.ILogger,System.Int32\u0026)", "methodShortName": "ReadState(...)", "fileIndex": 0, "line": 160,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -2817,79 +3492,79 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "SetRawResponseJsonCore()", "methodShortName": "SetRawResponseJsonCore()", "fileIndex": 0, "line": 1303,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "SetRawResponseJsonCore()", "methodShortName": "SetRawResponseJsonCore()", "fileIndex": 0, "line": 1391,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "SetResponseCore()", "methodShortName": "SetResponseCore()", "fileIndex": 0, "line": 1202,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.NATS_NatsAsyncResponseChannel.html", "methodName": "SetResponseCore()", "methodShortName": "SetResponseCore()", "fileIndex": 0, "line": 1289,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRawRequester", "reportPath": "AsyncResponse.Channels.NATS_NatsRawRequester.html", "methodName": "IsInbox(System.String)", "methodShortName": "IsInbox(...)", "fileIndex": 0, "line": 595,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRawRequester", "reportPath": "AsyncResponse.Channels.NATS_NatsRawRequester.html", "methodName": "IsInbox(System.String)", "methodShortName": "IsInbox(...)", "fileIndex": 0, "line": 723,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRecoveryStateStore", "reportPath": "AsyncResponse.Channels.NATS_NatsRecoveryStateStore.html", "methodName": "ReadScanBatchAsync()", "methodShortName": "ReadScanBatchAsync()", "fileIndex": 0, "line": 408,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsRecoveryStateStore", "reportPath": "AsyncResponse.Channels.NATS_NatsRecoveryStateStore.html", "methodName": "ReadScanBatchAsync()", "methodShortName": "ReadScanBatchAsync()", "fileIndex": 0, "line": 454,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsResponseChannelClient", "reportPath": "AsyncResponse.Channels.NATS_NatsResponseChannelClient.html", "methodName": "RequestAsync()", "methodShortName": "RequestAsync()", "fileIndex": 0, "line": 798,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsResponseChannelClient", "reportPath": "AsyncResponse.Channels.NATS_NatsResponseChannelClient.html", "methodName": "RequestAsync()", "methodShortName": "RequestAsync()", "fileIndex": 0, "line": 977,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "Record(System.String,System.Exception)", "methodShortName": "Record(...)", "fileIndex": 0, "line": 2263,
+    "assembly": "AsyncResponse.Channels.NATS", "class": "AsyncResponse.Channels.NATS.NatsSubscriptionRefusals", "reportPath": "AsyncResponse.Channels.NATS_NatsSubscriptionRefusals.html", "methodName": "OnServerErrorAsync(System.Object,NATS.Client.Core.NatsServerErrorEventArgs)", "methodShortName": "OnServerErrorAsync(...)", "fileIndex": 0, "line": 64,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "CleanupCoreAsync()", "methodShortName": "CleanupCoreAsync()", "fileIndex": 0, "line": 4576,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "CleanupCoreAsync()", "methodShortName": "CleanupCoreAsync()", "fileIndex": 0, "line": 5237,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "LookUpRegistrationsAsync()", "methodShortName": "LookUpRegistrationsAsync()", "fileIndex": 0, "line": 817,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "ProcessAsync()", "methodShortName": "ProcessAsync()", "fileIndex": 0, "line": 4970,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbAsyncResponseChannelBase.html", "methodName": "ReadPageAsync()", "methodShortName": "ReadPageAsync()", "fileIndex": 0, "line": 2881,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbRecoveryStateStoreBase.html", "methodName": "ReadState(System.String,System.String,Microsoft.Extensions.Logging.ILogger,System.Int32\u0026)", "methodShortName": "ReadState(...)", "fileIndex": 0, "line": 160,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "reportPath": "AsyncResponse.Channels.PostgreSQL_DbRecoveryStateStoreBase.html", "methodName": "DeserializeState(System.String,System.String,System.Int32\u0026)", "methodShortName": "DeserializeState(...)", "fileIndex": 0, "line": 152,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannelOptions", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlAsyncResponseChannelOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 167,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlAsyncResponseChannelOptions", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlAsyncResponseChannelOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 166,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "methodName": "\u003CLoadMessagesAsync()", "methodShortName": "\u003CLoadMessagesAsync()", "fileIndex": 0, "line": 800,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "methodName": "\u003CLoadMessagesAsync()", "methodShortName": "\u003CLoadMessagesAsync()", "fileIndex": 0, "line": 720,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "methodName": "\u003CCountActiveSubscribersAsync()", "methodShortName": "\u003CCountActiveSubscribersAsync()", "fileIndex": 0, "line": 1160,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "methodName": "\u003CCountActiveSubscribersAsync()", "methodShortName": "\u003CCountActiveSubscribersAsync()", "fileIndex": 0, "line": 1042,
+    "assembly": "AsyncResponse.Channels.PostgreSQL", "class": "AsyncResponse.Channels.PostgreSQL.PostgreSqlChannelSql", "reportPath": "AsyncResponse.Channels.PostgreSQL_PostgreSqlChannelSql.html", "methodName": "ProbeListenDeliveryAsync()", "methodShortName": "ProbeListenDeliveryAsync()", "fileIndex": 0, "line": 1274,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -2901,7 +3576,7 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "DrainThenCleanupAsync()", "methodShortName": "DrainThenCleanupAsync()", "fileIndex": 0, "line": 969,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisAsyncResponseChannel", "reportPath": "AsyncResponse.Channels.Redis_RedisAsyncResponseChannel.html", "methodName": "DrainThenCleanupAsync()", "methodShortName": "DrainThenCleanupAsync()", "fileIndex": 0, "line": 1225,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -2913,61 +3588,49 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "ScanAsync()", "methodShortName": "ScanAsync()", "fileIndex": 0, "line": 338,
+    "assembly": "AsyncResponse.Channels.Redis", "class": "AsyncResponse.Channels.Redis.RedisRecoveryStateStore", "reportPath": "AsyncResponse.Channels.Redis_RedisRecoveryStateStore.html", "methodName": "ScanAsync()", "methodShortName": "ScanAsync()", "fileIndex": 0, "line": 442,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "Record(System.String,System.Exception)", "methodShortName": "Record(...)", "fileIndex": 0, "line": 2263,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "CleanupCoreAsync()", "methodShortName": "CleanupCoreAsync()", "fileIndex": 0, "line": 5237,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "CleanupCoreAsync()", "methodShortName": "CleanupCoreAsync()", "fileIndex": 0, "line": 4576,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "ProcessAsync()", "methodShortName": "ProcessAsync()", "fileIndex": 0, "line": 4970,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "LookUpRegistrationsAsync()", "methodShortName": "LookUpRegistrationsAsync()", "fileIndex": 0, "line": 817,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbRecoveryStateStoreBase.html", "methodName": "ReadState(System.String,System.String,Microsoft.Extensions.Logging.ILogger,System.Int32\u0026)", "methodShortName": "ReadState(...)", "fileIndex": 0, "line": 160,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbAsyncResponseChannelBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbAsyncResponseChannelBase.html", "methodName": "ReadPageAsync()", "methodShortName": "ReadPageAsync()", "fileIndex": 0, "line": 2881,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "\u003CDeleteRowAsync()", "methodShortName": "\u003CDeleteRowAsync()", "fileIndex": 0, "line": 523,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.DbRecoveryStateStoreBase", "reportPath": "AsyncResponse.Channels.SqlServer_DbRecoveryStateStoreBase.html", "methodName": "DeserializeState(System.String,System.String,System.Int32\u0026)", "methodShortName": "DeserializeState(...)", "fileIndex": 0, "line": 152,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "\u003CLoadMessagesAsync()", "methodShortName": "\u003CLoadMessagesAsync()", "fileIndex": 0, "line": 652,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "\u003CDeleteRowAsync()", "methodShortName": "\u003CDeleteRowAsync()", "fileIndex": 0, "line": 484,
+    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "\u003CCountActiveSubscribersAsync()", "methodShortName": "\u003CCountActiveSubscribersAsync()", "fileIndex": 0, "line": 1180,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "\u003CLoadMessagesAsync()", "methodShortName": "\u003CLoadMessagesAsync()", "fileIndex": 0, "line": 610,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Channels.SqlServer", "class": "AsyncResponse.Channels.SqlServer.SqlServerChannelSql", "reportPath": "AsyncResponse.Channels.SqlServer_SqlServerChannelSql.html", "methodName": "\u003CCountActiveSubscribersAsync()", "methodShortName": "\u003CCountActiveSubscribersAsync()", "fileIndex": 0, "line": 1063,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseStartupValidator", "reportPath": "AsyncResponse.Core_AsyncResponseStartupValidator.html", "methodName": "ValidateEarlyAckDeclarations()", "methodShortName": "ValidateEarlyAckDeclarations()", "fileIndex": 0, "line": 652,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.AsyncResponseStartupValidator", "reportPath": "AsyncResponse.Core_AsyncResponseStartupValidator.html", "methodName": "ValidateEarlyAckDeclarations()", "methodShortName": "ValidateEarlyAckDeclarations()", "fileIndex": 0, "line": 752,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -2985,43 +3648,43 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DeliverySlots", "reportPath": "AsyncResponse.Core_DeliverySlots.html", "methodName": "DriveAsync()", "methodShortName": "DriveAsync()", "fileIndex": 0, "line": 171,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "ThrowIfChildMismatched(AsyncResponse.FlowState,System.String,System.String,System.String,System.Boolean)", "methodShortName": "ThrowIfChildMismatched(...)", "fileIndex": 0, "line": 4290,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "WarnIfWaitOutlivesInFlightCeiling(System.String,System.Nullable\u00601\u003CSystem.TimeSpan\u003E)", "methodShortName": "WarnIfWaitOutlivesInFlightCeiling(...)", "fileIndex": 0, "line": 2710,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowObserverLifetimeAudit", "reportPath": "AsyncResponse.Core_DurableFlowObserverLifetimeAudit.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 173,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowContext", "reportPath": "AsyncResponse.Core_DurableFlowContext.html", "methodName": "WaitForResponseAsync()", "methodShortName": "WaitForResponseAsync()", "fileIndex": 0, "line": 4340,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowService", "reportPath": "AsyncResponse.Core_DurableFlowService.html", "methodName": "StartAsync()", "methodShortName": "StartAsync()", "fileIndex": 0, "line": 46,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowExecutor", "reportPath": "AsyncResponse.Core_DurableFlowExecutor.html", "methodName": "RecoverAsync()", "methodShortName": "RecoverAsync()", "fileIndex": 0, "line": 1326,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowStateConcurrency", "reportPath": "AsyncResponse.Core_FlowStateConcurrency.html", "methodName": "FlowIdNotPortable(System.String)", "methodShortName": "FlowIdNotPortable(...)", "fileIndex": 0, "line": 94,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.DurableFlowObserverLifetimeAudit", "reportPath": "AsyncResponse.Core_DurableFlowObserverLifetimeAudit.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 134,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowStateConcurrency", "reportPath": "AsyncResponse.Core_FlowStateConcurrency.html", "methodName": "ValidateOptions(AsyncResponse.DurableFlowOptions)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 349,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowExecutionLease", "reportPath": "AsyncResponse.Core_FlowExecutionLease.html", "methodName": "SaveCoreAsync()", "methodShortName": "SaveCoreAsync()", "fileIndex": 0, "line": 730,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowStateConcurrency", "reportPath": "AsyncResponse.Core_FlowStateConcurrency.html", "methodName": "TryAcquireExecutionLeaseAsync()", "methodShortName": "TryAcquireExecutionLeaseAsync()", "fileIndex": 0, "line": 158,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowStateConcurrency", "reportPath": "AsyncResponse.Core_FlowStateConcurrency.html", "methodName": "ValidateOptions(AsyncResponse.DurableFlowOptions)", "methodShortName": "ValidateOptions(...)", "fileIndex": 0, "line": 334,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.FlowStoreOutages", "reportPath": "AsyncResponse.Core_FlowStoreOutages.html", "methodName": "LooksLikeOne(System.Exception)", "methodShortName": "LooksLikeOne(...)", "fileIndex": 0, "line": 97,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3033,37 +3696,49 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "TagPayloadType(System.Diagnostics.Activity,System.Object,AsyncResponse.RecoveryState,T)", "methodShortName": "TagPayloadType(...)", "fileIndex": 0, "line": 916,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.InMemoryWorkerHost", "reportPath": "AsyncResponse.Core_InMemoryWorkerHost.html", "methodName": "StartAsync(System.Threading.CancellationToken)", "methodShortName": "StartAsync(...)", "fileIndex": 0, "line": 1647,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "FindLostRegistrationsAsync()", "methodShortName": "FindLostRegistrationsAsync()", "fileIndex": 0, "line": 255,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "ThrowUnsettled(System.Collections.Generic.List\u00601\u003CSystem.Runtime.ExceptionServices.ExceptionDispatchInfo\u003E,System.String,System.String,AsyncResponse.LostSubscriberCallbackDispatcher/FanOutRoute)", "methodShortName": "ThrowUnsettled(...)", "fileIndex": 0, "line": 377,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.PayloadRecoveryClassifier", "reportPath": "AsyncResponse.Core_PayloadRecoveryClassifier.html", "methodName": "Classify(System.Object,System.String)", "methodShortName": "Classify(...)", "fileIndex": 0, "line": 104,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "TagPayloadType(System.Diagnostics.Activity,System.Object,AsyncResponse.RecoveryState,T)", "methodShortName": "TagPayloadType(...)", "fileIndex": 0, "line": 1044,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ReflectionExtensions", "reportPath": "AsyncResponse.Core_ReflectionExtensions.html", "methodName": "FindServiceType(System.String,System.Boolean)", "methodShortName": "FindServiceType(...)", "fileIndex": 0, "line": 397,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.LostSubscriberCallbackDispatcher", "reportPath": "AsyncResponse.Core_LostSubscriberCallbackDispatcher.html", "methodName": "FindLostRegistrationsAsync()", "methodShortName": "FindLostRegistrationsAsync()", "fileIndex": 0, "line": 313,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ReflectionExtensions", "reportPath": "AsyncResponse.Core_ReflectionExtensions.html", "methodName": "Convert(System.Object)", "methodShortName": "Convert(...)", "fileIndex": 0, "line": 942,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.PayloadRecoveryClassifier", "reportPath": "AsyncResponse.Core_PayloadRecoveryClassifier.html", "methodName": "Classify(System.Object,System.String)", "methodShortName": "Classify(...)", "fileIndex": 0, "line": 112,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ScheduledFlowService", "reportPath": "AsyncResponse.Core_ScheduledFlowService.html", "methodName": "RecentOccurrences(AsyncResponse.CronSchedule,System.DateTimeOffset,System.TimeSpan,System.Int32)", "methodShortName": "RecentOccurrences(...)", "fileIndex": 0, "line": 700,
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.PortableText", "reportPath": "AsyncResponse.Core_PortableText.html", "methodName": "IsControl(System.Char)", "methodShortName": "IsControl(...)", "fileIndex": 0, "line": 55,
+    "metrics": [
+      { "value": 16, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ReflectionExtensions", "reportPath": "AsyncResponse.Core_ReflectionExtensions.html", "methodName": "FindServiceType(System.String,System.Boolean)", "methodShortName": "FindServiceType(...)", "fileIndex": 0, "line": 408,
+    "metrics": [
+      { "value": 16, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Core", "class": "AsyncResponse.ScheduledFlowService", "reportPath": "AsyncResponse.Core_ScheduledFlowService.html", "methodName": "RecentOccurrences(AsyncResponse.CronSchedule,System.DateTimeOffset,System.TimeSpan,System.Int32)", "methodShortName": "RecentOccurrences(...)", "fileIndex": 0, "line": 818,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3075,73 +3750,91 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Core", "class": "Microsoft.Extensions.DependencyInjection.AsyncResponseCoreServiceCollectionExtensions", "reportPath": "AsyncResponse.Core_AsyncResponseCoreServiceCollectionExtensions.html", "methodName": "WithScheduledFlow(Microsoft.Extensions.DependencyInjection.AsyncResponseRegistrationBuilder,System.String,System.String,System.Func\u00602\u003CSystem.DateTimeOffset,TInput\u003E,System.Action\u00601\u003CAsyncResponse.ScheduledFlowOptions\u003E)", "methodShortName": "WithScheduledFlow(...)", "fileIndex": 0, "line": 195,
+    "assembly": "AsyncResponse.Core", "class": "Microsoft.Extensions.DependencyInjection.AsyncResponseCoreServiceCollectionExtensions", "reportPath": "AsyncResponse.Core_AsyncResponseCoreServiceCollectionExtensions.html", "methodName": "WithScheduledFlow(Microsoft.Extensions.DependencyInjection.AsyncResponseRegistrationBuilder,System.String,System.String,System.Func\u00602\u003CSystem.DateTimeOffset,TInput\u003E,System.Action\u00601\u003CAsyncResponse.ScheduledFlowOptions\u003E)", "methodShortName": "WithScheduledFlow(...)", "fileIndex": 0, "line": 197,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosDurableFlowOptions", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosDurableFlowOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 113,
+    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosDurableFlowOptions", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosDurableFlowOptions.html", "methodName": "Validate()", "methodShortName": "Validate()", "fileIndex": 0, "line": 117,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "MeasureDefaultDocumentBytes(AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateDocument,Microsoft.Azure.Cosmos.CosmosSerializationOptions)", "methodShortName": "MeasureDefaultDocumentBytes(...)", "fileIndex": 0, "line": 1333,
+    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Cosmos_CosmosFlowStateStore.html", "methodName": "MeasureDefaultDocumentBytes(AsyncResponse.DurableFlows.Cosmos.CosmosFlowStateDocument,Microsoft.Azure.Cosmos.CosmosSerializationOptions)", "methodShortName": "MeasureDefaultDocumentBytes(...)", "fileIndex": 0, "line": 1441,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Cosmos_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 574,
+    "assembly": "AsyncResponse.DurableFlows.Cosmos", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Cosmos_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 634,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "methodName": "IsThisCheckpoint(System.Collections.Generic.Dictionary\u00602\u003CSystem.String,Amazon.DynamoDBv2.Model.AttributeValue\u003E,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 344,
+    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "methodName": "IsThisCheckpoint(System.Collections.Generic.Dictionary\u00602\u003CSystem.String,Amazon.DynamoDBv2.Model.AttributeValue\u003E,System.String,System.Int64,System.String)", "methodShortName": "IsThisCheckpoint(...)", "fileIndex": 0, "line": 378,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "methodName": "FindKeyDefect(Amazon.DynamoDBv2.Model.TableDescription)", "methodShortName": "FindKeyDefect(...)", "fileIndex": 0, "line": 647,
+    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "methodName": "AsyncResponse.IFlowStoreFaults.IsOutage(System.Exception)", "methodShortName": "AsyncResponse.IFlowStoreFaults.IsOutage(...)", "fileIndex": 0, "line": 472,
+    "metrics": [
+      { "value": 17, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.DynamoDB.DynamoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DynamoDbFlowStateStore.html", "methodName": "FindKeyDefect(Amazon.DynamoDBv2.Model.TableDescription)", "methodShortName": "FindKeyDefect(...)", "fileIndex": 0, "line": 689,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 574,
+    "assembly": "AsyncResponse.DurableFlows.DynamoDB", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.DynamoDB_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 634,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.EFCore_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 574,
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.EFCore.EFCoreFlowStateStore\u003CT\u003E", "reportPath": "AsyncResponse.DurableFlows.EFCore_EFCoreFlowStateStore_1.html", "methodName": "FindColumns(TContext)", "methodShortName": "FindColumns(...)", "fileIndex": 0, "line": 1131,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.MongoDB_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 574,
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.EFCore_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 634,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "methodName": "IsInTheWayOfTheTtlIndex(MongoDB.Bson.BsonDocument)", "methodShortName": "IsInTheWayOfTheTtlIndex(...)", "fileIndex": 0, "line": 930,
+    "assembly": "AsyncResponse.DurableFlows.EFCore", "class": "AsyncResponse.DurableFlows.Internal.MySqlPacket", "reportPath": "AsyncResponse.DurableFlows.EFCore_MySqlPacket.html", "methodName": "MayHaveRefused(System.Exception,System.Int64)", "methodShortName": "MayHaveRefused(...)", "fileIndex": 0, "line": 62,
+    "metrics": [
+      { "value": 22, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.MongoDB_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 634,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "methodName": "FindForeignClaimAsync()", "methodShortName": "FindForeignClaimAsync()", "fileIndex": 0, "line": 785,
+    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "methodName": "IsInTheWayOfTheTtlIndex(MongoDB.Bson.BsonDocument)", "methodShortName": "IsInTheWayOfTheTtlIndex(...)", "fileIndex": 0, "line": 1002,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "methodName": "LoadCoreAsync()", "methodShortName": "LoadCoreAsync()", "fileIndex": 0, "line": 270,
+    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "methodName": "FindForeignClaimAsync()", "methodShortName": "FindForeignClaimAsync()", "fileIndex": 0, "line": 857,
+    "metrics": [
+      { "value": 16, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.MongoDB", "class": "AsyncResponse.DurableFlows.MongoDB.MongoDbFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.MongoDB_MongoDbFlowStateStore.html", "methodName": "LoadCoreAsync()", "methodShortName": "LoadCoreAsync()", "fileIndex": 0, "line": 289,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3153,55 +3846,55 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.MySql_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 574,
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.MySql_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 634,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Oracle_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 574,
+    "assembly": "AsyncResponse.DurableFlows.MySql", "class": "AsyncResponse.DurableFlows.Internal.MySqlPacket", "reportPath": "AsyncResponse.DurableFlows.MySql_MySqlPacket.html", "methodName": "MayHaveRefused(System.Exception,System.Int64)", "methodShortName": "MayHaveRefused(...)", "fileIndex": 0, "line": 62,
+    "metrics": [
+      { "value": 17, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Oracle_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 634,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "DiagnoseFlowIdCollation(System.String,System.String,System.String)", "methodShortName": "DiagnoseFlowIdCollation(...)", "fileIndex": 0, "line": 873,
+    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "DiagnoseFlowIdCollation(System.String,System.String,System.String)", "methodShortName": "DiagnoseFlowIdCollation(...)", "fileIndex": 0, "line": 881,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Oracle", "class": "AsyncResponse.DurableFlows.Oracle.OracleFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Oracle_OracleFlowStateStore.html", "methodName": "ResolveBaseTableAsync()", "methodShortName": "ResolveBaseTableAsync()", "fileIndex": 0, "line": 909,
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 634,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 574,
+    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.Internal.PostgreSqlTransientFaults", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlTransientFaults.html", "methodName": "IsTransient(System.Exception)", "methodShortName": "IsTransient(...)", "fileIndex": 0, "line": 22,
+    "metrics": [
+      { "value": 23, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Sqlite_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 634,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.PostgreSQL", "class": "AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.PostgreSQL_PostgreSqlFlowStateStore.html", "methodName": "VerifyRelationsAsync()", "methodShortName": "VerifyRelationsAsync()", "fileIndex": 0, "line": 738,
+    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "methodName": "IndexOfFlowIdIdentifier(System.String,System.Int32)", "methodShortName": "IndexOfFlowIdIdentifier(...)", "fileIndex": 0, "line": 602,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.Sqlite_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 574,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.DurableFlows.Sqlite", "class": "AsyncResponse.DurableFlows.Sqlite.SqliteFlowStateStore", "reportPath": "AsyncResponse.DurableFlows.Sqlite_SqliteFlowStateStore.html", "methodName": "IndexOfFlowIdIdentifier(System.String,System.Int32)", "methodShortName": "IndexOfFlowIdIdentifier(...)", "fileIndex": 0, "line": 593,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.SqlServer_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 574,
+    "assembly": "AsyncResponse.DurableFlows.SqlServer", "class": "AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared", "reportPath": "AsyncResponse.DurableFlows.SqlServer_DurableFlowStoreShared.html", "methodName": "ValidateIdentifier(System.String,System.String,System.String,System.Int32)", "methodShortName": "ValidateIdentifier(...)", "fileIndex": 0, "line": 634,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3219,13 +3912,7 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.GooglePubSubMessageDispatcher", "reportPath": "AsyncResponse.Transports.GooglePubSub_GooglePubSubMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 237,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.QueuedGooglePubSubMessageDispatcher", "reportPath": "AsyncResponse.Transports.GooglePubSub_QueuedGooglePubSubMessageDispatcher.html", "methodName": "HandleAsync()", "methodShortName": "HandleAsync()", "fileIndex": 0, "line": 581,
+    "assembly": "AsyncResponse.Transports.GooglePubSub", "class": "AsyncResponse.Transports.GooglePubSub.QueuedGooglePubSubMessageDispatcher", "reportPath": "AsyncResponse.Transports.GooglePubSub_QueuedGooglePubSubMessageDispatcher.html", "methodName": "EnqueueAsync()", "methodShortName": "EnqueueAsync()", "fileIndex": 0, "line": 718,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3237,25 +3924,31 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "methodName": "DisposeAsync()", "methodShortName": "DisposeAsync()", "fileIndex": 0, "line": 2121,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.AwaitingKafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_AwaitingKafkaMessageDispatcher.html", "methodName": "DisposeAsync()", "methodShortName": "DisposeAsync()", "fileIndex": 0, "line": 2439,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaConsumerClientAdapter", "reportPath": "AsyncResponse.Transports.Kafka_KafkaConsumerClientAdapter.html", "methodName": "OnPartitionsRemoved(System.Collections.Generic.List\u00601\u003CConfluent.Kafka.TopicPartitionOffset\u003E)", "methodShortName": "OnPartitionsRemoved(...)", "fileIndex": 0, "line": 683,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaConsumerClientAdapter", "reportPath": "AsyncResponse.Transports.Kafka_KafkaConsumerClientAdapter.html", "methodName": "OnPartitionsRemoved(System.Collections.Generic.List\u00601\u003CConfluent.Kafka.TopicPartitionOffset\u003E)", "methodShortName": "OnPartitionsRemoved(...)", "fileIndex": 0, "line": 927,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "DeadLetterCoreAsync()", "methodShortName": "DeadLetterCoreAsync()", "fileIndex": 0, "line": 1188,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_KafkaMessageDispatcher.html", "methodName": "WaitsForAnotherBuild(System.Exception,AsyncResponse.Transports.Kafka.KafkaDelivery,System.Nullable\u00601\u003CAsyncResponse.Transports.Kafka.KafkaPutBackHeader\u003E,AsyncResponse.Transports.Kafka.KafkaMessageDispatcher/EarlyLooks\u0026)", "methodShortName": "WaitsForAnotherBuild(...)", "fileIndex": 0, "line": 733,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaWorkerTransport", "reportPath": "AsyncResponse.Transports.Kafka_KafkaWorkerTransport.html", "methodName": "TopicCreation(System.Threading.Tasks.Task)", "methodShortName": "TopicCreation(...)", "fileIndex": 0, "line": 130,
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.KafkaWorkerTransport", "reportPath": "AsyncResponse.Transports.Kafka_KafkaWorkerTransport.html", "methodName": "TopicCreation(System.Threading.Tasks.Task)", "methodShortName": "TopicCreation(...)", "fileIndex": 0, "line": 142,
+    "metrics": [
+      { "value": 16, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.Kafka", "class": "AsyncResponse.Transports.Kafka.QueuedKafkaMessageDispatcher", "reportPath": "AsyncResponse.Transports.Kafka_QueuedKafkaMessageDispatcher.html", "methodName": "ExecuteWithRetryAsync()", "methodShortName": "ExecuteWithRetryAsync()", "fileIndex": 0, "line": 3969,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3273,13 +3966,13 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 949,
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "methodName": "Pause(System.Threading.CancellationToken\u0026)", "methodShortName": "Pause(...)", "fileIndex": 0, "line": 978,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "methodName": "HandleFailureAsync()", "methodShortName": "HandleFailureAsync()", "fileIndex": 0, "line": 1379,
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.MongoDB_DbMessageDispatcherBase.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 1123,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3291,13 +3984,13 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.CorrelationIdJsonPaths", "reportPath": "AsyncResponse.Transports.NATS_CorrelationIdJsonPaths.html", "methodName": "TryGetProperty(System.Text.Json.JsonElement,System.String,System.Collections.Generic.HashSet\u00601\u003CSystem.String\u003E,System.Text.Json.JsonElement\u0026)", "methodShortName": "TryGetProperty(...)", "fileIndex": 0, "line": 184,
+    "assembly": "AsyncResponse.Transports.MongoDB", "class": "AsyncResponse.Transports.MongoDB.MongoDbTransportStore", "reportPath": "AsyncResponse.Transports.MongoDB_MongoDbTransportStore.html", "methodName": "ClaimAsync()", "methodShortName": "ClaimAsync()", "fileIndex": 0, "line": 480,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsMessageDispatcher", "reportPath": "AsyncResponse.Transports.NATS_NatsMessageDispatcher.html", "methodName": "DisposeAsync()", "methodShortName": "DisposeAsync()", "fileIndex": 0, "line": 964,
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.CorrelationIdJsonPaths", "reportPath": "AsyncResponse.Transports.NATS_CorrelationIdJsonPaths.html", "methodName": "TryGetProperty(System.Text.Json.JsonElement,System.String,System.Collections.Generic.HashSet\u00601\u003CSystem.String\u003E,System.Text.Json.JsonElement\u0026)", "methodShortName": "TryGetProperty(...)", "fileIndex": 0, "line": 184,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3309,13 +4002,13 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsTransportOptionsValidator", "reportPath": "AsyncResponse.Transports.NATS_NatsTransportOptionsValidator.html", "methodName": "ValidateSubscriber(AsyncResponse.Transports.NATS.NatsSubscriberOptions,System.String)", "methodShortName": "ValidateSubscriber(...)", "fileIndex": 0, "line": 299,
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsTransportOptionsValidator", "reportPath": "AsyncResponse.Transports.NATS_NatsTransportOptionsValidator.html", "methodName": "ValidateSubscriber(AsyncResponse.Transports.NATS.NatsSubscriberOptions,System.String)", "methodShortName": "ValidateSubscriber(...)", "fileIndex": 0, "line": 312,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsTransportText", "reportPath": "AsyncResponse.Transports.NATS_NatsTransportText.html", "methodName": "Unquote(System.String)", "methodShortName": "Unquote(...)", "fileIndex": 0, "line": 161,
+    "assembly": "AsyncResponse.Transports.NATS", "class": "AsyncResponse.Transports.NATS.NatsTransportText", "reportPath": "AsyncResponse.Transports.NATS_NatsTransportText.html", "methodName": "Unquote(System.String)", "methodShortName": "Unquote(...)", "fileIndex": 0, "line": 219,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3333,13 +4026,13 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 949,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "methodName": "Pause(System.Threading.CancellationToken\u0026)", "methodShortName": "Pause(...)", "fileIndex": 0, "line": 978,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "methodName": "HandleFailureAsync()", "methodShortName": "HandleFailureAsync()", "fileIndex": 0, "line": 1379,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.PostgreSQL_DbMessageDispatcherBase.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 1123,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3351,13 +4044,13 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportStore.html", "methodName": "DeadLetterAsync()", "methodShortName": "DeadLetterAsync()", "fileIndex": 0, "line": 872,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportStore.html", "methodName": "ClaimAsync()", "methodShortName": "ClaimAsync()", "fileIndex": 0, "line": 732,
     "metrics": [
-      { "value": 17, "exceeded": false },
+      { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportStore.html", "methodName": "VerifyRelationsAsync()", "methodShortName": "VerifyRelationsAsync()", "fileIndex": 0, "line": 385,
+    "assembly": "AsyncResponse.Transports.PostgreSQL", "class": "AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore", "reportPath": "AsyncResponse.Transports.PostgreSQL_PostgreSqlTransportStore.html", "methodName": "VerifyRelationsAsync()", "methodShortName": "VerifyRelationsAsync()", "fileIndex": 0, "line": 413,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3369,7 +4062,25 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.QueuedRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_QueuedRabbitMqMessageDispatcher.html", "methodName": "TryDeadLetterAlreadyAckedAsync()", "methodShortName": "TryDeadLetterAlreadyAckedAsync()", "fileIndex": 0, "line": 2532,
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "HasFailedOnAnotherChannel(AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher/Handling,AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher/Handling)", "methodShortName": "HasFailedOnAnotherChannel(...)", "fileIndex": 0, "line": 1919,
+    "metrics": [
+      { "value": 16, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_AwaitingRabbitMqMessageDispatcher.html", "methodName": "DecideAboutFailedAsync()", "methodShortName": "DecideAboutFailedAsync()", "fileIndex": 0, "line": 1684,
+    "metrics": [
+      { "value": 16, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.QueuedRabbitMqMessageDispatcher", "reportPath": "AsyncResponse.Transports.RabbitMQ_QueuedRabbitMqMessageDispatcher.html", "methodName": "TryDeadLetterAlreadyAckedAsync()", "methodShortName": "TryDeadLetterAlreadyAckedAsync()", "fileIndex": 0, "line": 3377,
+    "metrics": [
+      { "value": 16, "exceeded": false },
+      { "value": 16, "exceeded": true },
+    ]},
+  {
+    "assembly": "AsyncResponse.Transports.RabbitMQ", "class": "AsyncResponse.Transports.RabbitMQ.RabbitMqSubscriberService", "reportPath": "AsyncResponse.Transports.RabbitMQ_RabbitMqSubscriberService.html", "methodName": "ExecuteAsync()", "methodShortName": "ExecuteAsync()", "fileIndex": 0, "line": 169,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3381,13 +4092,7 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisMessageDispatcher", "reportPath": "AsyncResponse.Transports.Redis_RedisMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 297,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisSubscriberService", "reportPath": "AsyncResponse.Transports.Redis_RedisSubscriberService.html", "methodName": "HoldAndHandleAsync()", "methodShortName": "HoldAndHandleAsync()", "fileIndex": 0, "line": 388,
+    "assembly": "AsyncResponse.Transports.Redis", "class": "AsyncResponse.Transports.Redis.RedisMessageDispatcher", "reportPath": "AsyncResponse.Transports.Redis_RedisMessageDispatcher.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 301,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
@@ -3399,31 +4104,19 @@ var riskHotspots = [
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 949,
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "methodName": "Pause(System.Threading.CancellationToken\u0026)", "methodShortName": "Pause(...)", "fileIndex": 0, "line": 978,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "methodName": "HandleFailureAsync()", "methodShortName": "HandleFailureAsync()", "fileIndex": 0, "line": 1379,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.SqlServer.SqlServerSubscriberService", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerSubscriberService.html", "methodName": "RunSubscriberAsync()", "methodShortName": "RunSubscriberAsync()", "fileIndex": 0, "line": 97,
+    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.DbMessageDispatcherBase", "reportPath": "AsyncResponse.Transports.SqlServer_DbMessageDispatcherBase.html", "methodName": "ExecuteHandlerAsync()", "methodShortName": "ExecuteHandlerAsync()", "fileIndex": 0, "line": 1123,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
     ]},
   {
     "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.SqlServer.SqlServerTransportOptionsValidator", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerTransportOptionsValidator.html", "methodName": "ValidateSubscriber(AsyncResponse.Transports.SqlServer.SqlServerSubscriberOptions,System.String)", "methodShortName": "ValidateSubscriber(...)", "fileIndex": 0, "line": 101,
-    "metrics": [
-      { "value": 16, "exceeded": false },
-      { "value": 16, "exceeded": true },
-    ]},
-  {
-    "assembly": "AsyncResponse.Transports.SqlServer", "class": "AsyncResponse.Transports.SqlServer.SqlServerTransportStore", "reportPath": "AsyncResponse.Transports.SqlServer_SqlServerTransportStore.html", "methodName": "DeadLetterAsync()", "methodShortName": "DeadLetterAsync()", "fileIndex": 0, "line": 1151,
     "metrics": [
       { "value": 16, "exceeded": false },
       { "value": 16, "exceeded": true },
