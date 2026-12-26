@@ -73,10 +73,13 @@ verdict() {
 }
 
 for job in integration-tests-aot integration-tests; do
+  # The two jobs have limits of their own. A first attempt that takes a third of it leaves time for a second one.
+  limit=$(block "$job" env | sed -n 's/^JOB_MINUTES: "\([0-9]*\)"$/\1/p')
+
   attempts "$job" 5 green
   ended 0 1
 
-  attempts "$job" 30 boot green
+  attempts "$job" $((limit / 3)) boot green
   ended 0 2
 
   attempts "$job" 5 assertion green
@@ -89,7 +92,7 @@ for job in integration-tests-aot integration-tests; do
 
   # A second attempt that the time limit cuts off ends the job as "cancelled", and auto-retry.yml does not touch such
   # a job. One that ends as failed, on a log that shows the flake, it re-runs.
-  attempts "$job" 60 boot green
+  attempts "$job" $((limit * 2 / 3)) boot green
   ended 1 1
   verdict 0
 done

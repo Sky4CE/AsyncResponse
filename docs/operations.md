@@ -165,16 +165,19 @@ separate fixture app to keep in sync). They run at two levels:
 dotnet run --project tests/AsyncResponse.IntegrationTests
 ```
 
-The same suite can run against the **Native AOT-published** sample: every SUT whose whole driver
+### The native sample
+
+The tests that drive the sample can drive the **Native AOT-published** one: every SUT whose whole driver
 stack is AOT-capable (today the NATS and PostgreSQL pairs) switches from the JIT project to the
-trimmed native binary, and the rest stay JIT (see [aot.md](aot.md#vendor-sdk-compatibility)). CI
-runs this as `integration-tests-aot`.
+trimmed native binary, and the rest stay JIT (see [aot.md](aot.md#vendor-sdk-compatibility)). The
+classes that drive one of these carry the trait `sut=native`. All others have nothing to do with the
+binary, so CI's job for this, `integration-tests-aot`, leaves them out.
 
 ```bash
 dotnet publish samples/AsyncResponse.Sample/AsyncResponse.Sample.csproj -c Release -o ./artifacts/sut-aot
 ASYNCRESPONSE_ITEST_SUT=aot \
 ASYNCRESPONSE_ITEST_SUT_PATH=$PWD/artifacts/sut-aot/AsyncResponse.Sample \
-dotnet test --project tests/AsyncResponse.IntegrationTests
+dotnet test --project tests/AsyncResponse.IntegrationTests --filter-trait "sut=native"
 ```
 
 ### Batches

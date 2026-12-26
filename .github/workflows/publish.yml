@@ -31,9 +31,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # Up to 45 minutes waiting for the commit's CI run (see "Require a green CI run" below), up to 15 for its
+    # Up to 60 minutes waiting for the commit's CI run (see "Require a green CI run" below), up to 15 for its
     # CodeQL run, plus the build and the two unit legs.
-    timeout-minutes: 90
+    timeout-minutes: 105
     permissions:
       contents: read
       # Reads the settings of the environment `nuget` and the commit's CI and CodeQL runs; nothing here writes to
@@ -75,7 +75,7 @@ jobs:
       # the unit suite below would not tell. The gate requires the commit's latest ci.yml run from
       # a push to main to have concluded `success`
       # (so a run auto-retry.yml re-ran green counts, and one still re-running is waited for). A
-      # run still in progress is waited for up to 45 minutes, which is enough when nothing in it is
+      # run still in progress is waited for up to 60 minutes, which is enough when nothing in it is
       # repeated. A run that takes longer, a failed, cancelled — e.g. superseded in CI's concurrency
       # queue — or missing one, or an API error, fails the job, and re-running it once CI is green is
       # enough. Logic and fixtures:
@@ -84,7 +84,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          CI_WAIT_SECONDS: "2700"
+          CI_WAIT_SECONDS: "3600"
           CI_POLL_SECONDS: "60"
         run: COMMIT_SHA="$(git rev-parse HEAD)" bash scripts/require-ci-success.sh
 

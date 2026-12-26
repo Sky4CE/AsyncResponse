@@ -15,6 +15,7 @@ namespace AsyncResponse.IntegrationTests;
 /// </summary>
 [Collection(DataCollection.Name)]
 [Trait(Batches.Trait, Batches.Data)]
+[Trait(Batches.Sut, Batches.NativeSut)]
 public sealed class DurableFlowIntegrationTests(DataBatchFixture fixture) : IntegrationTestBase(fixture)
 {
     public static TheoryData<string> DurableChannelVariants => new()

@@ -191,9 +191,9 @@ public static class MatrixScenarios
 
     /// <summary>
     /// Skips a cell whose store was deliberately left out of this run. Oracle and Cosmos are the two
-    /// containers CI omits when a job's purpose is something else (see
-    /// ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS), and a cell that cannot reach its store should say so
-    /// rather than fail — a failure there reads as a library defect and is not one.
+    /// containers that a run can do without (ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS), and a cell that
+    /// cannot reach its store should say so rather than fail — a failure there reads as a library
+    /// defect and is not one.
     /// </summary>
     private static void SkipWhenStoreIsUnavailable(MatrixCell cell, MatrixBackends backends)
     {

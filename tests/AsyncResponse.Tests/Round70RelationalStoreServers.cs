@@ -45,6 +45,12 @@ internal sealed class Round70MovingAddress : IAsyncDisposable
         set => Volatile.Write(ref _closeNext, value);
     }
 
+    /// <summary>
+    /// Whether <see cref="CloseNext"/> waits for the client's first bytes. One that is cut off while it still opens the connection may open
+    /// another one by itself, as SqlClient does, and how many that makes depends on the machine.
+    /// </summary>
+    public bool ClosesOnceSpokenTo { get; set; }
+
     /// <summary>Where each connection so far was relayed to, in the order they came.</summary>
     public IReadOnlyList<int> Connections => _connections.ToArray();
 
@@ -67,8 +73,7 @@ internal sealed class Round70MovingAddress : IAsyncDisposable
                 if (CloseNext > 0)
                 {
                     Interlocked.Decrement(ref _closeNext);
-                    client.LingerState = new LingerOption(true, 0); // with a reset
-                    client.Dispose();
+                    _ = ResetAsync(client);
                     continue;
                 }
 
@@ -78,6 +83,22 @@ internal sealed class Round70MovingAddress : IAsyncDisposable
         catch (Exception) when (_stop.IsCancellationRequested)
         {
         }
+    }
+
+    private async Task ResetAsync(TcpClient client)
+    {
+        try
+        {
+            if (ClosesOnceSpokenTo)
+                await client.GetStream().ReadExactlyAsync(new byte[1], _stop.Token).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The client, or the test, has ended it first.
+        }
+
+        client.LingerState = new LingerOption(true, 0);
+        client.Dispose();
     }
 
     private async Task RelayAsync(TcpClient client)

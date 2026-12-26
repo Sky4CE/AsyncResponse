@@ -218,8 +218,6 @@ no_less() {
 }
 # The same suite, on runners that are slower than the Linux ones.
 rule "the-unit-suite-has-no-less-time-on-other-systems" "$(no_less unit-tests-cross-platform build-and-test)"
-# This job runs, one after the other, the batches that have a leg of their own in integration-tests.
-rule "the-native-aot-job-has-no-less-time-than-one-of-its-batches" "$(no_less integration-tests-aot integration-tests)"
 
 # On UTC, where all hosted runners are, a local time taken for UTC goes unnoticed.
 rule "one-unit-leg-runs-outside-utc" "$(

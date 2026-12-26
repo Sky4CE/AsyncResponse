@@ -247,6 +247,24 @@ public sealed class Round71DbTransportTests
         Assert.Equal(deadLetterEnabled ? 1 : 0, counted["asyncresponse.transport.dead_lettered", "postgresql", "worker"]);
     }
 
+    /// <summary>The claim that leaves the documents out may collide with a peer's like any other, and is made again like any other.</summary>
+    [Fact]
+    public async Task ARowThatPostgreSqlCannotSend_IsBuried_AlsoAfterACollision()
+    {
+        await using var table = new DbQueueTable(Provider.PostgreSql);
+        var claims = 0;
+        table.RefusesClaim = () => Interlocked.Increment(ref claims) == 2 ? "40001" : null; // The first one finds out that the row cannot be sent.
+        table.Publish("cut", "", static row => row with { CannotBeSent = true });
+        table.Publish("good");
+
+        var host = await table.StartHostAsync(static (_, _) => Task.CompletedTask);
+        await table.EventuallyAsync(() => table["good"] is null, "the job behind it has run");
+
+        Assert.Equal(["cut"], table.Buried);
+        Assert.Equal(["good"], host.Started);
+        Assert.Equal(0, host.Failures);
+    }
+
     /// <summary>
     /// What a writer that cuts a string by bytes leaves in MongoDB is no text. The document is one that cannot be read, like any other:
     /// it goes to the dead letters on sight, and the queue goes on.

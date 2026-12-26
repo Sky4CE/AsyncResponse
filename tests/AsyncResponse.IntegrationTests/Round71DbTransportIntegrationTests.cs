@@ -608,7 +608,8 @@ public sealed class Round71DbTransportIntegrationTests(DataBatchFixture fixture)
 
     /// <summary>
     /// Four hosts on one queue, in a database whose default isolation level refuses a claim that comes second. On code that takes
-    /// that for a failure each refusal ends a claim loop, with a Warning and a pause.
+    /// that for a failure each refusal ends a claim loop, with a Warning and a pause. Every commit takes 3 ms, as on network storage, so
+    /// that the claims overlap: at SERIALIZABLE one in forty was then refused ten times in a row, on code that only made it again.
     /// </summary>
     [Theory]
     [InlineData("read committed")]
@@ -625,7 +626,7 @@ public sealed class Round71DbTransportIntegrationTests(DataBatchFixture fixture)
         var runs = new ConcurrentQueue<string>();
         var workers = new List<BackgroundService>();
         await using var dataSource = NpgsqlDataSource.Create(
-            new NpgsqlConnectionStringBuilder(fixture.PostgreSqlConnectionString) { Options = $"-c default_transaction_isolation={level.Replace("read committed", @"read\ committed", StringComparison.Ordinal)}" }.ConnectionString);
+            new NpgsqlConnectionStringBuilder(fixture.PostgreSqlConnectionString) { Options = $"-c default_transaction_isolation={level.Replace("read committed", @"read\ committed", StringComparison.Ordinal)} -c commit_delay=3000 -c commit_siblings=0" }.ConnectionString);
         var stores = new List<PostgreSqlTransportStore>();
         try
         {
@@ -653,8 +654,7 @@ public sealed class Round71DbTransportIntegrationTests(DataBatchFixture fixture)
             stores.ForEach(static store => store.Dispose());
         }
 
-        // A claim gives up after ten collisions in a row, which chance can bring about once in a while.
-        Assert.InRange(log.All.Count(static line => line.Contains("subscriber failed", StringComparison.Ordinal)), 0, 3);
+        Assert.DoesNotContain(log.All, static line => line.Contains("subscriber failed", StringComparison.Ordinal));
         Assert.Equal(jobs, runs.Count);
         Assert.Equal(jobs, runs.Distinct().Count());
     }

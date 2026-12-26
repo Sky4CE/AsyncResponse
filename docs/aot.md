@@ -8,12 +8,13 @@ of proof run in CI:
 2. **A Native AOT smoke app** ([samples/AsyncResponse.AotSmoke](../samples/AsyncResponse.AotSmoke))
    publishes fully trimmed on every run and exercises the envelope round-trip, a durable flow,
    worker dispatch, and the JSON registration seam described below.
-3. **The full integration suite against Native AOT SUTs** — the sample app publishes as Native
-   AOT and the Aspire harness swaps SUT resources from the JIT project to the native binary,
-   running the *same* integration tests as the JIT pass (`integration-tests-aot` in CI). SUTs go
-   native wherever the whole driver stack is AOT-capable (see the vendor matrix below for
-   exactly which, and why the rest stay JIT). Set `ASYNCRESPONSE_ITEST_SUT=aot` and
-   `ASYNCRESPONSE_ITEST_SUT_PATH=<published binary>` to run it locally.
+3. **The sample app as a native binary, against real servers** — the sample app publishes as Native
+   AOT, the Aspire harness swaps SUT resources from the JIT project to the native binary, and the
+   *same* integration tests that drive the JIT app over HTTP drive the native one
+   (`integration-tests-aot` in CI). SUTs go native wherever the whole driver stack is AOT-capable
+   (see the vendor matrix below for exactly which, and why the rest stay JIT). The classes that
+   drive one of these carry the trait `sut=native`, and CI's job runs only them.
+   [How to run it locally](operations.md#the-native-sample).
 
 A local equivalent runs in every full test run (and in CI's plain integration job):
 `NativeAotPublishGateTests` (integration test project, no Docker needed) publishes
@@ -129,7 +130,7 @@ driver underneath. Current state (the first column says how it was exercised):
 | --- | --- | --- |
 | Verified natively in CI | NATS (NATS.Net), PostgreSQL (Npgsql) | Channel + transport pairs run as Native AOT SUTs against the real servers. |
 | Verified natively by hand, not in CI yet | Redis (StackExchange.Redis 3.6.0): channel and Redis Streams transport | A native two-host program ran 200 waits answered from the other host, 50 stream jobs and a durable flow against a real Redis 8.2, over RESP3 and RESP2 (macOS arm64). The `MissingFieldException` that 3.0.x clients threw in a native binary is gone: the client no longer reads the private `MulticastDelegate._invocationList` field. The Redis SUTs still run as JIT apps in the AOT integration pass. |
-| JIT-only today (observed in this harness) | SQL Server (Microsoft.Data.SqlClient), MongoDB (MongoDB.Driver) | SqlClient fails the TDS pre-login handshake in a native binary. MongoDB.Driver serializes BSON through reflection. Both run as JIT SUTs in the AOT pass, so their tests still execute. |
+| JIT-only today (observed in this harness) | SQL Server (Microsoft.Data.SqlClient), MongoDB (MongoDB.Driver) | SqlClient fails the TDS pre-login handshake in a native binary. MongoDB.Driver serializes BSON through reflection. Both stay JIT apps in the harness. |
 | Not yet tried natively | The durable-flow stores: PostgreSQL, SQL Server, MySQL, SQLite, Oracle, MongoDB, Cosmos DB, DynamoDB, EF Core | The native apps in CI keep their ledgers in the in-memory store. The SQL Server and MongoDB stores use the two drivers above that do not work natively; for the others nothing is known yet, so run your app against yours before you rely on it. |
 | Not yet verified natively (harness pairing) | RabbitMQ, Kafka, SQS, Google Pub/Sub, Azure Service Bus | These transport SUTs pair with the Redis *channel*, and the harness still runs every Redis SUT as a JIT app. The broker SDKs carry no known AOT blockers (librdkafka is native code; AWS SDK v4, gRPC/protobuf, RabbitMQ.Client v7 and Azure.Messaging.ServiceBus are trim-friendly). |
 

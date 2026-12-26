@@ -192,8 +192,8 @@ expect container-that-does-not-start 0 "flake: Fixture' threw in InitializeAsync
 expect sample-app-named-outside-a-test-block 1 "real: SUT app 'itest-app-sqs' did not come up" \
   "Collection fixture type 'AsyncResponse.IntegrationTests.CloudBatchFixture' threw in InitializeAsync\n  SUT app 'itest-app-sqs' did not start: boom\n"
 
-# A test host that dies takes the unfinished tests with it, and no block says so. The AOT leg runs four
-# batches in one host, so a flake in an earlier one can stand next to it.
+# A test host that dies takes the unfinished tests with it, and no block says so. The AOT job runs two
+# batches in one host, so a flake in the first one can stand next to it.
 expect fixture-flake-then-the-test-host-dies 1 "real: Exit code: 134" \
   "  failed AsyncResponse.IntegrationTests.Boot.Baz\n  Xunit.Sdk.TestPipelineException: Class fixture type 'XFixture' threw in InitializeAsync\npassed AsyncResponse.IntegrationTests.Ok (1ms)\nStack overflow.\n   at AsyncResponse.ReflectionExtensions.ResolveType(System.String)\n$(run_end 1 "" 134)"
 # Windows ends a crashed process with a negative code. This one is its stack overflow.

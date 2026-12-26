@@ -358,7 +358,7 @@ public class KafkaCoverageGapTests
             consumer,
             producer,
             KafkaTestData.NewOptions(),
-            new KafkaSubscriberOptions(),
+            new KafkaSubscriberOptions { DetachHandlerAfter = Wait }, // the handler ends at once, once it has a thread
             new GapLogger(),
             Topic,
             Group,

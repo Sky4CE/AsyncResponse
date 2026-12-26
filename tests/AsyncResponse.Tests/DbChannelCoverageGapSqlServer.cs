@@ -285,8 +285,14 @@ internal sealed class DbChannelCoverageGapSqlServer : IAsyncDisposable
             var payload = new byte[length - 8];
             await stream.ReadExactlyAsync(payload, token).ConfigureAwait(false);
             body.Write(payload);
-            if ((header[1] & 0x01) != 0)
+            if ((header[1] & 0x01) == 0)
+                continue;
+            if ((header[1] & 0x02) == 0)
                 return (header[0], body.ToArray());
+
+            // Cancelled while it was still being sent. The client ends such a message early and marks it as one to ignore, and its
+            // attention packet follows.
+            body.SetLength(0);
         }
     }
 

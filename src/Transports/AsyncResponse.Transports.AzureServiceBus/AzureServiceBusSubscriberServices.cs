@@ -61,7 +61,7 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
 
     /// <summary>
     /// How long the receive that is under way when the intake closes may go on. Set by tests whose receives never end by
-    /// themselves.
+    /// themselves. They do hear that they have been given up, so then their end is waited for, however slow the machine is.
     /// </summary>
     internal TimeSpan? LastReceiveLimit { get; set; }
 
@@ -299,7 +299,11 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
                     continue; // a flow has come back from its wait in between, and has taken the place
 
                 var (size, wait) = (Math.Min(Options.MaxMessagesPerReceive, room), waitTime);
-                var messages = await intake.ReceiveAsync(givenUp => receiver.ReceiveMessagesAsync(size, wait, givenUp), () => LastReceivePatience, Clock).ConfigureAwait(false);
+                var messages = await intake.ReceiveAsync(
+                    givenUp => receiver.ReceiveMessagesAsync(size, wait, givenUp),
+                    () => LastReceivePatience,
+                    Clock,
+                    LastReceiveLimit is null ? null : Timeout.InfiniteTimeSpan).ConfigureAwait(false);
                 if (messages is null)
                     continue; // the stop has begun
 
@@ -376,6 +380,7 @@ internal abstract class AzureServiceBusSubscriberService : BackgroundService
 
         _receiver = null;
         await inUse.Retries.AbandonAllAsync(budget.Remaining()).ConfigureAwait(false);
+        await inUse.Receiver.WaitForReturnsAsync(budget.Remaining() / 2).ConfigureAwait(false); // The rest is for the close.
         await CloseReceiverAsync(inUse.Receiver, queue, budget.Remaining()).ConfigureAwait(false);
 
         try

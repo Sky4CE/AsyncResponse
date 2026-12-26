@@ -389,8 +389,11 @@ dead-letter queue, so use it for work that may be lost.
   ACK it must fit `BackgroundDrainTimeout + ShutdownTimeout` (a Complete still in flight, the hand-back
   of unstarted messages and the close share that one term). A call the namespace does not answer in
   that time is left running and logged as a Warning, or an Error under early ACK, and the stop goes on:
-  under early ACK to the drain and its reports. The close is bounded the same way when a failed
-  subscriber is restarted.
+  under early ACK to the drain and its reports. The close is bounded the same way when a failed subscriber
+  is restarted. When messages have been given back, the subscriber waits a moment before it closes the
+  receiver: a third of a second as a rule, up to two seconds where it asks for many messages at once, and
+  never more than half of the time left. Service Bus may send such a message straight back to this
+  receiver, and closed at that moment it would keep the message locked.
 - **Publish retries** cover throttling and communication faults (`PublishMaxAttempts`, 3). A send that
   gets no answer is not retried. Through the client the transport creates from `ConnectionString` it is
   given up after 60 s, about one try of the SDK, with a `TimeoutException`; the message may have been

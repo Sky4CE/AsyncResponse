@@ -76,6 +76,14 @@ public static class Batches
     /// belongs to exactly one matrix leg and CI cannot silently stop running a class.
     /// </summary>
     public const string None = "none";
+
+    /// <summary>
+    /// A second trait, for the classes that drive a sample app which the CI job <c>integration-tests-aot</c> runs as a native binary.
+    /// That job runs these classes and no others: whatever builds its hosts in this process, or drives an app that is a JIT project
+    /// there too, has run in the leg of its batch and says nothing about the binary. <c>Round69CiContractTests</c> asks for the trait.
+    /// </summary>
+    public const string Sut = "sut";
+    public const string NativeSut = "native";
 }
 
 /// <summary>

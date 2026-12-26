@@ -112,7 +112,8 @@ internal abstract class SqsSubscriberService : BackgroundService
 
     /// <summary>
     /// How long the receive that is under way when the intake closes may go on. Set by tests whose receives never end by
-    /// themselves, or whose stops need not wait.
+    /// themselves, or whose stops need not wait. They do hear that they have been given up, so then their end is waited for,
+    /// however slow the machine is.
     /// </summary>
     internal TimeSpan? LastReceiveLimit { get; set; }
 
@@ -341,7 +342,8 @@ internal abstract class SqsSubscriberService : BackgroundService
             var deliveries = await intake.ReceiveAsync(
                 givenUp => _client.ReceiveMessagesAsync(request, givenUp),
                 () => LastReceivePatience(request.WaitTime, receiveStarted),
-                Clock).ConfigureAwait(false);
+                Clock,
+                LastReceiveLimit is null ? null : Timeout.InfiniteTimeSpan).ConfigureAwait(false);
             if (deliveries is null)
                 continue; // the stop has begun
 

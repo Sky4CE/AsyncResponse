@@ -43,9 +43,14 @@ internal sealed class DeliveryIntake(WorkerIntakeGate? gate, CancellationToken s
     /// How long that is, asked when the intake closes. A stop that finds the queue idle lasts that much longer, and twice as
     /// long when the client does not hear that its call has been given up.
     /// </param>
-    /// <param name="clock">The clock that <paramref name="patience"/> runs on.</param>
+    /// <param name="clock">The clock that the limits run on.</param>
+    /// <param name="hearing">How long a call that has been given up has left to end; as long as <paramref name="patience"/> by default.</param>
     /// <returns>What was received, which may be nothing; <c>null</c> when the receive was given up.</returns>
-    public async Task<IReadOnlyList<T>?> ReceiveAsync<T>(Func<CancellationToken, Task<IReadOnlyList<T>>> receive, Func<TimeSpan> patience, TimeProvider clock)
+    public async Task<IReadOnlyList<T>?> ReceiveAsync<T>(
+        Func<CancellationToken, Task<IReadOnlyList<T>>> receive,
+        Func<TimeSpan> patience,
+        TimeProvider clock,
+        TimeSpan? hearing = null)
     {
         var givenUp = new CancellationTokenSource();
         var receiving = receive(givenUp.Token);
@@ -66,7 +71,7 @@ internal sealed class DeliveryIntake(WorkerIntakeGate? gate, CancellationToken s
         }
 
         var ending = EndAsync(receiving, givenUp);
-        await ((Task)ending).WaitAsync(limit, clock).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await ((Task)ending).WaitAsync(hearing ?? limit, clock).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         return ending.IsCompleted ? await ending.ConfigureAwait(false) : null;
     }
 

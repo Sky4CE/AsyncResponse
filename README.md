@@ -758,10 +758,10 @@ packages are proven through a real host boundary as well as through in-process w
   against Redis 6.2, the oldest supported version; Dragonfly is validated by running the real channel and
   transport against a live server. A [weekly run](docs/operations.md#the-weekly-ci-run) adds RabbitMQ 4,
   MariaDB, and the contracts on the packages' .NET 8 build.
-- **The same integration suite runs against a Native AOT SUT**: the sample publishes fully
-  trimmed and the Aspire harness boots the native binary for the NATS and PostgreSQL pairs (the
-  rest run as JIT apps), proving the packages inside a real trimmed app against real brokers, not
-  just under the analyzers. The vendor matrix in [docs/aot.md](docs/aot.md) says what is verified
+- **The tests that drive the sample drive it as a native binary, too**: the sample publishes fully
+  trimmed and the Aspire harness boots the native binary for the NATS and PostgreSQL pairs,
+  proving the packages inside a real trimmed app against real brokers, not just under the
+  analyzers. The vendor matrix in [docs/aot.md](docs/aot.md) says what is verified
   natively for each driver.
 - **The packages' .NET 8 assemblies can meet the same servers**: with `ASYNCRESPONSE_ITEST_TFM=net8.0`
   the integration suite builds its hosts on .NET 8. RabbitMQ and MySQL can be replaced by another

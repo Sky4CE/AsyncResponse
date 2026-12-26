@@ -564,6 +564,8 @@ One line for each fix that a user of a build of `main` could notice, by package.
 - **SQS:** the visibility of a response is renewed until it is settled, also without a setting.
 - **SQS:** the start warns when a queue has no redrive policy, or a `maxReceiveCount` below 3.
 - **SQS:** `CreateQueues` gives dead-letter queues 14 days of retention.
+- **Service Bus:** a failed message that a stop gives back is available to the next replica at once. In rare cases it stayed
+  locked until its lock had lapsed, and had one attempt less.
 - **Service Bus:** a Warning names a worker queue whose messages live for less than an hour.
 - **Pub/Sub:** a running job is not started a second time because Pub/Sub was away for a few seconds.
 - **Pub/Sub:** responses with the same correlation id keep their order within a replica.

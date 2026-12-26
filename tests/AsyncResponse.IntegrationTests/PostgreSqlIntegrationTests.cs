@@ -11,6 +11,7 @@ namespace AsyncResponse.IntegrationTests;
 /// </summary>
 [Collection(DataCollection.Name)]
 [Trait(Batches.Trait, Batches.Data)]
+[Trait(Batches.Sut, Batches.NativeSut)]
 public sealed class PostgreSqlIntegrationTests(DataBatchFixture fixture) : IntegrationTestBase(fixture)
 {
     [Fact]

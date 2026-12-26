@@ -21,7 +21,7 @@ internal sealed class AzureServiceBusClientAdapter(
     /// </summary>
     private static readonly TimeSpan SendLimit = TimeSpan.FromMinutes(1);
 
-    /// <summary>Clocks the limit of a send; replaced by tests to drive it virtually.</summary>
+    /// <summary>Clocks the limit of a send and what a receiver waits for; replaced by tests to drive them virtually.</summary>
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <summary>For the receivers it creates: a message they give up is reported here.</summary>
@@ -49,7 +49,9 @@ internal sealed class AzureServiceBusClientAdapter(
                 PrefetchCount = subscriberOptions.PrefetchCount
             }))
         {
+            Clock = Clock,
             Logger = Logger,
+            Prefetches = subscriberOptions.PrefetchCount > 0,
 
             // Service Bus takes "Jobs" and "jobs" for one queue.
             Role = StringComparer.OrdinalIgnoreCase.Equals(queue, ResponseQueue) ? "response" : "worker"
@@ -145,6 +147,12 @@ internal interface IAzureServiceBusReceiver : IAsyncDisposable
         TimeSpan maxWaitTime,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Ends once nothing that was given back can come to this receiver any more, or when <paramref name="limit"/> is over. To be
+    /// awaited before <see cref="CloseAsync"/>.
+    /// </summary>
+    Task WaitForReturnsAsync(TimeSpan limit) => Task.CompletedTask;
+
     Task CloseAsync(CancellationToken cancellationToken = default);
 }
 
@@ -152,8 +160,45 @@ internal sealed class AzureServiceBusReceiverAdapter(
     ServiceBusReceiver inner,
     string? queueOverride = null) : IAzureServiceBusReceiver
 {
+    /// <summary>
+    /// How long a receiver stays open, at least, after it has given a message back. A receive that got less than it asked for leaves
+    /// the rest of its request behind at the namespace, and with that the message comes straight back to this receiver, once for each
+    /// message not received. The client library releases what nobody waits for, but a close that comes in between overtakes it, or
+    /// the namespace does not answer it for half a minute, and the message stays locked for nobody until its lock lapses. (With a
+    /// prefetch window the library keeps what comes, and releases it as it closes.)
+    /// <para>
+    /// This much is for a slow host. For each message not received comes the time in which it can come and go once: the network's share
+    /// is in what it took to give the message back, and <see cref="NamespaceTime"/> is the namespace's.
+    /// </para>
+    /// </summary>
+    internal static readonly TimeSpan ReturnTime = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>How long the namespace may take to make a released message available again. The emulator takes 10 to 20 ms.</summary>
+    internal static readonly TimeSpan NamespaceTime = TimeSpan.FromMilliseconds(25);
+
+    /// <summary>The most that all of it may take: a message left locked is late, not lost.</summary>
+    internal static readonly TimeSpan LongestReturnTime = TimeSpan.FromSeconds(2);
+
     /// <summary>Set while a close runs, and left set when it failed or never came back: see <see cref="DisposeAsync"/>.</summary>
     private volatile bool _closeUnfinished;
+
+    /// <summary>
+    /// How many messages the namespace may still send without being asked again: what the receives have asked for and not got. It
+    /// keeps the rest of an earlier request, also when a later and smaller one is met.
+    /// </summary>
+    private volatile int _openRequest;
+
+    /// <summary>When a message was given back last, by <see cref="Clock"/>; 0 when none was.</summary>
+    private long _gaveBackAt;
+
+    /// <summary>How long that took, in ticks.</summary>
+    private long _givingBackTook;
+
+    /// <summary>Whether the client library has a prefetch window.</summary>
+    internal bool Prefetches { get; init; }
+
+    /// <summary>Clocks <see cref="ReturnTime"/>.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     internal ILogger Logger { get; init; } = NullLogger.Instance;
 
@@ -166,7 +211,9 @@ internal sealed class AzureServiceBusReceiverAdapter(
         TimeSpan maxWaitTime,
         CancellationToken cancellationToken = default)
     {
+        _openRequest = Math.Max(_openRequest, maxMessages);
         var messages = await inner.ReceiveMessagesAsync(maxMessages, maxWaitTime, cancellationToken).ConfigureAwait(false);
+        _openRequest = Math.Max(_openRequest - messages.Count, 0);
         if (messages.Count == 0)
             return [];
 
@@ -256,7 +303,7 @@ internal sealed class AzureServiceBusReceiverAdapter(
             message.DeliveryCount,
             CopyApplicationProperties(message.ApplicationProperties),
             () => new ValueTask(inner.CompleteMessageAsync(message, CancellationToken.None)),
-            () => new ValueTask(inner.AbandonMessageAsync(message, cancellationToken: CancellationToken.None)),
+            () => new ValueTask(GiveBackAsync(message)),
             (reason, description) => new ValueTask(inner.DeadLetterMessageAsync(
                 message,
                 deadLetterReason: reason,
@@ -273,6 +320,21 @@ internal sealed class AzureServiceBusReceiverAdapter(
             TimeToLive = HasEnd(message) ? message.TimeToLive : null,
             ExpiresAt = HasEnd(message) ? message.ExpiresAt : null
         };
+
+    private async Task GiveBackAsync(ServiceBusReceivedMessage message)
+    {
+        var began = Clock.GetTimestamp();
+        try
+        {
+            await inner.AbandonMessageAsync(message, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Also after a failure: without an answer nobody knows whether the namespace has it back.
+            Volatile.Write(ref _givingBackTook, Clock.GetElapsedTime(began).Ticks);
+            Volatile.Write(ref _gaveBackAt, Clock.GetTimestamp());
+        }
+    }
 
     /// <summary>
     /// Whether the message's time to live is ever over. The client library says "never" with the last instant there is.
@@ -291,6 +353,19 @@ internal sealed class AzureServiceBusReceiverAdapter(
         foreach (var property in applicationProperties)
             properties[property.Key] = property.Value;
         return properties;
+    }
+
+    /// <inheritdoc cref="IAzureServiceBusReceiver.WaitForReturnsAsync" />
+    public Task WaitForReturnsAsync(TimeSpan limit)
+    {
+        var (open, gaveBackAt) = (_openRequest, Volatile.Read(ref _gaveBackAt));
+        if (Prefetches || open == 0 || gaveBackAt == 0)
+            return Task.CompletedTask;
+
+        var all = ReturnTime + (open * (NamespaceTime + TimeSpan.FromTicks(Volatile.Read(ref _givingBackTook))));
+        var left = (all < LongestReturnTime ? all : LongestReturnTime) - Clock.GetElapsedTime(gaveBackAt);
+        var wait = left < limit ? left : limit;
+        return wait > TimeSpan.Zero ? Task.Delay(wait, Clock) : Task.CompletedTask;
     }
 
     /// <summary>Closes the receiver link.</summary>

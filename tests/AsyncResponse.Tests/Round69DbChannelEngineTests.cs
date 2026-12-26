@@ -119,7 +119,8 @@ public sealed partial class DbChannelSharedCoverageTests
             var harness = fixture.Harness;
             var table = new MessageTable(fixture);
             var looks = 0;
-            RegistrationsLookedUp(harness, () => Interlocked.Increment(ref looks) > 1 ? [PlainRegistration()]
+            var registration = PlainRegistration(); // from before the answer, however long it takes until somebody looks
+            RegistrationsLookedUp(harness, () => Interlocked.Increment(ref looks) > 1 ? [registration]
                 : throw (Exception)(worthRetrying
                     ? new TimeoutException("the connection broke")
                     : new RecoveryStateUnconfirmedException("corr", new InvalidOperationException("no majority acknowledged the read"))));
@@ -144,7 +145,8 @@ public sealed partial class DbChannelSharedCoverageTests
             _ = new MessageTable(fixture);
             await using var recoveries = Recoveries.For(harness);
             var looks = 0;
-            RegistrationsLookedUp(harness, () => Interlocked.Increment(ref looks) > 1 ? [PlainRegistration()] : [PlainRegistration(), RegistrationWithCallback()]);
+            var (left, withCallback) = (PlainRegistration(), RegistrationWithCallback());
+            RegistrationsLookedUp(harness, () => Interlocked.Increment(ref looks) > 1 ? [left] : [left, withCallback]);
 
             Assert.Equal(1, await AnswersThatReachABusyWaitAsync(harness, failed: false));
 

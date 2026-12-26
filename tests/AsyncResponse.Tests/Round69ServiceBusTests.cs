@@ -132,6 +132,9 @@ public sealed class Round69ServiceBusTests
         Assert.Equal(["abandon a", "abandon b"], steps[2..^1].Order(StringComparer.Ordinal));
         Assert.Equal("close receiver 1", steps[^1]);
         Assert.Equal(start, clock.GetUtcNow());
+
+        // In between it waits for what may come straight back to that receiver, and leaves the close its share of ShutdownTimeout.
+        Assert.Equal((steps.Length - 1, new AzureServiceBusAsyncResponseOptions().ShutdownTimeout / 2), queue.WaitedForReturns);
     }
 
     [Theory]
@@ -762,6 +765,9 @@ public sealed class Round69ServiceBusTests
 
         public int Taken => Volatile.Read(ref _taken);
 
+        /// <summary>After how many steps the subscriber has waited for what it had given back, and for how long at most.</summary>
+        public (int After, TimeSpan Limit)? WaitedForReturns { get; private set; }
+
         /// <summary>When a message's lock ends; not told by default.</summary>
         public Func<DateTimeOffset>? LockedUntil { get; init; }
 
@@ -814,9 +820,6 @@ public sealed class Round69ServiceBusTests
                 }
 
                 await queue._available.Reader.WaitToReadAsync(cancellationToken);
-
-                // One that was given up takes nothing more, also when it hears of that late: a message may have come back by then.
-                cancellationToken.ThrowIfCancellationRequested();
                 var batch = new List<AzureServiceBusTransportDelivery>();
                 while (batch.Count < maxMessages && queue._available.Reader.TryRead(out var message))
                 {
@@ -826,6 +829,12 @@ public sealed class Round69ServiceBusTests
                 }
 
                 return batch;
+            }
+
+            public Task WaitForReturnsAsync(TimeSpan limit)
+            {
+                queue.WaitedForReturns = (queue._steps.Count, limit);
+                return Task.CompletedTask;
             }
 
             public async Task CloseAsync(CancellationToken cancellationToken = default)

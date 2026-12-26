@@ -293,6 +293,7 @@ public sealed class Round71RelationalStoresTests
     public async Task AServerThatStaysAway_IsAskedAFewTimes(string provider)
     {
         await using var rig = new StoreRig(provider);
+        rig.Address.ClosesOnceSpokenTo = true; // so that each connection is one attempt of the store
 
         foreach (var operation in EveryOperation(rig.Store))
         {
@@ -300,7 +301,7 @@ public sealed class Round71RelationalStoresTests
 
             Assert.NotNull(await Record.ExceptionAsync(() => operation.Run().WaitAsync(HangGuard)));
 
-            Assert.InRange(1_000 - rig.Address.CloseNext, 2, 10);
+            Assert.InRange(1_000 - rig.Address.CloseNext, 2, 5);
         }
     }
 

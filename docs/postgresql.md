@@ -56,6 +56,10 @@ finds a new job at its next poll (`EmptyPollDelay`).
 **A claim follows its index.** It sets `enable_sort` and `jit` to `off` for its own transaction, so it does
 that also after a burst, while the statistics of the table are behind.
 
+**A raised `default_transaction_isolation`**, for the role, for the database or in the connection string, does
+not hold the claims up. Once the server has refused a claim for its level (`could not serialize access`,
+40001), a host makes its claims at READ COMMITTED, which is all they need.
+
 **Against long transactions** set `idle_in_transaction_session_timeout`, and run dumps and reports on a
 standby without `hot_standby_feedback`.
 

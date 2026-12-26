@@ -401,7 +401,9 @@ public sealed partial class DbChannelSharedCoverageTests
         {
             await using var fixture = GapFixture.Create(provider, LongPoll);
             var harness = fixture.Harness;
-            harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromSeconds(2), pollInterval: TimeSpan.FromMilliseconds(50));
+            // Half of this is what a read may take, and thirty at once take their time on a slow machine. The silent one has to run into that
+            // limit, so it gets the longest there is. The others get the driver's half minute, which a read has below two seconds.
+            harness.ConfigureDeliveryConfirmation(timeout: TimeSpan.FromSeconds(whatHappens == "is silent" ? 5 : 1), pollInterval: TimeSpan.FromMilliseconds(50));
             harness.SetOption("HistoryReconciliationInterval", TimeSpan.FromHours(1));
             var waits = ManyWaits(fixture, 30);
             var silent = NewSignal();

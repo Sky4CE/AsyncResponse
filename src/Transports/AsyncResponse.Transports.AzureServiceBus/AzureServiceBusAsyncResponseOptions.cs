@@ -107,8 +107,10 @@ public sealed class AzureServiceBusAsyncResponseOptions
     /// <see cref="AzureServiceBusSubscriberOptions.RedeliveryDelay"/> and closing the receiver. Without
     /// lock renewal all of them share one. It also bounds the receiver close before a failed subscriber
     /// is restarted, and the sender close. These complete in milliseconds when healthy; a call that does
-    /// not is left running and its message is redelivered if it never lands, so keep this short — it
-    /// counts against the host's shutdown budget. Default: <c>5s</c>.
+    /// not is left running and its message is redelivered if it never lands. So keep this short, because it
+    /// counts against the host's shutdown budget, but not below two seconds: after messages have been given
+    /// back the receiver stays open for a moment, for half of the time left at most, since Service Bus may
+    /// send them straight back to it. Default: <c>5s</c>.
     /// </summary>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(5);
 

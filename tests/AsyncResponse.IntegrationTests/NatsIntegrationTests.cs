@@ -11,6 +11,7 @@ namespace AsyncResponse.IntegrationTests;
 /// </summary>
 [Collection(BrokersCollection.Name)]
 [Trait(Batches.Trait, Batches.Brokers)]
+[Trait(Batches.Sut, Batches.NativeSut)]
 public sealed class NatsIntegrationTests(BrokersBatchFixture fixture) : IntegrationTestBase(fixture)
 {
     [Fact]

@@ -341,7 +341,12 @@ public sealed class Round70FlowQueueTests
                 var changed = Volatile.Read(ref _changed).Task;
                 if (request.QueueUrl.StartsWith("workers", StringComparison.Ordinal) && Take(request.QueueUrl) is { } delivery)
                     return [delivery];
-                await changed.WaitAsync(cancellationToken);
+
+                // It looks again by itself as well. The clock may move on between the moment at which a message is given its time and
+                // the one at which the timer for that is set. That one is late then, and the clock stands still until somebody has
+                // taken the message.
+                await Task.WhenAny(changed, Task.Delay(10, cancellationToken));
+                cancellationToken.ThrowIfCancellationRequested();
             }
         }
 

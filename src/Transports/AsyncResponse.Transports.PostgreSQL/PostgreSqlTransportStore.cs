@@ -73,6 +73,14 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     private readonly long _tableLockKey;
     private long _lastDeadLetterPruneStamp;
 
+    /// <summary>
+    /// Whether the claims ask for READ COMMITTED, which is all they need: each decides by the row that it locks. They do once the
+    /// server has refused one for the isolation level that the role, the database or the connection string sets by default. Made
+    /// again at that level it may be refused as often as it is made. At SERIALIZABLE PostgreSQL keeps track of the index pages that
+    /// were read as well, and the hosts of a queue all begin on the same one.
+    /// </summary>
+    private volatile bool _claimsAtReadCommitted;
+
     public PostgreSqlTransportStore(
         NpgsqlDataSource dataSource,
         IOptions<PostgreSqlAsyncResponseTransportOptions> options,
@@ -684,29 +692,36 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         string queue, TimeSpan lockTimeout, DbClaimTerms terms, DbClaimLook look, CancellationToken stopping)
     {
         var maxBytes = terms.MaxBytes(MaxBytesPerChar);
+        var inParts = false;
         for (var tries = 1; !stopping.IsCancellationRequested;)
         {
             ClaimedRow? row;
             try
             {
-                row = await OnPrimaryAsync(ClaimWithinLimitAsync(queue, lockTimeout, terms, look, maxBytes)).ConfigureAwait(false);
-                if (row is null)
+                row = inParts
+                    ? await ClaimInPartsAsync(queue, lockTimeout, terms, look, maxBytes).ConfigureAwait(false)
+                    : await OnPrimaryAsync(ClaimWithinLimitAsync(queue, lockTimeout, terms, look, maxBytes)).ConfigureAwait(false);
+                if (row is null && !inParts)
                     return default;
             }
             catch (PostgresException ex) when (ex.SqlState is PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected && tries < MaxClaimTries)
             {
                 // A peer has taken the row in the same instant, which PostgreSQL refuses where the default isolation level
                 // is above READ COMMITTED. Nothing was changed, and the next statement sees what the peer has done.
+                if (ex.SqlState is PostgresErrorCodes.SerializationFailure)
+                    _claimsAtReadCommitted = true;
                 tries++;
                 continue;
             }
-            catch (PostgresException ex) when (CannotBeSent(ex))
+            catch (PostgresException ex) when (!inParts && CannotBeSent(ex))
             {
-                row = await ClaimInPartsAsync(queue, lockTimeout, terms, look, maxBytes).ConfigureAwait(false);
+                inParts = true;
+                continue;
             }
 
             if (row is not null)
                 return (HandOut(row, queue, lockTimeout, maxBytes), row.Age);
+            inParts = false; // That one was buried, or a peer was faster.
         }
 
         return default;
@@ -731,6 +746,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
     {
         var lockId = Guid.NewGuid();
         var (rowsInHand, reach) = (terms.ExceptFor(), look.Reach());
+        var (begin, commit) = _claimsAtReadCommitted ? ("BEGIN ISOLATION LEVEL READ COMMITTED;\n", "\nCOMMIT;") : ("", "");
         await using var command = connection.CreateCommand();
         command.CommandTimeout = look.LimitSeconds;
         // Ready order is AVAILABILITY order — (available_at, created_at), the dequeue index's own
@@ -750,7 +766,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
         // jobs, the statistics call the table empty, and a join may then read the whole primary key to find one row.
         command.CommandText =
             $"""
-            {InIndexOrder}{_planForTheseValues}WITH next AS (
+            {begin}{InIndexOrder}{_planForTheseValues}WITH next AS (
                 SELECT id
                 FROM {MessageTable}
                 WHERE queue = @queue
@@ -769,7 +785,7 @@ internal sealed class PostgreSqlTransportStore : IDisposable
                 octet_length(message.headers_json), octet_length(message.payload_json),
                 CASE WHEN octet_length(message.headers_json) <= @max_bytes THEN message.headers_json::text END,
                 CASE WHEN octet_length(message.headers_json) <= @max_bytes AND octet_length(message.payload_json) <= @max_bytes
-                    AND (@max_attempts = 0 OR message.attempts <= @max_attempts) THEN message.payload_json::text END;
+                    AND (@max_attempts = 0 OR message.attempts <= @max_attempts) THEN message.payload_json::text END;{commit}
             """;
         command.Parameters.AddWithValue("queue", queue);
         if (reach is { } back)

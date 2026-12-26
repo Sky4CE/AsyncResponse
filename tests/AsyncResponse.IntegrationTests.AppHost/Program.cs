@@ -81,8 +81,8 @@ const string OracleAppUser = "asyncresponse";
 // publish linux/arm64 manifests and both boot natively on Apple silicon (verified 2026-08-09 — ~25s
 // to ready, 630 MiB and 310 MiB resident). This used to auto-skip on Apple-silicon macOS on the
 // premise that the Oracle image was amd64-only; that premise was false, and the skip meant the two
-// store contracts never ran locally at all. Set the flag to "true" to leave them out — CI's AOT and
-// load-test jobs do, to avoid pulling two large images they have no use for.
+// store contracts never ran locally at all. Set the flag to "true" to leave them out, which saves
+// pulling two large images.
 static bool SkipOracleCosmos()
     => string.Equals(
         Env("ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS", "false"),
@@ -98,7 +98,7 @@ builder.Services.Configure<LoggerFilterOptions>(options =>
 
 // --- SUT mode -------------------------------------------------------------------------------
 // "project" (default) runs the sample from source (JIT); "aot" runs the Native AOT-published
-// binary named by ASYNCRESPONSE_ITEST_SUT_PATH, so the *same* integration suite exercises the
+// binary named by ASYNCRESPONSE_ITEST_SUT_PATH, so the *same* integration tests exercise the
 // fully trimmed app against the real broker fleet. Resource names are identical in both modes,
 // which is what keeps the test project completely unchanged.
 //
@@ -111,7 +111,9 @@ builder.Services.Configure<LoggerFilterOptions>(options =>
 //    channel. No known driver reason is left: StackExchange.Redis 3.0.x threw
 //    MissingFieldException('_invocationList') in a native binary, and the version referenced now
 //    ran the Redis channel and Streams transport natively outside this harness (docs/aot.md).
-//    Flip their aotCapable flags once the AOT workflow has run them against the full fleet.
+//    Flip their aotCapable flags once the AOT workflow has run them against the full fleet. The classes
+//    that drive them need the trait sut=native then, or that workflow leaves them out
+//    (Round69CiContractTests says which).
 var sutMode = Env("ASYNCRESPONSE_ITEST_SUT", "project").ToLowerInvariant();
 var sutAotPath = Environment.GetEnvironmentVariable("ASYNCRESPONSE_ITEST_SUT_PATH");
 

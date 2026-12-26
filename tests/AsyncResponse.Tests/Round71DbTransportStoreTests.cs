@@ -347,6 +347,39 @@ public sealed class Round71DbTransportStoreTests
     }
 
     /// <summary>
+    /// The database raises the default isolation level, and PostgreSQL refuses claims for it. At SERIALIZABLE the hosts of a queue refuse
+    /// each other over and over, because all their claims begin on the same page of the index: a claim gave up after ten tries, and its
+    /// subscriber took a pause. READ COMMITTED is all that a claim needs. Once one has been refused they go on there, in one round trip as ever.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData(";Max Auto Prepare=20;Auto Prepare Min Usages=1000")] // which puts one more statement in front
+    public async Task PostgreSql_OnceAClaimIsRefusedForItsIsolationLevel_TheyGoOnAtReadCommitted(string settings)
+    {
+        var deadlocks = 1;
+        await using var server = new PgServer();
+        server.Respond = statement => Task.FromResult(
+            !statement.Contains("FOR UPDATE SKIP LOCKED") ? PgServer.Reply.Command(statement.Sql)
+            : RoundTrip(statement)[0] != "BEGIN ISOLATION LEVEL READ COMMITTED" ? PgServer.Reply.Error("40001", "could not serialize access due to read/write dependencies among transactions")
+            : Interlocked.Decrement(ref deadlocks) >= 0 ? PgServer.Reply.Error("40P01", "deadlock detected")
+            : DbClaimReply.PostgreSql(statement, new(Guid.NewGuid(), "{}")));
+        await using var dataSource = NpgsqlDataSource.Create(server.ConnectionString() + settings);
+        using var store = Store(dataSource);
+
+        for (var claim = 0; claim < 2; claim++)
+            Assert.NotNull(await store.TryClaimAsync("worker", Lease, CancellationToken.None));
+
+        var claims = server.Statements.Where(static statement => statement.Contains("FOR UPDATE SKIP LOCKED")).Select(RoundTrip).ToList();
+        Assert.Equal(4, claims.Count); // one refused for its level, one in a deadlock, and two that took a job
+        Assert.DoesNotContain(claims[0], static sql => sql.StartsWith("BEGIN", StringComparison.Ordinal));
+        Assert.All(claims.Skip(2), static trip => Assert.Equal("COMMIT", trip[^1]));
+        Assert.Equal(["ROLLBACK"], server.TransactionControl); // the deadlock's: its transaction does not go back to the pool with the session
+
+        string[] RoundTrip(PgServer.Statement statement)
+            => [.. server.Statements.Where(other => (other.Session, other.Sync) == (statement.Session, statement.Sync)).Select(static other => other.Sql)];
+    }
+
+    /// <summary>
     /// The application's connection string may allow statements of any length. A claim that goes out on a connection which has died
     /// without a word still ends, after as long as its lease would last, and the next one gets another connection.
     /// </summary>

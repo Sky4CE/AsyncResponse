@@ -269,17 +269,17 @@ jobs:
         run: ./artifacts/aot-smoke/AsyncResponse.AotSmoke
 
   integration-tests-aot:
-    # The same integration suite with the Native AOT-published sample binary in place of the JIT
-    # project (ASYNCRESPONSE_ITEST_SUT=aot), for the SUTs whose whole driver stack runs natively: 4 of
-    # the 20, the NATS and PostgreSQL pairs. The others stay JIT here, some because their driver does
+    # The integration tests that drive the sample app, with the Native AOT-published binary in place of
+    # the JIT project (ASYNCRESPONSE_ITEST_SUT=aot), for the SUTs whose whole driver stack runs natively:
+    # 4 of the 20, the NATS and PostgreSQL pairs. The others stay JIT, some because their driver does
     # not work in a native binary and some because it has not been tried in this harness (vendor matrix
     # in docs/aot.md; the flags are in the AppHost). So this job proves those two channel and transport
     # pairs in a trimmed native app against real servers, not every package.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    # Room for the set-up and for the suite twice: the test step repeats it once after an infrastructure flake.
+    # Room for the set-up and for the tests twice: the test step repeats them once after an infrastructure flake.
     # JOB_MINUTES there has to say the same.
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -317,16 +317,9 @@ jobs:
         env:
           ASYNCRESPONSE_ITEST_SUT: aot
           ASYNCRESPONSE_ITEST_SUT_PATH: ${{ github.workspace }}/artifacts/sut-aot/AsyncResponse.Sample
-          # This job already publishes the sample natively and runs the whole suite against it;
-          # the in-suite publish gate would only repeat that work here. The plain integration job
-          # keeps the gate active, so ILC-only regressions still fail CI (and local full runs).
-          ASYNCRESPONSE_SKIP_AOT_GATE: "1"
-          # The regular integration job owns the Oracle and Cosmos store contracts. Avoid pulling
-          # those two large images again in the job whose distinct purpose is the Native AOT SUT.
-          ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS: "true"
-          JOB_MINUTES: "90"
+          JOB_MINUTES: "45"
         run: |
-          # The suite runs in batches, each booting its own Aspire AppHost; on 2-core hosted runners a
+          # The tests run in batches, each booting its own Aspire AppHost; on 2-core hosted runners a
           # boot intermittently times out or a resource fails to start before any test executes. Retry
           # once, but only when scripts/ci-retryable-failure.sh — the same classifier auto-retry.yml
           # applies to whole runs — says the log is a known infrastructure flake AND carries no
@@ -336,19 +329,15 @@ jobs:
           # directory (itest-console.attempt<N>.log), so a green re-run is never indistinguishable
           # from a clean pass.
           run_integration_tests() {
-            # The cross-product shards are excluded deliberately. Everything in them builds its hosts
-            # in this test process and never touches the sample app, so running them here proves
-            # nothing about the Native AOT SUT while booting nine more fleets — and the Oracle/Cosmos
-            # shards cannot run at all under ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS above. The
-            # dedicated matrix-* legs own that coverage.
-            #
-            # Excluded by trait rather than class name on purpose: the transport contract classes live
-            # in the matrix collections too but are not named Matrix*, and a name-based filter would
-            # leave them behind to boot a shard fleet here.
+            # Only the classes that drive an app which is a native binary here. All others build their
+            # hosts in the test process or drive an app that is a JIT project here as well, so they would
+            # repeat the job integration-tests and prove nothing about the binary: once they were 1,070 of
+            # 1,104 tests, and three quarters of an hour. Round69CiContractTests makes sure that a class
+            # that drives such an app has the trait.
             mkdir -p "${{ github.workspace }}/TestResults/IntegrationAot"
             dotnet test --project tests/AsyncResponse.IntegrationTests/AsyncResponse.IntegrationTests.csproj \
               --configuration Release --no-build \
-              --filter-not-trait "batch=matrix-*" \
+              --filter-trait "sut=native" \
               --report-trx \
               --results-directory "${{ github.workspace }}/TestResults/IntegrationAot" \
               2>&1 | tee "${{ github.workspace }}/TestResults/IntegrationAot/itest-console.attempt$1.log"
