@@ -261,7 +261,10 @@ public sealed class Round69CloudTests
         await settling.Task.WaitAsync(HangGuard);
         var stopBegan = clock.GetUtcNow();
         var stopping = subscriber.StopAsync(CancellationToken.None);
-        await clock.AdvanceToTimerAsync(stopBegan + shutdownTimeout, "the stop waits for the settlement without a limit");
+        await clock.AdvanceToTimerAsync(
+            stopBegan + shutdownTimeout,
+            "the stop waits for the settlement or the hand-back without a limit",
+            timers: 3); // the settlement, the hand-back beside it, and the calls that this one makes
         await UntilAsync(() => stopping.IsCompleted, "the stop goes on waiting after the one ShutdownTimeout it may spend");
         await stopping;
 

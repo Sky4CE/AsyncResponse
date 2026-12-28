@@ -1223,10 +1223,11 @@ public sealed class Round71RabbitMqTests
         var second = new RabbitMqDeliveryPump(delivery => dispatcher.HandleAsync(delivery, next.Object, CancellationToken.None));
 
         first.Enqueue(NewDelivery(first, 1, redelivered: false));
-        await KafkaTestData.WaitUntilAsync(() => clock.NextTimerDueAt == clock.GetUtcNow() + TimeSpan.FromSeconds(5), HangGuard); // its pause
+        var pauseEnds = clock.GetUtcNow() + TimeSpan.FromSeconds(5);
+        await KafkaTestData.WaitUntilAsync(() => clock.NextTimerDueAt == pauseEnds, HangGuard);
         clock.Advance(TimeSpan.FromSeconds(2));
         second.Enqueue(NewDelivery(second, 2, redelivered: true));
-        await KafkaTestData.WaitUntilAsync(() => Volatile.Read(ref runs) == 2 || second.Held == 1, HangGuard);
+        await KafkaTestData.WaitUntilAsync(() => Volatile.Read(ref runs) == 2 || clock.TimersDueAt(pauseEnds) == 2, HangGuard); // both wait for it
         first.Revoke();
         await KafkaTestData.WaitUntilAsync(() => first.Held == 0, HangGuard);
         clock.Advance(TimeSpan.FromSeconds(3) - TimeSpan.FromMilliseconds(1));
@@ -1326,6 +1327,7 @@ public sealed class Round71RabbitMqTests
 
         answer.TrySetResult();
         await KafkaTestData.WaitUntilAsync(() => logger.Entries.Any(entry => entry.Exception?.Message == "the database refuses connections"), HangGuard);
+        await KafkaTestData.WaitUntilAsync(() => Volatile.Read(ref runs) == 2 || clock.TimersDueAt(clock.GetUtcNow() + TimeSpan.FromSeconds(5)) > 0, HangGuard); // its pause has begun
         clock.Advance(TimeSpan.FromSeconds(5) - TimeSpan.FromMilliseconds(1));
         broker.Send("after");
         await broker.WaitForAsync("ack:after");
@@ -1489,6 +1491,7 @@ public sealed class Round71RabbitMqTests
         await KafkaTestData.WaitUntilAsync(() => logger.Entries.Any(entry => entry.Exception?.Message == "the database refuses connections"), HangGuard);
         if (!isReplaced)
         {
+            await KafkaTestData.WaitUntilAsync(() => Volatile.Read(ref runs) == 2 || clock.TimersDueAt(clock.GetUtcNow() + TimeSpan.FromSeconds(5)) > 0, HangGuard); // its pause has begun
             clock.Advance(TimeSpan.FromSeconds(5) - TimeSpan.FromMilliseconds(1));
             broker.Send("after");
             await broker.WaitForAsync("ack:after");
@@ -2166,15 +2169,24 @@ public sealed class Round71RabbitMqTests
         public void Beat(string flow, Process holder) => _heartbeats[flow] = (holder, Clock.GetUtcNow());
         public void EndBeating(string flow) => _heartbeats.TryRemove(flow, out _);
 
-        /// <summary>Time passes. Not ahead of a living process that has yet to renew a lease: on a slow machine that would look dead.</summary>
+        /// <summary>
+        /// Time passes. Not ahead of a living process that has yet to renew a lease: on a slow machine that would look dead. But
+        /// where such a machine has set the timer for that a few steps late, time has to go on for it to come. So the clock stands
+        /// for good only once a third of the lease is all that is left.
+        /// </summary>
         public async Task PassAsync(TimeSpan step)
         {
             using var guard = new CancellationTokenSource(HangGuard);
-            while (_heartbeats.Values.Any(beat => !beat.Holder.IsDead && Clock.GetUtcNow() - beat.At > TimeSpan.FromSeconds(20)))
+            for (var looks = 0; looks < 50 && IsARenewalLate(TimeSpan.FromSeconds(20)); looks++)
+                await Task.Delay(1, guard.Token);
+            while (IsARenewalLate(TimeSpan.FromSeconds(40)))
                 await Task.Delay(1, guard.Token);
             Clock.Advance(step);
             await Task.Delay(5);
         }
+
+        /// <summary>Whether the last renewal of a lease that somebody alive holds was longer ago than that. They come every 20 s.</summary>
+        private bool IsARenewalLate(TimeSpan ago) => _heartbeats.Values.Any(beat => !beat.Holder.IsDead && Clock.GetUtcNow() - beat.At > ago);
 
         /// <summary>
         /// Lets time pass until <paramref name="condition"/> holds; <paramref name="failure"/> says what there is when it does not, after

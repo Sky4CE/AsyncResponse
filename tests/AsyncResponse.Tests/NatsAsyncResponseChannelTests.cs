@@ -526,6 +526,15 @@ public class NatsAsyncResponseChannelTests
         // The "already completed" branch still attached the remote failure to its Warning — the
         // remote-chosen message (uncapped, with CR/LF that forge log entries) that the first
         // error's log line deliberately leaves out. Redis parity: the drop is logged without it.
+        // The first one ends the wait, which closes the stream once the registration is deleted: not before the second one is there.
+        var bothAreHere = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _store
+            .Setup(s => s.TryDeleteAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await bothAreHere.Task;
+                return true;
+            });
         var logger = new CollectingLogger();
         var channel = CreateChannel(logger: logger.For<NatsAsyncResponseChannel>());
         await using var waiter = await channel.CreateResponseWaiter<OperationResult>("corr-dup-error", timeout: TimeSpan.FromSeconds(5));
@@ -535,6 +544,7 @@ public class NatsAsyncResponseChannelTests
 
         _client.Push(hostile);
         _client.Push(hostile);
+        bothAreHere.SetResult();
 
         await Assert.ThrowsAsync<Exception>(() => waiter.ResponseTask.WaitAsync(TimeSpan.FromSeconds(5)));
         await logger.WaitForAsync("the error response was dropped");

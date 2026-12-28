@@ -1,3 +1,4 @@
+using AsyncResponse.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -422,38 +423,10 @@ public sealed class InMemoryWorkerTransportDrainTests
         await transport.PublishAsync(DelayedJob(), TimeSpan.FromHours(2));
         var retention = transport.BeginRetainingDelayedJobs();
 
-        // Saturate the thread pool so anything the host QUEUES (instead of running inline) cannot
-        // execute during the start→stop window: once blockers are left waiting for a thread, every
-        // pool thread is occupied and later work items wait behind them. The pool may already
-        // have grown far past ProcessorCount by the time this test runs (earlier tests' blocking
-        // waits make it inject threads), so a fixed 2×ProcessorCount blockers sometimes all found
-        // an idle thread and nothing ever queued — keep adding blockers until a whole round of them
-        // waits. The blockers are counted themselves: the pool's PendingWorkItemCount is raised for
-        // an instant by any unrelated item, too.
-        using var gate = new ManualResetEventSlim(initialState: false);
-        var blockers = new List<Task>();
-        var blocking = 0;
-        int WaitingBlockers() => blockers.Count - Volatile.Read(ref blocking);
         try
         {
-            var saturated = DateTime.UtcNow.AddSeconds(10);
-            while (WaitingBlockers() < Environment.ProcessorCount && DateTime.UtcNow < saturated && blockers.Count < 4096)
-            {
-                for (var i = 0; i < Environment.ProcessorCount; i++)
-                {
-                    blockers.Add(Task.Run(() =>
-                    {
-                        Interlocked.Increment(ref blocking);
-                        gate.Wait();
-                    }));
-                }
-
-                var settle = DateTime.UtcNow.AddMilliseconds(50);
-                while (WaitingBlockers() > 0 && DateTime.UtcNow < settle)
-                    Thread.Yield();
-            }
-
-            Assert.True(WaitingBlockers() > 0, "could not saturate the thread pool");
+            // So that anything the host QUEUES (instead of running inline) cannot execute during the start→stop window.
+            await using var pool = new BusyThreadPool();
 
             await host.StartAsync(CancellationToken.None);
             var stopping = host.StopAsync(CancellationToken.None);
@@ -465,14 +438,101 @@ public sealed class InMemoryWorkerTransportDrainTests
             var retained = Assert.Single(retention);
             Assert.Equal(typeof(IDrainProbe).FullName, retained.Job.Call.ServiceInterfaceFullName);
 
-            gate.Set();
+            pool.LetGo();
             await stopping.WaitAsync(TimeSpan.FromSeconds(10));
         }
         finally
         {
-            gate.Set();
-            await Task.WhenAll(blockers);
             await provider.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Three jobs are published before the workers run, and two of them wait for room. Their limit passes just after the workers
+    /// have started, while the pool is too busy to tell the publishers of it: they must not be refused for a start that has
+    /// taken place. (CI found this on a slow machine.)
+    /// </summary>
+    [Fact]
+    public async Task APublisherThatWaitsForRoom_SeesThatTheWorkersHaveStarted_HoweverBusyTheThreadPoolIs()
+    {
+        var clock = new VirtualTimeProvider();
+        var probe = new DrainProbe();
+        await using var provider = new ServiceCollection().AddSingleton<IDrainProbe>(probe).BuildServiceProvider();
+        var transport = new InMemoryWorkerTransport(Options.Create(new InMemoryWorkerTransportOptions { QueueCapacity = 1 })) { WorkerStartClock = clock };
+        var executor = new WorkerJobExecutor(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<WorkerJobExecutor>.Instance);
+        var host = new InMemoryWorkerHost(transport, executor, NullLogger<InMemoryWorkerHost>.Instance);
+        var publishing = Task.WhenAll(Enumerable.Range(0, 3).Select(_ => transport.PublishAsync(DelayedJob())));
+        Assert.NotNull(clock.NextTimerDueAt);
+
+        await using (new BusyThreadPool())
+        {
+            // On a thread of its own, on which the clock calls the publishers back at once instead of over the pool.
+            var limitPasses = new Thread(() =>
+            {
+                _ = host.StartAsync(CancellationToken.None);
+                clock.Advance(InMemoryWorkerTransport.WorkerStartLimit);
+            });
+            limitPasses.Start();
+            limitPasses.Join();
+        }
+
+        // The last publisher has no room before the first job has ended.
+        await probe.FirstStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        probe.ReleaseFirst.TrySetResult();
+        await publishing.WaitAsync(TimeSpan.FromSeconds(10));
+        await host.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(3, probe.Executed);
+    }
+
+    /// <summary>Keeps every thread of the pool busy until it lets go. Whatever is queued meanwhile waits.</summary>
+    private sealed class BusyThreadPool : IAsyncDisposable
+    {
+        private readonly ManualResetEventSlim _gate = new(initialState: false);
+        private readonly List<Task> _blockers = [];
+        private int _blocking;
+
+        public BusyThreadPool()
+        {
+            // Once blockers are left waiting for a thread, every pool thread is occupied and later work items wait
+            // behind them. The pool may already have grown far past ProcessorCount by the time the test runs (earlier
+            // tests' blocking waits make it inject threads), so a fixed 2×ProcessorCount blockers sometimes all found
+            // an idle thread and nothing ever queued — keep adding blockers until a whole round of them waits. The
+            // blockers are counted themselves: the pool's PendingWorkItemCount is raised for an instant by any
+            // unrelated item, too.
+            var saturated = DateTime.UtcNow.AddSeconds(10);
+            while (Waiting < Environment.ProcessorCount && DateTime.UtcNow < saturated && _blockers.Count < 4096)
+            {
+                for (var i = 0; i < Environment.ProcessorCount; i++)
+                {
+                    _blockers.Add(Task.Run(() =>
+                    {
+                        Interlocked.Increment(ref _blocking);
+                        _gate.Wait();
+                    }));
+                }
+
+                var settle = DateTime.UtcNow.AddMilliseconds(50);
+                while (Waiting > 0 && DateTime.UtcNow < settle)
+                    Thread.Yield();
+            }
+
+            if (Waiting > 0)
+                return;
+            LetGo();
+            Assert.Fail("could not saturate the thread pool");
+        }
+
+        private int Waiting => _blockers.Count - Volatile.Read(ref _blocking);
+
+        public void LetGo() => _gate.Set();
+
+        public async ValueTask DisposeAsync()
+        {
+            LetGo();
+            await Task.WhenAll(_blockers);
+            _gate.Dispose();
         }
     }
 

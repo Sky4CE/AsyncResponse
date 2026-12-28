@@ -37,12 +37,14 @@ internal static class VirtualClockSteps
     /// <summary>
     /// Waits until the clock's next timer is the one due at <paramref name="due"/>, then moves the clock to it. Where several
     /// waits end at that moment <paramref name="timers"/> says how many: one that has yet to begin would read the moved clock,
-    /// and end later than the test means.
+    /// and end later than the test means. Several have to be there for a moment, since a timer that somebody sets and takes back
+    /// at once could stand in for the one that is missing.
     /// </summary>
     public static async Task AdvanceToTimerAsync(this VirtualTimeProvider clock, DateTimeOffset due, string otherwise, int timers = 1)
     {
+        var looks = 0;
         await UntilAsync(
-            () => clock.NextTimerDueAt == due && clock.TimersDueAt(due) >= timers,
+            () => (looks = clock.NextTimerDueAt == due && clock.TimersDueAt(due) >= timers ? looks + 1 : 0) > (timers > 1 ? 5 : 0),
             () => $"{otherwise} (it is {Time(clock.GetUtcNow())}, the next timer is due {Time(clock.NextTimerDueAt)}, and {clock.TimersDueAt(due)} of {timers} at {Time(due)})");
         clock.AdvanceTo(due);
     }

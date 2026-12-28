@@ -1,5 +1,6 @@
 using AsyncResponse.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using Xunit;
@@ -152,8 +153,11 @@ public static class MatrixScenarios
 
         // The second one is stopped first, so the first one cleans up.
         await using (var first = await StartReplicaAsync(isLast: true))
-        await using (await StartReplicaAsync(isLast: false))
+        await using (var second = await StartReplicaAsync(isLast: false))
         {
+            // A schedule that sets its timer while the clock jumps would be half a minute late.
+            await WaitsForTheClockAsync(first);
+            await WaitsForTheClockAsync(second);
             clock.StartAfter(TimeSpan.FromSeconds(30));
             await Task.WhenAny(schedule.SecondJob, Task.Delay(CellBudget));
             Assert.True(schedule.SecondJob.IsCompleted, $"{store}: the store was not asked by both replicas whether they may run the occurrence.");
@@ -163,6 +167,17 @@ public static class MatrixScenarios
         // A stopping host works off what its in-memory queue has accepted, the job of the replica that was
         // turned away included. So nothing can run any more.
         Assert.Equal(["executed", "worked"], schedule.JournalOf(await schedule.SecondJob));
+
+        static async Task WaitsForTheClockAsync(MatrixHarness replica)
+        {
+            var scheduler = replica.Provider.GetServices<IHostedService>().OfType<ScheduledFlowService>().Single();
+            var waiting = Stopwatch.StartNew();
+            while (scheduler.RunningLoops < 1)
+            {
+                Assert.True(waiting.Elapsed < CellBudget, "a replica does not run its schedule");
+                await Task.Delay(10);
+            }
+        }
 
         Task<MatrixHarness> StartReplicaAsync(bool isLast)
             => MatrixHarness.CreateAsync(

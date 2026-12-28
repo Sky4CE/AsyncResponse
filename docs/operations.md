@@ -229,6 +229,12 @@ the coverage job globs `coverage-*` and merges, so the published number covers t
 Hosted runners are on UTC, where a local time taken for UTC goes unnoticed. So one leg, the unit suite on
 .NET 8 and Linux, runs in the time zone `America/New_York`.
 
+The unit suite also runs on Windows, on macOS and on Linux with an ARM processor (job
+`unit-tests-cross-platform`). ARM has a machine of its own because its processors may reorder memory accesses
+that x64 keeps in order. The Mac has an Intel processor (`macos-15-intel`): GitHub had too few ARM Macs in
+December 2026, `macos-latest` is one of those, and a job that gets no machine within 15 minutes turns the run
+red. GitHub retires `macos-15-intel` on November 29, 2027.
+
 ### Other frameworks and server versions
 
 `ASYNCRESPONSE_ITEST_TFM=net8.0` puts the test process on .NET 8, and with it every host that a test

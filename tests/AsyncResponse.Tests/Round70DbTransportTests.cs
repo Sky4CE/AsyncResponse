@@ -403,10 +403,10 @@ public sealed class Round70DbTransportTurnTests
     public async Task ADeliveryThatWaitsForSeveralLeases_StartsWhenItsTurnComes(Provider provider)
     {
         var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var renewals = 0;
+        var renewals = new ConcurrentDictionary<string, int>(); // counted for each: every third of all could be one message's every time
         await using var rig = new DbDispatcherRig(provider, name => name == "first" ? first.Task : Task.CompletedTask, new() { Responses = true, MaxConcurrency = 2 })
         {
-            RenewOf = _ => Interlocked.Increment(ref renewals) % 3 == 0 ? throw new TimeoutException("the round trip was lost") : ValueTask.FromResult(true)
+            RenewOf = name => renewals.AddOrUpdate(name, 1, static (_, count) => count + 1) % 3 == 0 ? throw new TimeoutException("the round trip was lost") : ValueTask.FromResult(true)
         };
         await rig.DispatchAsync("first", key: "wait").WaitAsync(DbQueueRig.HangGuard);
         await rig.EventuallyAsync(() => rig.Started.Length == 1, "the first delivery is worked on");

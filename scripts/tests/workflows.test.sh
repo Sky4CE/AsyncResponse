@@ -219,6 +219,13 @@ no_less() {
 # The same suite, on runners that are slower than the Linux ones.
 rule "the-unit-suite-has-no-less-time-on-other-systems" "$(no_less unit-tests-cross-platform build-and-test)"
 
+# README.md promises these systems and both kinds of processor, and GitHub's labels come and go.
+rule "the-unit-suite-runs-on-windows-on-macos-and-on-arm" "$(
+  machines=$(sed -n 's/^        os: //p' "$work/ci/unit-tests-cross-platform")
+  for part in windows- macos- -arm; do
+    [[ "$machines" == *"$part"* ]] || echo "ci.yml, job unit-tests-cross-platform has no machine with '$part' in its name, only ${machines:-none}"
+  done)"
+
 # On UTC, where all hosted runners are, a local time taken for UTC goes unnoticed.
 rule "one-unit-leg-runs-outside-utc" "$(
   grep -Eq '^ +TZ: (America|Europe)/' "$work/ci/build-and-test" || echo "no step of build-and-test sets TZ")"

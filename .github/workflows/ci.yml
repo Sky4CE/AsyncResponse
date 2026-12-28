@@ -195,10 +195,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # An Intel Mac, and not `macos-latest`, which is one with an ARM processor: in December 2026 GitHub had too few
+        # of those. From the 22nd to the 28th, 12 of 19 tries got none within 15 minutes, and a job without a machine
+        # turns the run red. GitHub retires this label on November 29, 2027, and lets jobs on it fail on some days of
+        # that month: https://github.com/actions/runner-images/issues/15456
+        # ARM is tried on Linux instead. Such a processor may reorder memory accesses that x64 keeps in order, so an
+        # error in code that shares data without a lock can show there and nowhere else.
+        os: [windows-latest, macos-15-intel, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    # As in build-and-test: the suite is the same, and these runners are slower.
-    timeout-minutes: 45
+    # More than build-and-test has for the same suite: an ARM Mac has needed 23 minutes, and an Intel one is slower.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

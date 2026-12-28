@@ -678,9 +678,9 @@ code pushes to `main`; per-commit trends are published to the
 
 ## How it's tested
 
-**69,000+ test executions per CI run** — 11,000+ unit cases, each on .NET 8 and .NET 10 and on Linux,
-Windows and macOS, and 3,300+ integration cases against real servers. The only skips are declared ones:
-conformance facts about something a provider does not have
+**91,000+ test executions per CI run** — 11,000+ unit cases, each on .NET 8 and .NET 10 and on Linux
+(x64 and ARM64), Windows and macOS, and 3,300+ integration cases against real servers. The only skips
+are declared ones: conformance facts about something a provider does not have
 ([listed with the reasons](docs/operations.md#behavioral-contracts)), two explicit opt-out switches
 (`ASYNCRESPONSE_SKIP_AOT_GATE` for the Native AOT gate, `ASYNCRESPONSE_ITEST_SKIP_ORACLE_COSMOS` for
 the Oracle/Cosmos shards), and one Cosmos DB test that depends on where it runs:
@@ -766,9 +766,9 @@ packages are proven through a real host boundary as well as through in-process w
 - **The packages' .NET 8 assemblies can meet the same servers**: with `ASYNCRESPONSE_ITEST_TFM=net8.0`
   the integration suite builds its hosts on .NET 8. RabbitMQ and MySQL can be replaced by another
   version or a compatible server ([docs/operations.md](docs/operations.md#other-frameworks-and-server-versions)).
-- **Unit tests run on Linux, Windows, and macOS** in CI; the wire-format tests pin byte-for-byte
-  JSON compatibility between the source-generated serializer paths and the reflection-based
-  output they replaced.
+- **Unit tests run on Linux (x64 and ARM64), Windows, and macOS** in CI; the wire-format tests pin
+  byte-for-byte JSON compatibility between the source-generated serializer paths and the
+  reflection-based output they replaced.
 - A **stress harness** asserts correctness invariants under storm load (zero lost, crossed,
   duplicated, or leaked responses) in every CI run: a violation fails CI, and a release needs a green CI
   run. The benchmark and NBomber load-test workflows are separate, and a failure there stops no release;

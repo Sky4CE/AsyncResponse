@@ -631,7 +631,13 @@ public sealed class Round69ServiceBusTests
         var stopBegan = clock.GetUtcNow();
         var stopping = subscriber.StopAsync(CancellationToken.None);
         for (var spent = 1; spent <= expectedShutdownTimeouts; spent++)
-            await clock.AdvanceToTimerAsync(stopBegan + spent * shutdownTimeout, $"the stop waits without a limit in its ShutdownTimeout number {spent}");
+        {
+            await clock.AdvanceToTimerAsync(
+                stopBegan + spent * shutdownTimeout,
+                $"the stop waits without a limit in its ShutdownTimeout number {spent}",
+                timers: 2); // first the settlement and the hand-back beside it, then the close and its call
+        }
+
         await UntilAsync(() => stopping.IsCompleted, $"the stop goes on waiting after {expectedShutdownTimeouts} ShutdownTimeout(s)");
         await stopping;
 

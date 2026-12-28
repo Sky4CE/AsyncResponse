@@ -1036,9 +1036,9 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         var waiting = room(refusal.Token);
 
         // Only until the workers run. From then on they make the room, however long their jobs take.
-        if (!await CompletesAsync(Task.WhenAny(waiting, _workerHostStarted.Task), WorkerStartLimit).ConfigureAwait(false))
+        if (!await OneCompletesAsync(waiting, _workerHostStarted.Task, WorkerStartLimit).ConfigureAwait(false))
             await refusal.CancelAsync().ConfigureAwait(false);
-        else if (!await CompletesAsync(Task.WhenAny(waiting, _workersStarting.Task), RoomLimit).ConfigureAwait(false))
+        else if (!await OneCompletesAsync(waiting, _workersStarting.Task, RoomLimit).ConfigureAwait(false))
             _roomNeeded.TrySetResult();
 
         try
@@ -1055,16 +1055,17 @@ public sealed class InMemoryWorkerTransport : IWorkerTransport, IDelayedWorkerTr
         }
     }
 
-    private async Task<bool> CompletesAsync(Task task, TimeSpan limit)
+    private async Task<bool> OneCompletesAsync(Task first, Task second, TimeSpan limit)
     {
         try
         {
-            await task.WaitAsync(limit, WorkerStartClock).ConfigureAwait(false);
+            await Task.WhenAny(first, second).WaitAsync(limit, WorkerStartClock).ConfigureAwait(false);
             return true;
         }
         catch (TimeoutException)
         {
-            return task.IsCompleted;
+            // The tasks themselves: that of WhenAny completes on a thread of the pool, which is late when the pool is busy.
+            return first.IsCompleted || second.IsCompleted;
         }
     }
 
