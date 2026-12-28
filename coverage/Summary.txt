@@ -1,23 +1,23 @@
 Summary - AsyncResponse (Release / net8.0+net10.0 / unit+integration)
-  Generated on: 12/25/2026 - 14:09:32
-  Coverage date: 12/25/2026 - 13:34:30 - 12/25/2026 - 14:08:51
+  Generated on: 12/28/2026 - 08:50:21
+  Coverage date: 12/28/2026 - 08:15:05 - 12/28/2026 - 08:49:32
   Parser: MultiReport (16x Cobertura)
   Assemblies: 27
-  Classes: 726
+  Classes: 727
   Files: 335
-  Line coverage: 97.3%
-  Covered lines: 59717
-  Uncovered lines: 1595
-  Coverable lines: 61312
-  Total lines: 124253
-  Branch coverage: 90.4% (27540 of 30434)
-  Covered branches: 27540
-  Total branches: 30434
-  Method coverage: 97.6% (8639 of 8843)
-  Full method coverage: 91.8% (8123 of 8843)
-  Covered methods: 8639
-  Fully covered methods: 8123
-  Total methods: 8843
+  Line coverage: 97.4%
+  Covered lines: 59762
+  Uncovered lines: 1586
+  Coverable lines: 61348
+  Total lines: 124358
+  Branch coverage: 90.5% (27570 of 30460)
+  Covered branches: 27570
+  Total branches: 30460
+  Method coverage: 97.6% (8645 of 8849)
+  Full method coverage: 91.8% (8132 of 8849)
+  Covered methods: 8645
+  Fully covered methods: 8132
+  Total methods: 8849
 
 AsyncResponse.Abstractions                                                                                100%
   AsyncResponse.AsyncResponseContext                                                                      100%
@@ -82,7 +82,7 @@ AsyncResponse.Channels.MongoDB                                                  
   AsyncResponse.Internal.UtcBsonDateSerializer                                                            100%
   Microsoft.Extensions.DependencyInjection.MongoDbAsyncResponseChannelServiceCollectionExtensions         100%
 
-AsyncResponse.Channels.NATS                                                                              97.4%
+AsyncResponse.Channels.NATS                                                                              97.5%
   AsyncResponse.Channels.NATS.INatsChannelSubscription                                                    100%
   AsyncResponse.Channels.NATS.INatsKvStore                                                                100%
   AsyncResponse.Channels.NATS.INatsRawRequester                                                          64.2%
@@ -103,7 +103,7 @@ AsyncResponse.Channels.NATS                                                     
   AsyncResponse.Channels.NATS.NatsPublishForbiddenException                                               100%
   AsyncResponse.Channels.NATS.NatsPublishPermissions                                                     69.6%
   AsyncResponse.Channels.NATS.NatsRawRequester                                                           96.9%
-  AsyncResponse.Channels.NATS.NatsRecoveryStateStore                                                     98.5%
+  AsyncResponse.Channels.NATS.NatsRecoveryStateStore                                                     99.1%
   AsyncResponse.Channels.NATS.NatsResponseChannelClient                                                  95.9%
   AsyncResponse.Channels.NATS.NatsSubjectCapture                                                          100%
   AsyncResponse.Channels.NATS.NatsSubjectSchema                                                           100%
@@ -147,7 +147,7 @@ AsyncResponse.Channels.Redis                                                    
   Microsoft.Extensions.DependencyInjection.RedisAsyncResponseServiceCollectionExtensions                  100%
 
 AsyncResponse.Channels.SqlServer                                                                         97.5%
-  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                        96%
+  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      95.9%
   AsyncResponse.Channels.DbRecoveryStateStoreBase                                                        98.9%
   AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannel                                          100%
   AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannelOptions                                   100%
@@ -199,7 +199,7 @@ AsyncResponse.Core                                                              
   AsyncResponse.AsyncResponseWatchdogReport                                                               100%
   AsyncResponse.AsyncResponseWatchdogSnapshot                                                             100%
   AsyncResponse.AsyncResponseWatchdogState                                                                100%
-  AsyncResponse.BoundedCall                                                                              95.8%
+  AsyncResponse.BoundedCall                                                                               100%
   AsyncResponse.CallbackExpressionConverter                                                               100%
   AsyncResponse.CallbackTargetUnresolvableException                                                       100%
   AsyncResponse.CallersTransaction                                                                        100%
@@ -224,7 +224,7 @@ AsyncResponse.Core                                                              
   AsyncResponse.DurableFlowSuspendedException                                                             100%
   AsyncResponse.EngineGuardTimers                                                                         100%
   AsyncResponse.FirstUseGate                                                                             94.7%
-  AsyncResponse.FlowExecutionLease                                                                       97.2%
+  AsyncResponse.FlowExecutionLease                                                                       97.8%
   AsyncResponse.FlowJobContext                                                                            100%
   AsyncResponse.FlowLeaseContention                                                                       100%
   AsyncResponse.FlowLedgerText                                                                            100%
@@ -416,7 +416,7 @@ AsyncResponse.Transports.AzureServiceBus                                        
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusMessageDispatcher                               100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusOptionsValidator                                100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusOutboundMessage                                 100%
-  AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReceiverAdapter                                  96%
+  AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReceiverAdapter                                96.6%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReplyTargetOptions                              100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusReplyTargetProvider                             100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusResponseIngressSubscriber                       100%
@@ -427,6 +427,7 @@ AsyncResponse.Transports.AzureServiceBus                                        
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusTransportDelivery                               100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusWorkerSubscriber                                100%
   AsyncResponse.Transports.AzureServiceBus.AzureServiceBusWorkerTransport                                 100%
+  AsyncResponse.Transports.AzureServiceBus.IAzureServiceBusReceiver                                       100%
   AsyncResponse.Transports.AzureServiceBus.QueuedAzureServiceBusMessageDispatcher                        98.9%
   AsyncResponse.Transports.CorrelationIdJsonPaths                                                        99.1%
   AsyncResponse.Transports.DeliveryIntake                                                                 100%
@@ -585,7 +586,7 @@ AsyncResponse.Transports.NATS                                                   
   AsyncResponse.Transports.NATS.NatsReplyTargetProvider                                                   100%
   AsyncResponse.Transports.NATS.NatsResponseIngressSubscriber                                             100%
   AsyncResponse.Transports.NATS.NatsSubscriberOptions                                                     100%
-  AsyncResponse.Transports.NATS.NatsSubscriberService                                                    99.4%
+  AsyncResponse.Transports.NATS.NatsSubscriberService                                                    99.1%
   AsyncResponse.Transports.NATS.NatsTransportOptionsValidator                                             100%
   AsyncResponse.Transports.NATS.NatsTransportRetry                                                       95.4%
   AsyncResponse.Transports.NATS.NatsTransportSubjectSchema                                                100%
@@ -621,7 +622,7 @@ AsyncResponse.Transports.PostgreSQL                                             
   AsyncResponse.Transports.DbDeadLetterReason                                                             100%
   AsyncResponse.Transports.DbDriverToken                                                                  100%
   AsyncResponse.Transports.DbLateClaim                                                                    100%
-  AsyncResponse.Transports.DbMessageDispatcherBase                                                         99%
+  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.2%
   AsyncResponse.Transports.DbOutageLog                                                                    100%
   AsyncResponse.Transports.DbOversizedMessage                                                            86.6%
   AsyncResponse.Transports.DbSettlementLimits                                                             100%
@@ -739,7 +740,7 @@ AsyncResponse.Transports.SqlServer                                              
   AsyncResponse.Transports.DbDeadLetterReason                                                             100%
   AsyncResponse.Transports.DbDriverToken                                                                  100%
   AsyncResponse.Transports.DbLateClaim                                                                    100%
-  AsyncResponse.Transports.DbMessageDispatcherBase                                                         99%
+  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.3%
   AsyncResponse.Transports.DbOutageLog                                                                    100%
   AsyncResponse.Transports.DbOversizedMessage                                                            86.6%
   AsyncResponse.Transports.DbSettlementLimits                                                             100%
