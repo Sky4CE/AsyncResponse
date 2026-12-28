@@ -1,22 +1,22 @@
 Summary - AsyncResponse (Release / net8.0+net10.0 / unit+integration)
-  Generated on: 12/28/2026 - 08:50:21
-  Coverage date: 12/28/2026 - 08:15:05 - 12/28/2026 - 08:49:32
+  Generated on: 12/28/2026 - 15:49:02
+  Coverage date: 12/28/2026 - 15:09:59 - 12/28/2026 - 15:48:23
   Parser: MultiReport (16x Cobertura)
   Assemblies: 27
   Classes: 727
   Files: 335
   Line coverage: 97.4%
-  Covered lines: 59762
-  Uncovered lines: 1586
+  Covered lines: 59759
+  Uncovered lines: 1589
   Coverable lines: 61348
-  Total lines: 124358
-  Branch coverage: 90.5% (27570 of 30460)
-  Covered branches: 27570
-  Total branches: 30460
+  Total lines: 124359
+  Branch coverage: 90.5% (27576 of 30462)
+  Covered branches: 27576
+  Total branches: 30462
   Method coverage: 97.6% (8645 of 8849)
-  Full method coverage: 91.8% (8132 of 8849)
+  Full method coverage: 91.9% (8133 of 8849)
   Covered methods: 8645
-  Fully covered methods: 8132
+  Fully covered methods: 8133
   Total methods: 8849
 
 AsyncResponse.Abstractions                                                                                100%
@@ -82,7 +82,7 @@ AsyncResponse.Channels.MongoDB                                                  
   AsyncResponse.Internal.UtcBsonDateSerializer                                                            100%
   Microsoft.Extensions.DependencyInjection.MongoDbAsyncResponseChannelServiceCollectionExtensions         100%
 
-AsyncResponse.Channels.NATS                                                                              97.5%
+AsyncResponse.Channels.NATS                                                                              97.4%
   AsyncResponse.Channels.NATS.INatsChannelSubscription                                                    100%
   AsyncResponse.Channels.NATS.INatsKvStore                                                                100%
   AsyncResponse.Channels.NATS.INatsRawRequester                                                          64.2%
@@ -103,7 +103,7 @@ AsyncResponse.Channels.NATS                                                     
   AsyncResponse.Channels.NATS.NatsPublishForbiddenException                                               100%
   AsyncResponse.Channels.NATS.NatsPublishPermissions                                                     69.6%
   AsyncResponse.Channels.NATS.NatsRawRequester                                                           96.9%
-  AsyncResponse.Channels.NATS.NatsRecoveryStateStore                                                     99.1%
+  AsyncResponse.Channels.NATS.NatsRecoveryStateStore                                                     98.5%
   AsyncResponse.Channels.NATS.NatsResponseChannelClient                                                  95.9%
   AsyncResponse.Channels.NATS.NatsSubjectCapture                                                          100%
   AsyncResponse.Channels.NATS.NatsSubjectSchema                                                           100%
@@ -147,7 +147,7 @@ AsyncResponse.Channels.Redis                                                    
   Microsoft.Extensions.DependencyInjection.RedisAsyncResponseServiceCollectionExtensions                  100%
 
 AsyncResponse.Channels.SqlServer                                                                         97.5%
-  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                      95.9%
+  AsyncResponse.Channels.DbAsyncResponseChannelBase                                                        96%
   AsyncResponse.Channels.DbRecoveryStateStoreBase                                                        98.9%
   AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannel                                          100%
   AsyncResponse.Channels.SqlServer.SqlServerAsyncResponseChannelOptions                                   100%
@@ -199,7 +199,7 @@ AsyncResponse.Core                                                              
   AsyncResponse.AsyncResponseWatchdogReport                                                               100%
   AsyncResponse.AsyncResponseWatchdogSnapshot                                                             100%
   AsyncResponse.AsyncResponseWatchdogState                                                                100%
-  AsyncResponse.BoundedCall                                                                               100%
+  AsyncResponse.BoundedCall                                                                              95.8%
   AsyncResponse.CallbackExpressionConverter                                                               100%
   AsyncResponse.CallbackTargetUnresolvableException                                                       100%
   AsyncResponse.CallersTransaction                                                                        100%
@@ -211,7 +211,7 @@ AsyncResponse.Core                                                              
   AsyncResponse.CurrentReadFlowStateStore                                                                 100%
   AsyncResponse.DeliveriesWithoutStore                                                                    100%
   AsyncResponse.DeliverySlot                                                                              100%
-  AsyncResponse.DeliverySlots                                                                            99.5%
+  AsyncResponse.DeliverySlots                                                                             100%
   AsyncResponse.DiagnosticText                                                                            100%
   AsyncResponse.DurableAsyncResponseChannelOptions                                                        100%
   AsyncResponse.DurableFlowContext                                                                       96.8%
@@ -224,7 +224,7 @@ AsyncResponse.Core                                                              
   AsyncResponse.DurableFlowSuspendedException                                                             100%
   AsyncResponse.EngineGuardTimers                                                                         100%
   AsyncResponse.FirstUseGate                                                                             94.7%
-  AsyncResponse.FlowExecutionLease                                                                       97.8%
+  AsyncResponse.FlowExecutionLease                                                                       97.2%
   AsyncResponse.FlowJobContext                                                                            100%
   AsyncResponse.FlowLeaseContention                                                                       100%
   AsyncResponse.FlowLedgerText                                                                            100%
@@ -365,7 +365,7 @@ AsyncResponse.DurableFlows.Oracle                                               
   AsyncResponse.DurableFlows.Oracle.OracleFormerPrimary                                                  35.2%
   Microsoft.Extensions.DependencyInjection.OracleDurableFlowServiceCollectionExtensions                   100%
 
-AsyncResponse.DurableFlows.PostgreSQL                                                                    97.4%
+AsyncResponse.DurableFlows.PostgreSQL                                                                    97.5%
   AsyncResponse.DurableFlows.Internal.DurableFlowStoreShared                                             91.7%
   AsyncResponse.DurableFlows.Internal.ExpiryIndexUpkeep                                                   100%
   AsyncResponse.DurableFlows.PostgreSQL.PostgreSqlDurableFlowOptions                                      100%
@@ -373,7 +373,7 @@ AsyncResponse.DurableFlows.PostgreSQL                                           
   AsyncResponse.Internal.PostgreSqlDdlGuard                                                              99.1%
   AsyncResponse.Internal.PostgreSqlFormerPrimary                                                          100%
   AsyncResponse.Internal.PostgreSqlRelationVerifier                                                       100%
-  AsyncResponse.Internal.PostgreSqlTransientFaults                                                       66.6%
+  AsyncResponse.Internal.PostgreSqlTransientFaults                                                       72.2%
   Microsoft.Extensions.DependencyInjection.PostgreSqlDurableFlowServiceCollectionExtensions               100%
 
 AsyncResponse.DurableFlows.Sqlite                                                                        87.9%
@@ -586,7 +586,7 @@ AsyncResponse.Transports.NATS                                                   
   AsyncResponse.Transports.NATS.NatsReplyTargetProvider                                                   100%
   AsyncResponse.Transports.NATS.NatsResponseIngressSubscriber                                             100%
   AsyncResponse.Transports.NATS.NatsSubscriberOptions                                                     100%
-  AsyncResponse.Transports.NATS.NatsSubscriberService                                                    99.1%
+  AsyncResponse.Transports.NATS.NatsSubscriberService                                                    99.4%
   AsyncResponse.Transports.NATS.NatsTransportOptionsValidator                                             100%
   AsyncResponse.Transports.NATS.NatsTransportRetry                                                       95.4%
   AsyncResponse.Transports.NATS.NatsTransportSubjectSchema                                                100%
@@ -622,7 +622,7 @@ AsyncResponse.Transports.PostgreSQL                                             
   AsyncResponse.Transports.DbDeadLetterReason                                                             100%
   AsyncResponse.Transports.DbDriverToken                                                                  100%
   AsyncResponse.Transports.DbLateClaim                                                                    100%
-  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.2%
+  AsyncResponse.Transports.DbMessageDispatcherBase                                                         99%
   AsyncResponse.Transports.DbOutageLog                                                                    100%
   AsyncResponse.Transports.DbOversizedMessage                                                            86.6%
   AsyncResponse.Transports.DbSettlementLimits                                                             100%
@@ -636,11 +636,11 @@ AsyncResponse.Transports.PostgreSQL                                             
   AsyncResponse.Transports.PostgreSQL.PostgreSqlReplyTargetProvider                                       100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlResponseIngressSubscriber                                 100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberOptions                                         100%
-  AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService                                        98.4%
+  AsyncResponse.Transports.PostgreSQL.PostgreSqlSubscriberService                                        99.2%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportDelivery                                         100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportOptionsValidator                                 100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportRetry                                            100%
-  AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore                                             99%
+  AsyncResponse.Transports.PostgreSQL.PostgreSqlTransportStore                                           98.9%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerSubscriber                                          100%
   AsyncResponse.Transports.PostgreSQL.PostgreSqlWorkerTransport                                           100%
   AsyncResponse.Transports.SettlementRetry                                                                100%
@@ -648,9 +648,9 @@ AsyncResponse.Transports.PostgreSQL                                             
   AsyncResponse.Transports.WorkerIntakeGate                                                              78.2%
   Microsoft.Extensions.DependencyInjection.PostgreSqlAsyncResponseTransportServiceCollectionExtensions    100%
 
-AsyncResponse.Transports.RabbitMQ                                                                        96.8%
+AsyncResponse.Transports.RabbitMQ                                                                        96.9%
   AsyncResponse.Transports.CorrelationIdJsonPaths                                                        99.1%
-  AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher                                    93.9%
+  AsyncResponse.Transports.RabbitMQ.AwaitingRabbitMqMessageDispatcher                                    94.2%
   AsyncResponse.Transports.RabbitMQ.IRabbitMqChannel                                                        0%
   AsyncResponse.Transports.RabbitMQ.IRabbitMqConnection                                                   100%
   AsyncResponse.Transports.RabbitMQ.IRabbitMqCopyPublisher                                                100%
@@ -740,7 +740,7 @@ AsyncResponse.Transports.SqlServer                                              
   AsyncResponse.Transports.DbDeadLetterReason                                                             100%
   AsyncResponse.Transports.DbDriverToken                                                                  100%
   AsyncResponse.Transports.DbLateClaim                                                                    100%
-  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.3%
+  AsyncResponse.Transports.DbMessageDispatcherBase                                                       99.2%
   AsyncResponse.Transports.DbOutageLog                                                                    100%
   AsyncResponse.Transports.DbOversizedMessage                                                            86.6%
   AsyncResponse.Transports.DbSettlementLimits                                                             100%
