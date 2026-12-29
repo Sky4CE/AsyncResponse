@@ -62,7 +62,7 @@
          Bump in step with Microsoft.Data.Sqlite above, matching the provider major/minor its
          SQLitePCLRaw bundle expects. Referenced by AsyncResponse.DurableFlows.Sqlite and the tests. -->
     <PackageVersion Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.3" />
-    <PackageVersion Include="MySqlConnector" Version="3.0.0" />
+    <PackageVersion Include="MySqlConnector" Version="3.1.0" />
     <PackageVersion Include="Newtonsoft.Json" Version="13.0.4" />
     <PackageVersion Include="Oracle.ManagedDataAccess.Core" Version="23.26.401" />
   </ItemGroup>
